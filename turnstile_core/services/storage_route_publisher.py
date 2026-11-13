@@ -171,6 +171,9 @@ class _PoolWriteIntent(RouteModel):
     connection_sha256: Digest
     body: str = Field(min_length=1, max_length=65536)
     body_sha256: Digest
+    retryable_rejection: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+    )
 
 
 class _OAuthWriteIntent(RouteModel):
@@ -2873,12 +2876,17 @@ class FixedRoutePublisherFactory:
                     ):
                         raise PolicyCompilationError("Fixed route Pool request intent is invalid")
                     if resource_id in requests:
-                        if requests[resource_id] != intent:
+                        previous_request = dict(requests[resource_id])
+                        previous_rejection = previous_request.pop("retryable_rejection", False)
+                        next_request = dict(candidate_intent)
+                        next_rejection = next_request.pop("retryable_rejection", False)
+                        if previous_request != next_request:
                             raise PolicyCompilationError("Fixed route Pool request intent changed")
-                        raise RetryablePublicationError(
-                            "Fixed route Pool requires read-only recovery",
-                        )
-                    if len(requests) >= 151:
+                        if not previous_rejection and not next_rejection:
+                            raise RetryablePublicationError(
+                                "Fixed route Pool requires read-only recovery",
+                            )
+                    elif len(requests) >= 151:
                         raise PolicyCompilationError("Fixed route Pool request limit exceeded")
                     requests[resource_id] = candidate_intent
                     candidate_intent = {"requests": requests}

@@ -553,7 +553,10 @@ def test_permission_inventory_rejects_incomplete_evidence(payload: object) -> No
 
 
 @pytest.mark.parametrize("granted", [False, True])
-def test_observer_permission_preflight_is_named_value_scoped(granted: bool) -> None:
+@pytest.mark.parametrize("http_status", [200, 401, 403, 429, 500, 502, 503, 504])
+def test_observer_permission_preflight_is_named_value_scoped(
+    granted: bool, http_status: int,
+) -> None:
     action = "Microsoft.ApiManagement/service/namedValues/listValue/action"
     calls: list[httpx.Request] = []
 
@@ -563,13 +566,22 @@ def test_observer_permission_preflight_is_named_value_scoped(granted: bool) -> N
         assert request.url.path.endswith(
             "/namedValues/unit-observer-key/providers/Microsoft.Authorization/permissions"
         )
-        return httpx.Response(200, json={"value": [{"actions": [action] if granted else []}]})
+        return httpx.Response(http_status, json={
+            "value": [{"actions": [action] if granted else []}],
+        })
 
     client = AzureApimPublisherClient(
         publisher_settings(), cast(Any, StubTokenProvider()),
         httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    if granted:
+    if http_status == 429 or http_status >= 500:
+        with pytest.raises(RetryablePublicationError, match=f"HTTP {http_status}"):
+            client.verify_observer_permissions("unit-observer-key")
+    elif http_status != 200:
+        with pytest.raises(PublisherPermissionError) as failed:
+            client.verify_observer_permissions("unit-observer-key")
+        assert failed.value.missing_actions == ()
+    elif granted:
         client.verify_observer_permissions("unit-observer-key")
     else:
         with pytest.raises(PublisherPermissionError) as failed:

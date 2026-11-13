@@ -164,12 +164,22 @@ def test_provider_error_is_not_retried_or_exposed(status_code: int) -> None:
 def test_provider_error_reason_keeps_identifiers_but_never_messages(
     error: dict[str, Any], reason: str,
 ) -> None:
-    with httpx.Client(transport=httpx.MockTransport(
-        lambda incoming: httpx.Response(400, json={"error": error}),
-    )) as client, pytest.raises(GatewayInvocationError) as raised:
-        OpenAIImageGatewayAdapter(client).generate(_request(), _route())
+    captured: list[httpx.Request] = []
+
+    def respond(incoming: httpx.Request) -> httpx.Response:
+        captured.append(incoming)
+        return httpx.Response(400, json={"error": error})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(respond)) as client,
+        pytest.raises(GatewayInvocationError) as raised,
+    ):
+        OpenAIImageGatewayAdapter(client).generate(_request(output_format="webp"), _route())
     assert str(raised.value) == f"Image gateway request failed ({reason})"
     assert raised.value.status_code == 400
+    assert raised.value.usage is None
+    assert len(captured) == 1
+    assert json.loads(captured[0].content)["output_format"] == "webp"
     assert "ceramic" not in str(raised.value)
 
 

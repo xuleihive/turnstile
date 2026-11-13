@@ -215,6 +215,13 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                 request_id = str(UUID(supplied_id))
             response.raise_for_status()
             missing = missing_management_actions(response.json(), PUBLICATION_OBSERVER_ACTIONS)
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            if status == 429 or status >= 500:
+                raise RetryablePublicationError(
+                    f"APIM Observer permission preflight returned HTTP {status}",
+                ) from None
+            raise PublisherPermissionError(request_id=request_id) from None
         except (httpx.HTTPError, RuntimeError, ValueError, KeyError):
             raise PublisherPermissionError(request_id=request_id) from None
         if missing:
@@ -2669,12 +2676,13 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                 raise RetryablePublicationError("Fixed route Pool preparation slice completed")
             body = canonical_document({"properties": properties})
             headers = {**self._headers(), "If-None-Match": "*"}
-            checkpoint({
+            intent = {
                 "version": 1, "method": "PUT", "resource_id": self._resource_id_base + path,
                 "api_version": api_version, "if_none_match": "*",
                 "connection_sha256": document_digest(connection), "body": body,
                 "body_sha256": text_digest(body),
-            })
+            }
+            checkpoint(intent)
             try:
                 result = self._client.request(
                     "PUT", self._base + path, params={"api-version": api_version},
@@ -2683,6 +2691,8 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                 )
             except httpx.HTTPError:
                 result = None
+            if result is not None and result.status_code in {429, 500, 502, 503, 504}:
+                checkpoint({**intent, "retryable_rejection": True})
             if result is not None and result.status_code < 500 and result.status_code not in {
                 200, 201, 202, 204, 409, 412, 429,
             }:
