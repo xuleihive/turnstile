@@ -2279,12 +2279,15 @@ def test_connection_renewal_uses_activated_materialized_credential(
         )
 
 
-@pytest.mark.parametrize("status", [
-    429, 500, 502, 503, 504, "timeout", "retry-timeout", "alternating",
+@pytest.mark.parametrize(("status", "legacy_checkpoint"), [
+    (429, False), (500, False), (502, False), (503, False), (504, False),
+    ("timeout", False), ("retry-timeout", False), ("alternating", False), (503, True),
 ])
 @pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("prior_writes", [0, 2])
 def test_pool_preparation_recovers_transient_responses_without_replaying_unknown_writes(
-    status: int | str, committed: bool, monkeypatch: pytest.MonkeyPatch,
+    status: int | str, committed: bool, monkeypatch: pytest.MonkeyPatch, prior_writes: int,
+    legacy_checkpoint: bool,
 ) -> None:
     from copy import deepcopy
 
@@ -2330,9 +2333,10 @@ def test_pool_preparation_recovers_transient_responses_without_replaying_unknown
     rows: dict[str, dict[str, Any]] = {}
     writes: list[httpx.Request] = []
     first_write = True
+    historical_checkpoint: dict[str, Any] | None = None
 
     def respond(request: httpx.Request) -> httpx.Response:
-        nonlocal first_write
+        nonlocal first_write, historical_checkpoint
         path = request.url.path
         if request.method == "PUT":
             writes.append(request)
@@ -2341,8 +2345,14 @@ def test_pool_preparation_recovers_transient_responses_without_replaying_unknown
             pending = recorded["connections"][connection.revision_id]["intent"]["requests"][path]
             assert "retryable_rejection" not in pending
             assert pending["body"].encode() == request.content
-            if first_write:
+            if first_write and len(writes) > prior_writes:
                 first_write = False
+                if legacy_checkpoint:
+                    historical_checkpoint = deepcopy(recorded)
+                    historical_intent = historical_checkpoint["connections"][
+                        connection.revision_id
+                    ]["intent"]["requests"][path]
+                    historical_intent["retryable_rejection"] = True
                 if committed:
                     rows[path] = json.loads(request.content)["properties"]
                 if status == "timeout":
@@ -2350,10 +2360,11 @@ def test_pool_preparation_recovers_transient_responses_without_replaying_unknown
                 return httpx.Response(
                     503 if status in {"retry-timeout", "alternating"} else int(status),
                 )
-            if status == "retry-timeout" and path == writes[0].url.path:
-                raise httpx.ReadTimeout("unit-only uncertain retry")
-            if status == "alternating" and path == writes[0].url.path:
-                return httpx.Response(503 if len(writes) % 2 else 502)
+            if not first_write and path == writes[prior_writes].url.path:
+                if status == "retry-timeout":
+                    raise httpx.ReadTimeout("unit-only uncertain retry")
+                if status == "alternating":
+                    return httpx.Response(503 if len(writes) % 2 else 502)
             rows[path] = json.loads(request.content)["properties"]
             return httpx.Response(201)
         return (httpx.Response(200, json={"properties": rows[path]})
@@ -2399,6 +2410,9 @@ def test_pool_preparation_recovers_transient_responses_without_replaying_unknown
         checkpoint = deepcopy(
             repository.checkpoint_gateway_publication_preparation.call_args.args[3],
         )
+        if legacy_checkpoint:
+            assert historical_checkpoint is not None
+            checkpoint = historical_checkpoint
         resumed = publication.model_copy(update={"resource_manifest": {
             **publication.resource_manifest, "route_preparation": checkpoint,
         }})
@@ -2444,11 +2458,11 @@ def test_pool_preparation_recovers_transient_responses_without_replaying_unknown
             assert result is not None and result.status is PublicationStatus.FAILED
             assert result.error_code == "max_attempts_exceeded"
             assert queued_row["resource_manifest"]["route_last_progress_attempt"] == 0
-            assert len(writes) == 3
+            assert len(writes) == prior_writes + 3
         elif status in {"timeout", "retry-timeout"} and not committed:
             with pytest.raises(RetryablePublicationError, match="read-only recovery"):
                 prepare(binding)
-            expected_writes = 2 if status == "retry-timeout" else 1
+            expected_writes = prior_writes + (2 if status == "retry-timeout" else 1)
             assert len(writes) == expected_writes
             latest = repository.checkpoint_gateway_publication_preparation.call_args.args[3]
             unknown = publication.model_copy(update={"resource_manifest": {
@@ -2465,12 +2479,21 @@ def test_pool_preparation_recovers_transient_responses_without_replaying_unknown
             assert management.verify_route_pool(connection) == connection.dependency_sha256
             assert len(writes) == (4 if committed else 5)
             if not committed:
-                assert writes[0].url == writes[1].url
-                assert writes[0].content == writes[1].content
+                assert writes[prior_writes].url == writes[prior_writes + 1].url
+                assert writes[prior_writes].content == writes[prior_writes + 1].content
             rows[writes[0].url.path]["value"] = "unit-unapproved-deployment"
             with pytest.raises(PolicyCompilationError, match="public metadata readback changed"):
                 prepare(binding)
             assert len(writes) == (4 if committed else 5)
+        for recorded_call in repository.checkpoint_gateway_publication_preparation.call_args_list:
+            for state in recorded_call.args[3]["connections"].values():
+                assert set(state["intent"]) == {"requests"}
+                assert state["intent"]["requests"]
+                for pending in state["intent"]["requests"].values():
+                    assert set(pending) == {
+                        "version", "method", "resource_id", "api_version", "if_none_match",
+                        "connection_sha256", "body", "body_sha256",
+                    }
 
 
 def test_aliases_of_one_existing_connection_share_one_route_approval() -> None:

@@ -2889,14 +2889,21 @@ class FixedRoutePublisherFactory:
                     elif len(requests) >= 151:
                         raise PolicyCompilationError("Fixed route Pool request limit exceeded")
                     requests[resource_id] = candidate_intent
+                    requests = {
+                        identity: request for identity, request in requests.items()
+                        if not request.get("retryable_rejection", False)
+                    }
                     candidate_intent = {"requests": requests}
                 elif prior is not None:
                     raise PolicyCompilationError("Route connection request is recovery-only")
-                candidate = checkpoint.model_copy(update={"connections": {
-                    **checkpoint.connections, key: _ConnectionPreparation(
+                connections = dict(checkpoint.connections)
+                if connection.pool is not None and not candidate_intent["requests"]:
+                    connections.pop(key, None)
+                else:
+                    connections[key] = _ConnectionPreparation(
                         connection=connection, issued_epoch=instant, intent=candidate_intent,
-                    ),
-                }})
+                    )
+                candidate = checkpoint.model_copy(update={"connections": connections})
                 heartbeat()
                 recorded = candidate.model_dump(mode="json")
                 if not self._repository.checkpoint_gateway_publication_preparation(
@@ -2905,6 +2912,11 @@ class FixedRoutePublisherFactory:
                     raise RetryablePublicationError("Route connection preparation lease changed")
                 checkpoint, stored = candidate, recorded
 
+            if prior is not None and connection.pool is not None:
+                for intent in prior.intent["requests"].values():
+                    if intent.get("retryable_rejection") is True:
+                        persist(intent)
+                        break
             heartbeat()
             if connection.pool is not None:
                 management.prepare_route_pool(connection, backends, persist)
