@@ -432,7 +432,7 @@ test("settings navigation keeps two pixels between adjacent items", () => {
   assert.equal(rule.nodes.find(node => node.prop === "margin-block-start").value, "2px")
 })
 
-test("overview scope filters keep muted labels beside selected values and disclosure icons", async () => {
+test("scope filters keep muted labels beside selected values and disclosure icons across all dashboard pages", async () => {
   const code = await bundleModule("../../../frontend/src/components/finops/filter-menu-field.tsx")
   const exports = {}
   const parts = ["DropdownMenu", "DropdownMenuContent", "DropdownMenuGroup", "DropdownMenuLabel", "DropdownMenuRadioGroup", "DropdownMenuRadioItem", "DropdownMenuTrigger"]
@@ -468,8 +468,8 @@ test("overview scope filters keep muted labels beside selected values and disclo
   assert.equal(nodes(periodButton).filter(node => node?.props?.className === "finops-scope-filter-label").length, 0)
   assert.ok(nodes(periodButton).some(node => node?.props?.children === "本月"))
   const page = readFileSync(new URL("../../../frontend/src/data-sources/apim/pages/dashboard-page.tsx", import.meta.url), "utf8")
-  assert.equal((page.match(/showLabel=\{tab === "overview"\}/g) ?? []).length, 4)
-  assert.match(page, /label="时间范围" showChevron=\{tab === "overview"\}/)
+  assert.equal((page.match(/<FilterMenuField label="(?:组织|部门|智能体|人员)" showLabel icon=/g) ?? []).length, 4)
+  assert.match(page, /label="时间范围" showChevron icon=/)
   const styles = postcss.parse(readFileSync(new URL("../../../frontend/src/styles/finops.css", import.meta.url), "utf8"))
   const activeColors = styles.nodes.filter(rule => rule.selectors?.some(selector => selector.includes(".finops-filter-menu-trigger")
     && selector.includes('[data-active="true"]')))
