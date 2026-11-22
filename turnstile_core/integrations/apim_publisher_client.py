@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
@@ -2968,26 +2969,32 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
     def route_program_operations(self, revision: str) -> dict[str, tuple[str, str, str]]:
         path = self._revision_path(revision) + "/operations"
         prefix = self._resource_id_base + url_unquote(path) + "/"
-        result: dict[str, tuple[str, str, str]] = {}
+        operations: dict[str, tuple[str, str]] = {}
         for operation in self._list_all(path, max_items=30, max_pages=3):
             name = operation.get("name")
             properties = operation.get("properties")
             if (
                 not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,180}", name)
-                or name in result or operation.get("id") != prefix + name
+                or name in operations or operation.get("id") != prefix + name
                 or not isinstance(properties, dict)
                 or properties.get("method") not in {"GET", "POST", "HEAD"}
                 or not isinstance(properties.get("urlTemplate"), str)
             ):
                 raise PolicyCompilationError("Fixed program operation inventory changed")
+            operations[name] = (properties["method"], properties["urlTemplate"])
+
+        def read_operation(item: tuple[str, tuple[str, str]]) -> tuple[str, tuple[str, str, str]]:
+            name, (method, template) = item
             response, policy = self._read_policy(
                 path + "/" + quote(name, safe="") + "/policies/policy",
                 allow_not_found=True,
             )
             if response.status_code == 404:
                 raise PolicyCompilationError("Fixed program operation policy is missing")
-            result[name] = (properties["method"], properties["urlTemplate"], policy)
-        return result
+            return name, (method, template, policy)
+
+        with ThreadPoolExecutor(max_workers=8) as reads:
+            return dict(reads.map(read_operation, operations.items()))
 
     def inspect_revision_dependencies(
         self, publication: GatewayPublication

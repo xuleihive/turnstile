@@ -83,9 +83,12 @@ from turnstile_core.persistence.repository_support import ModelActivationValidat
 def test_fixed_route_operation_reader_is_bounded_readonly_and_identity_bound(
     defect: str | None,
 ) -> None:
+    from threading import Barrier
+
     settings = publisher_settings()
     policy = "<policies><inbound><base/></inbound><backend><base/></backend></policies>"
     requests: list[httpx.Request] = []
+    simultaneous = Barrier(2)
     resource = (f"/subscriptions/{settings.azure_subscription_id}/resourceGroups/"
                 f"{settings.apim_resource_group}/providers/Microsoft.ApiManagement/service/"
                 f"{settings.apim_service_name}/apis/{settings.apim_api_id};rev=1/operations/")
@@ -105,8 +108,12 @@ def test_fixed_route_operation_reader_is_bounded_readonly_and_identity_bound(
             if defect == "method":
                 row["properties"]["method"] = "DELETE"
             return httpx.Response(200, json={
-                "value": [row, row] if defect == "duplicate" else [row],
+                "value": [row, row] if defect == "duplicate" else [row, {
+                    "id": resource + "models", "name": "models",
+                    "properties": {"method": "GET", "urlTemplate": "/models"},
+                }],
             })
+        simultaneous.wait(timeout=2)
         if defect == "missing-policy":
             return httpx.Response(404)
         assert request.url.params["format"] == "rawxml"
@@ -124,8 +131,9 @@ def test_fixed_route_operation_reader_is_bounded_readonly_and_identity_bound(
         else:
             assert client.route_program_operations("1") == {
                 "microsoft-decision": ("POST", "/providers/microsoft/v1/systemone", policy),
+                "models": ("GET", "/models", policy),
             }
-    assert len(requests) <= 2
+    assert len(requests) <= 3
 
 
 @pytest.mark.parametrize("defect", [None, "revision", "etag", "release"])

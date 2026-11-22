@@ -259,6 +259,8 @@ def test_self_hosted_program_uses_registered_binding_without_node_enrollment(
 def test_current_connection_checks_match_members_by_alias_not_route_order(
     fault: str | None,
 ) -> None:
+    from threading import Barrier
+
     snapshot, program, _ = snapshot_fixture()
     original_route = snapshot.routes[0]
     original_approval = snapshot.members[0].connection_approval
@@ -296,7 +298,16 @@ def test_current_connection_checks_match_members_by_alias_not_route_order(
             first_route.model_copy(update={"connection": second_route.connection}), second_route,
         )})
     original = canonical_document(snapshot)
-    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(404))) as client:
+    simultaneous = Barrier(2)
+    requests: list[httpx.Request] = []
+
+    def read_record(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        requests.append(request)
+        simultaneous.wait(timeout=2)
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(read_record)) as client:
         projection = TableRouteProjection(
             "https://unitstore.table.core.windows.net", "Routes", program.scope,
             UnitToken(), client,
@@ -307,6 +318,7 @@ def test_current_connection_checks_match_members_by_alias_not_route_order(
         else:
             projection.require_current_connections(snapshot, program, now)
     assert canonical_document(snapshot) == original
+    assert len(requests) == (0 if fault in {"connection", "future"} else 2)
 
 
 @pytest.mark.parametrize(
