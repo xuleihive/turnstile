@@ -134,6 +134,26 @@ def test_publisher_has_no_periodic_triggers() -> None:
     }
 
 
+@pytest.mark.parametrize("process", [None, "true", "false", "invalid"])
+@pytest.mark.parametrize("processed", [False, True])
+def test_availability_endpoint_processes_only_requested_approved_work(
+    monkeypatch: pytest.MonkeyPatch, process: str | None, processed: bool,
+) -> None:
+    import azure.functions as func
+
+    model_id = UUID(int=37)
+    runner = MagicMock(return_value=processed)
+    monkeypatch.setattr(function_app, "_run_model_availability", runner)
+    request = func.HttpRequest(
+        method="POST", url="https://unit.azurewebsites.net/api/model-availability/prepare",
+        params={"process": process} if process is not None else {},
+        route_params={"model_id": str(model_id)}, body=b"",
+    )
+    response = function_app.prepare_model_availability(request)
+    runner.assert_called_once_with(model_id=model_id, prepare=process != "true")
+    assert response.status_code == (204 if processed or process == "true" else 503)
+
+
 @pytest.mark.parametrize(("kind", "handler"), [
     ("publication", "publish_gateway_changes"),
     ("availability", "synchronize_model_availability"),

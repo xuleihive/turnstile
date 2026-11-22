@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
+from functools import partial
 from uuid import UUID, uuid5
 
 import httpx
@@ -18,7 +19,9 @@ from turnstile_core.integrations.publisher_queue import PublisherQueue, Publishe
 logger = logging.getLogger(__name__)
 
 
-def prepare_model_availability(settings: Settings, model_id: UUID) -> None:
+def prepare_model_availability(
+    settings: Settings, model_id: UUID, *, process: bool = False,
+) -> None:
     origin, key = settings.publisher_api_origin, settings.publisher_availability_key
     if (origin is None or key is None
             or not re.fullmatch(r"https://[a-z0-9-]+\.azurewebsites\.net/?", origin)):
@@ -26,7 +29,8 @@ def prepare_model_availability(settings: Settings, model_id: UUID) -> None:
     try:
         with httpx.Client(timeout=180, follow_redirects=False, trust_env=False) as client:
             response = client.post(
-                f"{origin.rstrip('/')}/api/model-availability/{model_id}/prepare",
+                f"{origin.rstrip('/')}/api/model-availability/{model_id}/prepare"
+                + ("?process=true" if process else ""),
                 headers={"x-functions-key": key.get_secret_value()},
             )
     except httpx.HTTPError:
@@ -35,7 +39,10 @@ def prepare_model_availability(settings: Settings, model_id: UUID) -> None:
         raise ModelAvailabilityUnavailable("Publisher availability verification failed")
 
 
-async def _send_pending(connection: psycopg.AsyncConnection, queue: PublisherQueue) -> None:
+async def _send_pending(
+    connection: psycopg.AsyncConnection, queue: PublisherQueue,
+    availability_processor: Callable[[UUID], None] | None = None,
+) -> None:
     while True:
         async with connection.transaction():
             cursor = await connection.execute(
@@ -55,9 +62,14 @@ async def _send_pending(connection: psycopg.AsyncConnection, queue: PublisherQue
                 "DELETE FROM publisher_work_delivery WHERE kind = %s AND work_id = %s",
                 (kind, work_id),
             )
+        if kind == "availability" and delay == 0 and availability_processor is not None:
+            await asyncio.to_thread(availability_processor, work_id)
 
 
-async def _relay(database_url: str, queue: PublisherQueue, bootstrap_target: UUID | None) -> None:
+async def _relay(
+    database_url: str, queue: PublisherQueue, bootstrap_target: UUID | None,
+    availability_processor: Callable[[UUID], None],
+) -> None:
     while True:
         try:
             async with await psycopg.AsyncConnection.connect(
@@ -74,7 +86,7 @@ async def _relay(database_url: str, queue: PublisherQueue, bootstrap_target: UUI
                         event = PublisherWork(kind="bootstrap", work_id=bootstrap_target)
                         await asyncio.to_thread(queue.send, event)
                 while True:
-                    await _send_pending(connection, queue)
+                    await _send_pending(connection, queue, availability_processor)
                     async with aclosing(connection.notifies(stop_after=1)) as notifications:
                         await anext(notifications)
         except (psycopg.Error, httpx.HTTPError, RuntimeError) as error:
@@ -95,7 +107,8 @@ async def publisher_delivery(settings: Settings) -> AsyncIterator[None]:
     with httpx.Client(timeout=10, follow_redirects=False, trust_env=False) as client:
         queue = PublisherQueue(origin, client)
         relay = asyncio.create_task(
-            _relay(settings.database_url, queue, settings.publisher_bootstrap_target_id),
+            _relay(settings.database_url, queue, settings.publisher_bootstrap_target_id,
+                   partial(prepare_model_availability, settings, process=True)),
         )
         try:
             yield

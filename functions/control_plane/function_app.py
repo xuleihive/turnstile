@@ -197,8 +197,9 @@ def prepare_model_availability(request: func.HttpRequest) -> func.HttpResponse:
         model_id = UUID(request.route_params.get("model_id", ""))
     except ValueError:
         return func.HttpResponse(status_code=400)
+    process = request.params.get("process") == "true"
     try:
-        ready = _run_model_availability(model_id=model_id, prepare=True)
+        ready = _run_model_availability(model_id=model_id, prepare=not process) or process
     except (ModelAvailabilityUnavailable, PolicyCompilationError, httpx.HTTPError):
         ready = False
     return func.HttpResponse(status_code=204 if ready else 503)
