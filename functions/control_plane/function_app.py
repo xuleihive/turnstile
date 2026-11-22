@@ -8,7 +8,9 @@ import os
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import cast
 from uuid import UUID, uuid5
@@ -39,6 +41,7 @@ from turnstile_core.integrations.apim_onboarding_policy import onboarding_canoni
 from turnstile_core.integrations.apim_publisher_client import AzureApimPublisherClient
 from turnstile_core.integrations.apim_storage_routes import FixedProgramVerifier
 from turnstile_core.integrations.apim_target_client_factory import (
+    ApimTargetClientConfigResolver,
     AzureApimGatewayManagementClientResolver,
     AzureApimPublisherClientResolver,
     apim_target_client_config_resolver,
@@ -82,6 +85,7 @@ from turnstile_core.services.storage_route_publisher import (
 
 app = func.FunctionApp()
 logger = logging.getLogger(__name__)
+_model_availability_context_lock = Lock()
 
 
 @app.queue_trigger(arg_name="message", queue_name=PUBLISHER_QUEUE, connection="AzureWebJobsStorage")
@@ -221,6 +225,13 @@ def initialize_native_gateway_program(deployment_id: UUID) -> None:
         _close_repository(repository)
 
 
+@lru_cache(maxsize=1)
+def _model_availability_context() -> tuple[QueryRepository, ApimTargetClientConfigResolver]:
+    settings = get_settings()
+    repository = create_repository(settings)
+    return repository, apim_target_client_config_resolver(repository, settings)
+
+
 def _run_model_availability(
     *, model_id: UUID | None = None, prepare: bool = False,
 ) -> bool:
@@ -229,18 +240,17 @@ def _run_model_availability(
         if model_id is not None:
             raise ModelAvailabilityUnavailable("Publisher model availability is not configured")
         return False
-    repository = create_repository(settings)
+    with _model_availability_context_lock:
+        repository, configurations = _model_availability_context()
     clients: AzureApimPublisherClientResolver | None = None
     try:
         if not repository.model_availability_supported():
             if model_id is not None:
                 raise ModelAvailabilityUnavailable("Model availability migration is not installed")
             return False
-        clients = AzureApimPublisherClientResolver(
-            apim_target_client_config_resolver(repository, settings),
-        )
+        clients = AzureApimPublisherClientResolver(configurations)
         fixed_routes = FixedRoutePublisherFactory(
-            repository, apim_target_client_config_resolver(repository, settings),
+            repository, configurations,
             active_fence=lambda target: _publication_budget_configuration(
                 target, repository, settings,
             ),
@@ -266,11 +276,8 @@ def _run_model_availability(
             return worker.run_once(_worker_id())
         return worker.run_once(_worker_id(), model_id=model_id)
     finally:
-        try:
-            if clients is not None:
-                clients.close()
-        finally:
-            _close_repository(repository)
+        if clients is not None:
+            clients.close()
 
 
 def _parent_policy_overrides(

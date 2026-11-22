@@ -28,6 +28,13 @@ from turnstile_core.security import CredentialCipher
 from turnstile_core.services.budget_settlement import BudgetScopeRepository
 
 
+@pytest.fixture(autouse=True)
+def clear_availability_context() -> Any:
+    function_app._model_availability_context.cache_clear()
+    yield
+    function_app._model_availability_context.cache_clear()
+
+
 @pytest.mark.parametrize("change", [
     {}, {"mode": "paused"}, {"protocol_version": 1}, {"api_id": "another-api"},
     {"gateway_profile_id": str(UUID(int=2))}, {"apim_service_id": "another-service"},
@@ -212,16 +219,19 @@ def test_availability_timer_skips_unsupported_configuration(
     function_app.synchronize_model_availability(None)
     coordinator.assert_not_called()
     if mode == "no_migration":
-        repository.close.assert_called_once()
+        repository.close.assert_not_called()
     else:
         repository_factory.assert_not_called()
 
 
 @pytest.mark.parametrize("prepare", [False, True])
 @pytest.mark.parametrize("fails", [False, True])
-def test_availability_work_binds_scoped_clients_and_always_closes_repository(
-    monkeypatch: pytest.MonkeyPatch, prepare: bool, fails: bool,
+@pytest.mark.parametrize("parallel", [False, True])
+def test_availability_work_reuses_context_and_closes_invocation_clients(
+    monkeypatch: pytest.MonkeyPatch, prepare: bool, fails: bool, parallel: bool,
 ) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     settings = Settings.model_construct(
         control_plane_enabled=True, ledger_table_endpoint="https://unit.table.core.windows.net",
         ledger_table_name="Unit",
@@ -244,15 +254,24 @@ def test_availability_work_binds_scoped_clients_and_always_closes_repository(
     monkeypatch.setattr(function_app, "TableStorageLedger", store_factory)
     model_id = UUID(int=37)
     action = coordinator.prepare_model if prepare else worker.run_once
-    if fails:
-        action.side_effect = RuntimeError("unit failure")
-        with pytest.raises(RuntimeError, match="unit failure"):
-            function_app._run_model_availability(model_id=model_id, prepare=prepare)
+
+    def invoke() -> None:
+        if fails:
+            action.side_effect = RuntimeError("unit failure")
+            with pytest.raises(RuntimeError, match="unit failure"):
+                function_app._run_model_availability(model_id=model_id, prepare=prepare)
+        else:
+            assert function_app._run_model_availability(model_id=model_id, prepare=prepare)
+
+    if parallel:
+        with ThreadPoolExecutor(max_workers=2) as calls:
+            tuple(calls.map(lambda _index: invoke(), range(2)))
     else:
-        assert function_app._run_model_availability(model_id=model_id, prepare=prepare)
-    repository.close.assert_called_once()
-    clients.close.assert_called_once()
-    assert config_factory.call_count == 2
+        invoke()
+        invoke()
+    repository.close.assert_not_called()
+    assert clients.close.call_count == 2
+    assert config_factory.call_count == 1
     assert all(call.args == (repository, settings) for call in config_factory.call_args_list)
     assert coordinator_factory.call_args.args == (
         repository, clients, settings.ledger_table_endpoint, "Unit",
@@ -260,11 +279,11 @@ def test_availability_work_binds_scoped_clients_and_always_closes_repository(
     callbacks = coordinator_factory.call_args.kwargs
     assert callbacks["fixed_program_verifier"] == fixed_routes.verify_availability
     assert fixed_factory.call_args.args == (repository, configs)
-    action.assert_called_once()
+    assert action.call_count == 2
     coordinator.refresh.assert_not_called()
     if prepare:
         worker_factory.assert_not_called()
-        action.assert_called_once_with(model_id)
+        assert all(call.args == (model_id,) for call in action.call_args_list)
     else:
         assert worker_factory.call_args.args[0] is repository
         assert worker_factory.call_args.args[2] == coordinator.verify
