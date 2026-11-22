@@ -48,6 +48,7 @@ from .http.service_dependencies import (
 )
 from .http.session import require_allowed_write_origin, require_authenticated_session
 from .http.static_files import validate_production_web_dist, web_application_file
+from .services.publisher_delivery import publisher_delivery
 
 logger = logging.getLogger(__name__)
 # Lets deployment checks tell a restarted API process from the one it replaced.
@@ -70,7 +71,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     get_repository()
     if settings.production:
         CredentialCipher.from_settings(settings)
-    yield
+    async with publisher_delivery(settings):
+        yield
 
 
 app = FastAPI(title="Turnstile API", version="0.1.0", lifespan=lifespan)

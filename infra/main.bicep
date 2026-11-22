@@ -381,6 +381,7 @@ module controlPlane 'modules/control-plane-function.bicep' = if (provisionContro
     ledgerStorageName: dataPlane.outputs.ledgerStorageName
     ledgerTableName: ledgerTableName
     ledgerTableEndpoint: dataPlane.outputs.ledgerTableEndpoint
+    apiPrincipalId: dataPlane.outputs.apiPrincipalId
   }
 }
 
@@ -472,6 +473,7 @@ output telemetryFunctionName string = dataPlane.outputs.functionName
 output apimGatewayUrl string = effectiveApimGatewayUrl
 output gatewayApiPath string = effectiveGatewayApiPath
 output controlPlaneFunctionName string = provisionControlPlane ? controlPlane!.outputs.functionName : ''
+output publisherQueueOrigin string = provisionControlPlane ? controlPlane!.outputs.publisherQueueOrigin : ''
 output controlPlanePrincipalId string = provisionControlPlane ? controlPlane!.outputs.principalId : ''
 output controlPlaneFunctionPlanName string = provisionControlPlane ? controlPlane!.outputs.appServicePlanName : ''
 output controlPlaneDeploymentContainerName string = provisionControlPlane ? controlPlane!.outputs.deploymentContainerName : ''

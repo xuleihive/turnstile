@@ -107,11 +107,12 @@ class GatewayReleaseOperationWorker:
         )
 
     def run_once(
-        self, worker_id: str, lease_seconds: int = 180, max_attempts: int = 30
+        self, worker_id: str, lease_seconds: int = 180, max_attempts: int = 30,
+        *, operation_id: UUID | None = None,
     ) -> GatewayReleaseOperation | None:
         worker_id = f"{worker_id}:{uuid4().hex}"
         row = self._repository.claim_gateway_release_operation(
-            worker_id, lease_seconds
+            worker_id, lease_seconds, **({"operation_id": operation_id} if operation_id else {}),
         )
         if row is None:
             return None

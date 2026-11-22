@@ -15,6 +15,7 @@ from ..domain.model_availability import (
     ModelAvailabilityCommand,
     ModelAvailabilityConflict,
     ModelAvailabilityCoverage,
+    ModelAvailabilityCoverageRequired,
     ModelAvailabilityNodeEnrollment,
     ModelAvailabilityOperation,
     ModelAvailabilityReadback,
@@ -300,9 +301,50 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
                    RETURNING target_id""",
                 (coverage.target_id, Jsonb(coverage.model_dump(mode="json"))),
             ).fetchone()
+            if row is not None:
+                self._recover_availability_initializations(connection, coverage.target_id)
         return row is not None
 
-    def list_model_availability(self) -> list[ModelAvailabilityReadback]:
+    @staticmethod
+    def _recover_availability_initializations(connection: Any, target_id: UUID) -> None:
+        candidates = connection.execute(
+            f"""SELECT task.model_id FROM model_availability_task task
+                JOIN model_availability_identity identity USING (model_id)
+                JOIN ({_MODEL_TARGETS_SQL}) scope USING (model_id)
+                WHERE scope.target_id = %s AND task.status = 'failed'
+                  AND task.operation_id IS NULL AND task.lease_owner IS NULL
+                  AND identity.lifecycle IN ('active', 'deleted')
+                  AND identity.revision = task.revision""",
+            (target_id,),
+        ).fetchall()
+        if not candidates:
+            return
+        inventory, capabilities = _coverage(connection)
+        targets, now = _model_targets(connection), datetime.now(UTC)
+        ready = [row["model_id"] for row in candidates if _ready(
+            _model_inventory(row["model_id"], inventory, targets), capabilities, now,
+        )]
+        if ready:
+            connection.execute(
+                """WITH resumed AS (
+                    UPDATE model_availability_task task SET status = 'pending', updated_at = now()
+                    FROM model_availability_identity identity
+                    WHERE task.model_id = identity.model_id AND task.model_id = ANY(%s)
+                      AND task.status = 'failed' AND task.operation_id IS NULL
+                      AND task.lease_owner IS NULL AND identity.lifecycle IN ('active', 'deleted')
+                      AND identity.revision = task.revision
+                    RETURNING task.model_id, task.revision, task.attempt_count, task.retry_count
+                ) INSERT INTO model_availability_audit (model_id, event, actor, detail)
+                  SELECT model_id, 'initialization_recovery', 'coverage-verification',
+                         jsonb_build_object('revision', revision, 'attempt_count', attempt_count,
+                                            'retry_count', retry_count)
+                  FROM resumed""",
+                (ready,),
+            )
+
+    def list_model_availability(
+        self, *, on_demand: bool = False,
+    ) -> list[ModelAvailabilityReadback]:
         with self._connection() as connection, connection.transaction():
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             rows = connection.execute(
@@ -337,9 +379,8 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
                     initial_status = "failed"
                 elif task["status"] in {"pending", "leased"}:
                     initial_status = "pending"
-            ready = _ready(
-                _model_inventory(current.model_id, inventory, targets), capabilities, now,
-            )
+            scoped = _model_inventory(current.model_id, inventory, targets)
+            ready = bool(scoped) if on_demand else _ready(scoped, capabilities, now)
             verified = (
                 row["effective_revision"] == current.revision
                 and row["effective_enabled"] is current.enabled
@@ -442,7 +483,9 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
                 inventory = _model_inventory(model_id, inventory, _model_targets(connection))
                 now = datetime.now(UTC)
                 if not _ready(inventory, capabilities, now):
-                    raise ModelAvailabilityConflict("Model availability capability is not verified")
+                    error = (ModelAvailabilityCoverageRequired if inventory
+                             else ModelAvailabilityConflict)
+                    raise error("Model availability capability is not verified")
                 operation = ModelAvailabilityOperation(
                     id=uuid4(),
                     model_id=model_id,
@@ -534,7 +577,7 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
         return current
 
     def claim_model_availability_task(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, model_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         with self._connection() as connection, connection.transaction():
             row = connection.execute(
@@ -542,14 +585,15 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
                        SELECT model_id FROM model_availability_task
                        WHERE status IN ('pending', 'leased') AND available_at <= now()
                            AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                           AND (%s::uuid IS NULL OR model_id = %s)
                        ORDER BY available_at, model_id FOR UPDATE SKIP LOCKED LIMIT 1
                    ) UPDATE model_availability_task task SET status = 'leased', lease_owner = %s,
                        lease_expires_at = now() + (%s * interval '1 second'),
                        attempt_count = task.attempt_count + 1, updated_at = now()
                    FROM candidate WHERE task.model_id = candidate.model_id RETURNING task.*""",
-                (worker_id, lease_seconds),
+                (model_id, model_id, worker_id, lease_seconds),
             ).fetchone()
-            if row is None:
+            if row is None and model_id is None:
                 inventory, capabilities = _coverage(connection)
                 targets = _model_targets(connection)
                 now = datetime.now(UTC)
@@ -825,9 +869,13 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
             inventory = _model_inventory(
                 operation.model_id, inventory, _model_targets(connection),
             )
-            if task["retry_count"] >= 3 or not _ready(inventory, capabilities, datetime.now(UTC)):
+            if task["retry_count"] >= 3 or not inventory:
                 raise ModelAvailabilityConflict(
                     "Model availability retry is not ready or exhausted"
+                )
+            if not _ready(inventory, capabilities, datetime.now(UTC)):
+                raise ModelAvailabilityCoverageRequired(
+                    "Model availability retry requires verification",
                 )
             connection.execute(
                 """UPDATE model_availability_task SET status = 'pending',

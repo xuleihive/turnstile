@@ -401,7 +401,9 @@ def test_backoff_cannot_extend_proof_expiry_or_the_management_evidence_window(
         audit_clock.return_value = 1121.0
         wall_clock.now.return_value = management_verified_at + timedelta(seconds=121)
         assert coordinator.refresh() == 0
+        read_count = client.verify_model_availability.call_count
         assert coordinator.verify(state, {coverage.target_id: "a" * 64})[0].status == "unknown"
+        assert client.verify_model_availability.call_count == read_count + 1
         repository.save_model_availability_coverage.assert_not_called()
         assert coverage.model_dump() == original_coverage
 
@@ -427,11 +429,12 @@ def test_backoff_cannot_extend_proof_expiry_or_the_management_evidence_window(
         assert len(requests) == request_count
         assert repository.save_model_availability_coverage.call_count == 1
         assert not renewed.current(wall_clock.now.return_value, "a" * 64)
+        read_count = client.verify_model_availability.call_count
         result = coordinator.verify(state, {coverage.target_id: "a" * 64})[0]
         assert result.status == "unknown"
         assert result.reason == "model_availability_capability_unverified"
         assert availability._TARGET_AUDIT_BACKOFF_UNTIL == {}
-        assert client.verify_model_availability.call_count == 4
+        assert client.verify_model_availability.call_count == read_count + 1
         assert client.renew_model_availability.call_count == 2
         client.confirm_model_availability.assert_not_called()
         verifier.read_policy.assert_not_called()

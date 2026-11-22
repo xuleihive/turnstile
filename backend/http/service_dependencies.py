@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from datetime import date
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Annotated, Any, cast
 from uuid import UUID
 
@@ -52,6 +52,7 @@ from ..services.assistant import AssistantService
 from ..services.budget_service import TokenBudgetService
 from ..services.model_router_service import ModelRouterExecutionService, ModelRouterService
 from ..services.model_router_v3_service import ModelRouterV3Service
+from ..services.publisher_delivery import prepare_model_availability
 from ..services.runtime_service import ModelRuntimeService
 from .dependencies import Repository
 
@@ -90,6 +91,8 @@ def model_availability_service(repository: Repository) -> ModelAvailabilityServi
         cast(ModelAvailabilityRepository, repository),
         node_enroller=(build_controlled_gateway_enroller(repository, settings)
                        if settings.apim_target_registry_enabled else None),
+        prepare=(partial(prepare_model_availability, settings)
+             if settings.publisher_api_origin and settings.publisher_availability_key else None),
     )
 
 

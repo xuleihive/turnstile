@@ -98,6 +98,10 @@ class Settings(BaseSettings):
     # and grants its managed identity narrowly scoped APIM rights. None of these settings
     # is read on the inference path.
     control_plane_enabled: bool = False
+    publisher_queue_origin: str | None = None
+    publisher_api_origin: str | None = None
+    publisher_availability_key: SecretStr | None = None
+    publisher_bootstrap_target_id: UUID | None = None
     # v3 Router specs have no model facts writer and no runtime that executes them yet.
     model_router_v3_enabled: bool = False
     apim_target_registry_enabled: bool = False

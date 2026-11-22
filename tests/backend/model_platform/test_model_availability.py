@@ -41,6 +41,7 @@ from turnstile_core.domain.model_availability import (
     ModelAvailabilityConfirmationPlan,
     ModelAvailabilityConflict,
     ModelAvailabilityCoverage,
+    ModelAvailabilityCoverageRequired,
     ModelAvailabilityNodeLease,
     ModelAvailabilityOperation,
     ModelAvailabilityPolicyAdoption,
@@ -103,6 +104,7 @@ from turnstile_core.persistence.repository_registry import PostgreSqlRegistryRep
 from turnstile_core.services.gateway_release_operation_worker import GatewayReleaseOperationWorker
 from turnstile_core.services.model_availability import (
     ModelAvailabilityCoordinator,
+    ModelAvailabilityService,
     ModelAvailabilityWorker,
     project_model_availability,
 )
@@ -153,6 +155,36 @@ def test_model_inventory_requires_every_own_target_without_unrelated_targets() -
     assert _model_inventory(model_id, inventory, {model_id: {own}}) == {own: "a" * 64}
     assert _model_inventory(model_id, inventory, {model_id: {own, UUID(int=804)}}) == {}
     assert _model_inventory(model_id, inventory, {}) == {}
+
+
+@pytest.mark.parametrize("verification_fails", [False, True])
+def test_model_command_verifies_stale_coverage_before_retrying_exact_command(
+    verification_fails: bool,
+) -> None:
+    model_id = UUID(int=2)
+    command = ModelAvailabilityCommand(enabled=False, expected_revision=1, idempotency_key=uuid4())
+    repository, prepared, operation = Mock(), Mock(), Mock()
+    repository.change_model_availability.side_effect = [
+        ModelAvailabilityCoverageRequired("Stale coverage"), operation,
+    ]
+    if verification_fails:
+        prepared.side_effect = ModelAvailabilityUnavailable("Gateway is unavailable")
+    service = ModelAvailabilityService(repository, prepare=prepared)
+    service.inventory()
+    prepared.assert_not_called()
+    repository.list_model_availability.assert_called_once_with(on_demand=True)
+    if verification_fails:
+        with pytest.raises(ModelAvailabilityUnavailable, match="Gateway is unavailable"):
+            service.change(model_id, command, "unit-owner")
+        repository.change_model_availability.assert_called_once_with(
+            model_id, command, "unit-owner",
+        )
+    else:
+        assert service.change(model_id, command, "unit-owner") is operation
+        assert [record.args for record in repository.change_model_availability.call_args_list] == [
+            (model_id, command, "unit-owner"), (model_id, command, "unit-owner"),
+        ]
+    prepared.assert_called_once_with(model_id)
 
 
 @pytest.mark.parametrize("related", [False, True])
@@ -1433,7 +1465,9 @@ def test_coordinator_preserves_unknown_target_and_includes_retired_deployments()
         coverage = verifier.verify("a" * 64, [])
     repository, clients = Mock(), Mock()
     client = Mock(spec=AzureApimPublisherClient)
-    clients.resolve.return_value = Mock(client=client)
+    clients.resolve.side_effect = lambda target: Mock(
+        client=client if target == UUID(int=12) else None,
+    )
     repository.get_model_availability_coverage.side_effect = (
         lambda target: coverage if target == UUID(int=12) else None
     )
@@ -1446,7 +1480,9 @@ def test_coordinator_preserves_unknown_target_and_includes_retired_deployments()
     assert [result.status for result in results] == ["verified", "unknown"]
     assert results[1].target_id == UUID(int=13)
     assert results[1].reason == "model_availability_capability_unverified"
-    clients.resolve.assert_called_once_with(UUID(int=12))
+    clients.resolve.assert_any_call(UUID(int=12))
+    clients.resolve.assert_any_call(UUID(int=13))
+    assert clients.resolve.call_count == 2
     repository.list_gateway_deployments.assert_called_once_with(UUID(int=12), include_retired=True)
 
 
@@ -2152,6 +2188,35 @@ class RecordedAvailabilityRepository(
 
     def fetchall(self) -> Any:
         return self.current or []
+
+
+@pytest.mark.parametrize("all_targets_verified", [False, True])
+def test_fresh_coverage_requeues_only_eligible_failed_initializations(
+    all_targets_verified: bool,
+) -> None:
+    moment = datetime.now(UTC)
+    verified = coverage(verified_at=moment, expires_at=moment + timedelta(minutes=2))
+    target, other, model = verified.target_id, UUID(int=30), UUID(int=31)
+    repository = RecordedAvailabilityRepository([
+        {"inventory_digest": verified.inventory_digest}, {"target_id": target},
+        [{"model_id": model}],
+    ])
+    inventory = {target: verified.inventory_digest, other: "b" * 64}
+    with patch("turnstile_core.persistence.repository_model_availability._coverage",
+               return_value=(inventory, {target: verified})), \
+            patch("turnstile_core.persistence.repository_model_availability._model_targets",
+                  return_value={model: {target} if all_targets_verified else {target, other}}):
+        assert repository.save_model_availability_coverage(verified)
+    find_failed, bindings = repository.calls[2]
+    assert bindings == (target,)
+    assert "task.operation_id IS NULL" in find_failed and "task.status = 'failed'" in find_failed
+    if all_targets_verified:
+        assert len(repository.calls) == 4
+        update, parameters = repository.calls[-1]
+        assert "SET status = 'pending'" in update and "initialization_recovery" in update
+        assert parameters == ([model],)
+    else:
+        assert len(repository.calls) == 3
 
 
 @pytest.mark.parametrize("wait", [False, True])

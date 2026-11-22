@@ -103,8 +103,9 @@ EXPECTED_FUNCTIONS = {
         "sync_budget_ledger",
     },
     "controlPlaneFunctionName": {
-        "publish_gateway_changes",
-        "process_gateway_release_operations",
+        "cutover_gateway_program",
+        "prepare_model_availability",
+        "process_publisher_work",
     },
 }
 FIXED_ZIP_TIMESTAMP = (2020, 1, 1, 0, 0, 0)
@@ -1210,6 +1211,32 @@ def deployment_budget_delegation(
     return trust
 
 
+def publisher_delivery_settings(
+    runner: CommandRunner, inputs: DeploymentInputs, outputs: Mapping[str, Any],
+    fixed_descriptor: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    name = _output_string(outputs, "controlPlaneFunctionName")
+    queue_origin = _output_string(outputs, "publisherQueueOrigin")
+    keys = runner.run_json([
+        "az", "functionapp", "function", "keys", "list", "--subscription", inputs.subscription,
+        "--resource-group", _output_string(outputs, "resourceGroupName"), "--name", name,
+        "--function-name", "prepare_model_availability", "--output", "json",
+    ])
+    key = keys.get("default")
+    if not isinstance(key, str) or not key:
+        raise DeploymentError("Publisher availability Function credential is unavailable")
+    settings = {
+        "PUBLISHER_QUEUE_ORIGIN": queue_origin,
+        "PUBLISHER_API_ORIGIN": f"https://{name}.azurewebsites.net",
+        "PUBLISHER_AVAILABILITY_KEY": key,
+    }
+    if fixed_descriptor is not None:
+        settings["PUBLISHER_BOOTSTRAP_TARGET_ID"] = str(
+            fixed_descriptor["registration"]["gateway_profile_id"],
+        )
+    return settings
+
+
 def runtime_release_parameters(
     secrets_: SecretMaterial,
     platform_outputs: Mapping[str, Any],
@@ -1620,6 +1647,8 @@ def verify_function_indexing(
             raise DeploymentError(
                 f"Function app {function_name} did not index: {', '.join(sorted(missing))}"
             )
+        if output_name == "controlPlaneFunctionName" and indexed != expected:
+            raise DeploymentError(f"Function app {function_name} has unexpected Publisher triggers")
 
 
 def verify_telemetry_function_health(outputs: Mapping[str, Any]) -> None:
@@ -2638,6 +2667,7 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
         if args.action == "plan":
             return
         _confirm_deployment(args.yes)
+    _output_string(platform_outputs, "publisherQueueOrigin")
     version = source_version(runner)
     observer_version = observer_source_version(runner)
     packages = build_packages(runner, inputs, version)
@@ -2706,7 +2736,9 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
         secrets_,
         platform_outputs,
         observer_outputs,
-        api_settings,
+        {**api_settings, **publisher_delivery_settings(
+            runner, inputs, platform_outputs, fixed_descriptor,
+        )},
         control_plane_settings,
         fixed_descriptor,
         telemetry_settings,

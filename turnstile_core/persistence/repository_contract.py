@@ -968,7 +968,7 @@ class QueryRepository(ABC):
 
     @abstractmethod
     def claim_gateway_release_operation(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, operation_id: UUID | None = None,
     ) -> dict[str, Any] | None: ...
 
     @abstractmethod
@@ -1250,7 +1250,7 @@ class QueryRepository(ABC):
 
     @abstractmethod
     def claim_gateway_publication(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, publication_id: UUID | None = None,
     ) -> dict[str, Any] | None: ...
 
     def renew_gateway_publication_lease(

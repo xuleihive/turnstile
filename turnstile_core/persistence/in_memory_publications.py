@@ -1180,7 +1180,7 @@ class InMemoryPublicationRepositoryMixin:
         ]
 
     def claim_gateway_release_operation(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, operation_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         now = datetime.now(UTC)
         available = sorted(
@@ -1188,6 +1188,7 @@ class InMemoryPublicationRepositoryMixin:
                 row
                 for row in self.gateway_release_operations
                 if row["status"] not in {"succeeded", "failed", "restored"}
+                and (operation_id is None or row["id"] == operation_id)
                 and (
                     row["lease_expires_at"] is None
                     or row["lease_expires_at"] < now
@@ -1502,10 +1503,12 @@ class InMemoryPublicationRepositoryMixin:
         )
 
     def claim_gateway_publication(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, publication_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         now = datetime.now(UTC)
         for outbox in self.gateway_publication_outbox:
+            if publication_id is not None and outbox["publication_id"] != publication_id:
+                continue
             expired = (
                 outbox["status"] == "leased"
                 and outbox["lease_expires_at"] is not None

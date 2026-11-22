@@ -7,7 +7,9 @@ from typing import Any
 from unittest.mock import MagicMock
 from uuid import UUID
 
+import psycopg
 import pytest
+from pydantic import ValidationError
 
 from functions.control_plane import function_app
 from tests.backend.model_platform.test_apim_onboarding import (
@@ -111,11 +113,82 @@ def test_protocol_enrollment_only_uses_enabled_target_configuration(
         ledger.__exit__.assert_called_once()
 
 
-def test_publisher_registers_native_bootstrap_instead_of_global_program_renewal() -> None:
-    names = {function.get_function_name() for function in function_app.app.get_functions()}
-    assert {"synchronize_model_availability", "publish_gateway_changes",
-            "initialize_native_gateway_programs"} <= names
-    assert "renew_storage_route_program_proofs" not in names
+def test_publisher_has_no_periodic_triggers() -> None:
+    queues = []
+    for function in function_app.app.get_functions():
+        trigger = function.get_trigger()
+        assert trigger is not None and trigger.type != "timerTrigger"
+        if trigger.type == "queueTrigger":
+            queues.append((function.get_function_name(), trigger.get_dict_repr()["queueName"]))
+    assert queues == [("process_publisher_work", "publisher-work")]
+
+
+@pytest.mark.parametrize(("kind", "handler"), [
+    ("publication", "publish_gateway_changes"),
+    ("availability", "synchronize_model_availability"),
+    ("release", "process_gateway_release_operations"),
+    ("native_gateway", "initialize_native_gateway_program"),
+    ("bootstrap", "publish_gateway_changes"),
+    ("invalid", None),
+])
+def test_publisher_work_message_invokes_only_its_bound_job(
+    monkeypatch: pytest.MonkeyPatch, kind: str, handler: str | None,
+) -> None:
+    subject = UUID(int=42)
+    monkeypatch.setattr(function_app, "get_settings", lambda: Settings.model_construct(
+        control_plane_enabled=True, gateway_publication_worker_enabled=True,
+        gateway_release_worker_enabled=True,
+    ))
+    message = MagicMock()
+    message.get_body.return_value = json.dumps({"kind": kind, "work_id": str(subject)}).encode()
+    handlers = (
+        "publish_gateway_changes", "synchronize_model_availability",
+        "process_gateway_release_operations", "initialize_native_gateway_program",
+    )
+    operations = {name: MagicMock() for name in handlers}
+    for name, operation in operations.items():
+        monkeypatch.setattr(function_app, name, operation)
+    if handler is None:
+        with pytest.raises(ValidationError):
+            function_app.process_publisher_work(message)
+    else:
+        function_app.process_publisher_work(message)
+    for name, operation in operations.items():
+        if name != handler:
+            operation.assert_not_called()
+        elif kind == "bootstrap":
+            operation.assert_called_once_with(bootstrap_target=subject)
+        else:
+            operation.assert_called_once_with(subject)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_publisher_work_keeps_an_unclaimed_message_for_the_same_job(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    subject = UUID(int=43)
+    message, connection = MagicMock(), MagicMock()
+    message.get_body.return_value = json.dumps({
+        "kind": "availability", "work_id": str(subject),
+    }).encode()
+    monkeypatch.setattr(function_app, "get_settings", lambda: Settings.model_construct(
+        control_plane_enabled=enabled, database_url="unit-db",
+    ))
+    worker = MagicMock(return_value=False)
+    monkeypatch.setattr(function_app, "synchronize_model_availability", worker)
+    connect = MagicMock(return_value=connection)
+    monkeypatch.setattr(psycopg, "connect", connect)
+    if not enabled:
+        with pytest.raises(RuntimeError, match="Publisher worker is not enabled"):
+            function_app.process_publisher_work(message)
+        worker.assert_not_called()
+        connect.assert_not_called()
+        return
+    function_app.process_publisher_work(message)
+    worker.assert_called_once_with(subject)
+    connection.__enter__.return_value.execute.assert_called_once_with(
+        "SELECT defer_unclaimed_publisher_work(%s, %s)", ("availability", subject),
+    )
 
 
 @pytest.mark.parametrize("mode", ["off", "no_store", "no_migration"])
@@ -133,19 +206,17 @@ def test_availability_timer_skips_unsupported_configuration(
     monkeypatch.setattr(function_app, "create_repository", repository_factory)
     monkeypatch.setattr(function_app, "ModelAvailabilityCoordinator", coordinator)
     function_app.synchronize_model_availability(None)
-    function_app.refresh_model_availability_coverage(None)
-    function_app.renew_model_availability_proofs(None)
     coordinator.assert_not_called()
     if mode == "no_migration":
-        assert repository.close.call_count == 3
+        repository.close.assert_called_once()
     else:
         repository_factory.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["synchronize", "audit", "renew"])
+@pytest.mark.parametrize("prepare", [False, True])
 @pytest.mark.parametrize("fails", [False, True])
-def test_availability_timers_bind_scoped_clients_and_always_close_repository(
-    monkeypatch: pytest.MonkeyPatch, mode: str, fails: bool,
+def test_availability_work_binds_scoped_clients_and_always_closes_repository(
+    monkeypatch: pytest.MonkeyPatch, prepare: bool, fails: bool,
 ) -> None:
     settings = Settings.model_construct(
         control_plane_enabled=True, ledger_table_endpoint="https://unit.table.core.windows.net",
@@ -167,13 +238,14 @@ def test_availability_timers_bind_scoped_clients_and_always_close_repository(
     monkeypatch.setattr(function_app, "ModelAvailabilityCoordinator", coordinator_factory)
     monkeypatch.setattr(function_app, "ModelAvailabilityWorker", worker_factory)
     monkeypatch.setattr(function_app, "TableStorageLedger", store_factory)
-    action = coordinator.refresh if mode != "synchronize" else worker.run_once
+    model_id = UUID(int=37)
+    action = coordinator.prepare_model if prepare else worker.run_once
     if fails:
         action.side_effect = RuntimeError("unit failure")
         with pytest.raises(RuntimeError, match="unit failure"):
-            function_app._run_model_availability(audit=mode == "audit", renew=mode == "renew")
+            function_app._run_model_availability(model_id=model_id, prepare=prepare)
     else:
-        function_app._run_model_availability(audit=mode == "audit", renew=mode == "renew")
+        assert function_app._run_model_availability(model_id=model_id, prepare=prepare)
     repository.close.assert_called_once()
     clients.close.assert_called_once()
     assert config_factory.call_count == 2
@@ -183,20 +255,16 @@ def test_availability_timers_bind_scoped_clients_and_always_close_repository(
     )
     callbacks = coordinator_factory.call_args.kwargs
     assert callbacks["fixed_program_verifier"] == fixed_routes.verify_availability
-    renewer = callbacks["fixed_program_renewer"]
-    assert renewer.func == fixed_routes.verify_availability
-    assert renewer.keywords == {"renew": True}
     assert fixed_factory.call_args.args == (repository, configs)
     action.assert_called_once()
-    if mode != "synchronize":
+    coordinator.refresh.assert_not_called()
+    if prepare:
         worker_factory.assert_not_called()
-        if mode == "renew":
-            coordinator.refresh.assert_called_once_with(renew=True)
-        else:
-            coordinator.refresh.assert_called_once_with()
+        action.assert_called_once_with(model_id)
     else:
         assert worker_factory.call_args.args[0] is repository
         assert worker_factory.call_args.args[2] == coordinator.verify
+        assert action.call_args.kwargs == {"model_id": model_id}
         assert worker_factory.call_args.args[1]() is store
         store_factory.assert_called_once_with(settings.ledger_table_endpoint, "Unit", timeout=2)
 

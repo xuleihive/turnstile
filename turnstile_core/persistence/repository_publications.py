@@ -1410,15 +1410,17 @@ class PostgreSqlPublicationRepositoryMixin:
         return cast(Sequence[dict[str, Any]], rows)
 
     def claim_gateway_release_operation(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, operation_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         with self._connection() as connection, connection.transaction():
             operation = connection.execute(
                 """SELECT * FROM gateway_release_operation
                    WHERE status NOT IN ('succeeded', 'failed', 'restored')
                      AND (lease_expires_at IS NULL OR lease_expires_at < now())
+                                         AND (%s::uuid IS NULL OR id = %s)
                    ORDER BY created_at, id
-                   FOR UPDATE SKIP LOCKED LIMIT 1"""
+                                     FOR UPDATE SKIP LOCKED LIMIT 1""",
+                                (operation_id, operation_id),
             ).fetchone()
             if operation is None:
                 return None
@@ -1856,7 +1858,7 @@ class PostgreSqlPublicationRepositoryMixin:
         return cast(dict[str, Any] | None, row)
 
     def claim_gateway_publication(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, publication_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         with self._connection() as connection, connection.transaction():
             row = connection.execute(
@@ -1864,11 +1866,11 @@ class PostgreSqlPublicationRepositoryMixin:
                    SELECT outbox.id, outbox.publication_id
                    FROM gateway_publication_outbox outbox
                    JOIN gateway_publication publication ON publication.id = outbox.publication_id
-                   WHERE (
+                   WHERE (%s::uuid IS NULL OR outbox.publication_id = %s) AND ((
                        outbox.status = 'queued' AND outbox.available_at <= now()
                    ) OR (
                        outbox.status = 'leased' AND outbox.lease_expires_at < now()
-                   )
+                   ))
                    ORDER BY outbox.id
                    FOR UPDATE OF outbox SKIP LOCKED
                    LIMIT 1
@@ -1885,7 +1887,7 @@ class PostgreSqlPublicationRepositoryMixin:
                        started_at = COALESCE(publication.started_at, now()), updated_at = now()
                    FROM claimed WHERE publication.id = claimed.publication_id
                    RETURNING publication.*""",
-                (worker_id, lease_seconds),
+                     (publication_id, publication_id, worker_id, lease_seconds),
             ).fetchone()
         return cast(dict[str, Any], row)
 

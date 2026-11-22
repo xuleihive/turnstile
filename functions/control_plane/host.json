@@ -1,6 +1,11 @@
 {
   "version": "2.0",
   "functionTimeout": "00:05:00",
+  "extensions": {
+    "queues": {
+      "visibilityTimeout": "00:03:00"
+    }
+  },
   "logging": {
     "applicationInsights": {
       "samplingSettings": {

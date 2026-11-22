@@ -5382,68 +5382,56 @@ def test_program_renewal_factory_only_checks_the_scope_of_the_model_publication(
     port.projection.activate.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", ["busy", "unavailable", "network", "managed-only"])
-def test_native_bootstrap_only_inspects_targets_with_serving_nodes(
-    monkeypatch: pytest.MonkeyPatch, fault: str,
+@pytest.mark.parametrize("fault", [None, "busy", "network", "retired", "managed-only"])
+def test_native_bootstrap_only_inspects_the_enrolled_deployment(
+    monkeypatch: pytest.MonkeyPatch, fault: str | None,
 ) -> None:
-    from contextlib import contextmanager
+    from contextlib import nullcontext
     from types import SimpleNamespace
 
     from turnstile_core.domain.model_availability import ModelAvailabilityUnavailable
     from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
 
     _, program, _proof = snapshot_fixture()
-    first, second = UUID(int=511), UUID(program.scope.target_id)
+    deployment_id, target = UUID(int=511), UUID(program.scope.target_id)
     repository = Mock()
-    repository.list_apim_targets.return_value = [{"gateway_profile_id": identity}
-                                                for identity in (first, second)]
-    repository.get_gateway_profiles.side_effect = lambda identities: [
-        {"id": identity, "enabled": True} for identity in identities
-    ]
-    deployments = [{"kind": "self_hosted"}]
-    repository.list_gateway_deployments.return_value = (
-        [] if fault == "managed-only" else deployments
-    )
-    repository.effective_gateway_publication.side_effect = lambda identity: {
-        "id": UUID(int=512), "gateway_profile_id": identity, "status": "active",
+    deployment = {"id": deployment_id, "apim_target_id": target,
+                  "kind": "managed" if fault == "managed-only" else "self_hosted",
+                  "retired_at": "earlier" if fault == "retired" else None}
+    repository.get_gateway_deployment.return_value = deployment
+    repository.get_gateway_profiles.return_value = [{"id": target, "enabled": True}]
+    repository.effective_gateway_publication.return_value = {
+        "id": UUID(int=512), "gateway_profile_id": target, "status": "active",
         "resource_manifest": {"fixed_route_program": {}},
     }
-
-    @contextmanager
-    def guard(identity: UUID, *, wait: bool) -> Any:
-        assert wait is False
-        if identity == first:
-            if fault == "network":
-                raise httpx.ConnectTimeout("Isolated target network failure")
-            raise ModelAvailabilityUnavailable("Availability proof writer is busy"
-                                              if fault == "busy" else "Unavailable identity")
-        yield
-
-    repository.model_availability_proof_guard.side_effect = guard
+    repository.model_availability_proof_guard.return_value = nullcontext()
     factory = FixedRoutePublisherFactory(repository, Mock(), active_fence=Mock(),
                                         availability_projector=Mock(), clock=lambda: 1100)
     installation, config = SimpleNamespace(program=program, native_gateway_scope=True), Mock()
     resolver, initialize = Mock(return_value=(installation, config)), Mock()
     monkeypatch.setattr(factory, "installed", resolver)
     monkeypatch.setattr(factory, "_renew_native_gateway_programs", initialize)
-    if fault == "unavailable":
-        with pytest.raises(ModelAvailabilityUnavailable, match="Unavailable identity"):
-            factory.initialize_native_gateway_programs()
+    if fault == "busy":
+        repository.model_availability_proof_guard.side_effect = ModelAvailabilityUnavailable(
+            "Availability proof writer is busy",
+        )
+        with pytest.raises(ModelAvailabilityUnavailable, match="writer is busy"):
+            factory.initialize_native_gateway_program(deployment_id)
         resolver.assert_not_called()
     elif fault == "network":
+        initialize.side_effect = httpx.ConnectTimeout("Isolated target network failure")
         with pytest.raises(httpx.ConnectTimeout, match="Isolated target network failure"):
-            factory.initialize_native_gateway_programs()
-        resolver.assert_called_once_with(second, UUID(int=512))
-    elif fault == "managed-only":
-        factory.initialize_native_gateway_programs()
-        resolver.assert_not_called()
+            factory.initialize_native_gateway_program(deployment_id)
     else:
-        factory.initialize_native_gateway_programs()
-        resolver.assert_called_once_with(second, UUID(int=512))
-    if fault in {"busy", "network"}:
-        initialize.assert_called_once_with(installation, config, deployments)
+        factory.initialize_native_gateway_program(deployment_id)
+    if fault in {None, "network"}:
+        resolver.assert_called_once_with(target, UUID(int=512))
+        initialize.assert_called_once_with(installation, config, [deployment])
     else:
         initialize.assert_not_called()
+    repository.get_gateway_deployment.assert_called_once_with(deployment_id)
+    repository.list_apim_targets.assert_not_called()
+    repository.list_gateway_deployments.assert_not_called()
 
 
 def test_native_bootstrap_does_not_renew_expired_proof_for_an_initialized_node(

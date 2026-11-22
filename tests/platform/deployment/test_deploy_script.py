@@ -427,6 +427,7 @@ def test_resume_skips_existing_platform_and_gateway_bootstrap(tmp_path: Path) ->
         for failure in (None, "readiness")
     ] + [
         (False, False, "packages"), (False, False, "observer"),
+        (True, False, "missing_queue"),
         (False, False, "plan"), ("platform", False, "plan"), ("observer", False, "plan"),
     ],
 )
@@ -441,11 +442,14 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
         "apiUrl": "https://api-test.example.test",
         "controlPlaneFunctionName": "control-test",
         "telemetryFunctionName": "telemetry-test",
+        "publisherQueueOrigin": "https://unitstore.queue.core.windows.net/",
         "webAppUrl": "https://observer-test.example.test",
         "apimPrincipalId": "00000000-0000-0000-0000-000000000002",
         "acrName": "retained-registry",
     }
     deployed_outputs = dict(outputs)
+    if failure_stage == "missing_queue":
+        outputs.pop("publisherQueueOrigin")
     if existing == "pending":
         outputs["pendingFixedBootstrap"] = {}
     elif existing in {"platform", "observer", "platform-with-observer"}:
@@ -479,7 +483,7 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
     ))
     for name in (
         "deployment_parameters", "runtime_release_parameters", "observer_parameters",
-        "deploy_template", "build_packages", "current_app_settings",
+        "deploy_template", "build_packages", "current_app_settings", "publisher_delivery_settings",
     ):
         monkeypatch.setattr(f"scripts.deploy.{name}", Mock(return_value={}))
     monkeypatch.setattr("scripts.deploy.deployment_outputs", Mock(return_value={
@@ -545,6 +549,11 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
     monkeypatch.setattr("scripts.deploy.wait_for_health", readiness)
     monkeypatch.setattr("scripts.deploy.verify_frontend_asset", isolated_frontend_read)
     initializes_program = existing is not True or complete_installation
+    if failure_stage == "missing_queue":
+        with pytest.raises(DeploymentError, match="publisherQueueOrigin is missing"):
+            execute(arguments, CommandRunner())
+        assert events == []
+        return
     if failure_stage in {"packages", "observer"} or (initializes_program and not program_ready):
         with pytest.raises(DeploymentError):
             execute(arguments, CommandRunner())
@@ -618,6 +627,32 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
         else:
             assert observer["acrName"] == "retained-registry"
         assert execute.__globals__["_write_outputs"].call_args.args[1] == deployed_outputs
+
+
+def test_delivery_settings_bind_only_the_scoped_preflight_function(tmp_path: Path) -> None:
+    from scripts.deploy import publisher_delivery_settings
+
+    inputs = DeploymentInputs.load(
+        "unit-subscription", _parameters(tmp_path / "parameters.json"), tmp_path / "state.json",
+    )
+    runner = Mock(spec=CommandRunner)
+    runner.run_json.return_value = {"default": "unit-function-only"}
+    target = "00000000-0000-0000-0000-000000000037"
+    actual = publisher_delivery_settings(runner, inputs, {
+        "resourceGroupName": "unit-resource-group", "controlPlaneFunctionName": "unit-publisher",
+        "publisherQueueOrigin": "https://unitstore.queue.core.windows.net/",
+    }, {"registration": {"gateway_profile_id": target}})
+    assert actual == {
+        "PUBLISHER_QUEUE_ORIGIN": "https://unitstore.queue.core.windows.net/",
+        "PUBLISHER_API_ORIGIN": "https://unit-publisher.azurewebsites.net",
+        "PUBLISHER_AVAILABILITY_KEY": "unit-function-only",
+        "PUBLISHER_BOOTSTRAP_TARGET_ID": target,
+    }
+    runner.run_json.assert_called_once_with([
+        "az", "functionapp", "function", "keys", "list", "--subscription", "unit-subscription",
+        "--resource-group", "unit-resource-group", "--name", "unit-publisher",
+        "--function-name", "prepare_model_availability", "--output", "json",
+    ])
 
 
 def test_invalid_installation_checkpoint_is_rejected_before_cloud_actions(
@@ -1209,7 +1244,10 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         )
         parameters = cast(Mock, deploy.deploy_template).call_args.args[3]["parameters"]
         deployment_inputs = cast(Mock, deploy.deploy_template).call_args.args[1]
-        deployment_outputs = {**runtime.call_args.args[1], "apiUrl": "https://api-test.example.test"}
+        deployment_outputs = {
+            **runtime.call_args.args[1], "apiUrl": "https://api-test.example.test",
+            "publisherQueueOrigin": "https://unitstore.queue.core.windows.net/",
+        }
         descriptor = bootstrap.FixedInstallationDescriptor.model_validate_json(
             json.dumps(runtime.call_args.args[5]),
         )
@@ -1724,7 +1762,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         monkeypatch.setattr(deploy, "print", printed, raising=False)
         for name in (
             "deployment_parameters", "runtime_release_parameters", "observer_parameters",
-            "build_packages", "deploy_template",
+            "build_packages", "deploy_template", "publisher_delivery_settings",
         ):
             monkeypatch.setattr(deploy, name, Mock(return_value={}))
         for name in ("source_version", "observer_source_version", "frontend_asset"):

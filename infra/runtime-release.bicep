@@ -49,6 +49,7 @@ resource controlPlane 'Microsoft.Web/sites@2024-11-01' existing = {
 resource apiSettings 'Microsoft.Web/sites/config@2024-11-01' = {
   parent: api
   name: 'appsettings'
+  dependsOn: [controlPlaneSettings]
   properties: union(currentApiSettings, {
     APIM_GATEWAY_URL: apimGatewayUrl
     APIM_DASHBOARD_SUBSCRIPTION_KEY: apimSubscriptionKey

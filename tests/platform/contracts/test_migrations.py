@@ -56,6 +56,7 @@ def test_migration_chain_preserves_clean_install_and_adds_attempt_identity() -> 
         "029_model_intelligent_router.up.sql",
         "030_transport_status_ingestion.up.sql",
         "031_model_price_provenance.up.sql",
+        "032_publisher_work_delivery.up.sql",
     ]
     assert not list(MIGRATIONS.glob("*.down.sql"))
 

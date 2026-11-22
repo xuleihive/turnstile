@@ -8,8 +8,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime
 from functools import partial
-from threading import Lock
-from time import monotonic, time
+from time import time
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid5
@@ -692,9 +691,6 @@ def _default_route_clock() -> int:
     return int(time())
 
 
-_PROGRAM_RENEW_BACKOFF_SECONDS = 300.0
-_PROGRAM_RENEW_BACKOFF_LOCK = Lock()
-_PROGRAM_RENEW_BACKOFF_UNTIL: dict[tuple[UUID, str], float] = {}
 # Releases that absorb the target's active model additions into one route set.
 _FULL_ROUTE_RELEASES = frozenset({
     PublicationKind.ROUTE_RECONCILE, PublicationKind.MODEL_REMOVE,
@@ -1490,93 +1486,28 @@ class FixedRoutePublisherFactory:
             verified_at=finished, expires_at=expires,
         )
 
-    def initialize_native_gateway_programs(self) -> None:
+    def initialize_native_gateway_program(self, deployment_id: UUID) -> None:
         from ..persistence.repository_support import _managed_program_publication
 
-        targets = self._repository.list_apim_targets()
-        if len(targets) > 32:
-            raise PolicyCompilationError("Fixed route proof renewal target batch exceeds its bound")
-        repository = cast("ModelAvailabilityRepository", self._repository)
-        network_error: httpx.HTTPError | None = None
-        last_error: Exception | None = None
-        use_backoff = self._clock is _default_route_clock
-        now_mono = monotonic()
-        for target in targets:
-            target_id = UUID(str(target["gateway_profile_id"]))
-            gateways = self._repository.get_gateway_profiles([target_id])
-            if any(gateway["id"] == target_id and gateway["enabled"] is False
-                   for gateway in gateways):
-                continue
-            deployments = [deployment for deployment in self._repository.list_gateway_deployments(
-                target_id,
-            ) if deployment.get("kind") == "self_hosted" and deployment.get("retired_at") is None]
-            if not deployments:
-                continue
-            current = self._repository.effective_gateway_publication(target_id)
-            if (current is not None and "fixed_route_program" not in current.get(
-                    "resource_manifest", {},
-            ) and len(gateways) == 1 and gateways[0]["id"] == target_id):
-                current = _managed_program_publication(current, gateways[0].get("config") or {})
-            if current is None or "fixed_route_program" not in current.get("resource_manifest", {}):
-                continue
-            backoff_key = (target_id, str(current["id"]))
-            if use_backoff:
-                with _PROGRAM_RENEW_BACKOFF_LOCK:
-                    if _PROGRAM_RENEW_BACKOFF_UNTIL.get(backoff_key, 0.0) > now_mono:
-                        continue
-            attempt_started = monotonic()
-            try:
-                with repository.model_availability_proof_guard(target_id, wait=False):
-                    installed, config = self.installed(target_id, UUID(str(current["id"])))
-                    if installed.native_gateway_scope:
-                        self._renew_native_gateway_programs(installed, config, deployments)
-                if use_backoff:
-                    with _PROGRAM_RENEW_BACKOFF_LOCK:
-                        _PROGRAM_RENEW_BACKOFF_UNTIL.pop(backoff_key, None)
-            except ModelAvailabilityUnavailable as error:
-                if str(error) != "Availability proof writer is busy":
-                    if use_backoff:
-                        with _PROGRAM_RENEW_BACKOFF_LOCK:
-                            _PROGRAM_RENEW_BACKOFF_UNTIL[backoff_key] = (
-                                monotonic() + _PROGRAM_RENEW_BACKOFF_SECONDS
-                            )
-                    raise
-                logging.getLogger(__name__).warning(
-                    "Fixed route proof renewal deferred target=%s reason=writer_busy", target_id,
-                )
-            except httpx.HTTPError as error:
-                if use_backoff:
-                    with _PROGRAM_RENEW_BACKOFF_LOCK:
-                        _PROGRAM_RENEW_BACKOFF_UNTIL[backoff_key] = (
-                            monotonic() + _PROGRAM_RENEW_BACKOFF_SECONDS
-                        )
-                network_error = error
-                logging.getLogger(__name__).warning(
-                    "Fixed route proof renewal failed target=%s error_type=%s "
-                    "elapsed_seconds=%.1f",
-                    target_id, type(error).__name__, monotonic() - attempt_started,
-                )
-            except Exception as error:
-                if use_backoff:
-                    with _PROGRAM_RENEW_BACKOFF_LOCK:
-                        _PROGRAM_RENEW_BACKOFF_UNTIL[backoff_key] = (
-                            monotonic() + _PROGRAM_RENEW_BACKOFF_SECONDS
-                        )
-                    last_error = error
-                    from .model_availability import loggable_reason
-
-                    logging.getLogger(__name__).warning(
-                        "Fixed route proof renewal failed target=%s error_type=%s "
-                        "elapsed_seconds=%.1f reason=%s",
-                        target_id, type(error).__name__, monotonic() - attempt_started,
-                        loggable_reason(error),
-                    )
-                else:
-                    raise
-        if last_error is not None:
-            raise last_error
-        if network_error is not None:
-            raise network_error
+        deployment = self._repository.get_gateway_deployment(deployment_id)
+        if (deployment is None or deployment.get("kind") != "self_hosted"
+                or deployment.get("retired_at") is not None):
+            return
+        target_id = UUID(str(deployment["apim_target_id"]))
+        gateways = self._repository.get_gateway_profiles([target_id])
+        if len(gateways) != 1 or gateways[0]["id"] != target_id or not gateways[0]["enabled"]:
+            return
+        current = self._repository.effective_gateway_publication(target_id)
+        if current is None:
+            raise RetryablePublicationError("Native Gateway installed program is unavailable")
+        current = _managed_program_publication(current, gateways[0].get("config") or {})
+        if current is None or "fixed_route_program" not in current.get("resource_manifest", {}):
+            return
+        availability = cast("ModelAvailabilityRepository", self._repository)
+        with availability.model_availability_proof_guard(target_id, wait=False):
+            installed, config = self.installed(target_id, UUID(str(current["id"])))
+            if installed.native_gateway_scope:
+                self._renew_native_gateway_programs(installed, config, [deployment])
 
     def _renew_native_program_proof(
         self, installed: FixedProgramInstallation, node: FixedProgramInstallation,
@@ -1643,11 +1574,15 @@ class FixedRoutePublisherFactory:
         for deployment in deployments:
             programs = self.bound_gateway_programs(installed, deployment, enrollments)
             with self._open(programs[0], config) as (port, _):
-                if port.projection.read_active() is not None and all(
-                    (observed := port.projection.read_program_proof(node.program)) is not None
-                    and observed[0].identity == node.program for node in programs
-                ):
-                    continue
+                try:
+                    if port.projection.read_active() is not None and all(
+                        port.projection.read_program_proof(node.program) is not None
+                        for node in programs
+                    ):
+                        continue
+                except RouteProjectionConflict as error:
+                    if str(error) != "ROUTE_PROGRAM_PROOF_IDENTITY_CHANGED":
+                        raise
             for node in programs:
                 with self._open(node, config) as (port, _):
                     self._renew_native_program_proof(installed, node, port)

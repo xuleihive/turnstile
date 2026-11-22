@@ -8,7 +8,6 @@ import os
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import cast
@@ -16,11 +15,15 @@ from uuid import UUID, uuid5
 
 import azure.functions as func
 import httpx
+import psycopg
 
 from turnstile_core.config import Settings, get_settings
 from turnstile_core.domain.control_plane import GatewayReleaseRetentionPolicy
 from turnstile_core.domain.gateway_targets import ApimTargetArmInventory
-from turnstile_core.domain.model_availability import ModelAvailabilityState
+from turnstile_core.domain.model_availability import (
+    ModelAvailabilityState,
+    ModelAvailabilityUnavailable,
+)
 from turnstile_core.domain.storage_routes import (
     FixedProgramCutover,
     FixedProgramInstallation,
@@ -43,6 +46,7 @@ from turnstile_core.integrations.apim_target_client_factory import (
 )
 from turnstile_core.integrations.atomic_ledger import AtomicTableLedger
 from turnstile_core.integrations.ledger import TableStorageLedger
+from turnstile_core.integrations.publisher_queue import PUBLISHER_QUEUE, PublisherWork
 from turnstile_core.persistence.factory import create_repository
 from turnstile_core.persistence.repository import QueryRepository
 from turnstile_core.security import CredentialCipher
@@ -78,6 +82,37 @@ from turnstile_core.services.storage_route_publisher import (
 
 app = func.FunctionApp()
 logger = logging.getLogger(__name__)
+
+
+@app.queue_trigger(arg_name="message", queue_name=PUBLISHER_QUEUE, connection="AzureWebJobsStorage")
+def process_publisher_work(message: func.QueueMessage) -> None:
+    work = PublisherWork.model_validate_json(message.get_body())
+    settings = get_settings()
+    if (not settings.control_plane_enabled
+            or (work.kind in {"publication", "bootstrap"}
+                and not settings.gateway_publication_worker_enabled)
+            or (work.kind == "release" and not settings.gateway_release_worker_enabled)):
+        raise RuntimeError("Publisher worker is not enabled")
+    match work.kind:
+        case "publication":
+            processed = publish_gateway_changes(work.work_id)
+        case "availability":
+            processed = synchronize_model_availability(work.work_id)
+        case "release":
+            processed = process_gateway_release_operations(work.work_id)
+        case "native_gateway":
+            initialize_native_gateway_program(work.work_id)
+            return
+        case "bootstrap":
+            publish_gateway_changes(bootstrap_target=work.work_id)
+            return
+    if not processed:
+        if not settings.database_url:
+            raise RuntimeError("Publisher work cannot be deferred without its database")
+        with psycopg.connect(settings.database_url, connect_timeout=10) as connection:
+            connection.execute(
+                "SELECT defer_unclaimed_publisher_work(%s, %s)", (work.kind, work.work_id),
+            )
 
 
 def _close_repository(repository: object) -> None:
@@ -147,35 +182,25 @@ def _project_model_availability(
         )
 
 
-@app.timer_trigger(
-    arg_name="timer", schedule="*/10 * * * * *", run_on_startup=False, use_monitor=True,
-)
-def synchronize_model_availability(timer: func.TimerRequest) -> None:
-    del timer
-    _run_model_availability(audit=False)
+def synchronize_model_availability(model_id: UUID | None) -> bool:
+    return _run_model_availability(model_id=model_id)
 
 
-@app.timer_trigger(
-    arg_name="timer", schedule="10 */2 * * * *", run_on_startup=False, use_monitor=True,
-)
-def refresh_model_availability_coverage(timer: func.TimerRequest) -> None:
-    del timer
-    _run_model_availability(audit=True)
+@app.route(route="model-availability/{model_id}/prepare", methods=["POST"],
+           trigger_arg_name="request", auth_level=func.AuthLevel.FUNCTION)
+def prepare_model_availability(request: func.HttpRequest) -> func.HttpResponse:
+    try:
+        model_id = UUID(request.route_params.get("model_id", ""))
+    except ValueError:
+        return func.HttpResponse(status_code=400)
+    try:
+        ready = _run_model_availability(model_id=model_id, prepare=True)
+    except (ModelAvailabilityUnavailable, PolicyCompilationError, httpx.HTTPError):
+        ready = False
+    return func.HttpResponse(status_code=204 if ready else 503)
 
 
-@app.timer_trigger(
-    arg_name="timer", schedule="20,50 * * * * *", run_on_startup=False, use_monitor=True,
-)
-def renew_model_availability_proofs(timer: func.TimerRequest) -> None:
-    del timer
-    _run_model_availability(audit=False, renew=True)
-
-
-@app.timer_trigger(
-    arg_name="timer", schedule="7,37 * * * * *", run_on_startup=False, use_monitor=True,
-)
-def initialize_native_gateway_programs(timer: func.TimerRequest) -> None:
-    del timer
+def initialize_native_gateway_program(deployment_id: UUID) -> None:
     settings = get_settings()
     if not settings.control_plane_enabled:
         return
@@ -191,20 +216,26 @@ def initialize_native_gateway_programs(timer: func.TimerRequest) -> None:
             ),
             cipher=CredentialCipher.from_settings(settings),
         )
-        factory.initialize_native_gateway_programs()
+        factory.initialize_native_gateway_program(deployment_id)
     finally:
         _close_repository(repository)
 
 
-def _run_model_availability(*, audit: bool, renew: bool = False) -> None:
+def _run_model_availability(
+    *, model_id: UUID | None = None, prepare: bool = False,
+) -> bool:
     settings = get_settings()
     if not settings.control_plane_enabled or not settings.ledger_table_endpoint:
-        return
+        if model_id is not None:
+            raise ModelAvailabilityUnavailable("Publisher model availability is not configured")
+        return False
     repository = create_repository(settings)
     clients: AzureApimPublisherClientResolver | None = None
     try:
         if not repository.model_availability_supported():
-            return
+            if model_id is not None:
+                raise ModelAvailabilityUnavailable("Model availability migration is not installed")
+            return False
         clients = AzureApimPublisherClientResolver(
             apim_target_client_config_resolver(repository, settings),
         )
@@ -220,21 +251,20 @@ def _run_model_availability(*, audit: bool, renew: bool = False) -> None:
         coordinator = ModelAvailabilityCoordinator(
             repository, clients, settings.ledger_table_endpoint, settings.ledger_table_name,
             fixed_program_verifier=fixed_routes.verify_availability,
-            fixed_program_renewer=partial(fixed_routes.verify_availability, renew=True),
         )
-        if renew:
-            coordinator.refresh(renew=True)
-            return
-        if audit:
-            coordinator.refresh()
-            return
+        if prepare:
+            assert model_id is not None
+            coordinator.prepare_model(model_id)
+            return True
         endpoint = settings.ledger_table_endpoint
         worker = ModelAvailabilityWorker(
             cast(ModelAvailabilityRepository, repository),
             lambda: TableStorageLedger(endpoint, settings.ledger_table_name, timeout=2),
             coordinator.verify,
         )
-        worker.run_once(_worker_id())
+        if model_id is None:
+            return worker.run_once(_worker_id())
+        return worker.run_once(_worker_id(), model_id=model_id)
     finally:
         try:
             if clients is not None:
@@ -440,29 +470,28 @@ def _enroll_gateway_protocol(
         )
 
 
-@app.timer_trigger(
-    arg_name="timer",
-    schedule="*/10 * * * * *",
-    run_on_startup=False,
-    use_monitor=True,
-)
-def publish_gateway_changes(timer: func.TimerRequest) -> None:
-    del timer
+def publish_gateway_changes(
+    publication_id: UUID | None = None, *, bootstrap_target: UUID | None = None,
+) -> bool:
     settings = get_settings()
     if not (
         settings.control_plane_enabled
         and settings.gateway_publication_worker_enabled
     ):
-        return
+        return False
     repository = create_repository(settings, autocommit=True)
     resources = ExitStack()
     try:
         configurations = apim_target_client_config_resolver(repository, settings)
         descriptor = os.environ.get("TURNSTILE_FIXED_BOOTSTRAP_DESCRIPTOR")
-        if descriptor:
+        if bootstrap_target is not None and not descriptor:
+            raise PolicyCompilationError("Fixed installation descriptor is unavailable")
+        if descriptor and publication_id is None:
             initialization = importlib.import_module("bootstrap_storage_route")
             installed = initialization.FixedInstallationDescriptor.model_validate_json(descriptor)
             target_id = installed.registration.gateway_profile_id
+            if bootstrap_target is not None and target_id != bootstrap_target:
+                raise PolicyCompilationError("Fixed installation event does not match the target")
             recorded = repository.get_gateway_publication(
                 uuid5(target_id, "fixed-program-installation"),
             )
@@ -489,6 +518,8 @@ def publish_gateway_changes(timer: func.TimerRequest) -> None:
                         target_config.settings.ledger_table_endpoint,
                         target_config.settings.ledger_table_name,
                     ).sync_all_published_routers(repository, gateway_profile_id=target_id)
+                if bootstrap_target is not None:
+                    return True
         publisher = AzureApimPublisherClientResolver(configurations)
         cipher = CredentialCipher.from_settings(settings)
         client = resources.enter_context(httpx.Client(timeout=10.0, follow_redirects=False))
@@ -516,7 +547,10 @@ def publish_gateway_changes(timer: func.TimerRequest) -> None:
                 "policies/foundry-finops-policy.xml",
             )
         )
+        processed = False
         if not policy_path.is_file():
+            if publication_id is not None:
+                raise PolicyCompilationError("Gateway publication parent policy is unavailable")
             logger.error("Gateway publication skipped: parent policy baseline is unavailable")
         else:
             worker = GatewayPublicationWorker(
@@ -550,9 +584,11 @@ def publish_gateway_changes(timer: func.TimerRequest) -> None:
                     worker_id=worker_id,
                     lease_seconds=settings.control_plane_lease_seconds,
                     max_attempts=settings.control_plane_max_attempts,
+                    **({"publication_id": publication_id} if publication_id else {}),
                 )
                 if result is None:
                     break
+                processed = True
                 logger.info(
                     "Gateway publication %s advanced to %s",
                     result.id,
@@ -606,22 +642,16 @@ def publish_gateway_changes(timer: func.TimerRequest) -> None:
     finally:
         resources.close()
         _close_repository(repository)
+    return processed
 
 
-@app.timer_trigger(
-    arg_name="timer",
-    schedule="15,45 * * * * *",
-    run_on_startup=False,
-    use_monitor=True,
-)
-def process_gateway_release_operations(timer: func.TimerRequest) -> None:
-    del timer
+def process_gateway_release_operations(operation_id: UUID | None = None) -> bool:
     settings = get_settings()
     if not (
         settings.control_plane_enabled
         and settings.gateway_release_worker_enabled
     ):
-        return
+        return False
     repository = create_repository(settings)
     try:
         client_config_resolver = apim_target_client_config_resolver(repository, settings)
@@ -731,6 +761,7 @@ def process_gateway_release_operations(timer: func.TimerRequest) -> None:
             worker_id=worker_id,
             lease_seconds=settings.control_plane_lease_seconds,
             max_attempts=settings.control_plane_max_attempts,
+            **({"operation_id": operation_id} if operation_id else {}),
         )
         if operation is not None:
             logger.info(
@@ -740,3 +771,4 @@ def process_gateway_release_operations(timer: func.TimerRequest) -> None:
             )
     finally:
         _close_repository(repository)
+    return operation is not None

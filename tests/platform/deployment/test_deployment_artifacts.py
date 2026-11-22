@@ -199,7 +199,7 @@ def test_function_staging_contains_runtime_contract(
 
 @pytest.mark.parametrize(
     ("target", "expected_functions"),
-    (("telemetry", 5), ("control-plane", 7)),
+    (("telemetry", 5), ("control-plane", 3)),
 )
 def test_staged_function_indexes_without_backend(
     tmp_path: Path,
@@ -222,11 +222,16 @@ def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
 builtins.__import__ = guarded_import
 import function_app
 
-assert len(function_app.app.get_functions()) == int(sys.argv[1])
+functions = function_app.app.get_functions()
+assert len(functions) == int(sys.argv[1])
+if sys.argv[2] == "control-plane":
+    assert sorted(function.get_trigger().type for function in functions) == [
+        "httpTrigger", "httpTrigger", "queueTrigger",
+    ]
 """
 
     subprocess.run(
-        [sys.executable, "-c", script, str(expected_functions)],
+        [sys.executable, "-c", script, str(expected_functions), target],
         cwd=destination,
         check=True,
         capture_output=True,
