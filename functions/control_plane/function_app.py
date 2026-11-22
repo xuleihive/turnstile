@@ -23,6 +23,9 @@ from turnstile_core.config import Settings, get_settings
 from turnstile_core.domain.control_plane import GatewayReleaseRetentionPolicy
 from turnstile_core.domain.gateway_targets import ApimTargetArmInventory
 from turnstile_core.domain.model_availability import (
+    ModelAvailabilityCommand,
+    ModelAvailabilityConflict,
+    ModelAvailabilityOperation,
     ModelAvailabilityState,
     ModelAvailabilityUnavailable,
 )
@@ -74,6 +77,7 @@ from turnstile_core.services.gateway_release_operation_worker import (
 from turnstile_core.services.model_availability import (
     ModelAvailabilityCoordinator,
     ModelAvailabilityRepository,
+    ModelAvailabilityService,
     ModelAvailabilityWorker,
     project_model_availability,
 )
@@ -187,7 +191,7 @@ def _project_model_availability(
 
 
 def synchronize_model_availability(model_id: UUID | None) -> bool:
-    return _run_model_availability(model_id=model_id)
+    return bool(_run_model_availability(model_id=model_id))
 
 
 @app.route(route="model-availability/{model_id}/prepare", methods=["POST"],
@@ -195,11 +199,29 @@ def synchronize_model_availability(model_id: UUID | None) -> bool:
 def prepare_model_availability(request: func.HttpRequest) -> func.HttpResponse:
     try:
         model_id = UUID(request.route_params.get("model_id", ""))
-    except ValueError:
+        submit = request.params.get("submit") == "true"
+        command, actor = None, ""
+        if submit:
+            body = json.loads(request.get_body())
+            command = ModelAvailabilityCommand.model_validate(body["command"])
+            actor = body["actor"]
+            if not isinstance(actor, str) or not 1 <= len(actor) <= 255:
+                raise ValueError("Availability actor is invalid")
+    except (ValueError, KeyError, TypeError):
         return func.HttpResponse(status_code=400)
     process = request.params.get("process") == "true"
     try:
+        if submit:
+            operation = cast(ModelAvailabilityOperation, _run_model_availability(
+                model_id=model_id, command=command, actor=actor,
+            ))
+            return func.HttpResponse(operation.model_dump_json(), mimetype="application/json",
+                                     status_code=202)
         ready = _run_model_availability(model_id=model_id, prepare=not process) or process
+    except LookupError:
+        return func.HttpResponse(status_code=404)
+    except ModelAvailabilityConflict:
+        return func.HttpResponse(status_code=409)
     except (ModelAvailabilityUnavailable, PolicyCompilationError, httpx.HTTPError):
         ready = False
     return func.HttpResponse(status_code=204 if ready else 503)
@@ -235,7 +257,8 @@ def _model_availability_context() -> tuple[QueryRepository, ApimTargetClientConf
 
 def _run_model_availability(
     *, model_id: UUID | None = None, prepare: bool = False,
-) -> bool:
+    command: ModelAvailabilityCommand | None = None, actor: str = "",
+) -> bool | ModelAvailabilityOperation:
     settings = get_settings()
     if not settings.control_plane_enabled or not settings.ledger_table_endpoint:
         if model_id is not None:
@@ -263,6 +286,12 @@ def _run_model_availability(
             repository, clients, settings.ledger_table_endpoint, settings.ledger_table_name,
             fixed_program_verifier=fixed_routes.verify_availability,
         )
+        submitted = None
+        if command is not None:
+            assert model_id is not None
+            submitted = ModelAvailabilityService(
+                cast(ModelAvailabilityRepository, repository), prepare=coordinator.prepare_model,
+            ).change(model_id, command, actor)
         if prepare:
             assert model_id is not None
             coordinator.prepare_model(model_id)
@@ -275,7 +304,12 @@ def _run_model_availability(
         )
         if model_id is None:
             return worker.run_once(_worker_id())
-        return worker.run_once(_worker_id(), model_id=model_id)
+        processed = worker.run_once(_worker_id(), model_id=model_id)
+        if submitted is not None:
+            return cast(ModelAvailabilityOperation, cast(
+                ModelAvailabilityRepository, repository,
+            ).get_model_availability_operation(submitted.id))
+        return processed
     finally:
         if clients is not None:
             clients.close()

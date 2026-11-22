@@ -20,7 +20,12 @@ from tests.backend.model_platform.test_apim_target_inventory import arm_inventor
 from tests.backend.model_platform.test_gateway_targets import TARGET
 from tests.support.paths import REPOSITORY_ROOT
 from turnstile_core.config import Settings
-from turnstile_core.domain.model_availability import ModelAvailabilityState
+from turnstile_core.domain.model_availability import (
+    ModelAvailabilityCommand,
+    ModelAvailabilityConflict,
+    ModelAvailabilityOperation,
+    ModelAvailabilityState,
+)
 from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_parent
 from turnstile_core.integrations.apim_policy_components import validate_parent_policy
 from turnstile_core.persistence.in_memory import InMemoryRepository
@@ -152,6 +157,21 @@ def test_availability_endpoint_processes_only_requested_approved_work(
     response = function_app.prepare_model_availability(request)
     runner.assert_called_once_with(model_id=model_id, prepare=process != "true")
     assert response.status_code == (204 if processed or process == "true" else 503)
+
+
+@pytest.mark.parametrize(("error", "expected"), [(LookupError("unknown"), 404),
+    (ModelAvailabilityConflict("revision"), 409)])
+def test_availability_endpoint_preserves_missing_and_conflicting_work(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, expected: int,
+) -> None:
+    import azure.functions as func
+
+    runner = MagicMock(side_effect=error)
+    monkeypatch.setattr(function_app, "_run_model_availability", runner)
+    request = func.HttpRequest(method="POST", url="https://unit.azurewebsites.net/prepare",
+        route_params={"model_id": str(UUID(int=37))}, body=b"")
+    assert function_app.prepare_model_availability(request).status_code == expected
+    runner.assert_called_once()
 
 
 @pytest.mark.parametrize(("kind", "handler"), [
@@ -312,6 +332,74 @@ def test_availability_work_reuses_context_and_closes_invocation_clients(
         assert action.call_args.kwargs == {"model_id": model_id}
         assert worker_factory.call_args.args[1]() is store
         store_factory.assert_called_once_with(settings.ledger_table_endpoint, "Unit", timeout=2)
+
+@pytest.mark.parametrize("fault", [None, "actor", "command"])
+def test_availability_http_submission_keeps_exact_authorized_intent(
+    monkeypatch: pytest.MonkeyPatch, fault: str | None,
+) -> None:
+    from datetime import UTC, datetime
+
+    import azure.functions as func
+
+    model_id = UUID(int=37)
+    command = ModelAvailabilityCommand(enabled=False, expected_revision=1,
+                                       idempotency_key=UUID(int=38))
+    now = datetime.now(UTC)
+    operation = ModelAvailabilityOperation(id=UUID(int=39), model_id=model_id,
+        idempotency_key=command.idempotency_key, expected_revision=1, desired_revision=2,
+        desired_enabled=False, created_by="unit-owner", created_at=now, updated_at=now)
+    runner = MagicMock(return_value=operation)
+    monkeypatch.setattr(function_app, "_run_model_availability", runner)
+    body = {"command": {} if fault == "command" else command.model_dump(mode="json"),
+            "actor": "" if fault == "actor" else "unit-owner"}
+    request = func.HttpRequest(method="POST", url="https://unit.azurewebsites.net/prepare",
+        params={"submit": "true"}, route_params={"model_id": str(model_id)},
+        body=json.dumps(body).encode())
+    response = function_app.prepare_model_availability(request)
+    if fault:
+        assert response.status_code == 400
+        runner.assert_not_called()
+    else:
+        assert response.status_code == 202
+        assert ModelAvailabilityOperation.model_validate_json(response.get_body()) == operation
+        runner.assert_called_once_with(model_id=model_id, command=command, actor="unit-owner")
+
+
+def test_availability_submission_uses_original_service_before_lease_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings.model_construct(control_plane_enabled=True,
+        ledger_table_endpoint="https://unit.table.core.windows.net", ledger_table_name="Unit")
+    repository, configurations, clients, coordinator, worker, service, operation = (
+        MagicMock() for _index in range(7)
+    )
+    repository.model_availability_supported.return_value = True
+    repository.get_model_availability_operation.return_value = operation
+    service.change.return_value = operation
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    monkeypatch.setattr(function_app, "_model_availability_context",
+                        lambda: (repository, configurations))
+    monkeypatch.setattr(function_app, "AzureApimPublisherClientResolver", lambda _: clients)
+    monkeypatch.setattr(function_app, "FixedRoutePublisherFactory", MagicMock())
+    monkeypatch.setattr(function_app, "ModelAvailabilityCoordinator",
+                        lambda *args, **kwargs: coordinator)
+    monkeypatch.setattr(function_app, "ModelAvailabilityWorker", lambda *args, **kwargs: worker)
+    service_factory = MagicMock(return_value=service)
+    monkeypatch.setattr(function_app, "ModelAvailabilityService", service_factory)
+    model_id = UUID(int=37)
+    command = ModelAvailabilityCommand(enabled=False, expected_revision=1,
+                                       idempotency_key=UUID(int=38))
+    ordering = MagicMock()
+    ordering.attach_mock(service.change, "submit")
+    ordering.attach_mock(worker.run_once, "work")
+    assert function_app._run_model_availability(model_id=model_id, command=command,
+                                              actor="unit-owner") is operation
+    service_factory.assert_called_once_with(repository, prepare=coordinator.prepare_model)
+    service.change.assert_called_once_with(model_id, command, "unit-owner")
+    worker.run_once.assert_called_once()
+    assert [call[0] for call in ordering.mock_calls] == ["submit", "work"]
+    clients.close.assert_called_once()
+    repository.close.assert_not_called()
 
 
 def test_availability_projection_callback_uses_configured_store_and_closes_it(

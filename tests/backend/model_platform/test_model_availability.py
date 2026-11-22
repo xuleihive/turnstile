@@ -187,6 +187,40 @@ def test_model_command_verifies_stale_coverage_before_retrying_exact_command(
     prepared.assert_called_once_with(model_id)
 
 
+@pytest.mark.parametrize("failure", [None, "coverage", "revision", "unavailable"])
+def test_model_command_delegates_only_stale_coverage_with_exact_identity(
+    failure: str | None,
+) -> None:
+    model_id = UUID(int=2)
+    command = ModelAvailabilityCommand(enabled=False, expected_revision=1, idempotency_key=uuid4())
+    repository, prepare, submit, operation = Mock(), Mock(), Mock(), Mock()
+    if failure == "coverage":
+        repository.change_model_availability.side_effect = ModelAvailabilityCoverageRequired(
+            "stale",
+        )
+    elif failure == "revision":
+        repository.change_model_availability.side_effect = ModelAvailabilityConflict("revision")
+    elif failure == "unavailable":
+        repository.change_model_availability.side_effect = ModelAvailabilityUnavailable(
+            "unsupported",
+        )
+    else:
+        repository.change_model_availability.return_value = operation
+    submit.return_value = operation
+    service = ModelAvailabilityService(repository, prepare=prepare, submit=submit)
+    if failure in {"revision", "unavailable"}:
+        with pytest.raises((ModelAvailabilityConflict, ModelAvailabilityUnavailable)):
+            service.change(model_id, command, "unit-owner")
+    else:
+        assert service.change(model_id, command, "unit-owner") is operation
+    repository.change_model_availability.assert_called_once_with(model_id, command, "unit-owner")
+    prepare.assert_not_called()
+    if failure == "coverage":
+        submit.assert_called_once_with(model_id, command, "unit-owner")
+    else:
+        submit.assert_not_called()
+
+
 @pytest.mark.parametrize("related", [False, True])
 def test_model_command_does_not_depend_on_unrelated_gateway_coverage(related: bool) -> None:
     model_id, own, other = UUID(int=801), UUID(int=802), UUID(int=803)

@@ -624,10 +624,13 @@ class ModelAvailabilityService:
         node_enroller: Callable[[ControlledGatewayFleet, str], ModelAvailabilityNodeEnrollment]
         | None = None,
         *, prepare: Callable[[UUID], None] | None = None,
+        submit: Callable[[UUID, ModelAvailabilityCommand, str], ModelAvailabilityOperation]
+        | None = None,
     ) -> None:
         self._repository = repository
         self._node_enroller = node_enroller
         self._prepare = prepare
+        self._submit = submit
 
     def enroll_nodes(
         self, fleet: ControlledGatewayFleet, actor: str,
@@ -665,6 +668,8 @@ class ModelAvailabilityService:
         except ModelAvailabilityCoverageRequired:
             if self._prepare is None:
                 raise
+        if self._submit is not None:
+            return self._submit(model_id, command, actor)
         self._prepare(model_id)
         return self._repository.change_model_availability(model_id, command, actor)
 

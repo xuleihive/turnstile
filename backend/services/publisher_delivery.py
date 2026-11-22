@@ -13,10 +13,48 @@ import psycopg
 from psycopg.rows import tuple_row
 
 from turnstile_core.config import Settings
-from turnstile_core.domain.model_availability import ModelAvailabilityUnavailable
+from turnstile_core.domain.model_availability import (
+    ModelAvailabilityCommand,
+    ModelAvailabilityConflict,
+    ModelAvailabilityOperation,
+    ModelAvailabilityUnavailable,
+)
 from turnstile_core.integrations.publisher_queue import PublisherQueue, PublisherWork
 
 logger = logging.getLogger(__name__)
+
+
+def submit_model_availability(
+    settings: Settings, model_id: UUID, command: ModelAvailabilityCommand, actor: str,
+) -> ModelAvailabilityOperation:
+    origin, key = settings.publisher_api_origin, settings.publisher_availability_key
+    if (origin is None or key is None
+            or not re.fullmatch(r"https://[a-z0-9-]+\.azurewebsites\.net/?", origin)):
+        raise ModelAvailabilityUnavailable("Publisher availability endpoint is not configured")
+    try:
+        with httpx.Client(timeout=180, follow_redirects=False, trust_env=False) as client:
+            response = client.post(
+                f"{origin.rstrip('/')}/api/model-availability/{model_id}/prepare?submit=true",
+                headers={"x-functions-key": key.get_secret_value()},
+                json={"command": command.model_dump(mode="json"), "actor": actor},
+            )
+    except httpx.HTTPError:
+        raise ModelAvailabilityUnavailable("Publisher availability submission failed") from None
+    if response.status_code == 404:
+        raise LookupError("Model availability identity is unknown")
+    if response.status_code == 409:
+        raise ModelAvailabilityConflict("Model availability revision changed")
+    if response.status_code != 202:
+        raise ModelAvailabilityUnavailable("Publisher availability submission failed")
+    try:
+        operation = ModelAvailabilityOperation.model_validate(response.json())
+    except (ValueError, TypeError):
+        raise ModelAvailabilityUnavailable("Publisher availability operation is invalid") from None
+    if (operation.model_id != model_id or operation.idempotency_key != command.idempotency_key
+            or operation.expected_revision != command.expected_revision
+            or operation.desired_enabled != command.enabled or operation.created_by != actor):
+        raise ModelAvailabilityUnavailable("Publisher availability operation identity changed")
+    return operation
 
 
 def prepare_model_availability(

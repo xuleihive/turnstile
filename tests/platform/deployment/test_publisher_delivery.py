@@ -4,6 +4,7 @@ import asyncio
 import base64
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
@@ -12,9 +13,19 @@ from xml.etree import ElementTree
 import httpx
 import psycopg
 import pytest
+from pydantic import SecretStr
 
-from backend.services.publisher_delivery import _send_pending, publisher_delivery
+from backend.services.publisher_delivery import (
+    _send_pending,
+    publisher_delivery,
+    submit_model_availability,
+)
 from turnstile_core.config import Settings
+from turnstile_core.domain.model_availability import (
+    ModelAvailabilityCommand,
+    ModelAvailabilityConflict,
+    ModelAvailabilityUnavailable,
+)
 from turnstile_core.integrations.publisher_queue import PublisherQueue, PublisherWork
 
 
@@ -59,6 +70,64 @@ def test_partially_configured_publisher_delivery_cannot_start() -> None:
 
     with pytest.raises(RuntimeError, match="Publisher delivery requires"):
         asyncio.run(start())
+
+
+@pytest.mark.parametrize("fault", [None, "model", "nonce", "revision", "enabled", "actor",
+                                   "invalid", "denied", "timeout", "missing", "conflict"])
+def test_remote_availability_submission_preserves_authorized_command_identity(
+    monkeypatch: pytest.MonkeyPatch, fault: str | None,
+) -> None:
+    model_id = UUID(int=75)
+    command = ModelAvailabilityCommand(enabled=False, expected_revision=1,
+                                       idempotency_key=UUID(int=76))
+    now = datetime.now(UTC).isoformat()
+    payload = {"id": str(UUID(int=77)), "model_id": str(model_id),
+               "idempotency_key": str(command.idempotency_key), "expected_revision": 1,
+               "desired_revision": 2, "desired_enabled": False, "created_by": "unit-owner",
+               "created_at": now, "updated_at": now}
+    changed = {"model": ("model_id", str(UUID(int=78))),
+               "nonce": ("idempotency_key", str(UUID(int=79))),
+               "revision": ("expected_revision", 2), "enabled": ("desired_enabled", True),
+               "actor": ("created_by", "another-owner")}
+    if fault in changed:
+        field, value = changed[fault]
+        payload[field] = value
+        if fault == "revision":
+            payload["desired_revision"] = 3
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        import json
+
+        assert request.url.params["submit"] == "true"
+        assert request.headers["x-functions-key"] == "unit-only-key"
+        assert json.loads(request.content) == {
+            "command": command.model_dump(mode="json"), "actor": "unit-owner",
+        }
+        if fault == "timeout":
+            raise httpx.ReadTimeout("Offline submission timeout", request=request)
+        if fault in {"missing", "conflict"}:
+            return httpx.Response(404 if fault == "missing" else 409)
+        return httpx.Response(403 if fault == "denied" else 202,
+                              json={} if fault == "invalid" else payload)
+
+    settings = Settings.model_construct(publisher_api_origin="https://unit.azurewebsites.net",
+                                       publisher_availability_key=SecretStr("unit-only-key"))
+    constructor = httpx.Client
+    factory = Mock(side_effect=lambda **kwargs: constructor(
+        transport=httpx.MockTransport(respond), **kwargs,
+    ))
+    monkeypatch.setattr("backend.services.publisher_delivery.httpx.Client", factory)
+    if fault in {"missing", "conflict"}:
+        with pytest.raises(LookupError if fault == "missing" else ModelAvailabilityConflict):
+            submit_model_availability(settings, model_id, command, "unit-owner")
+    elif fault:
+        with pytest.raises(ModelAvailabilityUnavailable):
+            submit_model_availability(settings, model_id, command, "unit-owner")
+    else:
+        operation = submit_model_availability(settings, model_id, command, "unit-owner")
+        assert operation.model_id == model_id
+        assert operation.idempotency_key == command.idempotency_key
+    factory.assert_called_once_with(timeout=180, follow_redirects=False, trust_env=False)
 
 
 @pytest.mark.parametrize(("kind", "delay"), [
