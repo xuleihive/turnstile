@@ -228,7 +228,7 @@ def initialize_native_gateway_program(deployment_id: UUID) -> None:
 @lru_cache(maxsize=1)
 def _model_availability_context() -> tuple[QueryRepository, ApimTargetClientConfigResolver]:
     settings = get_settings()
-    repository = create_repository(settings)
+    repository = create_repository(settings, autocommit=True)
     return repository, apim_target_client_config_resolver(repository, settings)
 
 

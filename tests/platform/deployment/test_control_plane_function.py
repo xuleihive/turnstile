@@ -238,6 +238,7 @@ def test_availability_work_reuses_context_and_closes_invocation_clients(
     )
     repository, coordinator, worker, clients, configs, store = (MagicMock() for _index in range(6))
     repository.model_availability_supported.return_value = True
+    repository_factory = MagicMock(return_value=repository)
     coordinator_factory = MagicMock(return_value=coordinator)
     worker_factory = MagicMock(return_value=worker)
     config_factory = MagicMock(return_value=configs)
@@ -245,7 +246,7 @@ def test_availability_work_reuses_context_and_closes_invocation_clients(
     fixed_factory = MagicMock(return_value=fixed_routes)
     store_factory = MagicMock(return_value=store)
     monkeypatch.setattr(function_app, "get_settings", lambda: settings)
-    monkeypatch.setattr(function_app, "create_repository", lambda _settings: repository)
+    monkeypatch.setattr(function_app, "create_repository", repository_factory)
     monkeypatch.setattr(function_app, "apim_target_client_config_resolver", config_factory)
     monkeypatch.setattr(function_app, "AzureApimPublisherClientResolver", lambda _configs: clients)
     monkeypatch.setattr(function_app, "FixedRoutePublisherFactory", fixed_factory)
@@ -270,6 +271,7 @@ def test_availability_work_reuses_context_and_closes_invocation_clients(
         invoke()
         invoke()
     repository.close.assert_not_called()
+    repository_factory.assert_called_once_with(settings, autocommit=True)
     assert clients.close.call_count == 2
     assert config_factory.call_count == 1
     assert all(call.args == (repository, settings) for call in config_factory.call_args_list)
