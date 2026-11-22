@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -1041,6 +1042,7 @@ class FixedRoutePublisherFactory:
                 config.settings.ledger_table_endpoint, config.settings.ledger_table_name,
                 token_provider=self._tokens, timeout=2,
             ) as store,
+            ThreadPoolExecutor(max_workers=3) as reads,
         ):
             acquired = False
 
@@ -1092,8 +1094,11 @@ class FixedRoutePublisherFactory:
             if observed_head is None or observed_head[0] != head:
                 raise PolicyCompilationError("Fixed route availability head changed")
             observed_models = {}
+            model_observations = dict(zip(
+                model_heads, reads.map(port.projection.read_model_active, model_heads), strict=True,
+            ))
             for alias, model_head in model_heads.items():
-                model_observation = port.projection.read_model_active(alias)
+                model_observation = model_observations[alias]
                 if model_observation is None or model_observation[0] != model_head:
                     raise PolicyCompilationError("Model route availability head changed")
                 observed_models[alias] = model_observation
@@ -1103,10 +1108,12 @@ class FixedRoutePublisherFactory:
                 port.projection.require_current_connections(
                     source_snapshot, installation.program, started,
                 )
-            for model_id in ordered:
+            state_observations = reads.map(
+                partial(store.read_versioned_entity, AVAILABILITY_PARTITION), map(str, ordered),
+            )
+            for model_id, observed in zip(ordered, state_observations, strict=True):
                 if self._clock() >= min(started + 60, proof.expires_epoch):
                     raise PolicyCompilationError("Fixed route availability verification expired")
-                observed = store.read_versioned_entity(AVAILABILITY_PARTITION, str(model_id))
                 actual_state = (
                     ModelAvailabilityState.from_entity(observed[0], model_id) if observed else None
                 )
@@ -1134,10 +1141,10 @@ class FixedRoutePublisherFactory:
             ):
                 raise PolicyCompilationError("Fixed route availability catalog changed")
             port._verifier.confirm(head)
-            for model_head in model_heads.values():
-                port._verifier.confirm_model(model_head)
-            if any(port.projection.read_model_active(alias) != observed
-                   for alias, observed in observed_models.items()):
+            tuple(reads.map(port._verifier.confirm_model, model_heads.values()))
+            if dict(zip(
+                model_heads, reads.map(port.projection.read_model_active, model_heads), strict=True,
+            )) != observed_models:
                 raise PolicyCompilationError("Model route availability changed during verification")
             if installation.model_additions_enabled and addition_digests != [
                 document_digest(GatewayPublication.model_validate(row).model_dump(mode="json"))

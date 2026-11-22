@@ -1258,27 +1258,44 @@ def test_approval_renewal_budget_starts_after_slow_program_verification(
     assert port.projection.publish_approval_renewal.call_args.args[3].issued_epoch == started + 70
 
 
+@pytest.mark.parametrize("fault", [None, "projection", "catalog", "source"])
 def test_availability_window_starts_after_slow_program_verification(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fault: str | None,
 ) -> None:
     from contextlib import nullcontext
     from datetime import UTC, datetime
+    from threading import Barrier
     from types import SimpleNamespace
 
     import turnstile_core.services.route_publication as route_module
     import turnstile_core.services.storage_route_publisher as publisher_module
+    from turnstile_core.domain.model_availability import (
+        AVAILABILITY_PARTITION,
+        ModelAvailabilityState,
+    )
+    from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
 
-    _, program, proof = snapshot_fixture()
+    snapshot, program, proof = snapshot_fixture()
     target = UUID(program.scope.target_id)
     endpoint = "https://unit.azure-api.net/llm"
     source = {"id": UUID(int=980), "resource_manifest": {"fixed_route_program": {}}}
+    routes = tuple(snapshot.routes[0].model_copy(update={
+        "model_id": str(UUID(int=981 + index)), "alias": f"unit-model-{index}",
+    }) for index in range(2))
+    states = {UUID(route.model_id): ModelAvailabilityState(
+        model_id=UUID(route.model_id), revision=1, enabled=True, lifecycle="active",
+    ) for route in routes}
+    changed = {**states, UUID(routes[-1].model_id): states[UUID(routes[-1].model_id)].model_copy(
+        update={"enabled": False},
+    )}
     repository = Mock()
     repository.effective_gateway_publication.return_value = source
     repository.get_model_availability_inventory.return_value = {target: "a" * 64}
     repository.list_gateway_deployments.return_value = [
         {"retired_at": None, "native_gateway_id": "managed", "endpoint_url": endpoint},
     ]
-    repository.get_model_availability_states.return_value = {}
+    repository.get_model_availability_states.side_effect = [states, changed if fault == "source"
+                                                           else states]
     repository.model_availability_proof_guard.return_value = nullcontext()
     started = 1100
     now = [started]
@@ -1292,7 +1309,9 @@ def test_availability_window_starts_after_slow_program_verification(
     head = object()
     port.projection.read_active.return_value = (head, '"head"')
     port.projection.read_program_proof.return_value = None
-    port.read_catalog.return_value = []
+    expected = [{name: value for name, value in catalog_entry(route).items()
+                 if name != "logical_model_id"} for route in routes]
+    port.read_catalog.return_value = expected[:-1] if fault == "catalog" else expected
     installation = SimpleNamespace(
         program=program, native_gateway_scope=False, model_additions_enabled=False,
         gateway_endpoint=endpoint, operation_contracts={"models": ("GET", "/models")},
@@ -1310,17 +1329,39 @@ def test_availability_window_starts_after_slow_program_verification(
             id=source["id"], desired_spec=SimpleNamespace(bindings=[]),
         ),
     ))
+    simultaneous = Barrier(2)
+    read_models: list[str] = []
+
+    def read_state(partition: str, model: str) -> tuple[dict[str, object], str]:
+        assert partition == AVAILABILITY_PARTITION
+        read_models.append(model)
+        simultaneous.wait(timeout=2)
+        state = (changed if fault == "projection" else states)[UUID(model)]
+        return state.entity(), '"state"'
+
+    store = Mock()
+    store.read_versioned_entity.side_effect = read_state
     monkeypatch.setattr(publisher_module, "TableStorageLedger",
-                        lambda *args, **kwargs: nullcontext(Mock()))
+                        lambda *args, **kwargs: nullcontext(store))
     monkeypatch.setattr(route_module, "recorded_route_snapshot", lambda _: (
-        SimpleNamespace(routes=(), configuration_sha256="c" * 64), head,
+        SimpleNamespace(routes=routes, configuration_sha256="c" * 64), head,
     ))
     monkeypatch.setattr(factory, "installed", Mock(return_value=(installation, config)))
     monkeypatch.setattr(factory, "_open", Mock(return_value=nullcontext((port, Mock()))))
-    coverage = factory.verify_availability(target, "a" * 64)
-    assert coverage.verified_at == datetime.fromtimestamp(started + 70, UTC)
-    assert coverage.expires_at == datetime.fromtimestamp(started + 150, UTC)
-    port.projection.publish_program_proof.assert_called_once()
+    if fault:
+        reason = {"projection": "projection changed", "catalog": "catalog changed",
+                  "source": "changed during verification"}[fault]
+        with pytest.raises(PolicyCompilationError, match=reason):
+            factory.verify_availability(target, "a" * 64)
+    else:
+        coverage = factory.verify_availability(target, "a" * 64)
+        assert coverage.verified_at == datetime.fromtimestamp(started + 70, UTC)
+        assert coverage.expires_at == datetime.fromtimestamp(started + 150, UTC)
+    assert sorted(read_models) == sorted(str(model) for model in states)
+    if fault == "projection":
+        port.projection.publish_program_proof.assert_not_called()
+    else:
+        port.projection.publish_program_proof.assert_called_once()
 
 
 class Journal:

@@ -121,6 +121,10 @@ def test_publisher_has_no_periodic_triggers() -> None:
         if trigger.type == "queueTrigger":
             queues.append((function.get_function_name(), trigger.get_dict_repr()["queueName"]))
     assert queues == [("process_publisher_work", "publisher-work")]
+    host = json.loads((REPOSITORY_ROOT / "functions/control_plane/host.json").read_text())
+    assert host["extensions"]["queues"] == {
+        "maxPollingInterval": "00:00:01", "visibilityTimeout": "00:03:00",
+    }
 
 
 @pytest.mark.parametrize(("kind", "handler"), [

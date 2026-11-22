@@ -3,6 +3,7 @@
   "functionTimeout": "00:05:00",
   "extensions": {
     "queues": {
+      "maxPollingInterval": "00:00:01",
       "visibilityTimeout": "00:03:00"
     }
   },
