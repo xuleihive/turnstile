@@ -1272,7 +1272,7 @@ def test_approval_renewal_budget_starts_after_slow_program_verification(
 
 @pytest.mark.parametrize("fault", [None, "projection", "catalog", "source"])
 def test_availability_window_starts_after_slow_program_verification(
-    monkeypatch: pytest.MonkeyPatch, fault: str | None,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fault: str | None,
 ) -> None:
     from contextlib import nullcontext
     from datetime import UTC, datetime
@@ -1287,6 +1287,7 @@ def test_availability_window_starts_after_slow_program_verification(
     )
     from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
 
+    caplog.set_level("INFO", logger=publisher_module.__name__)
     snapshot, program, proof = snapshot_fixture()
     target = UUID(program.scope.target_id)
     endpoint = "https://unit.azure-api.net/llm"
@@ -1369,6 +1370,11 @@ def test_availability_window_starts_after_slow_program_verification(
         coverage = factory.verify_availability(target, "a" * 64)
         assert coverage.verified_at == datetime.fromtimestamp(started + 70, UTC)
         assert coverage.expires_at == datetime.fromtimestamp(started + 150, UTC)
+        assert [record.getMessage().split(" phase=", 1)[1].split(" ", 1)[0]
+                for record in caplog.records if record.getMessage().startswith(
+                    "Availability phase target=",
+                )] == ["installation", "inventory", "program", "connections", "states",
+                       "catalog", "confirmation", "completed"]
     assert sorted(read_models) == sorted(str(model) for model in states)
     if fault == "projection":
         port.projection.publish_program_proof.assert_not_called()
