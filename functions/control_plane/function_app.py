@@ -231,6 +231,7 @@ def _run_model_availability(
         return False
     repository = create_repository(settings)
     clients: AzureApimPublisherClientResolver | None = None
+    fixed_routes: FixedRoutePublisherFactory | None = None
     try:
         if not repository.model_availability_supported():
             if model_id is not None:
@@ -266,6 +267,9 @@ def _run_model_availability(
             return worker.run_once(_worker_id())
         return worker.run_once(_worker_id(), model_id=model_id)
     finally:
+        if fixed_routes is not None:
+            logger.info("Publisher availability phases model=%s points=%s",
+                        model_id, fixed_routes._phase_measurements)
         try:
             if clients is not None:
                 clients.close()
