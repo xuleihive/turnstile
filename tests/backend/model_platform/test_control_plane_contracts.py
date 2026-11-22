@@ -1113,10 +1113,9 @@ def test_fixed_program_verifier_bounds_evidence_age_on_slow_management_reads() -
 
 @pytest.mark.parametrize("parent_seconds", [25, 150])
 def test_program_proof_renewal_completes_or_reports_slow_management_reads(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, parent_seconds: int,
+    monkeypatch: pytest.MonkeyPatch, parent_seconds: int,
 ) -> None:
     from contextlib import nullcontext
-    from types import SimpleNamespace
 
     import turnstile_core.services.storage_route_publisher as publisher_module
 
@@ -1136,22 +1135,15 @@ def test_program_proof_renewal_completes_or_reports_slow_management_reads(
     factory = publisher_module.FixedRoutePublisherFactory(
         repository, Mock(), active_fence=Mock(), availability_projector=Mock(),
     )
-    monkeypatch.setattr(publisher_module, "_PROGRAM_RENEW_BACKOFF_UNTIL", {})
-    monkeypatch.setattr(factory, "installed", Mock(return_value=(
-        SimpleNamespace(program=program, native_gateway_scope=False), Mock(),
-    )))
     monkeypatch.setattr(factory, "_open", Mock(return_value=nullcontext((port, Mock()))))
     if parent_seconds == 25:
-        factory.renew_program_proofs()
+        factory._ensure_model_scope_proofs(port, (verifier.installation,), Mock())
         published = port.projection.publish_program_proof.call_args.args[0]
         assert (published.issued_epoch, published.expires_epoch) == (1038, 1150)
     else:
         with pytest.raises(ValueError, match="after 163 of 150 seconds"):
-            factory.renew_program_proofs()
+            factory._ensure_model_scope_proofs(port, (verifier.installation,), Mock())
         port.projection.publish_program_proof.assert_not_called()
-        assert ("reason=Fixed route program verification exceeded its time window after "
-                "163 of 150 seconds") in caplog.text
-        assert "elapsed_seconds=" in caplog.text and "unit-only" not in caplog.text
 
 
 def test_fixed_program_operations_and_digest_preserve_exact_source_native_contract() -> None:
@@ -1925,6 +1917,9 @@ def test_native_decision_budget_contract_never_injects_chat_output_parameters() 
     with (
         patch.object(factory, "_preflight_dependencies"),
         patch.object(factory, "_open", return_value=scope_context),
+        patch.object(repository, "model_availability_proof_guard", create=True,
+                     return_value=MagicMock()),
+        patch.object(port._verifier, "verify", side_effect=RuntimeError("proof is not current")),
         patch.object(factory, "_prepare_credentials") as prepare_scope_credentials,
         pytest.raises(RuntimeError, match="proof is not current"),
     ):

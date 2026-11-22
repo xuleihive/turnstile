@@ -174,7 +174,7 @@ def renew_model_availability_proofs(timer: func.TimerRequest) -> None:
 @app.timer_trigger(
     arg_name="timer", schedule="7,37 * * * * *", run_on_startup=False, use_monitor=True,
 )
-def renew_storage_route_program_proofs(timer: func.TimerRequest) -> None:
+def initialize_native_gateway_programs(timer: func.TimerRequest) -> None:
     del timer
     settings = get_settings()
     if not settings.control_plane_enabled:
@@ -191,7 +191,7 @@ def renew_storage_route_program_proofs(timer: func.TimerRequest) -> None:
             ),
             cipher=CredentialCipher.from_settings(settings),
         )
-        factory.renew_program_proofs()
+        factory.initialize_native_gateway_programs()
     finally:
         _close_repository(repository)
 

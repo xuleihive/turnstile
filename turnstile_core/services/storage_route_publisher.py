@@ -1490,7 +1490,7 @@ class FixedRoutePublisherFactory:
             verified_at=finished, expires_at=expires,
         )
 
-    def renew_program_proofs(self) -> None:
+    def initialize_native_gateway_programs(self) -> None:
         from ..persistence.repository_support import _managed_program_publication
 
         targets = self._repository.list_apim_targets()
@@ -1506,6 +1506,11 @@ class FixedRoutePublisherFactory:
             gateways = self._repository.get_gateway_profiles([target_id])
             if any(gateway["id"] == target_id and gateway["enabled"] is False
                    for gateway in gateways):
+                continue
+            deployments = [deployment for deployment in self._repository.list_gateway_deployments(
+                target_id,
+            ) if deployment.get("kind") == "self_hosted" and deployment.get("retired_at") is None]
+            if not deployments:
                 continue
             current = self._repository.effective_gateway_publication(target_id)
             if (current is not None and "fixed_route_program" not in current.get(
@@ -1523,16 +1528,8 @@ class FixedRoutePublisherFactory:
             try:
                 with repository.model_availability_proof_guard(target_id, wait=False):
                     installed, config = self.installed(target_id, UUID(str(current["id"])))
-                    with self._open(installed, config) as (port, _):
-                        observed = port.projection.read_program_proof(installed.program)
-                        if observed is None or observed[0].expires_epoch <= self._clock() + 30:
-                            proof = port._verifier.verify()
-                            port.projection.publish_program_proof(
-                                proof, installed.program,
-                                observed[1] if observed is not None else None, self._clock(),
-                            )
                     if installed.native_gateway_scope:
-                        self._renew_native_gateway_programs(installed, config)
+                        self._renew_native_gateway_programs(installed, config, deployments)
                 if use_backoff:
                     with _PROGRAM_RENEW_BACKOFF_LOCK:
                         _PROGRAM_RENEW_BACKOFF_UNTIL.pop(backoff_key, None)
@@ -1638,15 +1635,19 @@ class FixedRoutePublisherFactory:
 
     def _renew_native_gateway_programs(
         self, installed: FixedProgramInstallation, config: ApimTargetClientConfig,
+        deployments: Sequence[dict[str, Any]],
     ) -> None:
         target_id = UUID(installed.program.scope.target_id)
         availability = cast("ModelAvailabilityRepository", self._repository)
         enrollments = availability.list_model_availability_node_enrollments(target_id)
-        deployments = self._repository.list_gateway_deployments(target_id)
         for deployment in deployments:
-            if deployment.get("kind") != "self_hosted" or deployment.get("retired_at") is not None:
-                continue
             programs = self.bound_gateway_programs(installed, deployment, enrollments)
+            with self._open(programs[0], config) as (port, _):
+                if port.projection.read_active() is not None and all(
+                    (observed := port.projection.read_program_proof(node.program)) is not None
+                    and observed[0].identity == node.program for node in programs
+                ):
+                    continue
             for node in programs:
                 with self._open(node, config) as (port, _):
                     self._renew_native_program_proof(installed, node, port)
@@ -3245,6 +3246,8 @@ class FixedRoutePublisherFactory:
                 or fence.get("epoch") != snapshot.approval.budget_epoch):
             raise PolicyCompilationError("Independent model removal budget fence changed")
         with self._open(installed, config) as (port, _):
+            if installed.native_gateway_scope:
+                self._ensure_model_scope_proofs(port, programs, config)
             proof = port._verifier.verify()
             instant = self._clock()
             if not proof.issued_epoch <= instant < proof.expires_epoch:
@@ -3523,9 +3526,11 @@ class FixedRoutePublisherFactory:
                         or route.alias != marker["alias"]
                         or fence.get("epoch") != snapshot.approval.budget_epoch):
                     raise PolicyCompilationError("Model scope removal source changed")
-                peers = []
+                peers: list[FixedRoutePublisherPort] = []
                 for node in nodes:
                     port, _ = readers.enter_context(self._open(node, config))
+                    if not peers:
+                        self._ensure_model_scope_proofs(port, tuple(nodes), config)
                     proof = port.projection.read_program_proof(node.program)
                     now = self._clock()
                     if (proof is None or proof[0].identity != node.program
@@ -3772,6 +3777,39 @@ class FixedRoutePublisherFactory:
             raise PolicyCompilationError("Model dependency checkpoint changed")
         return prepared
 
+    def _ensure_model_scope_proofs(
+        self, port: FixedRoutePublisherPort, programs: tuple[FixedProgramInstallation, ...],
+        config: ApimTargetClientConfig,
+    ) -> None:
+        now = self._clock()
+        due = [node for node in programs if not (
+            (current := port.projection.read_program_proof(node.program)) is not None
+            and current[0].identity == node.program
+            and current[0].issued_epoch <= now < current[0].expires_epoch
+        )]
+        if not due:
+            return
+        target_id = UUID(programs[0].program.scope.target_id)
+        availability = cast("ModelAvailabilityRepository", self._repository)
+        try:
+            with availability.model_availability_proof_guard(target_id, wait=False):
+                for node in due:
+                    with self._open(node, config) as (node_port, _):
+                        current = node_port.projection.read_program_proof(node.program)
+                        now = self._clock()
+                        if (current is not None and current[0].identity == node.program
+                            and current[0].issued_epoch <= now < current[0].expires_epoch):
+                            continue
+                        proof = node_port._verifier.verify()
+                        node_port.projection.publish_program_proof(
+                            proof, node.program, current[1] if current is not None else None,
+                            self._clock(),
+                        )
+        except ModelAvailabilityUnavailable as error:
+            if str(error) != "Availability proof writer is busy":
+                raise
+            raise RetryablePublicationError("Installed program proof writer is busy") from error
+
     def _prepare_model_scope(
         self, publication: GatewayPublication, previous: GatewayPublication,
         programs: tuple[FixedProgramInstallation, ...], config: ApimTargetClientConfig,
@@ -3789,6 +3827,7 @@ class FixedRoutePublisherFactory:
                 raise PolicyCompilationError(
                     "Model addition is already active; read back its intent",
                 )
+            self._ensure_model_scope_proofs(port, programs, config)
             observed = port.projection.read_program_proof(installed.program)
             instant = self._clock()
             if (observed is None or observed[0].identity != installed.program
@@ -3894,6 +3933,8 @@ class FixedRoutePublisherFactory:
             expected_current_revision=open_options.get("expected_current_revision"),
             serving_programs=programs,
         ) as (port, _):
+            if task.model_addition:
+                self._ensure_model_scope_proofs(port, programs or (installation,), config)
             if raw is not None and row.get("resource_manifest", {}).get(
                 "route_program_promotion",
             ) is not None:

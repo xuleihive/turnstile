@@ -111,6 +111,13 @@ def test_protocol_enrollment_only_uses_enabled_target_configuration(
         ledger.__exit__.assert_called_once()
 
 
+def test_publisher_registers_native_bootstrap_instead_of_global_program_renewal() -> None:
+    names = {function.get_function_name() for function in function_app.app.get_functions()}
+    assert {"synchronize_model_availability", "publish_gateway_changes",
+            "initialize_native_gateway_programs"} <= names
+    assert "renew_storage_route_program_proofs" not in names
+
+
 @pytest.mark.parametrize("mode", ["off", "no_store", "no_migration"])
 def test_availability_timer_skips_unsupported_configuration(
     monkeypatch: pytest.MonkeyPatch, mode: str,

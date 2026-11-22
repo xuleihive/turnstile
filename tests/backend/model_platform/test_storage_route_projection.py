@@ -5310,19 +5310,20 @@ def test_program_promotion_records_before_send_and_never_replays(fault: str | No
     assert writes == (0 if fault in {"before", "persist", "foreign-intent"} else 1)
 
 
-@pytest.mark.parametrize("fault", [None, "fresh", "verification", "target-drift", "disabled-first"])
-def test_program_renewal_factory_checks_installed_targets_without_model_publication(
+@pytest.mark.parametrize("fault", [None, "fresh", "verification", "writer-busy", "concurrent"])
+def test_program_renewal_factory_only_checks_the_scope_of_the_model_publication(
     fault: str | None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from contextlib import nullcontext
 
+    from turnstile_core.domain.model_availability import ModelAvailabilityUnavailable
     from turnstile_core.services.storage_route_publisher import (
         FixedProgramInstallation,
         FixedRoutePublisherFactory,
     )
 
     _, program, proof = snapshot_fixture()
-    target_id, publication_id = UUID(program.scope.target_id), UUID(int=510)
+    target_id = UUID(program.scope.target_id)
     installation = FixedProgramInstallation(
         program=program, target_identity_sha256="b" * 64,
         storage_endpoint="https://unitstore.table.core.windows.net", storage_table="Routes",
@@ -5333,27 +5334,20 @@ def test_program_renewal_factory_checks_installed_targets_without_model_publicat
         supported_profiles=("openai-v1",),
     )
     repository, port = Mock(), Mock()
-    repository.list_apim_targets.return_value = [
-        {"gateway_profile_id": target_id}, {"gateway_profile_id": UUID(int=511)},
-    ]
-    if fault == "disabled-first":
-        repository.list_apim_targets.return_value.insert(0, {"gateway_profile_id": UUID(int=513)})
-    active = {"id": publication_id, "gateway_profile_id": target_id, "status": "active",
-              "resource_manifest": {"fixed_route_program": installation.model_dump(mode="json")}}
-    repository.effective_gateway_publication.side_effect = lambda target: (
-        active if target == target_id else {"resource_manifest": {}}
-    )
-    repository.get_gateway_profiles.return_value = []
-    if fault == "disabled-first":
-        repository.get_gateway_profiles.side_effect = lambda identities: (
-            [{"id": UUID(int=513), "enabled": False}] if identities == [UUID(int=513)] else []
-        )
     repository.model_availability_proof_guard.return_value = nullcontext()
-    current = proof.model_copy(update={"issued_epoch": 1000, "expires_epoch": 1120})
+    if fault == "writer-busy":
+        repository.model_availability_proof_guard.side_effect = ModelAvailabilityUnavailable(
+            "Availability proof writer is busy",
+        )
+    current = proof.model_copy(update={"issued_epoch": 1000, "expires_epoch": 1099})
     if fault == "fresh":
-        current = proof
+        current = proof.model_copy(update={"issued_epoch": 1000, "expires_epoch": 1101})
     fresh = proof.model_copy(update={"issued_epoch": 1100, "expires_epoch": 1220})
     port.projection.read_program_proof.return_value = (current, 'W/"proof"')
+    if fault == "concurrent":
+        port.projection.read_program_proof.side_effect = [
+            (current, 'W/"proof"'), (fresh, 'W/"new"'),
+        ]
     port._verifier.verify.return_value = fresh
     if fault == "verification":
         port._verifier.verify.side_effect = ValueError("UNIT_PROGRAM_DRIFT")
@@ -5361,49 +5355,55 @@ def test_program_renewal_factory_checks_installed_targets_without_model_publicat
         repository, Mock(), active_fence=lambda _: {}, availability_projector=Mock(),
         clock=lambda: 1100,
     )
-    resolved = Mock(return_value=(installation, Mock()))
-    if fault == "target-drift":
-        resolved.side_effect = ValueError("UNIT_TARGET_DRIFT")
-    monkeypatch.setattr(factory, "installed", resolved)
-    monkeypatch.setattr(factory, "_open", Mock(return_value=nullcontext((port, Mock()))))
-    if fault in {"verification", "target-drift"}:
-        with pytest.raises(ValueError):
-            factory.renew_program_proofs()
+    opened = Mock(return_value=nullcontext((port, Mock())))
+    monkeypatch.setattr(factory, "_open", opened)
+    config = Mock()
+    if fault in {"verification", "writer-busy"}:
+        with pytest.raises((ValueError, RuntimeError), match="DRIFT|writer is busy"):
+            factory._ensure_model_scope_proofs(port, (installation,), config)
         port.projection.publish_program_proof.assert_not_called()
     else:
-        factory.renew_program_proofs()
-        assert port.projection.publish_program_proof.call_count == (0 if fault == "fresh" else 1)
-        if fault != "fresh":
-            port.projection.publish_program_proof.assert_called_once_with(
-                fresh, program, 'W/"proof"', 1100,
-            )
-    resolved.assert_called_once_with(target_id, publication_id)
-    if fault == "disabled-first":
-        assert all(call.args != (UUID(int=513),)
-                   for call in repository.effective_gateway_publication.call_args_list)
+        factory._ensure_model_scope_proofs(port, (installation,), config)
+        if fault is None:
+            port.projection.publish_program_proof.assert_called_once_with(fresh, program,
+                                                                          'W/"proof"', 1100)
+        else:
+            port._verifier.verify.assert_not_called()
+            port.projection.publish_program_proof.assert_not_called()
+    if fault in {"fresh", "writer-busy"}:
+        opened.assert_not_called()
+    else:
+        opened.assert_called_once_with(installation, config)
+    if fault != "fresh":
+        repository.model_availability_proof_guard.assert_called_once_with(target_id, wait=False)
+    repository.list_apim_targets.assert_not_called()
     repository.activate_gateway_publication.assert_not_called()
     port.probe_changed.assert_not_called()
     port.projection.activate.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", ["busy", "unavailable", "network"])
-def test_busy_program_target_does_not_starve_the_next_target(
+@pytest.mark.parametrize("fault", ["busy", "unavailable", "network", "managed-only"])
+def test_native_bootstrap_only_inspects_targets_with_serving_nodes(
     monkeypatch: pytest.MonkeyPatch, fault: str,
 ) -> None:
-    from contextlib import contextmanager, nullcontext
+    from contextlib import contextmanager
     from types import SimpleNamespace
 
     from turnstile_core.domain.model_availability import ModelAvailabilityUnavailable
     from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
 
-    _, program, proof = snapshot_fixture()
+    _, program, _proof = snapshot_fixture()
     first, second = UUID(int=511), UUID(program.scope.target_id)
-    repository, port = Mock(), Mock()
+    repository = Mock()
     repository.list_apim_targets.return_value = [{"gateway_profile_id": identity}
                                                 for identity in (first, second)]
     repository.get_gateway_profiles.side_effect = lambda identities: [
         {"id": identity, "enabled": True} for identity in identities
     ]
+    deployments = [{"kind": "self_hosted"}]
+    repository.list_gateway_deployments.return_value = (
+        [] if fault == "managed-only" else deployments
+    )
     repository.effective_gateway_publication.side_effect = lambda identity: {
         "id": UUID(int=512), "gateway_profile_id": identity, "status": "active",
         "resource_manifest": {"fixed_route_program": {}},
@@ -5420,29 +5420,52 @@ def test_busy_program_target_does_not_starve_the_next_target(
         yield
 
     repository.model_availability_proof_guard.side_effect = guard
-    port.projection.read_program_proof.return_value = None
-    port._verifier.verify.return_value = proof
     factory = FixedRoutePublisherFactory(repository, Mock(), active_fence=Mock(),
                                         availability_projector=Mock(), clock=lambda: 1100)
-    resolver = Mock(return_value=(
-        SimpleNamespace(program=program, native_gateway_scope=False), Mock(),
-    ))
+    installation, config = SimpleNamespace(program=program, native_gateway_scope=True), Mock()
+    resolver, initialize = Mock(return_value=(installation, config)), Mock()
     monkeypatch.setattr(factory, "installed", resolver)
-    monkeypatch.setattr(factory, "_open", Mock(return_value=nullcontext((port, Mock()))))
+    monkeypatch.setattr(factory, "_renew_native_gateway_programs", initialize)
     if fault == "unavailable":
         with pytest.raises(ModelAvailabilityUnavailable, match="Unavailable identity"):
-            factory.renew_program_proofs()
+            factory.initialize_native_gateway_programs()
         resolver.assert_not_called()
-        port.projection.publish_program_proof.assert_not_called()
     elif fault == "network":
         with pytest.raises(httpx.ConnectTimeout, match="Isolated target network failure"):
-            factory.renew_program_proofs()
+            factory.initialize_native_gateway_programs()
         resolver.assert_called_once_with(second, UUID(int=512))
-        port.projection.publish_program_proof.assert_called_once_with(proof, program, None, 1100)
+    elif fault == "managed-only":
+        factory.initialize_native_gateway_programs()
+        resolver.assert_not_called()
     else:
-        factory.renew_program_proofs()
+        factory.initialize_native_gateway_programs()
         resolver.assert_called_once_with(second, UUID(int=512))
-        port.projection.publish_program_proof.assert_called_once_with(proof, program, None, 1100)
+    if fault in {"busy", "network"}:
+        initialize.assert_called_once_with(installation, config, deployments)
+    else:
+        initialize.assert_not_called()
+
+
+def test_native_bootstrap_does_not_renew_expired_proof_for_an_initialized_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+
+    from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
+
+    _, program, proof = snapshot_fixture()
+    installation, port = Mock(program=program), Mock()
+    port.projection.read_program_proof.return_value = (proof, 'W/"proof"')
+    port.projection.read_active.return_value = (Mock(), 'W/"head"')
+    factory = FixedRoutePublisherFactory(Mock(), Mock(), active_fence=Mock(),
+                                        availability_projector=Mock(), clock=lambda: 5000)
+    monkeypatch.setattr(factory, "bound_gateway_programs", Mock(return_value=(installation,)))
+    monkeypatch.setattr(factory, "_open", Mock(return_value=nullcontext((port, Mock()))))
+    renew = Mock()
+    monkeypatch.setattr(factory, "_renew_native_program_proof", renew)
+    factory._renew_native_gateway_programs(installation, Mock(), [{"kind": "self_hosted"}])
+    renew.assert_not_called()
+    port.projection.publish_program_proof.assert_not_called()
 
 
 @pytest.mark.parametrize("fault", [None, "foreign", "verification", "changed-history"])
