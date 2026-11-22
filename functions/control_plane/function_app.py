@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import cProfile
 import hashlib
 import importlib
 import json
@@ -10,6 +11,7 @@ from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
+from types import CodeType
 from typing import cast
 from uuid import UUID, uuid5
 
@@ -229,6 +231,8 @@ def _run_model_availability(
         if model_id is not None:
             raise ModelAvailabilityUnavailable("Publisher model availability is not configured")
         return False
+    profile = cProfile.Profile()
+    profile.enable()
     repository = create_repository(settings)
     clients: AzureApimPublisherClientResolver | None = None
     try:
@@ -266,6 +270,13 @@ def _run_model_availability(
             return worker.run_once(_worker_id())
         return worker.run_once(_worker_id(), model_id=model_id)
     finally:
+        profile.disable()
+        entries = sorted(profile.getstats(), key=lambda entry: entry.totaltime, reverse=True)
+        logger.info("Publisher availability profile model=%s calls=%s", model_id, json.dumps([
+            [Path(entry.code.co_filename).name, entry.code.co_name, entry.callcount,
+             round(entry.totaltime * 1000, 2), round(entry.inlinetime * 1000, 2)]
+            for entry in entries if isinstance(entry.code, CodeType)
+        ][:15]))
         try:
             if clients is not None:
                 clients.close()
