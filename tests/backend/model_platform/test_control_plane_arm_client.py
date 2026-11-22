@@ -116,7 +116,7 @@ def test_fixed_route_operation_reader_is_bounded_readonly_and_identity_bound(
         simultaneous.wait(timeout=2)
         if defect == "missing-policy":
             return httpx.Response(404)
-        assert request.url.params["format"] == "rawxml"
+        assert request.url.params["format"] == "xml"
         return httpx.Response(200, json={"properties": {"value": policy}})
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as transport:
@@ -2038,7 +2038,7 @@ def test_arm_client_reads_current_policy_wire_formats(
         assert request.url.path.endswith(
             "/apis/turnstile-llm;rev=1/policies/policy"
         )
-        assert request.url.params["format"] == "rawxml"
+        assert request.url.params["format"] == "xml"
         return httpx.Response(
             200,
             text=body,
@@ -2056,7 +2056,7 @@ def test_arm_client_reads_current_policy_wire_formats(
     )) == expected
     assert client.current_api_policy() == ("1", expected)
     assert [request.url.params.get("format") for request in requests] == [
-        None, None, "xml", "rawxml", None,
+        None, None, "xml", "xml", None,
     ]
 
 
@@ -2177,7 +2177,7 @@ def test_runtime_fixed_program_verification_reads_raw_policy_with_unchanged_guar
             assert management._policy_value(
                 policy_path, before_request=before_request,
             ) == program.parent_policy
-            assert before_request.call_count == 4 + int(raw_expression_characters)
+            assert before_request.call_count == 4
             with monkeypatch.context() as interrupted:
                 interrupted.setattr(management, "_request", Mock(side_effect=httpx.ReadTimeout(
                     "Offline policy read timeout",
@@ -2211,7 +2211,7 @@ def test_policy_representation_fallback_only_handles_xml_syntax(failure: str) ->
         else:
             with pytest.raises((PolicyCompilationError, httpx.HTTPStatusError)):
                 client._policy_value("/apis/turnstile-llm;rev=1/policies/policy")
-    assert formats == (["rawxml", "xml"] if failure == "invalid-xml" else ["rawxml"])
+    assert formats == (["xml", "rawxml"] if failure == "invalid-xml" else ["xml"])
 
 
 @pytest.mark.parametrize("observed", [

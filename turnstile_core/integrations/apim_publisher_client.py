@@ -1190,7 +1190,7 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
         before_request: Callable[[], None] | None = None, record_probe_request: bool = False,
     ) -> tuple[httpx.Response, str]:
         location = urlparse(path)
-        for representation in ("rawxml", "xml"):
+        for representation in ("xml", "rawxml"):
             query = {**dict(parse_qsl(location.query)), "format": representation}
             address = location._replace(query=urlencode(query)).geturl()
             if record_probe_request:
@@ -1203,7 +1203,7 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
             try:
                 return response, self._policy_response_value(response)
             except PolicyCompilationError as error:
-                if representation == "rawxml" and isinstance(error.__cause__, ElementTree.ParseError):
+                if representation == "xml" and isinstance(error.__cause__, ElementTree.ParseError):
                     continue
                 raise
         raise PolicyCompilationError(f"APIM policy {path} returned no XML representation")

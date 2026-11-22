@@ -1271,8 +1271,9 @@ def test_approval_renewal_budget_starts_after_slow_program_verification(
 
 
 @pytest.mark.parametrize("fault", [None, "projection", "catalog", "source"])
+@pytest.mark.parametrize("cached_proof", [None, "current", "expired", "future", "capability"])
 def test_availability_window_starts_after_slow_program_verification(
-    monkeypatch: pytest.MonkeyPatch, fault: str | None,
+    monkeypatch: pytest.MonkeyPatch, fault: str | None, cached_proof: str | None,
 ) -> None:
     from contextlib import nullcontext
     from datetime import UTC, datetime
@@ -1320,13 +1321,22 @@ def test_availability_window_starts_after_slow_program_verification(
     port._verifier.verify.side_effect = verify
     head = object()
     port.projection.read_active.return_value = (head, '"head"')
-    port.projection.read_program_proof.return_value = None
+    cached = proof
+    if cached_proof == "expired":
+        cached = proof.model_copy(update={"expires_epoch": started})
+    elif cached_proof == "future":
+        cached = proof.model_copy(update={"issued_epoch": started + 1,
+                                          "expires_epoch": started + 121})
+    elif cached_proof == "capability":
+        cached = proof.model_copy(update={"supported_profiles": ("anthropic-messages",)})
+    port.projection.read_program_proof.return_value = (cached, '"proof"') if cached_proof else None
     expected = [{name: value for name, value in catalog_entry(route).items()
                  if name != "logical_model_id"} for route in routes]
     port.read_catalog.return_value = expected[:-1] if fault == "catalog" else expected
     installation = SimpleNamespace(
         program=program, native_gateway_scope=False, model_additions_enabled=False,
-        gateway_endpoint=endpoint, operation_contracts={"models": ("GET", "/models")},
+        gateway_endpoint=endpoint, supported_profiles=proof.supported_profiles,
+        operation_contracts={"models": ("GET", "/models")},
     )
     config = SimpleNamespace(settings=SimpleNamespace(
         ledger_table_endpoint="https://unitstore.table.core.windows.net",
@@ -1360,19 +1370,23 @@ def test_availability_window_starts_after_slow_program_verification(
     ))
     monkeypatch.setattr(factory, "installed", Mock(return_value=(installation, config)))
     monkeypatch.setattr(factory, "_open", Mock(return_value=nullcontext((port, Mock()))))
+    projected = states[UUID(routes[0].model_id)] if cached_proof else None
     if fault:
         reason = {"projection": "projection changed", "catalog": "catalog changed",
                   "source": "changed during verification"}[fault]
         with pytest.raises(PolicyCompilationError, match=reason):
-            factory.verify_availability(target, "a" * 64)
+            factory.verify_availability(target, "a" * 64, projected=projected)
     else:
-        coverage = factory.verify_availability(target, "a" * 64)
-        assert coverage.verified_at == datetime.fromtimestamp(started + 70, UTC)
-        assert coverage.expires_at == datetime.fromtimestamp(started + 150, UTC)
-        assert [phase[1] for phase in factory._phase_measurements] == [
-            "installation", "inventory", "program", "connections", "states",
-            "catalog", "confirmation", "completed",
-        ]
+        coverage = factory.verify_availability(target, "a" * 64, projected=projected)
+        expected_start = started if cached_proof == "current" else started + 70
+        expected_expiry = cached.expires_epoch if cached_proof == "current" else started + 150
+        assert coverage.verified_at == datetime.fromtimestamp(expected_start, UTC)
+        assert coverage.expires_at == datetime.fromtimestamp(expected_expiry, UTC)
+        if cached_proof == "current":
+            port._verifier.verify.assert_not_called()
+        else:
+            port._verifier.verify.assert_called_once()
+        port._verifier.confirm.assert_called_once_with(head)
     assert sorted(read_models) == sorted(str(model) for model in states)
     if fault == "projection":
         port.projection.publish_program_proof.assert_not_called()

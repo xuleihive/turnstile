@@ -9,7 +9,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime
 from functools import partial
-from time import monotonic, time
+from time import time
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid5
@@ -717,7 +717,6 @@ class FixedRoutePublisherFactory:
         self._client = client
         self._tokens = ManagedIdentityTokenProvider(client)
         self._verified_connections: set[str] = set()
-        self._phase_measurements: list[tuple[str, str, float]] = []
 
     def installed(
         self, target_id: UUID, base_publication_id: UUID,
@@ -920,7 +919,6 @@ class FixedRoutePublisherFactory:
         from ..persistence.repository_support import _managed_program_publication
         from ..services.route_publication import recorded_route_scopes, recorded_route_snapshot
 
-        measured_at = monotonic()
         availability = cast("ModelAvailabilityRepository", self._repository)
         source = self._repository.effective_gateway_publication(target_id)
         if source is None or availability.get_model_availability_inventory().get(target_id) != (
@@ -938,9 +936,6 @@ class FixedRoutePublisherFactory:
             _managed_program_publication(source, gateway_config),
         )
         installation, config = self.installed(target_id, publication.id)
-        self._phase_measurements.append((
-            str(target_id), "installation", round((monotonic() - measured_at) * 1000, 2),
-        ))
         if installation.native_gateway_scope is True and scope_installation is None:
             return self._verify_native_scope_availability(
                 target_id, inventory_digest, projected, before_proof, renew=renew,
@@ -1039,9 +1034,6 @@ class FixedRoutePublisherFactory:
         projected_matches = projected is None or states.get(projected.model_id) == projected
         if set(states) != identities or not projected_matches:
             raise PolicyCompilationError("Fixed route availability source changed")
-        self._phase_measurements.append((
-            str(target_id), "inventory", round((monotonic() - measured_at) * 1000, 2),
-        ))
         legacy_coverage: ModelAvailabilityCoverage | None = None
         with (
             ExitStack() as proofs,
@@ -1095,10 +1087,15 @@ class FixedRoutePublisherFactory:
                         ),),
                     )
             acquire_proof()
-            proof = port._verifier.verify()
-            self._phase_measurements.append((
-                str(target_id), "program", round((monotonic() - measured_at) * 1000, 2),
-            ))
+            cached = port.projection.read_program_proof(installation.program) if (
+                projected is not None
+            ) else None
+            if (cached is not None
+                    and cached[0].issued_epoch <= self._clock() < cached[0].expires_epoch
+                    and cached[0].supported_profiles == installation.supported_profiles):
+                proof = cached[0]
+            else:
+                proof = port._verifier.verify()
             started = self._clock()
             port.projection.require_current_connections(snapshot, installation.program, started)
             observed_head = port.projection.read_active()
@@ -1119,9 +1116,6 @@ class FixedRoutePublisherFactory:
                 port.projection.require_current_connections(
                     source_snapshot, installation.program, started,
                 )
-            self._phase_measurements.append((
-                str(target_id), "connections", round((monotonic() - measured_at) * 1000, 2),
-            ))
             state_observations = reads.map(
                 partial(store.read_versioned_entity, AVAILABILITY_PARTITION), map(str, ordered),
             )
@@ -1139,9 +1133,6 @@ class FixedRoutePublisherFactory:
                         actual_state.model_dump(mode="json") if actual_state else None,
                     )
                     raise PolicyCompilationError("Fixed route availability projection changed")
-            self._phase_measurements.append((
-                str(target_id), "states", round((monotonic() - measured_at) * 1000, 2),
-            ))
             expected = [
                 {name: value for name, value in catalog_entry(route).items()
                  if name != "logical_model_id"}
@@ -1157,18 +1148,12 @@ class FixedRoutePublisherFactory:
                 expected, key=lambda item: item["id"],
             ):
                 raise PolicyCompilationError("Fixed route availability catalog changed")
-            self._phase_measurements.append((
-                str(target_id), "catalog", round((monotonic() - measured_at) * 1000, 2),
-            ))
             port._verifier.confirm(head)
             tuple(reads.map(port._verifier.confirm_model, model_heads.values()))
             if dict(zip(
                 model_heads, reads.map(port.projection.read_model_active, model_heads), strict=True,
             )) != observed_models:
                 raise PolicyCompilationError("Model route availability changed during verification")
-            self._phase_measurements.append((
-                str(target_id), "confirmation", round((monotonic() - measured_at) * 1000, 2),
-            ))
             if installation.model_additions_enabled and addition_digests != [
                 document_digest(GatewayPublication.model_validate(row).model_dump(mode="json"))
                 for row in self._repository.active_model_route_publications(target_id)
@@ -1219,9 +1204,6 @@ class FixedRoutePublisherFactory:
                 "verified_at": finished_at,
                 "expires_at": min(coverage.expires_at, legacy_coverage.expires_at),
             })
-        self._phase_measurements.append((
-            str(target_id), "completed", round((monotonic() - measured_at) * 1000, 2),
-        ))
         return coverage
 
     def inspect_integrity(
