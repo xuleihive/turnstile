@@ -188,24 +188,16 @@ def test_model_command_verifies_stale_coverage_before_retrying_exact_command(
 
 
 @pytest.mark.parametrize("failure", [None, "coverage", "revision", "unavailable"])
-def test_model_command_delegates_only_stale_coverage_with_exact_identity(
+def test_model_command_delegates_once_with_exact_identity_and_preserved_errors(
     failure: str | None,
 ) -> None:
     model_id = UUID(int=2)
     command = ModelAvailabilityCommand(enabled=False, expected_revision=1, idempotency_key=uuid4())
     repository, prepare, submit, operation = Mock(), Mock(), Mock(), Mock()
-    if failure == "coverage":
-        repository.change_model_availability.side_effect = ModelAvailabilityCoverageRequired(
-            "stale",
-        )
-    elif failure == "revision":
-        repository.change_model_availability.side_effect = ModelAvailabilityConflict("revision")
+    if failure == "revision":
+        submit.side_effect = ModelAvailabilityConflict("revision")
     elif failure == "unavailable":
-        repository.change_model_availability.side_effect = ModelAvailabilityUnavailable(
-            "unsupported",
-        )
-    else:
-        repository.change_model_availability.return_value = operation
+        submit.side_effect = ModelAvailabilityUnavailable("unsupported")
     submit.return_value = operation
     service = ModelAvailabilityService(repository, prepare=prepare, submit=submit)
     if failure in {"revision", "unavailable"}:
@@ -213,12 +205,9 @@ def test_model_command_delegates_only_stale_coverage_with_exact_identity(
             service.change(model_id, command, "unit-owner")
     else:
         assert service.change(model_id, command, "unit-owner") is operation
-    repository.change_model_availability.assert_called_once_with(model_id, command, "unit-owner")
+    repository.change_model_availability.assert_not_called()
     prepare.assert_not_called()
-    if failure == "coverage":
-        submit.assert_called_once_with(model_id, command, "unit-owner")
-    else:
-        submit.assert_not_called()
+    submit.assert_called_once_with(model_id, command, "unit-owner")
 
 
 @pytest.mark.parametrize("related", [False, True])

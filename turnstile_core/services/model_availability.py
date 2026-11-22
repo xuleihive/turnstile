@@ -663,13 +663,13 @@ class ModelAvailabilityService:
         actor: str,
     ) -> ModelAvailabilityOperation:
         self._require_supported()
+        if self._submit is not None:
+            return self._submit(model_id, command, actor)
         try:
             return self._repository.change_model_availability(model_id, command, actor)
         except ModelAvailabilityCoverageRequired:
             if self._prepare is None:
                 raise
-        if self._submit is not None:
-            return self._submit(model_id, command, actor)
         self._prepare(model_id)
         return self._repository.change_model_availability(model_id, command, actor)
 
