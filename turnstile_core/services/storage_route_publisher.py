@@ -28,6 +28,7 @@ from ..domain.control_plane import (
     GatewayPublication,
     GatewayReleaseDependencies,
     PublicationKind,
+    PublicationStatus,
     program_migration_spec_matches,
 )
 from ..domain.image_profiles import ImageGenerationLimits, validate_image_profile
@@ -1859,6 +1860,14 @@ class FixedRoutePublisherFactory:
         registry: Mapping[str, Sequence[dict[str, Any]]] | None = None,
         fence: Mapping[str, Any] | None = None,
     ) -> BudgetPublicationContracts:
+        if publication.status in {
+            PublicationStatus.ACTIVE, PublicationStatus.SUPERSEDED, PublicationStatus.ROLLED_BACK,
+        } and publication.resource_manifest.get("budget_contracts") is not None:
+            recorded = BudgetPublicationContracts.model_validate(
+                publication.resource_manifest["budget_contracts"],
+            )
+            recorded.validate_publication(publication)
+            previous = publication
         return BudgetPublicationContracts.capture(
             publication, registry if registry is not None else self._repository.registry(),
             fence if fence is not None else self._active_fence(publication.gateway_profile_id),

@@ -440,6 +440,91 @@ def budget_publication_contract_fixture() -> tuple[GatewayPublication, dict[str,
     }
 
 
+@pytest.mark.parametrize("status", [
+    PublicationStatus.ACTIVE, PublicationStatus.SUPERSEDED, PublicationStatus.ROLLED_BACK,
+])
+@pytest.mark.parametrize("kind", [PublicationKind.MODEL_ADD, PublicationKind.ROUTE_RECONCILE])
+def test_published_budget_contracts_keep_models_missing_from_predecessor(
+    status: PublicationStatus, kind: PublicationKind,
+) -> None:
+    from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
+
+    publication, fence = budget_publication_contract_fixture()
+    approved = BudgetPublicationContracts.capture(publication, {"models": []}, fence)
+    binding = publication.desired_spec.bindings[0]
+    contract = approved.model_contracts[binding.model.model_key]
+    publication = publication.model_copy(update={
+        "status": status, "publication_kind": kind,
+        "resource_manifest": {"budget_contracts": approved.model_dump(mode="json")},
+    })
+    previous = publication.model_copy(update={
+        "id": UUID(int=6101),
+        "desired_spec": publication.desired_spec.model_copy(update={"bindings": []}),
+        "resource_manifest": {},
+    })
+    repository = Mock()
+    repository.registry.return_value = {"models": [{
+        "id": str(contract.model_id), "model_key": binding.model.model_key,
+        "runtime_id": binding.runtime_id,
+    }]}
+    repository.active_model_route_publications.return_value = []
+    factory = FixedRoutePublisherFactory(
+        repository, Mock(), active_fence=lambda _: fence, availability_projector=Mock(),
+    )
+
+    observed = factory._budget_contracts(publication, previous)
+
+    assert observed == approved
+    observed.validate_publication(publication)
+
+
+@pytest.mark.parametrize("fault", [
+    "publication", "gateway", "specification", "binding", "epoch", "queued", "fence",
+])
+def test_published_budget_contracts_do_not_bypass_approval_validation(fault: str) -> None:
+    from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
+
+    publication, fence = budget_publication_contract_fixture()
+    approved = BudgetPublicationContracts.capture(publication, {"models": []}, fence)
+    binding = publication.desired_spec.bindings[0]
+    contract = approved.model_contracts[binding.model.model_key]
+    recorded = approved.model_dump(mode="json")
+    if fault == "publication":
+        recorded["publication_id"] = str(UUID(int=6102))
+    elif fault == "gateway":
+        recorded["gateway_profile_id"] = str(UUID(int=6102))
+    elif fault == "specification":
+        recorded["release_spec_sha256"] = "f" * 64
+    elif fault == "binding":
+        recorded["binding_sha256"][binding.model.model_key] = "f" * 64
+    elif fault == "epoch":
+        recorded["epoch"] = str(UUID(int=6102))
+    elif fault == "fence":
+        fence = {**fence, "mode": "prepared"}
+    publication = publication.model_copy(update={
+        "status": PublicationStatus.QUEUED if fault == "queued" else PublicationStatus.ACTIVE,
+        "publication_kind": PublicationKind.ROUTE_RECONCILE,
+        "resource_manifest": {"budget_contracts": recorded},
+    })
+    previous = publication.model_copy(update={
+        "id": UUID(int=6101),
+        "desired_spec": publication.desired_spec.model_copy(update={"bindings": []}),
+        "resource_manifest": {},
+    })
+    repository = Mock()
+    repository.registry.return_value = {"models": [{
+        "id": str(contract.model_id), "model_key": binding.model.model_key,
+        "runtime_id": binding.runtime_id,
+    }]}
+    repository.active_model_route_publications.return_value = []
+    factory = FixedRoutePublisherFactory(
+        repository, Mock(), active_fence=lambda _: fence, availability_projector=Mock(),
+    )
+
+    with pytest.raises(ValueError):
+        factory._budget_contracts(publication, previous)
+
+
 def test_budget_publication_default_is_explicit_estimate_with_public_model_identity() -> None:
     publication, fence = budget_publication_contract_fixture()
     snapshot = BudgetPublicationContracts.capture(publication, {"models": []}, fence)
