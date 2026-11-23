@@ -3641,7 +3641,9 @@ def test_foundry_deployment_validation_reads_metadata_without_inference(
         tokens.token.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "vault"])
+@pytest.mark.parametrize("fault", [
+    None, "missing", "vault", "parallel", "parallel-mismatch", "parallel-error", "parallel-budget",
+])
 def test_integrity_uses_the_published_credential_version(
     monkeypatch: pytest.MonkeyPatch, fault: str | None,
 ) -> None:
@@ -3657,7 +3659,23 @@ def test_integrity_uses_the_published_credential_version(
     from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
     from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
 
+    snapshot: Any
     snapshot, program, proof = snapshot_fixture()
+    if fault is not None and fault.startswith("parallel"):
+        from threading import Barrier
+
+        original = snapshot
+        secondary_connection = original.routes[0].connection.model_copy(update={
+            "revision_id": "e" * 64, "backend_id": "secondary-unit-backend",
+        })
+        secondary_route = original.routes[0].model_copy(update={
+            "alias": "secondary-unit-model", "connection": secondary_connection,
+        })
+        routes = (original.routes[0], secondary_route)
+        snapshot = SimpleNamespace(
+            routes=routes, approval=original.approval,
+            configuration_sha256=original.configuration_sha256, require_valid=lambda _: None,
+        )
     publication, _ = budget_publication_contract_fixture()
     target = UUID(program.scope.target_id)
     installation = FixedProgramInstallation(
@@ -3714,11 +3732,13 @@ def test_integrity_uses_the_published_credential_version(
     port = Mock()
     port._verifier.verify.return_value = proof
     port.projection.read_active.return_value = (head, '"current"')
-    monkeypatch.setattr(factory, "_open", lambda *args: nullcontext((port, Mock())))
+    management = Mock()
+    monkeypatch.setattr(factory, "_open", lambda *args: nullcontext((port, management)))
     monkeypatch.setattr(factory, "_budget_contracts", lambda *args: SimpleNamespace(
         epoch=snapshot.approval.budget_epoch,
         model_contracts={route.alias: route.budget for route in snapshot.routes},
         validate_publication=lambda _: None,
+        model_dump=lambda **kwargs: {},
     ))
 
     class CredentialReferencesVerified(Exception):
@@ -3726,7 +3746,52 @@ def test_integrity_uses_the_published_credential_version(
 
     check = Mock(side_effect=CredentialReferencesVerified)
     monkeypatch.setattr(factory, "approved_connections", check)
-    if fault:
+    if fault is not None and fault.startswith("parallel"):
+        from turnstile_core.services.route_publication import RouteIntegrityDeferred
+
+        approvals = {
+            original.routes[0].alias: original.members[0].connection_approval,
+            secondary_route.alias: original.members[0].connection_approval.model_copy(update={
+                "connection": secondary_connection,
+            }),
+        }
+        check.side_effect = None
+        check.return_value = approvals
+        monkeypatch.setattr(factory, "_credential_references", Mock(return_value={}))
+        port.projection.verify_slice.return_value = 6
+        simultaneous = Barrier(2)
+
+        def verify_connection(connection: Any) -> str:
+            if fault != "parallel-budget":
+                simultaneous.wait(timeout=2)
+            if fault == "parallel-error":
+                raise ValueError("unit integrity read failed")
+            if fault == "parallel-mismatch":
+                return "f" * 64
+            return str(connection.dependency_sha256)
+
+        management.verify_route_connection.side_effect = verify_connection
+        with pytest.raises(RouteIntegrityDeferred) as deferred:
+            factory.inspect_integrity(publication)
+        port._verifier.confirm.reset_mock()
+        if fault == "parallel-budget":
+            with pytest.raises(RouteIntegrityDeferred) as next_slice:
+                factory.inspect_integrity(publication, deferred.value.checkpoint, maximum_reads=1)
+            assert next_slice.value.checkpoint.connections == 1
+            assert management.verify_route_connection.call_count == 1
+        elif fault == "parallel-mismatch":
+            with pytest.raises(PolicyCompilationError, match="dependency changed"):
+                factory.inspect_integrity(publication, deferred.value.checkpoint)
+            port._verifier.confirm.assert_not_called()
+        elif fault == "parallel-error":
+            with pytest.raises(ValueError, match="integrity read failed"):
+                factory.inspect_integrity(publication, deferred.value.checkpoint)
+            port._verifier.confirm.assert_not_called()
+        else:
+            factory.inspect_integrity(publication, deferred.value.checkpoint)
+            assert management.verify_route_connection.call_count == 2
+            port._verifier.confirm.assert_called_with(head)
+    elif fault:
         with pytest.raises(PolicyCompilationError):
             factory.inspect_integrity(publication)
         check.assert_not_called()

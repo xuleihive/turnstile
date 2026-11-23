@@ -1367,6 +1367,22 @@ class FixedRoutePublisherFactory:
                     raise PolicyCompilationError("Fixed route integrity returned an invalid cursor")
                 remaining -= end - progress.entities
                 progress = progress.model_copy(update={"entities": end})
+            ordinary_connections = []
+            if progress.entities == total and remaining and self._clock() < now + 60:
+                for connection in connections[
+                    progress.connections:progress.connections + remaining
+                ]:
+                    if connection.pool is not None:
+                        break
+                    ordinary_connections.append(connection)
+            ordinary_observations = {}
+            if ordinary_connections:
+                with ThreadPoolExecutor(max_workers=min(8, len(ordinary_connections))) as reads:
+                    ordinary_observations = dict(zip(
+                        (connection.revision_id for connection in ordinary_connections),
+                        reads.map(management.verify_route_connection, ordinary_connections),
+                        strict=True,
+                    ))
             for connection in connections[progress.connections:]:
                 if progress.entities != total or not remaining or self._clock() >= now + 60:
                     break
@@ -1384,7 +1400,9 @@ class FixedRoutePublisherFactory:
                     completed = end == resources
                     remaining -= end - cursor
                 else:
-                    observed_dependency = management.verify_route_connection(connection)
+                    observed_dependency = ordinary_observations[connection.revision_id] if (
+                        connection.revision_id in ordinary_observations
+                    ) else management.verify_route_connection(connection)
                     if observed_dependency != connection.dependency_sha256:
                         raise PolicyCompilationError("Fixed route integrity dependency changed")
                     completed = True
