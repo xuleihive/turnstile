@@ -1270,10 +1270,12 @@ def test_approval_renewal_budget_starts_after_slow_program_verification(
     assert port.projection.publish_approval_renewal.call_args.args[3].issued_epoch == started + 70
 
 
+@pytest.mark.parametrize("model_count", [2, 8])
 @pytest.mark.parametrize("fault", [None, "projection", "catalog", "source"])
 @pytest.mark.parametrize("cached_proof", [None, "current", "expired", "future", "capability"])
 def test_availability_window_starts_after_slow_program_verification(
     monkeypatch: pytest.MonkeyPatch, fault: str | None, cached_proof: str | None,
+    model_count: int,
 ) -> None:
     from contextlib import nullcontext
     from datetime import UTC, datetime
@@ -1294,7 +1296,7 @@ def test_availability_window_starts_after_slow_program_verification(
     source = {"id": UUID(int=980), "resource_manifest": {"fixed_route_program": {}}}
     routes = tuple(snapshot.routes[0].model_copy(update={
         "model_id": str(UUID(int=981 + index)), "alias": f"unit-model-{index}",
-    }) for index in range(2))
+    }) for index in range(model_count))
     states = {UUID(route.model_id): ModelAvailabilityState(
         model_id=UUID(route.model_id), revision=1, enabled=True, lifecycle="active",
     ) for route in routes}
@@ -1351,7 +1353,7 @@ def test_availability_window_starts_after_slow_program_verification(
             id=source["id"], desired_spec=SimpleNamespace(bindings=[]),
         ),
     ))
-    simultaneous = Barrier(2)
+    simultaneous = Barrier(model_count)
     read_models: list[str] = []
 
     def read_state(partition: str, model: str) -> tuple[dict[str, object], str]:

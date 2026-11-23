@@ -1043,7 +1043,7 @@ class FixedRoutePublisherFactory:
                 config.settings.ledger_table_endpoint, config.settings.ledger_table_name,
                 token_provider=self._tokens, timeout=2,
             ) as store,
-            ThreadPoolExecutor(max_workers=3) as reads,
+            ThreadPoolExecutor(max_workers=8) as reads,
         ):
             acquired = False
 

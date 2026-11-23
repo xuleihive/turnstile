@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1837,13 +1838,18 @@ class GatewayControlPlaneService:
         grouped: dict[UUID, list[GatewayPublication]] = {}
         for publication in publications:
             grouped.setdefault(publication.gateway_profile_id, []).append(publication)
+        with ThreadPoolExecutor(max_workers=2) as reads:
+            profiles = reads.submit(self._repository.get_gateway_profiles, list(grouped))
+            effective = reads.submit(self._repository.effective_gateway_publications, list(grouped))
+            gateway_rows = profiles.result()
+            effective_rows = effective.result()
         gateway_names = {
             UUID(str(row["id"])): str(row["name"])
-            for row in self._repository.get_gateway_profiles(list(grouped))
+            for row in gateway_rows
         }
         current_publications = {
             publication.gateway_profile_id: publication
-            for row in self._repository.effective_gateway_publications(list(grouped))
+            for row in effective_rows
             if (publication := GatewayPublication.model_validate(row))
         }
         candidates = {publication.id: publication for publication in publications}
@@ -1898,21 +1904,27 @@ class GatewayControlPlaneService:
         publications: Sequence[GatewayPublication],
         contexts: Mapping[UUID, Mapping[str, object]],
     ) -> dict[UUID, dict[str, object]]:
-        protections = {
-            UUID(str(row["publication_id"])): row
-            for row in self._repository.list_gateway_release_protections(
-                [publication.id for publication in publications]
-            )
-        }
         grouped: dict[UUID, list[GatewayPublication]] = {}
         for publication in publications:
             grouped.setdefault(publication.gateway_profile_id, []).append(publication)
+        with ThreadPoolExecutor(max_workers=2) as reads:
+            protections_read = reads.submit(
+                self._repository.list_gateway_release_protections,
+                [publication.id for publication in publications],
+            )
+            operations_read = reads.submit(
+                self._repository.list_gateway_release_operations_for_gateways, list(grouped), 1000,
+            )
+            protection_rows = protections_read.result()
+            operations = operations_read.result()
+        protections = {
+            UUID(str(row["publication_id"])): row
+            for row in protection_rows
+        }
         operation_ids_by_gateway: dict[UUID, set[UUID]] = {
             gateway_id: set() for gateway_id in grouped
         }
-        for operation in self._repository.list_gateway_release_operations_for_gateways(
-            list(grouped), 1000
-        ):
+        for operation in operations:
             if str(operation["status"]) in {"succeeded", "failed", "restored"}:
                 continue
             operation_ids = operation_ids_by_gateway[UUID(str(operation["gateway_profile_id"]))]

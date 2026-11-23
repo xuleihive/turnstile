@@ -351,6 +351,52 @@ def test_release_context_batches_missing_bases_and_keeps_gateway_retention_separ
     assert "active_operation" not in second_reasons
 
 
+@pytest.mark.parametrize("stage", ["context", "retention"])
+@pytest.mark.parametrize("failure", [None, "first", "second"])
+def test_release_metadata_reads_overlap_and_preserve_results(
+    monkeypatch: pytest.MonkeyPatch, stage: str, failure: str | None,
+) -> None:
+    from threading import Barrier
+
+    repository, service, _, first, second = _two_active_releases()
+    publications = [first, second]
+    contexts = service._release_contexts(publications)
+    expected = contexts if stage == "context" else service._release_retention(
+        publications, contexts,
+    )
+    methods = ("get_gateway_profiles", "effective_gateway_publications") if (
+        stage == "context"
+    ) else ("list_gateway_release_protections", "list_gateway_release_operations_for_gateways")
+    simultaneous = Barrier(2)
+    calls: list[str] = []
+
+    def read_metadata(position: str, name: str, original: Any) -> Any:
+        def read(*arguments: Any, **keywords: Any) -> Any:
+            calls.append(name)
+            simultaneous.wait(timeout=2)
+            if failure == position:
+                raise ValueError("release metadata read failed")
+            return original(*arguments, **keywords)
+        return read
+
+    for position, name in zip(("first", "second"), methods, strict=True):
+        monkeypatch.setattr(
+            repository, name, read_metadata(position, name, getattr(repository, name)),
+        )
+    if failure:
+        with pytest.raises(ValueError, match="release metadata read failed"):
+            if stage == "context":
+                service._release_contexts(publications)
+            else:
+                service._release_retention(publications, contexts)
+    else:
+        observed = service._release_contexts(publications) if stage == "context" else (
+            service._release_retention(publications, contexts)
+        )
+        assert observed == expected
+    assert sorted(calls) == sorted(methods)
+
+
 def test_batched_release_operations_keep_each_gateway_limit_and_order() -> None:
     repository = InMemoryRepository()
     gateway_ids = [APIM_ID, UUID(int=99)]
