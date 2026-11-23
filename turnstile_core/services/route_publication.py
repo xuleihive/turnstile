@@ -204,7 +204,16 @@ def recorded_route_snapshot(
     publication: GatewayPublication,
     *, scope: RouteScope | None = None,
 ) -> tuple[RouteSnapshot, ActiveRouteHead]:
+    snapshot, head, _ = _recorded_route_snapshot(publication, scope=scope)
+    return snapshot, head
+
+
+def _recorded_route_snapshot(
+    publication: GatewayPublication,
+    *, scope: RouteScope | None = None,
+) -> tuple[RouteSnapshot, ActiveRouteHead, RoutePublicationTask | None]:
     manifest = publication.resource_manifest
+    root_task = None
     if "route_configuration" in manifest:
         raw_task = manifest["route_configuration"]
         if not isinstance(raw_task, dict):
@@ -269,7 +278,7 @@ def recorded_route_snapshot(
         raise PolicyCompilationError("Fixed route snapshot belongs to another target")
     snapshot = snapshot.model_copy(update={"approval": head.approval})
     snapshot.require_valid(head.activated_epoch)
-    return snapshot, head
+    return snapshot, head, root_task
 
 
 def recorded_route_scopes(publication: GatewayPublication) -> tuple[RouteScope, ...]:
@@ -293,7 +302,7 @@ def recorded_route_dependencies(publication: GatewayPublication) -> GatewayRelea
     installation = FixedProgramInstallation.model_validate_json(
         canonical_document(raw_installation),
     )
-    snapshot, head = recorded_route_snapshot(publication)
+    snapshot, head, task = _recorded_route_snapshot(publication)
     program = installation.program
     if (
         program.scope != head.approval.scope or program.api_revision != publication.apim_revision
@@ -303,11 +312,7 @@ def recorded_route_dependencies(publication: GatewayPublication) -> GatewayRelea
     ):
         raise PolicyCompilationError("Fixed route program and configuration identity changed")
     head_sha256 = document_digest(head)
-    if "route_configuration" in publication.resource_manifest:
-        raw_task = publication.resource_manifest["route_configuration"]
-        if not isinstance(raw_task, dict):
-            raise PolicyCompilationError("Fixed route task is unavailable")
-        task = RoutePublicationTask.model_validate_json(canonical_document(raw_task))
+    if task is not None:
         if (
             task.plan.program != program or task.storage_endpoint != installation.storage_endpoint
             or task.storage_table != installation.storage_table

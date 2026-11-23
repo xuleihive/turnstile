@@ -1685,6 +1685,20 @@ def test_native_decision_budget_contract_never_injects_chat_output_parameters() 
     intent = RouteActivationIntent(transition, route_head, content_type, body,
                                    text_digest(body.decode()), task.storage_endpoint,
                                    task.storage_table)
+    dependency_record = publication.model_copy(update={
+        "apim_revision": program.api_revision, "policy_sha256": program.program_sha256,
+        "resource_manifest": {
+            "fixed_route_program": installation.model_dump(mode="json"),
+            "route_configuration": task.model_dump(mode="json"),
+            "route_activation": {"version": 1, "context_sha256": task.context_sha256,
+                                 "intent": intent.to_record(), "outcome": "confirmed"},
+        },
+    })
+    with patch.object(
+        RoutePublicationTask, "model_validate_json", wraps=RoutePublicationTask.model_validate_json,
+    ) as parse_task:
+        assert recorded_route_dependencies(dependency_record).recorded_complete
+        assert parse_task.call_count == 1
     publication_row["resource_manifest"] = {
         "route_commit_approval": _CommitApprovalCheckpoint(
             context_sha256=task.context_sha256, approval=approved_snapshot.approval,
