@@ -1299,7 +1299,7 @@ class FixedRoutePublisherFactory:
             dependency_source, baseline = self._rollback_source(
                 publication, previous, installation, baseline,
             )
-            references = self._credential_references(publication, dependency_source, installation)
+            references = self._credential_references(publication, publication, installation)
             approvals = self.approved_connections(
                 publication, captured_installation, management,
                 baseline=baseline, verify_readback=False,

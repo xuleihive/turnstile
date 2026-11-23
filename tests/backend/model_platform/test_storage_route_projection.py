@@ -3635,6 +3635,101 @@ def test_foundry_deployment_validation_reads_metadata_without_inference(
         tokens.token.assert_not_called()
 
 
+@pytest.mark.parametrize("fault", [None, "missing", "vault"])
+def test_integrity_uses_the_published_credential_version(
+    monkeypatch: pytest.MonkeyPatch, fault: str | None,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import turnstile_core.services.route_publication as route_module
+    from tests.backend.model_platform.test_control_plane_contracts import (
+        budget_publication_contract_fixture,
+    )
+    from turnstile_core.domain.control_plane import AuthStrategy, PublicationStatus
+    from turnstile_core.domain.storage_routes import FixedProgramInstallation
+    from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
+    from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
+
+    snapshot, program, proof = snapshot_fixture()
+    publication, _ = budget_publication_contract_fixture()
+    target = UUID(program.scope.target_id)
+    installation = FixedProgramInstallation(
+        program=program, target_identity_sha256="b" * 64,
+        storage_endpoint="https://unitstore.table.core.windows.net", storage_table="Routes",
+        gateway_endpoint="https://unit.azure-api.net/llm",
+        publisher_subscription_id="unit-publisher",
+        parent_policy_sha256="a" * 64, operation_policies_sha256={"chat-completions": "c" * 64},
+        operation_contracts={"chat-completions": ("POST", "/chat/completions")},
+        supported_profiles=("openai-v1",), trusted_vault_origins=("https://unit-vault.vault.azure.net",),
+    )
+    source = "d" * 64
+    secret = "https://" + ("foreign" if fault == "vault" else "unit-vault")
+    secret += ".vault.azure.net/secrets/unit-key/" + "a" * 32
+    binding = publication.desired_spec.bindings[0].model_copy(update={
+        "auth_strategy": AuthStrategy.NAMED_VALUE_API_KEY, "key_vault_secret_id": None,
+        "named_value_name": "unit-key",
+    })
+    previous = publication.model_copy(update={
+        "id": UUID(int=6191), "gateway_profile_id": target,
+        "desired_spec": publication.desired_spec.model_copy(update={"gateway_profile_id": target}),
+        "status": PublicationStatus.SUPERSEDED, "resource_manifest": {},
+    })
+    publication = publication.model_copy(update={
+        "gateway_profile_id": target, "base_release_id": previous.id,
+        "status": PublicationStatus.ACTIVE,
+        "desired_spec": publication.desired_spec.model_copy(update={
+            "gateway_profile_id": target, "bindings": [binding],
+        }),
+        "resource_manifest": {
+            "fixed_route_program": installation.model_dump(mode="json"),
+            "route_credentials": {"version": 1, "bindings": {} if fault == "missing" else {
+                source: secret,
+            }},
+        },
+    })
+    repository = Mock()
+    repository.get_gateway_publication.side_effect = lambda identity: (
+        publication if identity == publication.id else previous
+    ).model_dump(mode="python")
+    repository.effective_gateway_publication.return_value = publication.model_dump(mode="python")
+    repository.active_model_route_publications.return_value = []
+    factory = FixedRoutePublisherFactory(repository, Mock(), active_fence=lambda _: {
+        "protocol_version": 2, "mode": "active", "gateway_profile_id": str(target),
+        "epoch": snapshot.approval.budget_epoch,
+    }, availability_projector=Mock(), clock=lambda: 1100)
+    factory._cipher = Mock()
+    monkeypatch.setattr(factory, "installed", lambda *args: (installation, Mock()))
+    monkeypatch.setattr(factory, "_preflight_dependencies", Mock())
+    monkeypatch.setattr(route_module, "recorded_route_dependencies", Mock(return_value=Mock()))
+    head = ActiveRouteHead(approval=snapshot.approval, activated_epoch=1100)
+    monkeypatch.setattr(route_module, "recorded_route_snapshot", lambda _: (snapshot, head))
+    monkeypatch.setattr(route_module, "route_credential_source", lambda _: source)
+    port = Mock()
+    port._verifier.verify.return_value = proof
+    port.projection.read_active.return_value = (head, '"current"')
+    monkeypatch.setattr(factory, "_open", lambda *args: nullcontext((port, Mock())))
+    monkeypatch.setattr(factory, "_budget_contracts", lambda *args: SimpleNamespace(
+        epoch=snapshot.approval.budget_epoch,
+        model_contracts={route.alias: route.budget for route in snapshot.routes},
+        validate_publication=lambda _: None,
+    ))
+
+    class CredentialReferencesVerified(Exception):
+        pass
+
+    check = Mock(side_effect=CredentialReferencesVerified)
+    monkeypatch.setattr(factory, "approved_connections", check)
+    if fault:
+        with pytest.raises(PolicyCompilationError):
+            factory.inspect_integrity(publication)
+        check.assert_not_called()
+    else:
+        with pytest.raises(CredentialReferencesVerified):
+            factory.inspect_integrity(publication)
+        check.assert_called_once()
+
+
 @pytest.mark.parametrize("source", ["inherited", "named_value", "missing"])
 def test_model_addition_validation_reads_the_credential_its_connection_already_has(
     source: str,
