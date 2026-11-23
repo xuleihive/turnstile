@@ -1270,12 +1270,13 @@ def test_approval_renewal_budget_starts_after_slow_program_verification(
     assert port.projection.publish_approval_renewal.call_args.args[3].issued_epoch == started + 70
 
 
+@pytest.mark.parametrize("stage", ["prepare", "projected", "renew"])
 @pytest.mark.parametrize("model_count", [2, 8])
 @pytest.mark.parametrize("fault", [None, "projection", "catalog", "source"])
 @pytest.mark.parametrize("cached_proof", [None, "current", "expired", "future", "capability"])
 def test_availability_window_starts_after_slow_program_verification(
     monkeypatch: pytest.MonkeyPatch, fault: str | None, cached_proof: str | None,
-    model_count: int,
+    model_count: int, stage: str,
 ) -> None:
     from contextlib import nullcontext
     from datetime import UTC, datetime
@@ -1372,19 +1373,24 @@ def test_availability_window_starts_after_slow_program_verification(
     ))
     monkeypatch.setattr(factory, "installed", Mock(return_value=(installation, config)))
     monkeypatch.setattr(factory, "_open", Mock(return_value=nullcontext((port, Mock()))))
-    projected = states[UUID(routes[0].model_id)] if cached_proof else None
+    projected = states[UUID(routes[0].model_id)] if cached_proof and stage == "projected" else None
     if fault:
         reason = {"projection": "projection changed", "catalog": "catalog changed",
                   "source": "changed during verification"}[fault]
         with pytest.raises(PolicyCompilationError, match=reason):
-            factory.verify_availability(target, "a" * 64, projected=projected)
+            factory.verify_availability(
+                target, "a" * 64, projected=projected, renew=stage == "renew",
+            )
     else:
-        coverage = factory.verify_availability(target, "a" * 64, projected=projected)
-        expected_start = started if cached_proof == "current" else started + 70
-        expected_expiry = cached.expires_epoch if cached_proof == "current" else started + 150
+        coverage = factory.verify_availability(
+            target, "a" * 64, projected=projected, renew=stage == "renew",
+        )
+        current_reused = cached_proof == "current" and stage != "renew"
+        expected_start = started if current_reused else started + 70
+        expected_expiry = cached.expires_epoch if current_reused else started + 150
         assert coverage.verified_at == datetime.fromtimestamp(expected_start, UTC)
         assert coverage.expires_at == datetime.fromtimestamp(expected_expiry, UTC)
-        if cached_proof == "current":
+        if current_reused:
             port._verifier.verify.assert_not_called()
         else:
             port._verifier.verify.assert_called_once()

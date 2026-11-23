@@ -1089,7 +1089,7 @@ class FixedRoutePublisherFactory:
                     )
             acquire_proof()
             cached = port.projection.read_program_proof(installation.program) if (
-                projected is not None
+                projected is not None or not renew
             ) else None
             if (cached is not None
                     and cached[0].issued_epoch <= self._clock() < cached[0].expires_epoch
