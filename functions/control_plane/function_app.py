@@ -799,18 +799,34 @@ def process_gateway_release_operations(operation_id: UUID | None = None) -> bool
             probe_request_limits=settings.control_plane_probe_request_limits,
             route_integrity_verifier=routes.inspect_integrity,
         )
-        operation = release_worker.run_once(
-            worker_id=worker_id,
-            lease_seconds=settings.control_plane_lease_seconds,
-            max_attempts=settings.control_plane_max_attempts,
-            **({"operation_id": operation_id} if operation_id else {}),
-        )
-        if operation is not None:
+        processed = False
+        previous_progress = None
+        preparation_deadline = monotonic() + 60
+        for _ in range(32):
+            operation = release_worker.run_once(
+                worker_id=worker_id,
+                lease_seconds=settings.control_plane_lease_seconds,
+                max_attempts=settings.control_plane_max_attempts,
+                **({"operation_id": operation_id} if operation_id else {}),
+            )
+            if operation is None:
+                break
+            processed = True
             logger.info(
                 "Gateway release operation %s advanced to %s",
                 operation.id,
                 operation.status.value,
             )
+            if (
+                operation_id is None or operation.operation_kind != "integrity_check"
+                or operation.status.value not in {"queued", "validating_dependencies"}
+                or operation.error_code or monotonic() >= preparation_deadline
+            ):
+                break
+            progress = (operation.status.value, operation.checkpoint)
+            if progress == previous_progress:
+                break
+            previous_progress = progress
     finally:
         _close_repository(repository)
-    return operation is not None
+    return processed

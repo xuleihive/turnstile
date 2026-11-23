@@ -792,6 +792,56 @@ def test_installed_budget_target_keeps_admission_guards(
     ledger.upsert.assert_not_called()
 
 
+@pytest.mark.parametrize("stop", ["completed", "no_progress", "deadline", "error", "other"])
+def test_release_integrity_event_drains_only_progress_in_its_work_window(
+    monkeypatch: pytest.MonkeyPatch, stop: str,
+) -> None:
+    from types import SimpleNamespace
+
+    operation_id = UUID(int=6192)
+    settings = Settings.model_construct(
+        control_plane_enabled=True, gateway_release_worker_enabled=True,
+        apim_target_registry_enabled=False,
+    )
+    repository, worker = MagicMock(), MagicMock()
+    def operation(status: str, entities: int, error: str | None = None) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=operation_id, operation_kind="rollback" if stop == "other" else "integrity_check",
+            status=SimpleNamespace(value=status),
+            checkpoint={"route_integrity": {"entities": entities}},
+            error_code=error,
+        )
+
+    results = [operation("validating_dependencies", 1), operation("validating_dependencies", 2),
+               operation("succeeded", 3)]
+    if stop == "no_progress":
+        results[1] = operation("validating_dependencies", 1)
+    elif stop == "error":
+        results[0] = operation("validating_dependencies", 1, "read_failed")
+    worker.run_once.side_effect = results
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    monkeypatch.setattr(function_app, "create_repository", lambda _: repository)
+    monkeypatch.setattr(function_app, "apim_target_client_config_resolver", MagicMock())
+    monkeypatch.setattr(function_app, "AzureApimPublisherClientResolver", MagicMock())
+    monkeypatch.setattr(function_app, "FixedRoutePublisherFactory", MagicMock())
+    monkeypatch.setattr(
+        function_app, "GatewayReleaseOperationWorker", MagicMock(return_value=worker),
+    )
+    monkeypatch.setattr(CredentialCipher, "from_settings", lambda _: None)
+    monkeypatch.setattr(function_app, "_parent_policy_overrides", lambda *args: {})
+    monkeypatch.setenv("CONTROL_PLANE_PARENT_POLICY_PATH", "/missing-unit-policy.xml")
+    times = iter([0, 61]) if stop == "deadline" else iter([0] * 5)
+    monkeypatch.setattr(function_app, "monotonic", lambda: next(times))
+
+    assert function_app.process_gateway_release_operations(operation_id) is True
+
+    expected = 3 if stop == "completed" else 2 if stop == "no_progress" else 1
+    assert worker.run_once.call_count == expected
+    assert all(call.kwargs["operation_id"] == operation_id
+               for call in worker.run_once.call_args_list)
+    repository.close.assert_called_once()
+
+
 def test_release_timer_wires_lazy_initialization_handler(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = Settings.model_construct(
         control_plane_enabled=True, gateway_release_worker_enabled=True,
