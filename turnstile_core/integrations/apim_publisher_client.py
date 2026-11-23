@@ -2795,7 +2795,8 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
             or type(maximum) is not int or not 1 <= maximum <= 151):
             raise PolicyCompilationError("Fixed route Pool readback cursor is invalid")
         end = min(total, cursor + maximum)
-        for index in range(cursor, end):
+
+        def verify_resource(index: int) -> None:
             if index == 0:
                 raw = self._request(
                     "GET", "/backends/" + quote(connection.backend_id, safe=""),
@@ -2827,6 +2828,8 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                     "GET", "/namedValues/" + quote(name, safe=""),
                 ).json().get("properties")
                 self._verify_route_header_value(name, value, raw)
+        with ThreadPoolExecutor(max_workers=8) as reads:
+            tuple(reads.map(verify_resource, range(cursor, end)))
         return end
 
     @staticmethod

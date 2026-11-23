@@ -244,12 +244,16 @@ def test_route_backend_creation_unknown_is_recoveronly_and_keeps_exact_tls_contr
 def test_route_pool_preparation_caps_four_creates_and_resumes_from_exact_readback(
     maximum_pool: bool,
 ) -> None:
+    from threading import Barrier
+
     settings = publisher_settings().model_copy(update={"apim_gateway_profile_id": APIM_ID})
     scope = RouteScope(target_id=str(APIM_ID), api_id=settings.apim_api_id, gateway_id="managed")
     rows: dict[str, dict[str, Any]] = {}
     writes: list[str] = []
     reads: list[str] = []
     intents: list[dict[str, Any]] = []
+    simultaneous = Barrier(2)
+    verify_parallel = False
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "PUT":
@@ -258,6 +262,10 @@ def test_route_pool_preparation_caps_four_creates_and_resumes_from_exact_readbac
             rows[request.url.path] = json.loads(request.content)["properties"]
             return httpx.Response(201, json={"properties": rows[request.url.path]})
         reads.append(request.url.path)
+        if verify_parallel and request.url.path.rsplit("/", 1)[-1] in {
+            "unit-pool", "unit-member-0",
+        }:
+            simultaneous.wait(timeout=2)
         return httpx.Response(200, json={"properties": rows[request.url.path]}) \
             if request.url.path in rows else httpx.Response(404)
 
@@ -307,7 +315,9 @@ def test_route_pool_preparation_caps_four_creates_and_resumes_from_exact_readbac
         client.prepare_route_pool(connection, backends, lambda intent: intents.append(intent))
         assert len(writes) == resource_count
         reads.clear()
+        verify_parallel = True
         assert client.verify_route_pool(connection) == connection.dependency_sha256
+        verify_parallel = False
         assert len(reads) == resource_count
         assert set(reads) == set(rows)
         if maximum_pool:
