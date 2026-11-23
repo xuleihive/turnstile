@@ -281,6 +281,13 @@ test("model-platform menu counts share page caches without polling or blocking l
   for (const query of ["registry", "modelBackendPools", "modelRouters", "gatewayReleases", "gatewayApplications"]) {
     assert.ok(source.includes(`...finopsQueries.${query}(), ...menuQueryOptions`))
   }
+  const releases = source.match(/const menuReleases = useQuery\(([\s\S]+?)\);/)
+  assert.ok(releases)
+  const releaseOptions = page => runInNewContext(stripTypeScriptTypes(`(${releases[1]})`), {
+    page, menuQueryOptions: options, finopsQueries: { gatewayReleases: () => ({}) },
+  })
+  assert.equal(releaseOptions("models").enabled, false)
+  assert.equal(releaseOptions("gateway-releases").enabled, true)
   assert.match(source, /sidebar-count-skeleton/)
   assert.match(source, /menuCounts\[item\.page\]!\.count \?\?/)
   const styles = readFileSync(new URL("../../../frontend/src/styles/navigation.css", import.meta.url), "utf8")

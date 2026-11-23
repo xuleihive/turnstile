@@ -922,7 +922,10 @@ export function App() {
   const menuRegistry = useQuery({ ...finopsQueries.registry(), ...menuQueryOptions });
   const menuPools = useQuery({ ...finopsQueries.modelBackendPools(), ...menuQueryOptions });
   const menuRouters = useQuery({ ...finopsQueries.modelRouters(), ...menuQueryOptions });
-  const menuReleases = useQuery({ ...finopsQueries.gatewayReleases(), ...menuQueryOptions });
+  const menuReleases = useQuery({
+    ...finopsQueries.gatewayReleases(), ...menuQueryOptions,
+    enabled: menuQueryOptions.enabled && page === "gateway-releases",
+  });
   const menuApplications = useQuery({ ...finopsQueries.gatewayApplications(), ...menuQueryOptions });
   const menuCounts: Partial<Record<Page, { count: number | undefined; failed: boolean }>> = {
     models: { count: menuRegistry.data?.models.length, failed: menuRegistry.isError },
