@@ -351,7 +351,7 @@ def test_release_context_batches_missing_bases_and_keeps_gateway_retention_separ
     assert "active_operation" not in second_reasons
 
 
-@pytest.mark.parametrize("stage", ["context", "retention"])
+@pytest.mark.parametrize("stage", ["context", "retention", "detail"])
 @pytest.mark.parametrize("failure", [None, "first", "second"])
 def test_release_metadata_reads_overlap_and_preserve_results(
     monkeypatch: pytest.MonkeyPatch, stage: str, failure: str | None,
@@ -361,12 +361,16 @@ def test_release_metadata_reads_overlap_and_preserve_results(
     repository, service, _, first, second = _two_active_releases()
     publications = [first, second]
     contexts = service._release_contexts(publications)
-    expected = contexts if stage == "context" else service._release_retention(
-        publications, contexts,
+    expected = service.release(second.id) if stage == "detail" else (
+        contexts if stage == "context" else service._release_retention(publications, contexts)
     )
-    methods = ("get_gateway_profiles", "effective_gateway_publications") if (
-        stage == "context"
-    ) else ("list_gateway_release_protections", "list_gateway_release_operations_for_gateways")
+    methods = {
+        "context": ("get_gateway_profiles", "effective_gateway_publications"),
+        "retention": (
+            "list_gateway_release_protections", "list_gateway_release_operations_for_gateways",
+        ),
+        "detail": ("list_gateway_publication_audit", "list_gateway_publications"),
+    }[stage]
     simultaneous = Barrier(2)
     calls: list[str] = []
 
@@ -387,11 +391,14 @@ def test_release_metadata_reads_overlap_and_preserve_results(
         with pytest.raises(ValueError, match="release metadata read failed"):
             if stage == "context":
                 service._release_contexts(publications)
+            elif stage == "detail":
+                service.release(second.id)
             else:
                 service._release_retention(publications, contexts)
     else:
-        observed = service._release_contexts(publications) if stage == "context" else (
-            service._release_retention(publications, contexts)
+        observed = service.release(second.id) if stage == "detail" else (
+            service._release_contexts(publications) if stage == "context"
+            else service._release_retention(publications, contexts)
         )
         assert observed == expected
     assert sorted(calls) == sorted(methods)

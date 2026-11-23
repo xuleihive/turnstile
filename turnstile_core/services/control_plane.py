@@ -496,11 +496,12 @@ class GatewayControlPlaneService:
         row = self._repository.get_gateway_publication(release_id)
         if row is None:
             raise ControlPlaneNotFoundError("Gateway publication not found")
-        audit_rows = self._repository.list_gateway_publication_audit(release_id)
-        publication = self._materialize_publication(
-            GatewayPublication.model_validate(row), audit_rows,
-        )
-        related = self.publications(publication.gateway_profile_id, 1000)
+        publication = GatewayPublication.model_validate(row)
+        with ThreadPoolExecutor(max_workers=2) as reads:
+            audit_read = reads.submit(self._repository.list_gateway_publication_audit, release_id)
+            related_read = reads.submit(self.publications, publication.gateway_profile_id, 1000)
+            audit_rows, related = audit_read.result(), related_read.result()
+        publication = self._materialize_publication(publication, audit_rows)
         context = self._release_contexts(related)[publication.gateway_profile_id]
         retention = self._release_retention(
             related, {publication.gateway_profile_id: context}
