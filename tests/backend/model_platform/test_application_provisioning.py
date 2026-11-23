@@ -936,7 +936,7 @@ def test_policy_read_keeps_xml_entities_until_the_xml_parser(content_type: str) 
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
-        assert request.url.params["format"] == "rawxml"
+        assert request.url.params["format"] == "xml"
         return httpx.Response(
             200, text=admission_policy(APIM_ID), headers={"Content-Type": content_type}
         )

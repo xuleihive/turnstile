@@ -7,7 +7,8 @@ function awaitingGatewayCapability(item: ModelAvailabilityReadback | undefined) 
 }
 
 export function availabilityRefetchInterval(items: readonly ModelAvailabilityReadback[] | undefined, error: unknown = null) {
-  return error ? 15000 : items?.some((item) => inFlightStatuses.has(item.status) && !awaitingGatewayCapability(item)) ? 2000 : 15000
+  const inFlight = items?.some((item) => inFlightStatuses.has(item.status) && !awaitingGatewayCapability(item))
+  return inFlight ? error ? 15000 : 2000 : false
 }
 
 export function availabilityPresentation(readback: ModelAvailabilityReadback | undefined, submitting = false, registryEnabled = false, requestedEnabled?: boolean) {

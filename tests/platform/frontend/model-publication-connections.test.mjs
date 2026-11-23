@@ -38,7 +38,7 @@ test("unverified Gateway capability without an operation is not an enabling or d
     assert.equal(state.inFlight, false)
     assert.equal(state.verified, false)
     assert.equal(state.canChange, false)
-    assert.equal(availabilityRefetchInterval([readback]), 15000)
+    assert.equal(availabilityRefetchInterval([readback]), false)
     assert.equal(availabilityPresentation(readback, true, enabled, !enabled).inFlight, true)
     const active = { ...readback, operation: { id: "real-operation" } }
     assert.equal(availabilityPresentation(active, false, enabled).inFlight, true)

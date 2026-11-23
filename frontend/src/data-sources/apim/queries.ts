@@ -150,6 +150,8 @@ function registryQuery() {
     queryKey: finopsKeys.registry,
     queryFn: dataSource.registry,
     ...cachePolicies.aggregate,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   })
 }
 
@@ -261,7 +263,8 @@ export const finopsQueries = {
     queryFn: dataSource.modelAvailability,
     retry: false,
     staleTime: 0,
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     refetchInterval: (query) => availabilityRefetchInterval(query.state.data?.items, query.state.error),
   }),
   modelRouters: () => queryOptions({
@@ -320,6 +323,8 @@ export const finopsQueries = {
     queryKey: finopsKeys.gatewayPublication(id ?? ""),
     queryFn: () => dataSource.gatewayPublication(id!),
     enabled: Boolean(id && !id.startsWith("submitting:")),
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     refetchIntervalInBackground: true,
     refetchInterval: (query) => {
       const status = query.state.data?.status
@@ -336,6 +341,7 @@ export const finopsQueries = {
     staleTime: 0,
     refetchOnMount: "always",
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   }),
   apimTargetTopologies: () => queryOptions({
     ...registryQuery(),
@@ -344,6 +350,8 @@ export const finopsQueries = {
     gatewayPublications: () => queryOptions({
       queryKey: finopsKeys.gatewayPublications,
       queryFn: dataSource.gatewayPublications,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
       refetchInterval: (query) => query.state.data?.items.some(
         (item) => !["active", "failed", "awaiting_authorization", "rolled_back", "superseded"].includes(item.status),
       ) ? 2_000 : false,
@@ -388,6 +396,8 @@ export const finopsQueries = {
     queryKey: finopsKeys.gatewayReleaseOperation(id ?? ""),
     queryFn: () => dataSource.gatewayReleaseOperation(id!),
     enabled: Boolean(id),
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     refetchIntervalInBackground: true,
     refetchInterval: (query) => {
       if (query.state.data?.worker_available === false) return false

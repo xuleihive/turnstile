@@ -229,7 +229,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
   }, [])
   const [credentialModel, setCredentialModel] = useState<ManagedModel | null>(null)
   const [deletingModel, setDeletingModel] = useState<ManagedModel | null>(null)
-  const deletingRouters = useQuery({ ...finopsQueries.modelRouters(), enabled: deletingModel != null })
+  const deletingRouters = useQuery({ ...finopsQueries.modelRouters(), enabled: deletingModel != null, refetchOnWindowFocus: false, refetchOnReconnect: false })
   const [archivingPublication, setArchivingPublication] = useState<GatewayPublication | null>(null)
   const [deletingConnection, setDeletingConnection] = useState<ModelRuntime | null>(null)
   const [deletingGateway, setDeletingGateway] = useState<GatewayProfile | null>(null)

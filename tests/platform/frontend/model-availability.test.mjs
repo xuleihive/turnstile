@@ -25,6 +25,12 @@ let settingsComponent
 try { settingsComponent = (await settingsBundle.generate({ format: "cjs" })).output[0].code }
 finally { await settingsBundle.close() }
 
+const queriesEntry = fileURLToPath(new URL("../../../frontend/src/data-sources/apim/queries.ts", import.meta.url))
+const queriesBundle = await rolldown({ input: queriesEntry, external: path => path !== queriesEntry, treeshake: false })
+let queriesComponent
+try { queriesComponent = (await queriesBundle.generate({ format: "cjs" })).output[0].code }
+finally { await queriesBundle.close() }
+
 class ApiError extends Error {
   constructor(status) { super(`HTTP ${status}`); this.status = status }
 }
@@ -157,8 +163,50 @@ test("missing backend and polling errors retain unknown state without hot retrie
   assert.equal(state.checked, true)
   assert.equal(state.state, "unknown")
   assert.equal(state.canChange, false)
-  assert.equal(availabilityRefetchInterval(undefined), 15000)
+  assert.equal(availabilityRefetchInterval(undefined), false)
   assert.equal(availabilityRefetchInterval([readback()], new Error("offline")), 15000)
+})
+
+test("idle model statuses never poll, including empty, failed and unverified reads", () => {
+  assert.equal(availabilityRefetchInterval([]), false)
+  for (const status of ["succeeded", "failed", "unknown"]) {
+    assert.equal(availabilityRefetchInterval([readback({ status })]), false)
+    assert.equal(availabilityRefetchInterval([readback({ status })], new Error("offline")), false)
+  }
+  assert.equal(availabilityRefetchInterval([readback({
+    reason: "model_availability_capability_unverified", operation: null,
+  })]), false)
+  assert.equal(availabilityRefetchInterval([ready(), readback()]), 2000)
+})
+
+test("model management owning queries do not refresh on focus or reconnect", () => {
+  const exports = {}
+  const imports = {
+    "@tanstack/react-query": { queryOptions: options => options, infiniteQueryOptions: options => options },
+    "../../api/cache-policies": { cachePolicies: { aggregate: { staleTime: 300000 } } },
+    "../../lib/model-availability": { availabilityRefetchInterval },
+    "../../lib/timezone": { resolveTimezone: value => value },
+    "./api": { dataSource: new Proxy({}, { get: () => () => {} }), usageWindow: () => ({}) },
+  }
+  runInNewContext(queriesComponent, { exports, require: name => imports[name] })
+  const queries = exports.finopsQueries
+  for (const options of [queries.registry(), queries.apimTargetTopologies(), queries.modelAvailability(),
+    queries.gatewayPublications(), queries.gatewayPublication("unit-publication"),
+    queries.gatewayProgramUpgradePreview("unit-gateway"), queries.gatewayReleaseOperation("unit-operation")]) {
+    assert.equal(options.refetchOnWindowFocus, false)
+    assert.equal(options.refetchOnReconnect, false)
+  }
+  const availability = queries.modelAvailability()
+  assert.equal(availability.refetchInterval({ state: { data: { items: [ready()] } } }), false)
+  assert.equal(availability.refetchInterval({ state: { data: { items: [readback()] } } }), 2000)
+  const publications = queries.gatewayPublications()
+  const publication = queries.gatewayPublication("unit-publication")
+  for (const status of ["active", "failed", "awaiting_authorization", "rolled_back", "superseded"]) {
+    assert.equal(publications.refetchInterval({ state: { data: { items: [{ status }] } } }), false)
+    assert.equal(publication.refetchInterval({ state: { data: { status } } }), false)
+  }
+  assert.equal(publications.refetchInterval({ state: { data: { items: [{ status: "queued" }] } } }), 2000)
+  assert.equal(publication.refetchInterval({ state: { data: { status: "publishing" } } }), 2000)
 })
 
 test("retry requires the existing failed operation and fresh command readiness", () => {

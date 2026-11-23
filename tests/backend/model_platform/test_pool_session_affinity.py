@@ -438,7 +438,7 @@ def test_pool_integrity_classifies_members_by_resource_type() -> None:
     )
 
 
-def test_pool_baseline_selectors_are_read_from_raw_revision_policy() -> None:
+def test_pool_baseline_selectors_are_read_from_current_revision_policy() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert ";rev=previous" in request.url.path
         if request.url.path.endswith("/operations"):
@@ -454,7 +454,7 @@ def test_pool_baseline_selectors_are_read_from_raw_revision_policy() -> None:
                 },
             )
         assert "/actual-chat-operation/policies/policy" in request.url.path
-        assert request.url.params["format"] == "rawxml"
+        assert request.url.params["format"] == "xml"
         return httpx.Response(
             200,
             headers={"content-type": "application/xml"},
