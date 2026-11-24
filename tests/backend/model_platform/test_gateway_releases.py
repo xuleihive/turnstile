@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import Mock
 from uuid import UUID
 
+import httpx
 import pytest
 from cryptography.fernet import Fernet
 
@@ -704,16 +705,17 @@ def test_fixed_route_integrity_never_uses_legacy_revision_inspection(
     if configured:
         verifier.assert_called_once()
         assert verifier.call_args.args[0].id == current.id
+        assert verifier.call_args.args[1:] == (None, False)
         assert completed.checkpoint["integrity_status"] == "healthy"
     else:
         verifier.assert_not_called()
         assert "Fixed route integrity" in str(completed.error_message)
 
 
-@pytest.mark.parametrize("stalled", [False, True])
+@pytest.mark.parametrize("stalled,jitter", [(False, False), (True, False), (False, True)])
 @pytest.mark.parametrize("pool", [False, True])
 def test_fixed_route_integrity_worker_preserves_bounded_progress(
-    stalled: bool, pool: bool, monkeypatch: pytest.MonkeyPatch,
+    stalled: bool, jitter: bool, pool: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from unittest.mock import Mock
 
@@ -731,14 +733,19 @@ def test_fixed_route_integrity_worker_preserves_bounded_progress(
     promote = Mock(wraps=client.promote_revision)
     monkeypatch.setattr(client, "promote_revision", promote)
 
-    def verify(target: GatewayPublication, checkpoint: object) -> GatewayReleaseDependencies:
+    def verify(
+        target: GatewayPublication, checkpoint: object, require_fresh: bool,
+    ) -> GatewayReleaseDependencies:
         assert target.id == current.id
+        assert require_fresh is False
         progress = (
             RouteIntegrityCheckpoint.model_validate(checkpoint) if checkpoint is not None
             else RouteIntegrityCheckpoint(context_sha256="a" * 64)
         )
         cursor = progress.connection_resources if pool else progress.entities
         checkpoints.append(cursor)
+        if jitter and cursor == 1 and checkpoints.count(1) == 1:
+            raise httpx.ReadTimeout("unit dependency read timed out")
         if cursor < 4:
             raise RouteIntegrityDeferred(progress.model_copy(update={
                 "connection_resources" if pool else "entities": cursor + (
@@ -777,9 +784,9 @@ def test_fixed_route_integrity_worker_preserves_bounded_progress(
         assert (progress.connection_resources if pool else progress.entities) == 1
         assert repository.gateway_release_integrity_snapshots == []
     else:
-        assert checkpoints == [0, 1, 2, 3, 4]
+        assert checkpoints == ([0, 1, 1, 2, 3, 4] if jitter else [0, 1, 2, 3, 4])
         assert len(repository.gateway_release_integrity_snapshots) == 1
-        assert result.attempt_count == 6
+        assert result.attempt_count == 6 + int(jitter)
     assert all(state == "validating_dependencies" for state in seen[:-1])
     promote.assert_not_called()
 
@@ -916,13 +923,18 @@ def test_fixed_route_rollback_never_uses_legacy_revision_workflow(
     assert client.current == second.apim_revision
 
 
-@pytest.mark.parametrize("outcome", ["active", "failed", "lost-ack", "foreign-effective"])
+@pytest.mark.parametrize("outcome", [
+    "active", "failed", "lost-ack", "foreign-effective", "expired-evidence",
+])
 def test_fixed_rollback_tracks_one_configuration_publication(
     outcome: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from unittest.mock import Mock
 
-    from turnstile_core.integrations.apim_control_plane_contract import RetryablePublicationError
+    from turnstile_core.integrations.apim_control_plane_contract import (
+        PolicyCompilationError,
+        RetryablePublicationError,
+    )
 
     repository, _, client, first, second = _two_active_releases()
     for identifier in (first.id, second.id):
@@ -961,8 +973,19 @@ def test_fixed_rollback_tracks_one_configuration_publication(
     monkeypatch.setattr(repository, "enqueue_gateway_configuration_rollback", enqueue_once)
     result = worker.run_once("release-worker")
     assert result is not None and result.status == "validating_dependencies"
+    if outcome == "expired-evidence":
+        verifier.side_effect = PolicyCompilationError(
+            "Fixed route integrity dependency evidence expired",
+        )
     result = worker.run_once("release-worker")
     assert result is not None
+    assert verifier.call_args.args[1:] == (None, True)
+    if outcome == "expired-evidence":
+        assert result.status == "failed"
+        assert calls == 0
+        assert repository.gateway_release_integrity_snapshots == []
+        assert repository.effective_gateway_releases[APIM_ID] == second.id
+        return
     if outcome == "lost-ack":
         assert "route_rollback_publication_id" in operation["checkpoint"]
         result = worker.run_once("replacement-worker")

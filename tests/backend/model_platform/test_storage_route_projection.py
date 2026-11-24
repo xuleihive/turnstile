@@ -3643,6 +3643,7 @@ def test_foundry_deployment_validation_reads_metadata_without_inference(
 
 @pytest.mark.parametrize("fault", [
     None, "missing", "vault", "parallel", "parallel-mismatch", "parallel-error", "parallel-budget",
+    "parallel-expired-evidence", "parallel-audit-older-evidence", "parallel-pool-proof-window",
 ])
 def test_integrity_uses_the_published_credential_version(
     monkeypatch: pytest.MonkeyPatch, fault: str | None,
@@ -3654,19 +3655,24 @@ def test_integrity_uses_the_published_credential_version(
     from tests.backend.model_platform.test_control_plane_contracts import (
         budget_publication_contract_fixture,
     )
-    from turnstile_core.domain.control_plane import AuthStrategy, PublicationStatus
+    from turnstile_core.domain.control_plane import (
+        AuthStrategy,
+        GatewayReleaseDependencies,
+        PublicationStatus,
+    )
     from turnstile_core.domain.storage_routes import FixedProgramInstallation
     from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
     from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
 
     snapshot: Any
-    snapshot, program, proof = snapshot_fixture()
+    snapshot, program, proof = snapshot_fixture(pool=fault == "parallel-pool-proof-window")
+    clock = 1100
     if fault is not None and fault.startswith("parallel"):
         from threading import Barrier
 
         original = snapshot
         secondary_connection = original.routes[0].connection.model_copy(update={
-            "revision_id": "e" * 64, "backend_id": "secondary-unit-backend",
+            "revision_id": "e" * 64, "backend_id": "secondary-unit-backend", "pool": None,
         })
         secondary_route = original.routes[0].model_copy(update={
             "alias": "secondary-unit-model", "connection": secondary_connection,
@@ -3721,11 +3727,18 @@ def test_integrity_uses_the_published_credential_version(
     factory = FixedRoutePublisherFactory(repository, Mock(), active_fence=lambda _: {
         "protocol_version": 2, "mode": "active", "gateway_profile_id": str(target),
         "epoch": snapshot.approval.budget_epoch,
-    }, availability_projector=Mock(), clock=lambda: 1100)
+    }, availability_projector=Mock(), clock=lambda: clock)
     factory._cipher = Mock()
     monkeypatch.setattr(factory, "installed", lambda *args: (installation, Mock()))
     monkeypatch.setattr(factory, "_preflight_dependencies", Mock())
-    monkeypatch.setattr(route_module, "recorded_route_dependencies", Mock(return_value=Mock()))
+    monkeypatch.setattr(route_module, "recorded_route_dependencies", Mock(return_value=(
+        GatewayReleaseDependencies(
+            apim_revision=program.api_revision,
+            parent_policy_sha256=installation.parent_policy_sha256,
+            compiled_policy_sha256=program.program_sha256,
+            recorded_complete=True, live_status="not_checked",
+        )
+    )))
     head = ActiveRouteHead(approval=snapshot.approval, activated_epoch=1100)
     monkeypatch.setattr(route_module, "recorded_route_snapshot", lambda _: (snapshot, head))
     monkeypatch.setattr(route_module, "route_credential_source", lambda _: source)
@@ -3755,6 +3768,24 @@ def test_integrity_uses_the_published_credential_version(
                 "connection": secondary_connection,
             }),
         }
+        if fault == "parallel-pool-proof-window":
+            pool_connection = original.routes[0].connection
+            pool = pool_connection.pool
+            assert pool is not None
+            pool = pool.model_copy(update={"members": tuple(
+                pool.members[0].model_copy(update={
+                    "runtime_id": str(UUID(int=980 + index)),
+                    "backend_id": f"unit-member-{index}",
+                }) for index in range(8)
+            )})
+            pool_connection = pool_connection.model_copy(update={"pool": pool})
+            snapshot.routes = (
+                snapshot.routes[0].model_copy(update={"connection": pool_connection}),
+                secondary_route,
+            )
+            approvals[original.routes[0].alias] = approvals[original.routes[0].alias].model_copy(
+                update={"connection": pool_connection},
+            )
         check.side_effect = None
         check.return_value = approvals
         monkeypatch.setattr(factory, "_credential_references", Mock(return_value={}))
@@ -3762,7 +3793,7 @@ def test_integrity_uses_the_published_credential_version(
         simultaneous = Barrier(2)
 
         def verify_connection(connection: Any) -> str:
-            if fault != "parallel-budget":
+            if fault not in {"parallel-budget", "parallel-audit-older-evidence"}:
                 simultaneous.wait(timeout=2)
             if fault == "parallel-error":
                 raise ValueError("unit integrity read failed")
@@ -3772,9 +3803,41 @@ def test_integrity_uses_the_published_credential_version(
 
         management.verify_route_connection.side_effect = verify_connection
         with pytest.raises(RouteIntegrityDeferred) as deferred:
-            factory.inspect_integrity(publication)
+            factory.inspect_integrity(publication, maximum_reads=6)
         port._verifier.confirm.reset_mock()
-        if fault == "parallel-budget":
+        if fault == "parallel-pool-proof-window":
+            port._verifier.verify.return_value = proof.model_copy(update={"expires_epoch": 1130})
+
+            def verify_slow_pool(connection: Any, cursor: int, *, maximum: int) -> int:
+                nonlocal clock
+                assert connection == pool_connection
+                count = min(maximum, 10 - cursor)
+                clock += ((count + 7) // 8) * 18
+                return cursor + count
+
+            management.verify_route_pool_slice.side_effect = verify_slow_pool
+            with pytest.raises(RouteIntegrityDeferred) as next_slice:
+                factory.inspect_integrity(publication, deferred.value.checkpoint)
+            assert next_slice.value.checkpoint.connections == 0
+            assert next_slice.value.checkpoint.connection_resources == 2
+            assert clock == 1118
+            port._verifier.confirm.assert_called_once_with(head)
+        elif fault in {"parallel-expired-evidence", "parallel-audit-older-evidence"}:
+            expired = deferred.value.checkpoint.model_copy(update={
+                "connections": 1, "dependencies_started_epoch": 980,
+            })
+            if fault == "parallel-expired-evidence":
+                with pytest.raises(PolicyCompilationError, match="dependency evidence expired"):
+                    factory.inspect_integrity(publication, expired)
+                management.verify_route_connection.assert_not_called()
+            else:
+                report = factory.inspect_integrity(
+                    publication, expired, require_fresh_dependencies=False,
+                )
+                assert report.live_status == "healthy"
+                management.verify_route_connection.assert_called_once_with(secondary_connection)
+                port._verifier.confirm.assert_called_once_with(head)
+        elif fault == "parallel-budget":
             with pytest.raises(RouteIntegrityDeferred) as next_slice:
                 factory.inspect_integrity(publication, deferred.value.checkpoint, maximum_reads=1)
             assert next_slice.value.checkpoint.connections == 1

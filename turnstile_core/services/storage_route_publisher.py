@@ -1209,7 +1209,7 @@ class FixedRoutePublisherFactory:
 
     def inspect_integrity(
         self, publication: GatewayPublication, checkpoint: object = None,
-        *, maximum_reads: int = 16,
+        require_fresh_dependencies: bool = True, *, maximum_reads: int = 16,
     ) -> GatewayReleaseDependencies:
         from ..services.route_publication import (
             RouteIntegrityCheckpoint,
@@ -1353,7 +1353,8 @@ class FixedRoutePublisherFactory:
                     raise PolicyCompilationError("Fixed route Pool integrity progress is invalid")
             if progress.dependencies_started_epoch is not None and not (
                 progress.dependencies_started_epoch <= now
-                < progress.dependencies_started_epoch + 120
+                and (not require_fresh_dependencies
+                     or now < progress.dependencies_started_epoch + 120)
             ):
                 raise PolicyCompilationError("Fixed route integrity dependency evidence expired")
             remaining = min(maximum_reads, max(0, min(60, proof.expires_epoch - now - 10) // 10))
@@ -1441,7 +1442,8 @@ class FixedRoutePublisherFactory:
             snapshot.require_valid(checked_at)
             if progress.dependencies_started_epoch is not None and not (
                 progress.dependencies_started_epoch <= checked_at
-                < progress.dependencies_started_epoch + 120
+                and (not require_fresh_dependencies
+                     or checked_at < progress.dependencies_started_epoch + 120)
             ):
                 raise PolicyCompilationError("Fixed route integrity dependency evidence expired")
             if (progress.entities, progress.connections, progress.credentials) != (

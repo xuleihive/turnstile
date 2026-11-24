@@ -78,7 +78,7 @@ class GatewayReleaseOperationWorker:
         availability_projector: Callable[[UUID], ModelAvailabilityState] | None = None,
         probe_request_limits: Mapping[UUID, int] | None = None,
         route_integrity_verifier: (
-            Callable[[GatewayPublication, object], GatewayReleaseDependencies] | None
+            Callable[[GatewayPublication, object, bool], GatewayReleaseDependencies] | None
         ) = None,
     ) -> None:
         self._repository = repository
@@ -377,7 +377,9 @@ class GatewayReleaseOperationWorker:
         if any(field in target.resource_manifest for field in (
             "fixed_route_program", "route_configuration", "fixed_route_snapshot",
         )):
-            dependencies = self._fixed_integrity_slice(row, target, worker_id)
+            dependencies = self._fixed_integrity_slice(
+                row, target, worker_id, require_fresh_dependencies=False,
+            )
             if dependencies is None:
                 return
         else:
@@ -407,12 +409,13 @@ class GatewayReleaseOperationWorker:
 
     def _fixed_integrity_slice(
         self, row: Mapping[str, Any], target: GatewayPublication, worker_id: str,
+        *, require_fresh_dependencies: bool,
     ) -> GatewayReleaseDependencies | None:
         if self._route_integrity_verifier is None:
             raise PolicyCompilationError("Fixed route integrity verifier is unavailable")
         checkpoint = (row.get("checkpoint") or {}).get("route_integrity")
         try:
-            return self._route_integrity_verifier(target, checkpoint)
+            return self._route_integrity_verifier(target, checkpoint, require_fresh_dependencies)
         except RouteIntegrityDeferred as deferred:
             progress = RouteIntegrityCheckpoint.model_validate(deferred.checkpoint)
             previous = (
@@ -718,7 +721,9 @@ class GatewayReleaseOperationWorker:
             raise PolicyCompilationError(
                 "Fixed route rollback requires a configuration publication",
             )
-        dependencies = self._fixed_integrity_slice(row, target, worker_id)
+        dependencies = self._fixed_integrity_slice(
+            row, target, worker_id, require_fresh_dependencies=True,
+        )
         if dependencies is None:
             return
         if not dependencies.recorded_complete or dependencies.live_status != "healthy":
