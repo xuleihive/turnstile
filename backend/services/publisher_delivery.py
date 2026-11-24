@@ -10,6 +10,7 @@ from uuid import UUID, uuid5
 
 import httpx
 import psycopg
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import tuple_row
 
 from turnstile_core.config import Settings
@@ -20,6 +21,7 @@ from turnstile_core.domain.model_availability import (
     ModelAvailabilityUnavailable,
 )
 from turnstile_core.integrations.publisher_queue import PublisherQueue, PublisherWork
+from turnstile_core.persistence.pool_health import CONNECTION_HEALTH
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +113,8 @@ async def _relay(
     while True:
         try:
             async with await psycopg.AsyncConnection.connect(
-                database_url, autocommit=True, row_factory=tuple_row, connect_timeout=10,
+                make_conninfo(database_url, **CONNECTION_HEALTH),
+                autocommit=True, row_factory=tuple_row,
             ) as connection:
                 await connection.execute("SELECT pg_advisory_lock(16249, 64019)")
                 await connection.execute("LISTEN turnstile_publisher_work")

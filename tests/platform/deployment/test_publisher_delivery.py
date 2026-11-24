@@ -13,9 +13,11 @@ from xml.etree import ElementTree
 import httpx
 import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 from pydantic import SecretStr
 
 from backend.services.publisher_delivery import (
+    _relay,
     _send_pending,
     publisher_delivery,
     submit_model_availability,
@@ -27,6 +29,7 @@ from turnstile_core.domain.model_availability import (
     ModelAvailabilityUnavailable,
 )
 from turnstile_core.integrations.publisher_queue import PublisherQueue, PublisherWork
+from turnstile_core.persistence.pool_health import CONNECTION_HEALTH
 
 
 def test_publisher_queue_uses_scoped_storage_origin_and_exact_delayed_work(
@@ -70,6 +73,28 @@ def test_partially_configured_publisher_delivery_cannot_start() -> None:
 
     with pytest.raises(RuntimeError, match="Publisher delivery requires"):
         asyncio.run(start())
+
+
+def test_publisher_listener_uses_the_api_postgres_connection_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_url = "postgresql://nobody@127.0.0.1:1/unit"
+    connect = AsyncMock(side_effect=asyncio.CancelledError)
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", connect)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_relay(database_url, Mock(), None, Mock()))
+
+    connect.assert_awaited_once()
+    call = connect.await_args
+    assert call is not None
+    conninfo, = call.args
+    options = dict(call.kwargs)
+    assert options.pop("autocommit") is True
+    assert options.pop("row_factory") is psycopg.rows.tuple_row
+    assert conninfo_to_dict(conninfo, **options) == conninfo_to_dict(
+        database_url, **{name: str(value) for name, value in CONNECTION_HEALTH.items()},
+    )
 
 
 @pytest.mark.parametrize("fault", [None, "model", "nonce", "revision", "enabled", "actor",
