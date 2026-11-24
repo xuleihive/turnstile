@@ -3,9 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager, suppress
-from functools import partial
 from uuid import UUID, uuid5
 
 import httpx
@@ -59,9 +58,7 @@ def submit_model_availability(
     return operation
 
 
-def prepare_model_availability(
-    settings: Settings, model_id: UUID, *, process: bool = False,
-) -> None:
+def prepare_model_availability(settings: Settings, model_id: UUID) -> None:
     origin, key = settings.publisher_api_origin, settings.publisher_availability_key
     if (origin is None or key is None
             or not re.fullmatch(r"https://[a-z0-9-]+\.azurewebsites\.net/?", origin)):
@@ -69,8 +66,7 @@ def prepare_model_availability(
     try:
         with httpx.Client(timeout=180, follow_redirects=False, trust_env=False) as client:
             response = client.post(
-                f"{origin.rstrip('/')}/api/model-availability/{model_id}/prepare"
-                + ("?process=true" if process else ""),
+                f"{origin.rstrip('/')}/api/model-availability/{model_id}/prepare",
                 headers={"x-functions-key": key.get_secret_value()},
             )
     except httpx.HTTPError:
@@ -81,7 +77,6 @@ def prepare_model_availability(
 
 async def _send_pending(
     connection: psycopg.AsyncConnection, queue: PublisherQueue,
-    availability_processor: Callable[[UUID], None] | None = None,
 ) -> None:
     while True:
         async with connection.transaction():
@@ -90,6 +85,8 @@ async def _send_pending(
                           GREATEST(0, ceil(EXTRACT(EPOCH FROM
                               available_at - clock_timestamp())))::int
                    FROM publisher_work_delivery
+                   WHERE kind NOT IN ('native_gateway', 'bootstrap')
+                      OR available_at <= clock_timestamp()
                    ORDER BY available_at, kind, work_id LIMIT 1 FOR UPDATE""",
             )
             record = await cursor.fetchone()
@@ -102,13 +99,35 @@ async def _send_pending(
                 "DELETE FROM publisher_work_delivery WHERE kind = %s AND work_id = %s",
                 (kind, work_id),
             )
-        if kind == "availability" and delay == 0 and availability_processor is not None:
-            await asyncio.to_thread(availability_processor, work_id)
+
+
+async def _send_due_availability_rechecks(
+    connection: psycopg.AsyncConnection, queue: PublisherQueue,
+) -> None:
+    while True:
+        async with connection.transaction():
+            cursor = await connection.execute(
+                """SELECT target_id FROM model_availability_target_recovery
+                   WHERE available_at <= clock_timestamp()
+                   ORDER BY available_at, target_id LIMIT 1 FOR UPDATE""",
+            )
+            target = await cursor.fetchone()
+            if target is None:
+                return
+            target_id, = target
+            await asyncio.to_thread(queue.send, PublisherWork(
+                kind="availability_target", work_id=target_id,
+            ))
+            await connection.execute(
+                """UPDATE model_availability_target_recovery
+                   SET dispatched = TRUE, available_at = clock_timestamp() + interval '5 minutes'
+                   WHERE target_id = %s""",
+                (target_id,),
+            )
 
 
 async def _relay(
     database_url: str, queue: PublisherQueue, bootstrap_target: UUID | None,
-    availability_processor: Callable[[UUID], None],
 ) -> None:
     while True:
         try:
@@ -123,12 +142,33 @@ async def _relay(
                         (uuid5(bootstrap_target, "fixed-program-installation"),),
                     )
                     if await installed.fetchone() is None:
-                        event = PublisherWork(kind="bootstrap", work_id=bootstrap_target)
-                        await asyncio.to_thread(queue.send, event)
+                        await connection.execute(
+                            """INSERT INTO publisher_work_delivery (kind, work_id, available_at)
+                               VALUES ('bootstrap', %s, now())
+                               ON CONFLICT (kind, work_id) DO NOTHING""",
+                            (bootstrap_target,),
+                        )
                 while True:
-                    await _send_pending(connection, queue, availability_processor)
-                    async with aclosing(connection.notifies(stop_after=1)) as notifications:
-                        await anext(notifications)
+                    await _send_pending(connection, queue)
+                    await _send_due_availability_rechecks(connection, queue)
+                    due = await connection.execute(
+                        """SELECT GREATEST(0, EXTRACT(EPOCH FROM
+                                   min(available_at) - clock_timestamp()))::float
+                           FROM (
+                               SELECT available_at FROM publisher_work_delivery
+                               WHERE kind IN ('native_gateway', 'bootstrap')
+                               UNION ALL SELECT available_at FROM model_availability_target_recovery
+                           ) scheduled
+                           HAVING count(*) > 0""",
+                    )
+                    pending = await due.fetchone()
+                    # Keep one keyed recheck in PostgreSQL until it is due. A live
+                    # binding event can bring it forward without leaving a delayed copy.
+                    async with aclosing(connection.notifies(
+                        stop_after=1, timeout=pending[0] if pending is not None else None,
+                    )) as notifications:
+                        async for _ in notifications:
+                            break
         except (psycopg.Error, httpx.HTTPError, RuntimeError) as error:
             logger.warning("Publisher work delivery interrupted: %s", type(error).__name__)
             await asyncio.sleep(5)
@@ -147,8 +187,7 @@ async def publisher_delivery(settings: Settings) -> AsyncIterator[None]:
     with httpx.Client(timeout=10, follow_redirects=False, trust_env=False) as client:
         queue = PublisherQueue(origin, client)
         relay = asyncio.create_task(
-            _relay(settings.database_url, queue, settings.publisher_bootstrap_target_id,
-                   partial(prepare_model_availability, settings, process=True)),
+            _relay(settings.database_url, queue, settings.publisher_bootstrap_target_id),
         )
         try:
             yield

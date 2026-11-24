@@ -3990,6 +3990,7 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
         | None = None,
         before_proof: Callable[[], None],
         staged_programs: tuple[ModelAvailabilityStagedProgram, ...] | None = None,
+        repair_projections: Callable[[], None] | None = None,
     ) -> ModelAvailabilityCoverage:
         def list_resources(path: str) -> list[dict[str, Any]]:
             return self._list_all(path, max_items=2000, max_pages=20,
@@ -4018,6 +4019,7 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                     )
                 ),
                 staged_program_verifier=self._verify_staged_availability_program,
+                repair_projections=repair_projections,
             )
             coverage = verifier.verify(inventory_digest, deployments)
             plan = verifier.confirmation_plan

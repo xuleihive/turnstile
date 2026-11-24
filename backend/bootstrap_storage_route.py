@@ -39,6 +39,7 @@ from turnstile_core.domain.storage_routes import (
     text_digest,
 )
 from turnstile_core.integrations.apim_budget_execution import bind_budget_delegation
+from turnstile_core.integrations.apim_control_plane import RetryablePublicationError
 from turnstile_core.integrations.apim_publisher_client import AzureApimPublisherClient
 from turnstile_core.integrations.apim_storage_routes import (
     FixedRouteBinding,
@@ -244,7 +245,7 @@ def bootstrap(descriptor: FixedInstallationDescriptor, settings: Settings) -> di
         if owner.execute(
             "SELECT pg_try_advisory_lock(hashtextextended(%s,0))", (lock,)
         ).fetchone() != (True,):
-            raise RuntimeError("FIXED_INSTALLATION_WRITER_BUSY")
+            raise RetryablePublicationError("FIXED_INSTALLATION_WRITER_BUSY")
         repository = PostgreSqlOpsDbProxy(database_url, apim_api_id=registration.api_id)
         try:
             existing = repository.get_gateway_publication(publication_id)

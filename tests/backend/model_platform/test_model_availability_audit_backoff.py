@@ -52,7 +52,7 @@ def test_continuous_audit_failure_has_a_backoff_shared_across_coordinators(
     second = availability.ModelAvailabilityCoordinator(repository, Mock(), "unit", "Unit")
     audit = Mock(side_effect=ModelAvailabilityUnavailable("Unit audit failed"))
     clock = Mock(return_value=1000.0)
-    monkeypatch.setattr(availability.ModelAvailabilityCoordinator, "_verify_target", audit)
+    monkeypatch.setattr(availability.ModelAvailabilityCoordinator, "verify_target", audit)
     monkeypatch.setattr(availability, "monotonic", clock)
 
     assert first.refresh() == 0
@@ -82,7 +82,7 @@ def test_single_transient_failure_is_reaudited_after_two_minutes(
     target_id = uuid4()
     coordinator, _repository = coordinator_fixture({target_id: "a" * 64})
     audit = Mock(side_effect=[ModelAvailabilityUnavailable("Transient timeout"), None])
-    monkeypatch.setattr(coordinator, "_verify_target", audit)
+    monkeypatch.setattr(coordinator, "verify_target", audit)
     assert coordinator.refresh() == 0
     assert availability._TARGET_AUDIT_BACKOFF_UNTIL == {}
     audit_clock.return_value = 1120.0
@@ -102,7 +102,7 @@ def test_audit_backoff_starts_when_a_slow_failure_finishes(
         raise PolicyCompilationError("Unit audit time window exceeded")
 
     audit = Mock(side_effect=timeout)
-    monkeypatch.setattr(coordinator, "_verify_target", audit)
+    monkeypatch.setattr(coordinator, "verify_target", audit)
     assert coordinator.refresh() == 0
     assert availability._TARGET_AUDIT_BACKOFF_UNTIL == {}
     audit_clock.return_value = 1300.0
@@ -129,7 +129,7 @@ def test_first_failure_does_not_count_time_spent_waiting_or_running(
         raise ModelAvailabilityUnavailable("First observed failure")
 
     audit = Mock(side_effect=delayed_failure)
-    monkeypatch.setattr(coordinator, "_verify_target", audit)
+    monkeypatch.setattr(coordinator, "verify_target", audit)
     assert coordinator.refresh() == 0
     assert availability._TARGET_AUDIT_BACKOFF_UNTIL == {}
     assert {(target_id, "a" * 64): 1301.0} == availability._TARGET_AUDIT_FAILING_SINCE
@@ -151,7 +151,7 @@ def test_failed_audit_does_not_throttle_other_targets(
             raise ModelAvailabilityUnavailable("Unit audit failed")
 
     audit = Mock(side_effect=check)
-    monkeypatch.setattr(coordinator, "_verify_target", audit)
+    monkeypatch.setattr(coordinator, "verify_target", audit)
     assert coordinator.refresh() == 1
     audit_clock.return_value = 1300.0
     assert coordinator.refresh() == 1
@@ -171,7 +171,7 @@ def test_successful_audit_clears_failure_and_is_not_throttled(
         ModelAvailabilityUnavailable("Unit audit failed"),
         ModelAvailabilityUnavailable("Unit audit failed"), None, None,
     ])
-    monkeypatch.setattr(coordinator, "_verify_target", audit)
+    monkeypatch.setattr(coordinator, "verify_target", audit)
     assert coordinator.refresh() == 0
     audit_clock.return_value = 1300.0
     assert coordinator.refresh() == 0
@@ -189,7 +189,7 @@ def test_digest_changes_discard_previous_audit_backoff(
     target_id = uuid4()
     coordinator, repository = coordinator_fixture({target_id: "a" * 64})
     audit = Mock(side_effect=ModelAvailabilityUnavailable("Unit audit failed"))
-    monkeypatch.setattr(coordinator, "_verify_target", audit)
+    monkeypatch.setattr(coordinator, "verify_target", audit)
     for instant, digest, deadline in (
         (1000.0, "a" * 64, None), (1300.0, "a" * 64, 1600.0),
         (1301.0, "b" * 64, None), (1302.0, "a" * 64, None),
@@ -213,7 +213,7 @@ def test_removed_inventory_discards_backoff_before_same_digest_returns(
     removed, other = uuid4(), uuid4()
     coordinator, repository = coordinator_fixture({removed: "a" * 64, other: "b" * 64})
     audit = Mock(side_effect=ModelAvailabilityUnavailable("Unit audit failed"))
-    monkeypatch.setattr(coordinator, "_verify_target", audit)
+    monkeypatch.setattr(coordinator, "verify_target", audit)
     assert coordinator.refresh() == 0
     audit_clock.return_value = 1300.0
     assert coordinator.refresh() == 0
@@ -241,7 +241,7 @@ def test_busy_writer_clears_audit_failure_without_a_new_backoff(
     audit = Mock(side_effect=ModelAvailabilityUnavailable("Unit audit failed"))
     busy = ModelAvailabilityUnavailable("Availability proof writer is busy")
     renewal = Mock(side_effect=busy)
-    monkeypatch.setattr(coordinator, "_verify_target", audit)
+    monkeypatch.setattr(coordinator, "verify_target", audit)
     monkeypatch.setattr(coordinator, "_renew_target", renewal)
     assert coordinator.refresh() == 0
     audit_clock.return_value = 1300.0
@@ -265,7 +265,7 @@ def test_successful_renewal_is_not_delayed_by_audit_backoff_and_clears_it(
     coordinator, _repository = coordinator_fixture({target_id: "a" * 64})
     audit = Mock(side_effect=ModelAvailabilityUnavailable("Unit audit failed"))
     renewal = Mock()
-    monkeypatch.setattr(coordinator, "_verify_target", audit)
+    monkeypatch.setattr(coordinator, "verify_target", audit)
     monkeypatch.setattr(coordinator, "_renew_target", renewal)
     assert coordinator.refresh() == 0
     audit_clock.return_value = 1300.0
@@ -287,7 +287,7 @@ def test_audit_failure_does_not_move_the_renewal_retry_deadline(
     failure = ModelAvailabilityUnavailable("Unit target unavailable")
     renewal, audit = Mock(side_effect=failure), Mock(side_effect=failure)
     monkeypatch.setattr(coordinator, "_renew_target", renewal)
-    monkeypatch.setattr(coordinator, "_verify_target", audit)
+    monkeypatch.setattr(coordinator, "verify_target", audit)
     assert coordinator.refresh(renew=True) == 0
     audit_clock.return_value = 1100.0
     assert coordinator.refresh() == 0

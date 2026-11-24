@@ -1966,9 +1966,11 @@ def test_activation_failure_after_promotion_converges_without_failed_state() -> 
 
     repository.activate_gateway_publication = flaky_activate  # type: ignore[method-assign]
     converging = worker.run_once("worker-a")
-    active = worker.run_once("worker-a")
 
     assert converging is not None and converging.status == "promoting"
+    assert worker.run_once("worker-a") is None
+    repository.gateway_publication_outbox[0]["available_at"] = converging.updated_at
+    active = worker.run_once("worker-a")
     assert active is not None and active.status == "active"
 
 def test_arm_client_clones_revision_from_current_api() -> None:

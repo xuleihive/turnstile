@@ -2201,9 +2201,13 @@ class PostgreSqlPublicationRepositoryMixin:
             connection.execute(
                 """UPDATE gateway_publication_outbox
                    SET status = %s, lease_owner = NULL, lease_expires_at = NULL,
-                       available_at = now(), updated_at = now()
+                       available_at = now() + make_interval(secs => %s), updated_at = now()
                    WHERE publication_id = %s AND status IN ('queued', 'leased')""",
-                ("completed" if terminal or paused else "queued", publication_id),
+                (
+                    "completed" if terminal or paused else "queued",
+                    10 if expected_status == status and updates.get("error_code") else 0,
+                    publication_id,
+                ),
             )
             connection.execute(
                 """INSERT INTO gateway_publication_audit (

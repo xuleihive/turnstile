@@ -1814,7 +1814,9 @@ class InMemoryPublicationRepositoryMixin:
         )
         outbox.update(
             status="completed" if terminal or paused else "queued",
-            available_at=publication["updated_at"],
+            available_at=publication["updated_at"] + timedelta(
+                seconds=10 if expected_status == status and updates.get("error_code") else 0,
+            ),
             lease_owner=None,
             lease_expires_at=None,
             updated_at=publication["updated_at"],

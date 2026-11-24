@@ -2549,6 +2549,7 @@ def test_pool_preparation_recovers_transient_responses_without_replaying_unknown
             for _attempt in range(3):
                 result = worker.run_once("unit-worker", max_attempts=2)
                 assert result is not None
+                worker_repository.gateway_publication_outbox[0]["available_at"] = result.updated_at
             assert result is not None and result.status is PublicationStatus.FAILED
             assert result.error_code == "max_attempts_exceeded"
             assert queued_row["resource_manifest"]["route_last_progress_attempt"] == 0

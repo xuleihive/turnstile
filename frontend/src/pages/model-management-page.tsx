@@ -322,6 +322,9 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
           : current)
       }
       void client.invalidateQueries({ queryKey: finopsKeys.registry })
+      if (publication.publication_kind === "model_add" || publication.publication_kind === "model_remove") {
+        void client.invalidateQueries({ queryKey: finopsKeys.modelAvailability })
+      }
       void client.invalidateQueries({ queryKey: finopsKeys.gatewayPublications })
       if (publication.publication_kind === "model_remove") {
         void client.invalidateQueries({ queryKey: ["finops", "budgets"] })
@@ -357,7 +360,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
     } else if (publication) {
       setNotice(null)
     }
-  }, [client, trackedPublication.data?.display_name, trackedPublication.data?.model_key, trackedPublication.data?.publication_kind, trackedPublication.data?.status, trackedPublication.data?.failure?.message])
+  }, [client, trackedPublication.data?.id, trackedPublication.data?.display_name, trackedPublication.data?.model_key, trackedPublication.data?.publication_kind, trackedPublication.data?.status, trackedPublication.data?.failure?.message])
 
   const save = useMutation({
     mutationFn: async ({ kind, id, value }: { kind: RegistryKind; id?: string; value: Record<string, unknown> }) => {

@@ -915,6 +915,7 @@ class FixedRoutePublisherFactory:
         projected: ModelAvailabilityState | None = None,
         before_proof: Callable[[], None] | None = None, *, renew: bool = False,
         scope_installation: FixedProgramInstallation | None = None,
+        repair_projections: Callable[[], None] | None = None,
     ) -> ModelAvailabilityCoverage:
         from ..domain.model_availability import ModelAvailabilityStagedProgram
         from ..persistence.repository_support import _managed_program_publication
@@ -940,6 +941,7 @@ class FixedRoutePublisherFactory:
         if installation.native_gateway_scope is True and scope_installation is None:
             return self._verify_native_scope_availability(
                 target_id, inventory_digest, projected, before_proof, renew=renew,
+                repair_projections=repair_projections,
             )
         base_scope = installation.program.scope
         if scope_installation is not None:
@@ -1082,6 +1084,7 @@ class FixedRoutePublisherFactory:
                             availability.list_model_availability_node_enrollments(target_id)
                         ),
                         before_proof=acquire_proof,
+                        repair_projections=repair_projections,
                         staged_programs=(ModelAvailabilityStagedProgram(
                             installation=installation,
                             expected_current_revision=initialized.previous_revision,
@@ -1089,7 +1092,7 @@ class FixedRoutePublisherFactory:
                     )
             acquire_proof()
             cached = port.projection.read_program_proof(installation.program) if (
-                projected is not None or not renew
+                (projected is not None or not renew) and repair_projections is None
             ) else None
             if (cached is not None
                     and cached[0].issued_epoch <= self._clock() < cached[0].expires_epoch
@@ -1117,6 +1120,10 @@ class FixedRoutePublisherFactory:
                 port.projection.require_current_connections(
                     source_snapshot, installation.program, started,
                 )
+            if repair_projections is not None:
+                if not started <= self._clock() < min(started + 60, proof.expires_epoch):
+                    raise PolicyCompilationError("Fixed route availability verification expired")
+                repair_projections()
             state_observations = reads.map(
                 partial(store.read_versioned_entity, AVAILABILITY_PARTITION), map(str, ordered),
             )
@@ -1457,6 +1464,7 @@ class FixedRoutePublisherFactory:
     def _verify_native_scope_availability(
         self, target_id: UUID, inventory_digest: str, projected: ModelAvailabilityState | None,
         before_proof: Callable[[], None] | None, *, renew: bool,
+        repair_projections: Callable[[], None] | None = None,
     ) -> ModelAvailabilityCoverage:
         from ..domain.control_plane import GatewayReleaseSpec
         from ..services.route_publication import recorded_route_scopes
@@ -1465,7 +1473,7 @@ class FixedRoutePublisherFactory:
         source = self._repository.effective_gateway_publication(target_id)
         if source is None:
             raise PolicyCompilationError("Native scope fixed baseline is unavailable")
-        installed, _ = self.installed(target_id, UUID(str(source["id"])))
+        installed, config = self.installed(target_id, UUID(str(source["id"])))
         enrollments = availability.list_model_availability_node_enrollments(target_id)
         deployments = self._repository.list_gateway_deployments(target_id)
         specification = GatewayReleaseSpec.model_validate(source["desired_spec"])
@@ -1495,10 +1503,29 @@ class FixedRoutePublisherFactory:
         with guard:
             if before_proof is not None:
                 before_proof()
-            for program in programs:
+
+            peer_proofs = []
+            if repair_projections is not None:
+                for peer in programs[1:]:
+                    with self._open(peer, config) as (port, _):
+                        peer_proofs.append(port._verifier.verify())
+
+            def repair_after_peer_admission() -> None:
+                assert repair_projections is not None
+                now = self._clock()
+                if any(
+                    not proof.issued_epoch <= now < proof.expires_epoch for proof in peer_proofs
+                ):
+                    raise RetryablePublicationError("Native scope admission expired before repair")
+                repair_projections()
+
+            for index, program in enumerate(programs):
                 coverage.append(self.verify_availability(
                     target_id, inventory_digest, projected, lambda: None,
                     renew=renew, scope_installation=program,
+                    **({"repair_projections": (
+                        repair_after_peer_admission if index == 0 else repair_projections
+                    )} if repair_projections is not None else {}),
                 ))
             if (
                 availability.list_model_availability_node_enrollments(target_id) != enrollments
@@ -1522,28 +1549,37 @@ class FixedRoutePublisherFactory:
             verified_at=finished, expires_at=expires,
         )
 
-    def initialize_native_gateway_program(self, deployment_id: UUID) -> None:
+    def initialize_native_gateway_program(
+        self, deployment_id: UUID, *, verify_availability: Callable[[UUID, str], None],
+    ) -> bool:
         from ..persistence.repository_support import _managed_program_publication
 
         deployment = self._repository.get_gateway_deployment(deployment_id)
         if (deployment is None or deployment.get("kind") != "self_hosted"
-                or deployment.get("retired_at") is not None):
-            return
+                or deployment.get("retired_at") is not None
+                or deployment.get("declared_state") != "present"
+                or not deployment.get("native_gateway_id") or not deployment.get("endpoint_url")):
+            return False
         target_id = UUID(str(deployment["apim_target_id"]))
         gateways = self._repository.get_gateway_profiles([target_id])
         if len(gateways) != 1 or gateways[0]["id"] != target_id or not gateways[0]["enabled"]:
-            return
+            return False
         current = self._repository.effective_gateway_publication(target_id)
         if current is None:
-            raise RetryablePublicationError("Native Gateway installed program is unavailable")
+            return False  # Activating the first publication delivers another binding event.
         current = _managed_program_publication(current, gateways[0].get("config") or {})
-        if current is None or "fixed_route_program" not in current.get("resource_manifest", {}):
-            return
         availability = cast("ModelAvailabilityRepository", self._repository)
-        with availability.model_availability_proof_guard(target_id, wait=False):
-            installed, config = self.installed(target_id, UUID(str(current["id"])))
-            if installed.native_gateway_scope:
-                self._renew_native_gateway_programs(installed, config, [deployment])
+        if current is not None and "fixed_route_program" in current.get("resource_manifest", {}):
+            with availability.model_availability_proof_guard(target_id, wait=False):
+                installed, config = self.installed(target_id, UUID(str(current["id"])))
+                if installed.native_gateway_scope:
+                    return self._renew_native_gateway_programs(installed, config, [deployment])
+        if any(item.deployment_id == deployment_id for item in
+               availability.list_model_availability_node_enrollments(target_id)):
+            digest = availability.get_model_availability_inventory().get(target_id)
+            if digest is not None:
+                verify_availability(target_id, digest)
+        return False
 
     def _renew_native_program_proof(
         self, installed: FixedProgramInstallation, node: FixedProgramInstallation,
@@ -1603,7 +1639,7 @@ class FixedRoutePublisherFactory:
     def _renew_native_gateway_programs(
         self, installed: FixedProgramInstallation, config: ApimTargetClientConfig,
         deployments: Sequence[dict[str, Any]],
-    ) -> None:
+    ) -> bool:
         target_id = UUID(installed.program.scope.target_id)
         availability = cast("ModelAvailabilityRepository", self._repository)
         enrollments = availability.list_model_availability_node_enrollments(target_id)
@@ -1663,6 +1699,9 @@ class FixedRoutePublisherFactory:
             for node in programs:
                 with self._open(node, config) as (port, _):
                     port._verifier.confirm(head)
+        # An unenrolled container can acquire a different InstanceId without a DB event.
+        enrolled = {str(item.deployment_id) for item in enrollments}
+        return any(str(deployment["id"]) not in enrolled for deployment in deployments)
 
     def queue_approval_renewals(self) -> None:
         from ..persistence.repository_support import _managed_program_publication

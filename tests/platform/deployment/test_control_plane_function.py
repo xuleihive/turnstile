@@ -9,6 +9,7 @@ from uuid import UUID
 
 import psycopg
 import pytest
+from azure.functions import QueueMessage
 from pydantic import ValidationError
 
 from functions.control_plane import function_app
@@ -25,6 +26,11 @@ from turnstile_core.domain.model_availability import (
     ModelAvailabilityConflict,
     ModelAvailabilityOperation,
     ModelAvailabilityState,
+    ModelAvailabilityUnavailable,
+)
+from turnstile_core.integrations.apim_control_plane import (
+    PolicyCompilationError,
+    RetryablePublicationError,
 )
 from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_parent
 from turnstile_core.integrations.apim_policy_components import validate_parent_policy
@@ -197,6 +203,7 @@ def test_publisher_work_message_invokes_only_its_bound_job(
         "process_gateway_release_operations", "initialize_native_gateway_program",
     )
     operations = {name: MagicMock() for name in handlers}
+    operations["initialize_native_gateway_program"].return_value = False
     for name, operation in operations.items():
         monkeypatch.setattr(function_app, name, operation)
     if handler is None:
@@ -240,6 +247,43 @@ def test_publisher_work_keeps_an_unclaimed_message_for_the_same_job(
     connection.__enter__.return_value.execute.assert_called_once_with(
         "SELECT defer_unclaimed_publisher_work(%s, %s)", ("availability", subject),
     )
+
+
+@pytest.mark.parametrize(("kind", "failure", "recheck"), [
+    ("native_gateway", PolicyCompilationError("Container still starting"), True),
+    ("native_gateway", None, True),
+    ("bootstrap", RetryablePublicationError("Writer busy"), True),
+    ("bootstrap", PolicyCompilationError("Wrong bound target"), False),
+])
+def test_native_recheck_and_bootstrap_retry_use_durable_delivery(
+    monkeypatch: pytest.MonkeyPatch, kind: str, failure: Exception | None, recheck: bool,
+) -> None:
+    subject = UUID(int=44)
+    message, connection = MagicMock(), MagicMock()
+    message.get_body.return_value = json.dumps({
+        "kind": kind, "work_id": str(subject),
+    }).encode()
+    monkeypatch.setattr(function_app, "get_settings", lambda: Settings.model_construct(
+        control_plane_enabled=True, gateway_publication_worker_enabled=True, database_url="unit-db",
+    ))
+    handler = MagicMock(return_value=True, side_effect=failure)
+    name = "initialize_native_gateway_program" if kind == "native_gateway" else (
+        "publish_gateway_changes"
+    )
+    monkeypatch.setattr(function_app, name, handler)
+    monkeypatch.setattr(psycopg, "connect", MagicMock(return_value=connection))
+    execute = connection.__enter__.return_value.execute
+    if recheck:
+        function_app.process_publisher_work(message)
+        assert execute.call_count == 1
+        query, parameters = execute.call_args.args
+        assert "INSERT INTO publisher_work_delivery" in query
+        assert "ON CONFLICT (kind, work_id) DO NOTHING" in query
+        assert parameters == (kind, subject)
+    else:
+        with pytest.raises(PolicyCompilationError, match="Wrong bound target"):
+            function_app.process_publisher_work(message)
+        execute.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["off", "no_store", "no_migration"])
@@ -365,7 +409,7 @@ def test_availability_http_submission_keeps_exact_authorized_intent(
         runner.assert_called_once_with(model_id=model_id, command=command, actor="unit-owner")
 
 
-def test_availability_submission_uses_original_service_before_lease_worker(
+def test_availability_submission_leaves_projection_to_the_queue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = Settings.model_construct(control_plane_enabled=True,
@@ -374,7 +418,6 @@ def test_availability_submission_uses_original_service_before_lease_worker(
         MagicMock() for _index in range(7)
     )
     repository.model_availability_supported.return_value = True
-    repository.get_model_availability_operation.return_value = operation
     service.change.return_value = operation
     monkeypatch.setattr(function_app, "get_settings", lambda: settings)
     monkeypatch.setattr(function_app, "_model_availability_context",
@@ -389,17 +432,62 @@ def test_availability_submission_uses_original_service_before_lease_worker(
     model_id = UUID(int=37)
     command = ModelAvailabilityCommand(enabled=False, expected_revision=1,
                                        idempotency_key=UUID(int=38))
-    ordering = MagicMock()
-    ordering.attach_mock(service.change, "submit")
-    ordering.attach_mock(worker.run_once, "work")
     assert function_app._run_model_availability(model_id=model_id, command=command,
                                               actor="unit-owner") is operation
     service_factory.assert_called_once_with(repository, prepare=coordinator.prepare_model)
     service.change.assert_called_once_with(model_id, command, "unit-owner")
-    worker.run_once.assert_called_once()
-    assert [call[0] for call in ordering.mock_calls] == ["submit", "work"]
+    worker.run_once.assert_not_called()
+    repository.get_model_availability_operation.assert_not_called()
     clients.close.assert_called_once()
     repository.close.assert_not_called()
+
+
+@pytest.mark.parametrize("reachable", [False, True])
+def test_target_recovery_uses_gateway_verification_and_never_claims_models(
+    monkeypatch: pytest.MonkeyPatch, reachable: bool,
+) -> None:
+    target_id, model_id = UUID(int=45), UUID(int=46)
+    settings = Settings.model_construct(
+        control_plane_enabled=True, ledger_table_endpoint="https://unit.table.core.windows.net",
+    )
+    repository, coordinator, projection, worker = (MagicMock() for _ in range(4))
+    repository.claim_model_availability_target_recovery.return_value = ("a" * 64, {model_id: 2})
+    evidence = object()
+
+    def verify(target: UUID, digest: str, *, repair_projections: Any) -> Any:
+        assert (target, digest) == (target_id, "a" * 64)
+        if not reachable:
+            raise ModelAvailabilityUnavailable("Gateway is unavailable")
+        repair_projections()
+        return evidence
+
+    coordinator.verify_target.side_effect = verify
+    store = MagicMock()
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    monkeypatch.setattr(function_app, "_model_availability_context",
+                        lambda: (repository, MagicMock()))
+    monkeypatch.setattr(function_app, "AzureApimPublisherClientResolver", MagicMock())
+    monkeypatch.setattr(function_app, "FixedRoutePublisherFactory", MagicMock())
+    monkeypatch.setattr(function_app, "ModelAvailabilityCoordinator",
+                        MagicMock(return_value=coordinator))
+    monkeypatch.setattr(function_app, "ModelAvailabilityWorker", worker)
+    monkeypatch.setattr(function_app, "TableStorageLedger", MagicMock(return_value=store))
+    monkeypatch.setattr(function_app, "project_model_availability", projection)
+    message = QueueMessage(body=json.dumps({
+        "kind": "availability_target", "work_id": str(target_id),
+    }))
+    function_app.process_publisher_work(message)
+    repository.claim_model_availability_target_recovery.assert_called_once_with(target_id)
+    repository.claim_model_availability_task.assert_not_called()
+    worker.assert_not_called()
+    if reachable:
+        projection.assert_called_once_with(
+            repository, store.__enter__.return_value, model_id, expected_revision=2,
+        )
+        repository.finish_model_availability_target_recovery.assert_called_once_with(evidence)
+    else:
+        projection.assert_not_called()
+        repository.finish_model_availability_target_recovery.assert_not_called()
 
 
 def test_availability_projection_callback_uses_configured_store_and_closes_it(
@@ -792,7 +880,9 @@ def test_installed_budget_target_keeps_admission_guards(
     ledger.upsert.assert_not_called()
 
 
-@pytest.mark.parametrize("stop", ["completed", "no_progress", "deadline", "error", "other"])
+@pytest.mark.parametrize(
+    "stop", ["completed", "no_progress", "deadline", "error", "other", "rollback"],
+)
 def test_release_integrity_event_drains_only_progress_in_its_work_window(
     monkeypatch: pytest.MonkeyPatch, stop: str,
 ) -> None:
@@ -806,15 +896,21 @@ def test_release_integrity_event_drains_only_progress_in_its_work_window(
     repository, worker = MagicMock(), MagicMock()
     def operation(status: str, entities: int, error: str | None = None) -> SimpleNamespace:
         return SimpleNamespace(
-            id=operation_id, operation_kind="rollback" if stop == "other" else "integrity_check",
+            id=operation_id,
+            operation_kind="rollback" if stop in {"rollback", "other"} else "integrity_check",
             status=SimpleNamespace(value=status),
-            checkpoint={"route_integrity": {"entities": entities}},
+            checkpoint={} if stop == "other" else {
+                "route_integrity": {"entities": entities}, "route_integrity_attempt": entities,
+            },
             error_code=error,
         )
 
     results = [operation("validating_dependencies", 1), operation("validating_dependencies", 2),
                operation("succeeded", 3)]
-    if stop == "no_progress":
+    if stop == "rollback":
+        results = [operation("validating_dependencies", step) for step in range(1, 7)]
+        results.append(operation("verifying_readback", 7))
+    elif stop == "no_progress":
         results[1] = operation("validating_dependencies", 1)
     elif stop == "error":
         results[0] = operation("validating_dependencies", 1, "read_failed")
@@ -830,12 +926,12 @@ def test_release_integrity_event_drains_only_progress_in_its_work_window(
     monkeypatch.setattr(CredentialCipher, "from_settings", lambda _: None)
     monkeypatch.setattr(function_app, "_parent_policy_overrides", lambda *args: {})
     monkeypatch.setenv("CONTROL_PLANE_PARENT_POLICY_PATH", "/missing-unit-policy.xml")
-    times = iter([0, 61]) if stop == "deadline" else iter([0] * 5)
+    times = iter([0, 61]) if stop == "deadline" else iter([0] * 8)
     monkeypatch.setattr(function_app, "monotonic", lambda: next(times))
 
     assert function_app.process_gateway_release_operations(operation_id) is True
 
-    expected = 3 if stop == "completed" else 2 if stop == "no_progress" else 1
+    expected = {"rollback": 7, "completed": 3, "no_progress": 2}.get(stop, 1)
     assert worker.run_once.call_count == expected
     assert all(call.kwargs["operation_id"] == operation_id
                for call in worker.run_once.call_args_list)

@@ -591,6 +591,14 @@ class ModelAvailabilityRepository(AvailabilityStateReader, Protocol):
         self, worker_id: str, lease_seconds: int, *, model_id: UUID | None = None,
     ) -> dict[str, Any] | None: ...
 
+    def claim_model_availability_target_recovery(
+        self, target_id: UUID,
+    ) -> tuple[str, dict[UUID, int]] | None: ...
+
+    def finish_model_availability_target_recovery(
+        self, coverage: ModelAvailabilityCoverage,
+    ) -> None: ...
+
     def renew_model_availability_lease(
         self,
         model_id: UUID,
@@ -819,7 +827,9 @@ class ModelAvailabilityCoordinator:
                 raise ModelAvailabilityUnavailable("Fixed route availability inventory changed")
             return coverage
 
-    def _verify_target(self, target_id: UUID, digest: str) -> ModelAvailabilityCoverage:
+    def verify_target(
+        self, target_id: UUID, digest: str, *, repair_projections: Callable[[], None] | None = None,
+    ) -> ModelAvailabilityCoverage:
         fixed = self._fixed_coverage(target_id, digest)
         if fixed is not None:
             return fixed
@@ -841,6 +851,7 @@ class ModelAvailabilityCoordinator:
                 before_proof=lambda: proofs.enter_context(
                     self._availability.model_availability_proof_guard(target_id, wait=True),
                 ),
+                repair_projections=repair_projections,
             )
             if not self._availability.save_model_availability_coverage(coverage):
                 raise ModelAvailabilityUnavailable("Availability target inventory changed")
@@ -880,7 +891,7 @@ class ModelAvailabilityCoordinator:
             with ThreadPoolExecutor(
                 max_workers=min(_MAX_CONCURRENT_TARGETS, len(unverified)),
             ) as pool:
-                list(pool.map(lambda item: self._verify_target(*item), unverified))
+                list(pool.map(lambda item: self.verify_target(*item), unverified))
 
     def refresh(self, *, renew: bool = False) -> int:
         inventory = self._availability.get_model_availability_inventory()
@@ -905,7 +916,7 @@ class ModelAvailabilityCoordinator:
                 if renew:
                     self._renew_target(target_id, digest)
                 else:
-                    self._verify_target(target_id, digest)
+                    self.verify_target(target_id, digest)
             except Exception as error:
                 return error
             return None
@@ -968,7 +979,7 @@ class ModelAvailabilityCoordinator:
                     )
                 coverage = self._availability.get_model_availability_coverage(target_id)
                 if coverage is None or not coverage.current(datetime.now(UTC), digest):
-                    coverage = self._verify_target(target_id, digest)
+                    coverage = self.verify_target(target_id, digest)
                 if (coverage.target_id != target_id
                         or not coverage.current(datetime.now(UTC), digest)):
                     raise ModelAvailabilityUnavailable(
@@ -1023,6 +1034,7 @@ def project_model_availability(
     repository: AvailabilityStateReader,
     store: TableStorageLedger,
     model_id: UUID,
+    *, expected_revision: int | None = None,
 ) -> ModelAvailabilityState:
     for _ in range(3):
         current = store.read_versioned_entity(AVAILABILITY_PARTITION, str(model_id))
@@ -1030,12 +1042,16 @@ def project_model_availability(
         desired = repository.get_model_availability_state(model_id)
         if desired is None or desired.model_id != model_id:
             raise ModelAvailabilityUnavailable("Model availability source is missing")
+        if expected_revision is not None and desired.revision != expected_revision:
+            raise ModelAvailabilityUnavailable("Automatic model availability revision changed")
         if projected is not None and (
             projected.revision > desired.revision
             or projected.revision == desired.revision
             and projected != desired
         ):
             raise ModelAvailabilityUnavailable("Model availability revision cannot roll back")
+        if projected == desired:
+            return desired
         if not store.replace_if_match(
             AVAILABILITY_PARTITION,
             str(model_id),

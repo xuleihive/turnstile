@@ -5684,7 +5684,9 @@ def test_program_renewal_factory_only_checks_the_scope_of_the_model_publication(
     port.projection.activate.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", [None, "busy", "network", "retired", "managed-only"])
+@pytest.mark.parametrize("fault", [
+    None, "busy", "network", "retired", "managed-only", "not-published", "legacy-enrollment",
+])
 def test_native_bootstrap_only_inspects_the_enrolled_deployment(
     monkeypatch: pytest.MonkeyPatch, fault: str | None,
 ) -> None:
@@ -5699,18 +5701,25 @@ def test_native_bootstrap_only_inspects_the_enrolled_deployment(
     repository = Mock()
     deployment = {"id": deployment_id, "apim_target_id": target,
                   "kind": "managed" if fault == "managed-only" else "self_hosted",
+                  "declared_state": "present", "native_gateway_id": "unit-native",
+                  "endpoint_url": "https://unit.example",
                   "retired_at": "earlier" if fault == "retired" else None}
     repository.get_gateway_deployment.return_value = deployment
     repository.get_gateway_profiles.return_value = [{"id": target, "enabled": True}]
-    repository.effective_gateway_publication.return_value = {
+    repository.effective_gateway_publication.return_value = None if fault == "not-published" else {
         "id": UUID(int=512), "gateway_profile_id": target, "status": "active",
-        "resource_manifest": {"fixed_route_program": {}},
+        "resource_manifest": {} if fault == "legacy-enrollment" else {"fixed_route_program": {}},
     }
+    repository.list_model_availability_node_enrollments.return_value = (
+        [SimpleNamespace(deployment_id=deployment_id)] if fault == "legacy-enrollment" else []
+    )
+    repository.get_model_availability_inventory.return_value = {target: "a" * 64}
     repository.model_availability_proof_guard.return_value = nullcontext()
     factory = FixedRoutePublisherFactory(repository, Mock(), active_fence=Mock(),
                                         availability_projector=Mock(), clock=lambda: 1100)
     installation, config = SimpleNamespace(program=program, native_gateway_scope=True), Mock()
-    resolver, initialize = Mock(return_value=(installation, config)), Mock()
+    resolver, initialize = Mock(return_value=(installation, config)), Mock(return_value=True)
+    verify = Mock()
     monkeypatch.setattr(factory, "installed", resolver)
     monkeypatch.setattr(factory, "_renew_native_gateway_programs", initialize)
     if fault == "busy":
@@ -5718,26 +5727,33 @@ def test_native_bootstrap_only_inspects_the_enrolled_deployment(
             "Availability proof writer is busy",
         )
         with pytest.raises(ModelAvailabilityUnavailable, match="writer is busy"):
-            factory.initialize_native_gateway_program(deployment_id)
+            factory.initialize_native_gateway_program(deployment_id, verify_availability=verify)
         resolver.assert_not_called()
     elif fault == "network":
         initialize.side_effect = httpx.ConnectTimeout("Isolated target network failure")
         with pytest.raises(httpx.ConnectTimeout, match="Isolated target network failure"):
-            factory.initialize_native_gateway_program(deployment_id)
+            factory.initialize_native_gateway_program(deployment_id, verify_availability=verify)
     else:
-        factory.initialize_native_gateway_program(deployment_id)
+        assert factory.initialize_native_gateway_program(
+            deployment_id, verify_availability=verify,
+        ) is (fault is None)
     if fault in {None, "network"}:
         resolver.assert_called_once_with(target, UUID(int=512))
         initialize.assert_called_once_with(installation, config, [deployment])
     else:
         initialize.assert_not_called()
+    if fault == "legacy-enrollment":
+        verify.assert_called_once_with(target, "a" * 64)
+    else:
+        verify.assert_not_called()
     repository.get_gateway_deployment.assert_called_once_with(deployment_id)
     repository.list_apim_targets.assert_not_called()
     repository.list_gateway_deployments.assert_not_called()
 
 
-def test_native_bootstrap_does_not_renew_expired_proof_for_an_initialized_node(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("replaced", "enrolled"), [(False, False), (True, False), (False, True)])
+def test_native_recheck_only_writes_a_missing_instance_proof(
+    monkeypatch: pytest.MonkeyPatch, replaced: bool, enrolled: bool,
 ) -> None:
     from contextlib import nullcontext
 
@@ -5746,15 +5762,36 @@ def test_native_bootstrap_does_not_renew_expired_proof_for_an_initialized_node(
     _, program, proof = snapshot_fixture()
     installation, port = Mock(program=program), Mock()
     port.projection.read_program_proof.return_value = (proof, 'W/"proof"')
+    if replaced:
+        port.projection.read_program_proof.side_effect = [None, (proof, 'W/"new"')]
     port.projection.read_active.return_value = (Mock(), 'W/"head"')
-    factory = FixedRoutePublisherFactory(Mock(), Mock(), active_fence=Mock(),
-                                        availability_projector=Mock(), clock=lambda: 5000)
+    deployment = UUID(int=511)
+    repository = Mock()
+    repository.list_model_availability_node_enrollments.return_value = (
+        [Mock(deployment_id=deployment)] if enrolled else []
+    )
+    fence = Mock(return_value={
+        "mode": "active", "protocol_version": 2, "gateway_profile_id": program.scope.target_id,
+        "epoch": str(UUID(int=512)),
+    })
+    factory = FixedRoutePublisherFactory(
+        repository, Mock(), active_fence=fence, availability_projector=Mock(),
+        clock=lambda: proof.issued_epoch if replaced else 5000,
+    )
     monkeypatch.setattr(factory, "bound_gateway_programs", Mock(return_value=(installation,)))
     monkeypatch.setattr(factory, "_open", Mock(return_value=nullcontext((port, Mock()))))
     renew = Mock()
     monkeypatch.setattr(factory, "_renew_native_program_proof", renew)
-    factory._renew_native_gateway_programs(installation, Mock(), [{"kind": "self_hosted"}])
-    renew.assert_not_called()
+    recheck = factory._renew_native_gateway_programs(
+        installation, Mock(), [{"id": deployment, "kind": "self_hosted"}],
+    )
+    assert recheck is not enrolled
+    if replaced:
+        renew.assert_called_once_with(installation, installation, port)
+        port._verifier.confirm.assert_called_once()
+    else:
+        renew.assert_not_called()
+        port._verifier.confirm.assert_not_called()
     port.projection.publish_program_proof.assert_not_called()
 
 
@@ -5823,6 +5860,111 @@ def test_native_program_renewal_handoffs_only_registered_predecessors(
         call.args[0].require_previous(publication_id, old_node)
     repository.record_fixed_program_upgrade.assert_not_called()
     projection.activate.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", [None, "rejected", "expired"])
+def test_native_scope_recovery_does_not_project_before_peer_admission(
+    monkeypatch: pytest.MonkeyPatch, fault: str | None,
+) -> None:
+    from contextlib import nullcontext
+    from datetime import UTC, datetime
+
+    from tests.backend.model_platform.test_control_plane_contracts import (
+        budget_publication_contract_fixture,
+    )
+    from turnstile_core.domain.gateway_targets import GatewayServingDeployment
+    from turnstile_core.domain.model_availability import ModelAvailabilityCoverage
+    from turnstile_core.domain.storage_routes import FixedProgramInstallation
+    from turnstile_core.integrations.apim_control_plane_contract import (
+        PolicyCompilationError,
+        RetryablePublicationError,
+    )
+    from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
+
+    _, program, proof = snapshot_fixture()
+    target_id = UUID(program.scope.target_id)
+    digest = "d" * 64
+    primary = FixedProgramInstallation(
+        program=program, target_identity_sha256="b" * 64,
+        storage_endpoint="https://unitstore.table.core.windows.net", storage_table="Routes",
+        gateway_endpoint="https://unit.azure-api.net/llm", publisher_subscription_id="unit",
+        parent_policy_sha256="a" * 64, operation_policies_sha256={"models": "c" * 64},
+        operation_contracts={"models": ("GET", "/models")}, supported_profiles=("openai-v1",),
+        native_gateway_scope=True,
+    )
+    native = GatewayServingDeployment.model_validate({
+        "deployment_id": UUID(int=431), "native_gateway_id": "unit-native",
+        "kind": "self_hosted", "endpoint_url": "https://native.example.test/llm",
+        "release_gate": "required",
+    })
+    peer = primary.for_native_gateway(
+        native.native_gateway_id, "unit-instance", str(native.endpoint_url),
+    )
+    publication, _ = budget_publication_contract_fixture()
+    spec = publication.desired_spec.model_copy(update={
+        "gateway_deployments": (native,),
+        "bindings": [publication.desired_spec.bindings[0].model_copy(update={
+            "serving_deployments": (native,),
+        })],
+    })
+    repository = Mock()
+    repository.effective_gateway_publication.return_value = {
+        "id": publication.id, "desired_spec": spec.model_dump(mode="json"),
+    }
+    repository.list_gateway_deployments.return_value = [native.model_dump(mode="json")]
+    repository.list_model_availability_node_enrollments.return_value = []
+    repository.active_model_route_publications.return_value = []
+    repository.model_availability_proof_guard.return_value = nullcontext()
+    repository.get_model_availability_inventory.return_value = {target_id: digest}
+    factory = FixedRoutePublisherFactory(repository, Mock(), active_fence=Mock(),
+                                        availability_projector=Mock(), clock=lambda: 1100)
+    monkeypatch.setattr(factory, "installed", Mock(return_value=(primary, Mock())))
+    monkeypatch.setattr(factory, "bound_gateway_programs", Mock(return_value=(peer,)))
+    peer_port = Mock()
+    peer_port._verifier.verify.return_value = proof.model_copy(update={
+        "identity": peer.program, **({"expires_epoch": 1100} if fault == "expired" else {}),
+    })
+    if fault == "rejected":
+        peer_port._verifier.verify.side_effect = PolicyCompilationError(
+            "unit peer rejected admission",
+        )
+    monkeypatch.setattr(factory, "_open", Mock(return_value=nullcontext((peer_port, Mock()))))
+    repair = Mock()
+
+    def verify_scope(
+        *_: Any, scope_installation: FixedProgramInstallation,
+        repair_projections: Any = None, **_kwargs: Any,
+    ) -> ModelAvailabilityCoverage:
+        if scope_installation == peer and fault == "rejected":
+            raise PolicyCompilationError("unit peer rejected admission")
+        assert scope_installation in (primary, peer)
+        if repair_projections is not None:
+            repair_projections()
+        surface = scope_installation.program.scope.gateway_id + "/models"
+        return ModelAvailabilityCoverage(
+            target_id=target_id, inventory_digest=digest, policy_digest="a" * 64,
+            serving_surfaces=(surface,), verified_surfaces=(surface,),
+            verified_at=datetime.fromtimestamp(1100, UTC),
+            expires_at=datetime.fromtimestamp(1200, UTC),
+        )
+
+    monkeypatch.setattr(factory, "verify_availability", verify_scope)
+    args = (target_id, digest, None, None)
+    if fault == "rejected":
+        with pytest.raises(PolicyCompilationError, match="peer rejected admission"):
+            factory._verify_native_scope_availability(*args, renew=False, repair_projections=repair)
+        repair.assert_not_called()
+    elif fault == "expired":
+        with pytest.raises(RetryablePublicationError, match="admission expired before repair"):
+            factory._verify_native_scope_availability(*args, renew=False, repair_projections=repair)
+        repair.assert_not_called()
+    else:
+        result = factory._verify_native_scope_availability(
+            *args, renew=False, repair_projections=repair,
+        )
+        assert result.serving_surfaces == ("managed/models", "unit-native/models")
+        repair.assert_called()
+    peer_port._verifier.verify.assert_called_once_with()
 
 
 def test_proof_expiring_during_journal_commit_prevents_dispatch() -> None:

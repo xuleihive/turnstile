@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -39,6 +39,7 @@ from turnstile_core.integrations.apim_control_plane import (
     ApimPolicyCompiler,
     ApimPublisherClient,
     PolicyCompilationError,
+    RetryablePublicationError,
 )
 from turnstile_core.integrations.apim_onboarding_policy import onboarding_canonical_parent
 from turnstile_core.integrations.apim_publisher_client import AzureApimPublisherClient
@@ -106,13 +107,13 @@ def process_publisher_work(message: func.QueueMessage) -> None:
             processed = publish_gateway_changes(work.work_id)
         case "availability":
             processed = synchronize_model_availability(work.work_id)
+        case "availability_target":
+            _run_model_availability(recovery_target=work.work_id)
+            return
         case "release":
             processed = process_gateway_release_operations(work.work_id)
-        case "native_gateway":
-            initialize_native_gateway_program(work.work_id)
-            return
-        case "bootstrap":
-            publish_gateway_changes(bootstrap_target=work.work_id)
+        case "native_gateway" | "bootstrap":
+            _process_gateway_setup(work, settings)
             return
     if not processed:
         if not settings.database_url:
@@ -121,6 +122,35 @@ def process_publisher_work(message: func.QueueMessage) -> None:
             connection.execute(
                 "SELECT defer_unclaimed_publisher_work(%s, %s)", (work.kind, work.work_id),
             )
+
+
+def _process_gateway_setup(work: PublisherWork, settings: Settings) -> None:
+    try:
+        if work.kind == "native_gateway":
+            if not initialize_native_gateway_program(work.work_id):
+                return
+        else:
+            publish_gateway_changes(bootstrap_target=work.work_id)
+            return
+    except (RetryablePublicationError, ModelAvailabilityUnavailable, httpx.TransportError) as error:
+        logger.warning("Publisher setup deferred kind=%s error=%s", work.kind, type(error).__name__)
+    except PolicyCompilationError as error:
+        if work.kind != "native_gateway":
+            raise
+        # A registered container can be reachable before it has loaded its policy.
+        logger.warning("Native Gateway setup deferred: %s", type(error).__name__)
+    if not settings.database_url:
+        raise RuntimeError("Publisher setup cannot be scheduled without its database")
+    with psycopg.connect(settings.database_url, connect_timeout=10) as connection:
+        connection.execute(
+            """WITH scheduled AS (
+                   INSERT INTO publisher_work_delivery (kind, work_id, available_at)
+                   VALUES (%s, %s, now() + interval '30 seconds')
+                   ON CONFLICT (kind, work_id) DO NOTHING
+                   RETURNING work_id
+               ) SELECT pg_notify('turnstile_publisher_work', '') FROM scheduled""",
+            (work.kind, work.work_id),
+        )
 
 
 def _close_repository(repository: object) -> None:
@@ -227,14 +257,15 @@ def prepare_model_availability(request: func.HttpRequest) -> func.HttpResponse:
     return func.HttpResponse(status_code=204 if ready else 503)
 
 
-def initialize_native_gateway_program(deployment_id: UUID) -> None:
+def initialize_native_gateway_program(deployment_id: UUID) -> bool:
     settings = get_settings()
     if not settings.control_plane_enabled:
-        return
+        return False
     repository = create_repository(settings)
     try:
+        configurations = apim_target_client_config_resolver(repository, settings)
         factory = FixedRoutePublisherFactory(
-            repository, apim_target_client_config_resolver(repository, settings),
+            repository, configurations,
             active_fence=lambda target: _publication_budget_configuration(
                 target, repository, settings,
             ),
@@ -243,7 +274,22 @@ def initialize_native_gateway_program(deployment_id: UUID) -> None:
             ),
             cipher=CredentialCipher.from_settings(settings),
         )
-        factory.initialize_native_gateway_program(deployment_id)
+
+        def verify_availability(target_id: UUID, digest: str) -> None:
+            if not settings.ledger_table_endpoint:
+                raise ModelAvailabilityUnavailable("Publisher model availability is not configured")
+            clients = AzureApimPublisherClientResolver(configurations)
+            try:
+                ModelAvailabilityCoordinator(
+                    repository, clients, settings.ledger_table_endpoint, settings.ledger_table_name,
+                    fixed_program_verifier=factory.verify_availability,
+                ).verify_target(target_id, digest)
+            finally:
+                clients.close()
+
+        return factory.initialize_native_gateway_program(
+            deployment_id, verify_availability=verify_availability,
+        )
     finally:
         _close_repository(repository)
 
@@ -258,6 +304,7 @@ def _model_availability_context() -> tuple[QueryRepository, ApimTargetClientConf
 def _run_model_availability(
     *, model_id: UUID | None = None, prepare: bool = False,
     command: ModelAvailabilityCommand | None = None, actor: str = "",
+    recovery_target: UUID | None = None,
 ) -> bool | ModelAvailabilityOperation:
     settings = get_settings()
     if not settings.control_plane_enabled or not settings.ledger_table_endpoint:
@@ -272,6 +319,29 @@ def _run_model_availability(
             if model_id is not None:
                 raise ModelAvailabilityUnavailable("Model availability migration is not installed")
             return False
+        availability = cast(ModelAvailabilityRepository, repository)
+        endpoint = settings.ledger_table_endpoint
+        recovery = (
+            availability.claim_model_availability_target_recovery(recovery_target)
+            if recovery_target is not None else None
+        )
+        if recovery_target is not None and recovery is None:
+            return False
+
+        repaired = False
+
+        def repair_projections() -> None:
+            nonlocal repaired
+            if repaired:
+                return
+            assert recovery is not None
+            with TableStorageLedger(endpoint, settings.ledger_table_name, timeout=2) as store:
+                for subject, revision in recovery[1].items():
+                    project_model_availability(
+                        availability, store, subject, expected_revision=revision,
+                    )
+            repaired = True
+
         clients = AzureApimPublisherClientResolver(configurations)
         fixed_routes = FixedRoutePublisherFactory(
             repository, configurations,
@@ -283,33 +353,41 @@ def _run_model_availability(
             ),
         )
         coordinator = ModelAvailabilityCoordinator(
-            repository, clients, settings.ledger_table_endpoint, settings.ledger_table_name,
-            fixed_program_verifier=fixed_routes.verify_availability,
+            repository, clients, endpoint, settings.ledger_table_name,
+            fixed_program_verifier=partial(
+                fixed_routes.verify_availability, repair_projections=repair_projections,
+            ) if recovery is not None else fixed_routes.verify_availability,
         )
-        submitted = None
+        if recovery_target is not None and recovery is not None:
+            try:
+                coverage = coordinator.verify_target(
+                    recovery_target, recovery[0], repair_projections=repair_projections,
+                )
+            except (
+                ModelAvailabilityUnavailable, ModelAvailabilityConflict, PolicyCompilationError,
+                RetryablePublicationError, httpx.HTTPError,
+            ) as error:
+                logger.warning("Availability recovery deferred target=%s error=%s",
+                               recovery_target, type(error).__name__)
+            else:
+                availability.finish_model_availability_target_recovery(coverage)
+            return True
         if command is not None:
             assert model_id is not None
-            submitted = ModelAvailabilityService(
+            return ModelAvailabilityService(
                 cast(ModelAvailabilityRepository, repository), prepare=coordinator.prepare_model,
             ).change(model_id, command, actor)
         if prepare:
             assert model_id is not None
             coordinator.prepare_model(model_id)
             return True
-        endpoint = settings.ledger_table_endpoint
         worker = ModelAvailabilityWorker(
             cast(ModelAvailabilityRepository, repository),
             lambda: TableStorageLedger(endpoint, settings.ledger_table_name, timeout=2),
             coordinator.verify,
         )
-        if model_id is None:
-            return worker.run_once(_worker_id())
-        processed = worker.run_once(_worker_id(), model_id=model_id)
-        if submitted is not None:
-            return cast(ModelAvailabilityOperation, cast(
-                ModelAvailabilityRepository, repository,
-            ).get_model_availability_operation(submitted.id))
-        return processed
+        return worker.run_once(_worker_id(), model_id=model_id) if model_id is not None \
+            else worker.run_once(_worker_id())
     finally:
         if clients is not None:
             clients.close()
@@ -560,8 +638,8 @@ def publish_gateway_changes(
                         target_config.settings.ledger_table_endpoint,
                         target_config.settings.ledger_table_name,
                     ).sync_all_published_routers(repository, gateway_profile_id=target_id)
-                if bootstrap_target is not None:
-                    return True
+            if bootstrap_target is not None:
+                return True
         publisher = AzureApimPublisherClientResolver(configurations)
         cipher = CredentialCipher.from_settings(settings)
         client = resources.enter_context(httpx.Client(timeout=10.0, follow_redirects=False))
@@ -818,7 +896,11 @@ def process_gateway_release_operations(operation_id: UUID | None = None) -> bool
                 operation.status.value,
             )
             if (
-                operation_id is None or operation.operation_kind != "integrity_check"
+                operation_id is None or not (
+                    operation.operation_kind == "integrity_check"
+                    or (operation.operation_kind == "rollback"
+                        and "route_integrity_attempt" in operation.checkpoint)
+                )
                 or operation.status.value not in {"queued", "validating_dependencies"}
                 or operation.error_code or monotonic() >= preparation_deadline
             ):

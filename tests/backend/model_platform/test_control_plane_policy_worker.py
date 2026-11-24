@@ -720,6 +720,7 @@ def test_publication_attempt_limit_logs_only_the_safe_final_failure(
         "setup-worker",
     )
     assert previous is not None
+    repository.gateway_publication_outbox[0]["available_at"] = previous["updated_at"]
     attempt_count = previous["attempt_count"] + 1
     caplog.set_level("WARNING", logger="turnstile_core.services.gateway_publication_worker")
     caplog.clear()
@@ -775,6 +776,7 @@ def test_promoted_publication_recovers_without_repeating_writes_or_probes(
         pending = worker.run_once("worker")
     assert pending is not None and pending.status == "promoting"
     client.current = pending.apim_revision
+    repository.gateway_publication_outbox[0]["available_at"] = pending.updated_at
     before = list(client.calls)
     caplog.set_level("WARNING", logger="turnstile_core.services.gateway_publication_worker")
     caplog.clear()
@@ -1059,10 +1061,15 @@ def test_transient_apim_failure_requeues_the_same_step() -> None:
 
     assert worker.run_once("worker-a").status == "validating"  # type: ignore[union-attr]
     retry = worker.run_once("worker-a")
-    advanced = worker.run_once("worker-a")
-
     assert retry is not None and retry.status == "validating"
+
+    pending, = repository.gateway_publication_outbox
+    assert pending["available_at"] - pending["updated_at"] == timedelta(seconds=10)
+    assert worker.run_once("worker-a") is None
+    pending["available_at"] -= timedelta(seconds=10)
+    advanced = worker.run_once("worker-a")
     assert advanced is not None and advanced.status == "provisioning"
+    assert pending["available_at"] == pending["updated_at"]
 
 
 def test_transient_failure_logs_the_requeue_reason(caplog: pytest.LogCaptureFixture) -> None:

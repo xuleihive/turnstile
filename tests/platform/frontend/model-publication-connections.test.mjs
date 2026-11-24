@@ -808,8 +808,9 @@ test("archive success removes cached rows before closing and cancels stale list 
   }
 })
 
-for (const status of ["promoting", "failed", "active"]) {
-  test(`model removal updates cached rows only after confirmed completion: ${status}`, async () => {
+for (const [kind, status] of [["model_remove", "promoting"], ["model_remove", "failed"],
+  ["model_remove", "active"], ["model_add", "active"], ["credential_rotation", "active"]]) {
+  test(`model publication updates the relevant queries after confirmed completion: ${kind}/${status}`, async () => {
     const { parse } = await import(frontendRequire.resolve("rolldown/utils"))
     const source = readFileSync(new URL("../../../frontend/src/pages/model-management-page.tsx", import.meta.url), "utf8")
     const { program } = await parse("model-management-page.tsx", source)
@@ -830,20 +831,24 @@ for (const status of ["promoting", "failed", "active"]) {
     assert.ok(callback)
     const { QueryClient } = frontendRequire("@tanstack/react-query")
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    const keys = { registry: ["reference", "model-registry"], gatewayPublications: ["control-plane", "gateway-publications"] }
+    const keys = { registry: ["reference", "model-registry"], gatewayPublications: ["control-plane", "gateway-publications"],
+      modelAvailability: ["model-platform", "model-availability"] }
     const before = { models: [{ id: "removed-model", model_key: "removed-key" }, { id: "kept-model", model_key: "kept-key" }], marker: "preserved" }
     client.setQueryData(keys.registry, before)
     let finishRead
     const pendingRead = client.fetchQuery({ queryKey: keys.registry, queryFn: () => new Promise(resolve => { finishRead = resolve }) }).catch(() => undefined)
-    client.invalidateQueries = () => Promise.resolve()
+    const invalidated = []
+    client.invalidateQueries = ({ queryKey }) => { invalidated.push(queryKey); return Promise.resolve() }
     const exports = {}
     runInNewContext(stripTypeScriptTypes(`exports.effect = (${source.slice(callback.start, callback.end)})`), {
       exports, client, finopsKeys: keys, assistantSettingsKey: ["assistant-settings"], setNotice() {},
-      trackedPublication: { data: { id: "removal", status, publication_kind: "model_remove", model_key: "removed-key", display_name: "Unit model" } },
+      trackedPublication: { data: { id: "publication", status, publication_kind: kind, model_key: "removed-key", display_name: "Unit model" } },
     })
-    const expected = status === "active" ? ["kept-model"] : ["removed-model", "kept-model"]
+    const expected = status === "active" && kind === "model_remove" ? ["kept-model"] : ["removed-model", "kept-model"]
     try {
       exports.effect()
+      assert.equal(invalidated.filter(key => key === keys.modelAvailability).length,
+        status === "active" && kind !== "credential_rotation" ? 1 : 0)
       assert.deepEqual(client.getQueryData(keys.registry).models.map(model => model.id), expected)
       assert.equal(client.getQueryData(keys.registry).marker, "preserved")
       finishRead(before)

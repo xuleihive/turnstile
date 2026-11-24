@@ -262,6 +262,17 @@ def test_projection_retries_conflicts_and_reads_back_the_exact_revision() -> Non
     assert store.replace_if_match.call_count == 2
 
 
+def test_automatic_recovery_never_rewrites_an_exact_or_superseded_projection() -> None:
+    desired = ModelAvailabilityState(model_id=UUID(int=2), revision=2, enabled=False)
+    repository, store = Mock(), Mock()
+    repository.get_model_availability_state.return_value = desired
+    store.read_versioned_entity.return_value = (desired.entity(), '"exact"')
+    assert project_model_availability(repository, store, desired.model_id) == desired
+    with pytest.raises(ModelAvailabilityUnavailable, match="revision changed"):
+        project_model_availability(repository, store, desired.model_id, expected_revision=1)
+    store.replace_if_match.assert_not_called()
+
+
 @pytest.mark.parametrize("change", [{"revision": 3}, {"enabled": True}])
 def test_projection_never_replaces_newer_or_conflicting_state(change: dict[str, Any]) -> None:
     desired = ModelAvailabilityState(model_id=UUID(int=2), revision=2, enabled=False)
@@ -738,6 +749,28 @@ def gateway_availability_fixture(
         resource_id=f"/subscriptions/{UUID(int=20)}/resourceGroups/unit/providers/Microsoft.ApiManagement/service/unit",
     )
     return verifier, state, requests
+
+
+@pytest.mark.parametrize("defect", [None, "missing_probe", "missing_revision_policy"])
+def test_target_recovery_repairs_projection_after_admission_before_catalog(
+    defect: str | None,
+) -> None:
+    verifier, _, requests = gateway_availability_fixture(defect)
+
+    def repair() -> None:
+        assert requests and all(request.method == "HEAD" for request in requests)
+
+    verifier.repair_projections = Mock(side_effect=repair)
+    with verifier.client:
+        if defect:
+            with pytest.raises(ModelAvailabilityUnavailable):
+                verifier.verify("a" * 64, [])
+            verifier.repair_projections.assert_not_called()
+            assert verifier.confirmation_plan is None
+        else:
+            assert verifier.verify("a" * 64, []).target_id == verifier.target_id
+            verifier.repair_projections.assert_called_once_with()
+            assert any(request.method == "GET" for request in requests)
 
 
 @pytest.mark.parametrize(
@@ -2213,6 +2246,36 @@ class RecordedAvailabilityRepository(
         return self.current or []
 
 
+@pytest.mark.parametrize(("evidence", "proven"), [
+    ("missing", False), ("changed_topology", False), ("expired", True),
+    ("new_publication", True), ("verified_model_after_publication", True),
+])
+def test_on_demand_inventory_requires_previously_verified_topology(
+    evidence: str, proven: bool,
+) -> None:
+    moment = datetime.now(UTC)
+    verified = coverage(verified_at=moment - timedelta(minutes=3),
+                        expires_at=moment - timedelta(minutes=1))
+    target, model = verified.target_id, UUID(int=31)
+    verified_model = evidence == "verified_model_after_publication"
+    repository = RecordedAvailabilityRepository([
+        None,
+        [{"model_id": model, "revision": 1, "lifecycle": "active", "enabled": True,
+          "effective_revision": 1 if verified_model else None,
+          "effective_enabled": True if verified_model else None,
+          "verified_at": verified.verified_at if verified_model else None}],
+        [],
+        [{"model_id": model, "revision": 1, "status": "pending"}],
+        [{"target_id": target, "inventory_digest": "b" * 64, "proven": proven}],
+    ])
+    with patch("turnstile_core.persistence.repository_model_availability._model_targets",
+               return_value={model: {target}}):
+        item, = repository.list_model_availability(on_demand=True)
+    assert item.operation is None and item.status == ("succeeded" if verified_model else "pending")
+    assert item.command_ready is verified_model
+    assert item.reason == (None if proven else "model_availability_capability_unverified")
+
+
 @pytest.mark.parametrize("all_targets_verified", [False, True])
 def test_fresh_coverage_requeues_only_eligible_failed_initializations(
     all_targets_verified: bool,
@@ -2221,7 +2284,8 @@ def test_fresh_coverage_requeues_only_eligible_failed_initializations(
     verified = coverage(verified_at=moment, expires_at=moment + timedelta(minutes=2))
     target, other, model = verified.target_id, UUID(int=30), UUID(int=31)
     repository = RecordedAvailabilityRepository([
-        {"inventory_digest": verified.inventory_digest}, {"target_id": target},
+        {"inventory_digest": verified.inventory_digest, "topology_digest": "b" * 64},
+        {"target_id": target},
         [{"model_id": model}],
     ])
     inventory = {target: verified.inventory_digest, other: "b" * 64}
@@ -2232,7 +2296,7 @@ def test_fresh_coverage_requeues_only_eligible_failed_initializations(
         assert repository.save_model_availability_coverage(verified)
     find_failed, bindings = repository.calls[2]
     assert bindings == (target,)
-    assert "task.operation_id IS NULL" in find_failed and "task.status = 'failed'" in find_failed
+    assert "model_availability_parked_projection" in find_failed
     if all_targets_verified:
         assert len(repository.calls) == 4
         update, parameters = repository.calls[-1]

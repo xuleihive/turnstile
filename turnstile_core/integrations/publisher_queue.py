@@ -18,7 +18,10 @@ PUBLISHER_QUEUE = "publisher-work"
 class PublisherWork(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    kind: Literal["publication", "availability", "release", "native_gateway", "bootstrap"]
+    kind: Literal[
+        "publication", "availability", "availability_target", "release",
+        "native_gateway", "bootstrap",
+    ]
     work_id: UUID
 
 
