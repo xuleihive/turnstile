@@ -116,7 +116,6 @@ async def _relay(
                 make_conninfo(database_url, **CONNECTION_HEALTH),
                 autocommit=True, row_factory=tuple_row,
             ) as connection:
-                await connection.execute("SELECT pg_advisory_lock(16249, 64019)")
                 await connection.execute("LISTEN turnstile_publisher_work")
                 if bootstrap_target is not None:
                     installed = await connection.execute(

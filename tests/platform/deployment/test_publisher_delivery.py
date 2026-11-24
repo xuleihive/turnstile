@@ -5,6 +5,7 @@ import base64
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from threading import Event
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
@@ -21,6 +22,9 @@ from backend.services.publisher_delivery import (
     _send_pending,
     publisher_delivery,
     submit_model_availability,
+)
+from tests.backend.persistence.test_price_sync_concurrency import (
+    pricing_postgres as pricing_postgres,
 )
 from turnstile_core.config import Settings
 from turnstile_core.domain.model_availability import (
@@ -95,6 +99,61 @@ def test_publisher_listener_uses_the_api_postgres_connection_health(
     assert conninfo_to_dict(conninfo, **options) == conninfo_to_dict(
         database_url, **{name: str(value) for name, value in CONNECTION_HEALTH.items()},
     )
+
+
+def test_publisher_relays_drain_work_with_a_stale_listener_lock(
+    pricing_postgres: tuple[str, Event], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_url, _ = pricing_postgres
+    subjects = (UUID(int=75), UUID(int=76))
+    sent: list[PublisherWork] = []
+
+    def send(work: PublisherWork, delay: int) -> None:
+        assert delay == 0
+        sent.append(work)
+
+    async def run() -> None:
+        drained: asyncio.Queue[None] = asyncio.Queue()
+
+        async def observe_drain(
+            connection: psycopg.AsyncConnection, queue: PublisherQueue, processor: Mock,
+        ) -> None:
+            await _send_pending(connection, queue, processor)
+            drained.put_nowait(None)
+
+        monkeypatch.setattr("backend.services.publisher_delivery._send_pending", observe_drain)
+        async with await psycopg.AsyncConnection.connect(database_url, autocommit=True) as owner:
+            await owner.execute("SELECT pg_advisory_lock(16249, 64019)")
+            await owner.execute(
+                "INSERT INTO publisher_work_delivery VALUES ('release', %s, now())", (subjects[0],),
+            )
+            queue, processor = Mock(send=send), Mock()
+            relays = [asyncio.create_task(_relay(database_url, queue, None, processor))
+                      for _ in subjects]
+            try:
+                for _ in relays:
+                    await asyncio.wait_for(drained.get(), 5)
+                assert sent == [PublisherWork(kind="release", work_id=subjects[0])]
+                async with owner.transaction():
+                    await owner.execute(
+                        "INSERT INTO publisher_work_delivery VALUES ('release', %s, now())",
+                        (subjects[1],),
+                    )
+                    await owner.execute("SELECT pg_notify('turnstile_publisher_work', '')")
+                for _ in relays:
+                    await asyncio.wait_for(drained.get(), 5)
+                assert sent == [
+                    PublisherWork(kind="release", work_id=subject) for subject in subjects
+                ]
+                pending = await owner.execute("SELECT count(*) FROM publisher_work_delivery")
+                assert await pending.fetchone() == (0,)
+                processor.assert_not_called()
+            finally:
+                for relay in relays:
+                    relay.cancel()
+                await asyncio.gather(*relays, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("fault", [None, "model", "nonce", "revision", "enabled", "actor",
