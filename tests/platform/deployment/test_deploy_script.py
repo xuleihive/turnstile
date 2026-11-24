@@ -427,7 +427,8 @@ def test_resume_skips_existing_platform_and_gateway_bootstrap(tmp_path: Path) ->
         for failure in (None, "readiness")
     ] + [
         (False, False, "packages"), (False, False, "observer"),
-        (True, False, "missing_queue"),
+        (True, False, "missing_queue"), (True, True, "missing_queue"),
+        (True, False, "missing_queue_plan"), (True, False, "missing_queue_packages"),
         (False, False, "plan"), ("platform", False, "plan"), ("observer", False, "plan"),
     ],
 )
@@ -439,6 +440,7 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
     outputs: dict[str, object] = {
         "resourceGroupName": "turnstile-test",
         "apiName": "api-test",
+        "apiPrincipalId": "00000000-0000-4000-8000-000000000091",
         "apiUrl": "https://api-test.example.test",
         "controlPlaneFunctionName": "control-test",
         "telemetryFunctionName": "telemetry-test",
@@ -448,7 +450,10 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
         "acrName": "retained-registry",
     }
     deployed_outputs = dict(outputs)
-    if failure_stage == "missing_queue":
+    missing_queue = failure_stage in {
+        "missing_queue", "missing_queue_plan", "missing_queue_packages",
+    }
+    if missing_queue:
         outputs.pop("publisherQueueOrigin")
     if existing == "pending":
         outputs["pendingFixedBootstrap"] = {}
@@ -458,7 +463,7 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
             outputs.pop("webAppUrl")
             outputs.pop("acrName")
     arguments = build_parser().parse_args([
-        "plan" if failure_stage == "plan" else "deploy",
+        "plan" if failure_stage in {"plan", "missing_queue_plan"} else "deploy",
         "--subscription", "00000000-0000-0000-0000-000000000001",
         "--parameters", str(_parameters(tmp_path / "parameters.json")),
         "--state", str(tmp_path / "state.json"), "--yes",
@@ -486,11 +491,12 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
         "deploy_template", "build_packages", "current_app_settings", "publisher_delivery_settings",
     ):
         monkeypatch.setattr(f"scripts.deploy.{name}", Mock(return_value={}))
+    if missing_queue:
+        execute.__globals__["current_app_settings"].return_value = {
+            "AzureWebJobsStorage__accountName": "unitpublisher",
+        }
     monkeypatch.setattr("scripts.deploy.deployment_outputs", Mock(return_value={
-        **{key: value for key, value in deployed_outputs.items()
-              if not complete_installation or existing is not True or key != "acrName"},
-        **({"controlPlanePrincipalId": "00000000-0000-4000-8000-000000000011"}
-              if complete_installation and existing is True else {}),
+        **deployed_outputs,
     }))
     for name in ("source_version", "observer_source_version", "frontend_asset"):
         monkeypatch.setattr(f"scripts.deploy.{name}", Mock(return_value="offline-candidate"))
@@ -498,7 +504,8 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
 
     def record_event(*args: object, event: str) -> None:
         events.append(event)
-        if (failure_stage == "packages" and event == "deploy_packages") or (
+        if (failure_stage in {"packages", "missing_queue_packages"}
+            and event == "deploy_packages") or (
             failure_stage == "observer" and event == "build_and_start_observer"
         ):
             raise DeploymentError("Checkpoint interruption")
@@ -548,22 +555,41 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
     ))
     monkeypatch.setattr("scripts.deploy.wait_for_health", readiness)
     monkeypatch.setattr("scripts.deploy.verify_frontend_asset", isolated_frontend_read)
-    initializes_program = existing is not True or complete_installation
-    if failure_stage == "missing_queue":
-        with pytest.raises(DeploymentError, match="publisherQueueOrigin is missing"):
-            execute(arguments, CommandRunner())
-        assert events == []
-        return
-    if failure_stage in {"packages", "observer"} or (initializes_program and not program_ready):
+    initializes_program = existing is not True
+    if failure_stage in {"packages", "observer", "missing_queue_packages"} or (
+        initializes_program and not program_ready
+    ):
         with pytest.raises(DeploymentError):
             execute(arguments, CommandRunner())
     else:
         execute(arguments, CommandRunner())
 
-    if failure_stage == "plan":
+    if missing_queue:
+        upgrade_previews = [call for call in execute.__globals__[
+            "what_if_resource_group"
+        ].call_args_list if call.args[2].name == "publisher-work-upgrade.bicep"]
+        assert len(upgrade_previews) == 1
+        assert upgrade_previews[0].args[3]["parameters"] == {
+            "storageAccountName": {"value": "unitpublisher"},
+            "apiPrincipalId": {"value": outputs["apiPrincipalId"]},
+        }
+    if failure_stage in {"plan", "missing_queue_plan"}:
         assert events == []
         assert checkpoints == []
         assert not (tmp_path / "state.outputs.json").exists()
+        return
+    if failure_stage == "missing_queue_packages":
+        assert events == ["deploy_resource_group_template", "_write_outputs", "deploy_packages"]
+        assert checkpoints == [deployed_outputs]
+        assert json.loads((tmp_path / "state.outputs.json").read_text()) == deployed_outputs
+        execute.__globals__["load_saved_outputs"].return_value = deployed_outputs
+        failure_stage = None
+        execute(arguments, CommandRunner())
+        upgrade_writes = [call for call in execute.__globals__[
+            "deploy_resource_group_template"
+        ].call_args_list if call.args[2].name == "publisher-work-upgrade.bicep"]
+        assert len(upgrade_writes) == 1
+        execute.__globals__["initialize_fixed_program"].assert_not_called()
         return
     if checkpoints:
         outputs_path = tmp_path / "state.outputs.json"
@@ -587,9 +613,12 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
     )
     isolated_frontend_read.assert_not_called()
     expected = []
-    platform_deployed = not existing or (complete_installation and existing is True)
+    platform_deployed = not existing
     if platform_deployed:
         expected.append("_write_outputs")
+    if missing_queue:
+        expected.extend(("deploy_resource_group_template", "_write_outputs"))
+        assert checkpoints[0]["publisherQueueOrigin"] == deployed_outputs["publisherQueueOrigin"]
     expected.append("deploy_packages")
     if initializes_program:
         expected.append("_write_outputs")
@@ -627,6 +656,60 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
         else:
             assert observer["acrName"] == "retained-registry"
         assert execute.__globals__["_write_outputs"].call_args.args[1] == deployed_outputs
+    if missing_queue:
+        upgrade_writes = [call for call in execute.__globals__[
+            "deploy_resource_group_template"
+        ].call_args_list if call.args[2].name == "publisher-work-upgrade.bicep"]
+        assert len(upgrade_writes) == 1
+        execute.__globals__["load_saved_outputs"].return_value = checkpoints[-1]
+        execute(arguments, CommandRunner())
+        assert len([call for call in execute.__globals__[
+            "deploy_resource_group_template"
+        ].call_args_list if call.args[2].name == "publisher-work-upgrade.bicep"]) == 1
+        execute.__globals__["initialize_fixed_program"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "missing_account", "invalid_account", "missing_id", "invalid_id"],
+)
+def test_publisher_queue_upgrade_uses_original_storage_and_api_identity(
+    tmp_path: Path, fault: str | None,
+) -> None:
+    from scripts.deploy import publisher_queue_upgrade_parameters
+
+    inputs = DeploymentInputs.load(
+        "00000000-0000-0000-0000-000000000001", _parameters(tmp_path / "parameters.json"),
+        tmp_path / "state.json",
+    )
+    principal_id = "00000000-0000-4000-8000-000000000091"
+    outputs = {"controlPlaneFunctionName": "unit-publisher", "apiPrincipalId": principal_id}
+    settings = {"AzureWebJobsStorage__accountName": "unitpublisher"}
+    if fault == "missing_account":
+        settings.clear()
+    elif fault == "invalid_account":
+        settings["AzureWebJobsStorage__accountName"] = "https://foreign.example/storage"
+    elif fault == "missing_id":
+        outputs.pop("apiPrincipalId")
+    elif fault == "invalid_id":
+        outputs["apiPrincipalId"] = "not-a-principal"
+    runner = Mock(spec=CommandRunner)
+    runner.run_json.return_value = {"properties": settings}
+    if fault:
+        with pytest.raises(DeploymentError, match="is missing|is invalid"):
+            publisher_queue_upgrade_parameters(runner, inputs, outputs)
+    else:
+        actual = publisher_queue_upgrade_parameters(runner, inputs, outputs)
+        assert actual["parameters"] == {
+            "storageAccountName": {"value": "unitpublisher"},
+            "apiPrincipalId": {"value": principal_id},
+        }
+    runner.run_json.assert_called_once_with([
+        "az", "rest", "--method", "post", "--url",
+        "https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000001"
+        "/resourceGroups/turnstile-test/providers/Microsoft.Web/sites/unit-publisher"
+        "/config/appsettings/list?api-version=2024-11-01",
+        "--subscription", inputs.subscription, "--output", "json",
+    ])
 
 
 def test_delivery_settings_bind_only_the_scoped_preflight_function(tmp_path: Path) -> None:

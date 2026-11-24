@@ -41,7 +41,8 @@ Color alone is not an authoritative status indicator.
 2. A `404` means the backend does not expose the new route. Verify the actual API package and URL;
 	 changing frontend CSS or refreshing indefinitely does not install the backend.
 3. A `200` with `command_ready=false` means the route is available but prerequisites or fresh
-	 coverage are missing. Inspect the operation/target reason, migration 016, Control Plane timers,
+	 coverage are missing. Inspect the operation/target reason, migrations 016 and 032-034,
+	 `publisher-work` queue delivery and the Control Plane's on-demand verification,
 	 primary Table access, every retained API Revision and every required self-hosted node enrollment.
 4. `202` means an operation was accepted, not that the Gateway has applied it. A `409` requires a
 	 fresh state read; an unknown response must not create a duplicate intent. Do not replace this

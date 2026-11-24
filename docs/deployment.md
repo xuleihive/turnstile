@@ -222,6 +222,17 @@ the API or Control-plane code. Complete both parts of the selected path.
   Confirm prior migration checksums, subscriptions, model routes, budgets and historical usage
   remain intact. Test an existing client as well as the newly installed features.
 
+For installations predating event-driven Publisher delivery, the same `plan` and `deploy`
+commands also reconcile [publisher-work-upgrade.bicep](../infra/publisher-work-upgrade.bicep)
+when the saved outputs lack `publisherQueueOrigin`. Review the resource-group what-if:
+only the existing Control-plane host storage's `publisher-work` queue and the original API
+identity's queue-scoped Storage Queue Data Message Sender assignment belong in this increment.
+The deploy command saves the resulting queue origin before uploading application packages,
+so a subsequent run uses that binding. Keep the original API principal ID and Control-plane
+storage settings available; do not substitute telemetry storage or another installation's state.
+`--complete-installation` resumes unfinished stages; it does not reinstall a completed fixed
+program and is not required for this queue upgrade.
+
 Keep images disabled and the evidence-v2 cutoff unchanged during the ordinary upgrade.
 Enabling images or setting the one-time future cutoff requires the separate
 [image/evidence procedure](#image-and-evidence-upgrade-boundary). Do not move an existing cutoff.
@@ -287,7 +298,7 @@ Review a subscription-scope what-if before deployment and require that only the 
 three private endpoints and their DNS zone groups are created.
 
 After deployment, verify approved endpoint connections and the corresponding private DNS records,
-then verify actual timer listener activity and the original publication's transition out of
+then verify the `publisher-work` queue listener and the original publication's transition out of
 `queued`. A Function App showing `Running` and indexed functions is not sufficient: a listener
 can fail to acquire its host-storage lease while the application still reports `Running`.
 Do not submit another publication to work around a task that has never been claimed.

@@ -28,8 +28,10 @@ New forward-only product upgrades are `017_budget_terminal_observation`,
 `023_usd_reservation_resolution`, `024_gateway_usage_attribution`,
 `025_usage_cost_component_prices`, `026_invocation_trace_service_identity`,
 `027_product_schema_alignment`, `028_product_index_alignment`,
-`029_model_intelligent_router`, `030_transport_status_ingestion` and
-`031_model_price_provenance`. They preserve applied migration
+`029_model_intelligent_router`, `030_transport_status_ingestion`,
+`031_model_price_provenance`, `032_publisher_work_delivery`,
+`033_publisher_work_recovery` and `034_model_availability_target_recovery`.
+They preserve applied migration
 bytes and existing usage, financial/audit history and routing identities. The first two add
 immutable admission-bound observations and explicit Owner approval records; elapsed time or
 an HTTP failure alone is not permission to refund unknown usage. Display names no longer
@@ -40,6 +42,14 @@ Migration `031_model_price_provenance` adds the `models_dev` price source and a 
 accepted quote snapshot. It does not change existing rates, model availability, budgets or
 historical usage. Verify preview-without-writes, quote confirmation, manual-price preservation
 and price-source snapshot persistence before enabling the new price synchronization workflow.
+
+Migrations `032_publisher_work_delivery` and `033_publisher_work_recovery` add durable
+Publisher event delivery and keyed recovery. Migration `034_model_availability_target_recovery`
+adds target-level recovery and separates topology evidence from model publication changes.
+Apply the migrations before deploying the matching Publisher consumer, then update the API
+producers. Verify startup and reconnect delivery, queue acknowledgement before deletion,
+same-task recovery and immutable model audit history. These migrations do not deploy the
+queue, grant its sender access or change existing model, budget or usage records.
 
 Run the migration-source and schema-documentation tests locally. On an accurately authorized
 PostgreSQL target, additionally verify parsing, unchanged old checksums/rows, immutable/FK
@@ -117,7 +127,7 @@ Validate cross-target foreign keys, the unique enabled default route, preserved 
 and transactional inventory replacement against a separately authorized PostgreSQL environment.
 Local domain and SQL-source tests are not evidence that a migration has been applied.
 
-For a clean installation, run `uv run python -m backend.migrate` against an authorized new PostgreSQL 16+ database. Verify one `schema_migration` row per numbered migration (currently `001_initial_schema`, `002_apim_request_attempt_identity`, `003_budget_reservation_finalization`, `004_apim_usage_identity_guard`, `005_billable_request_lifecycle`, `006_versioned_budget_evidence`, `007_model_price_source`, `008_price_review_and_guard`, `009_context_tier_pricing`, `010_budget_execution_protocol`, `011_gateway_targets`, `012_apim_onboarding`, `013_multi_target_rollout`, `014_self_hosted_gateway_provisioning`, `015_platform_invocation_trace`, `016_model_availability`, `017_budget_terminal_observation`, `018_budget_reservation_resolution`, `019_runtime_display_name`, `020_failed_publication_spec`, `021_usd_budget_reservations`, `022_subscription_tags`, `023_usd_reservation_resolution`, `024_gateway_usage_attribution`, `025_usage_cost_component_prices`, `026_invocation_trace_service_identity`, `027_product_schema_alignment`, `028_product_index_alignment`, `029_model_intelligent_router`, `030_transport_status_ingestion`, and `031_model_price_provenance`), then run the command again and verify that no migration is reapplied.
+For a clean installation, run `uv run python -m backend.migrate` against an authorized new PostgreSQL 16+ database. Verify one `schema_migration` row per numbered migration (currently `001_initial_schema`, `002_apim_request_attempt_identity`, `003_budget_reservation_finalization`, `004_apim_usage_identity_guard`, `005_billable_request_lifecycle`, `006_versioned_budget_evidence`, `007_model_price_source`, `008_price_review_and_guard`, `009_context_tier_pricing`, `010_budget_execution_protocol`, `011_gateway_targets`, `012_apim_onboarding`, `013_multi_target_rollout`, `014_self_hosted_gateway_provisioning`, `015_platform_invocation_trace`, `016_model_availability`, `017_budget_terminal_observation`, `018_budget_reservation_resolution`, `019_runtime_display_name`, `020_failed_publication_spec`, `021_usd_budget_reservations`, `022_subscription_tags`, `023_usd_reservation_resolution`, `024_gateway_usage_attribution`, `025_usage_cost_component_prices`, `026_invocation_trace_service_identity`, `027_product_schema_alignment`, `028_product_index_alignment`, `029_model_intelligent_router`, `030_transport_status_ingestion`, `031_model_price_provenance`, `032_publisher_work_delivery`, `033_publisher_work_recovery`, and `034_model_availability_target_recovery`), then run the command again and verify that no migration is reapplied.
 
 The initial schema contains no users, credentials, provider connections, runtimes, business models, usage events, or customer data.
 

@@ -1211,6 +1211,25 @@ def deployment_budget_delegation(
     return trust
 
 
+def publisher_queue_upgrade_parameters(
+    runner: CommandRunner, inputs: DeploymentInputs, outputs: Mapping[str, Any],
+) -> JsonObject:
+    settings = current_app_settings(
+        runner, inputs, _output_string(outputs, "controlPlaneFunctionName"),
+    )
+    account = _output_string(settings, "AzureWebJobsStorage__accountName")
+    if not re.fullmatch(r"[a-z0-9]{3,24}", account):
+        raise DeploymentError("Control Plane storage account name is invalid")
+    principal_id = _output_string(outputs, "apiPrincipalId")
+    try:
+        principal_id = str(UUID(principal_id))
+    except ValueError as error:
+        raise DeploymentError("API managed identity principal ID is invalid") from error
+    return _arm_parameter_document({
+        "storageAccountName": account, "apiPrincipalId": principal_id,
+    })
+
+
 def publisher_delivery_settings(
     runner: CommandRunner, inputs: DeploymentInputs, outputs: Mapping[str, Any],
     fixed_descriptor: Mapping[str, Any] | None,
@@ -1329,6 +1348,8 @@ def current_app_settings(
             "post",
             "--url",
             f"https://management.azure.com{resource_id}?api-version=2024-11-01",
+            "--subscription",
+            inputs.subscription,
             "--output",
             "json",
         ]
@@ -2606,7 +2627,9 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
     )
     main_template = REPOSITORY_ROOT / "infra" / "main.bicep"
     release_template = REPOSITORY_ROOT / "infra" / "runtime-release.bicep"
-    if saved_outputs is None or (complete_installation and not pending_installation):
+    publisher_template = REPOSITORY_ROOT / "infra" / "publisher-work-upgrade.bicep"
+    publisher_parameters = None
+    if saved_outputs is None:
         what_if(
             runner,
             inputs,
@@ -2625,13 +2648,18 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
             f"{inputs.resource_prefix}-platform",
         )
         platform_outputs = deployment_outputs(base_result)
-        if complete_installation:
-            assert saved_outputs is not None
-            platform_outputs = {**saved_outputs, **platform_outputs}
         platform_outputs = {**platform_outputs, "pendingInstallation": "platform"}
         _write_outputs(inputs, platform_outputs)
     else:
         platform_outputs = saved_outputs
+        if not platform_outputs.get("publisherQueueOrigin"):
+            publisher_parameters = publisher_queue_upgrade_parameters(
+                runner, inputs, platform_outputs,
+            )
+            what_if_resource_group(
+                runner, inputs, publisher_template, publisher_parameters,
+                f"{inputs.resource_prefix}-publisher-work",
+            )
         if pending_stage == "platform":
             observer_document = observer_parameters(
                 inputs, platform_outputs, secrets_, observer_source_version(runner),
@@ -2667,6 +2695,16 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
         if args.action == "plan":
             return
         _confirm_deployment(args.yes)
+    if publisher_parameters is not None:
+        upgraded = deployment_outputs(deploy_resource_group_template(
+            runner, inputs, publisher_template, publisher_parameters,
+            f"{inputs.resource_prefix}-publisher-work",
+        ))
+        platform_outputs = {
+            **platform_outputs,
+            "publisherQueueOrigin": _output_string(upgraded, "publisherQueueOrigin"),
+        }
+        _write_outputs(inputs, platform_outputs)
     _output_string(platform_outputs, "publisherQueueOrigin")
     version = source_version(runner)
     observer_version = observer_source_version(runner)
@@ -2701,7 +2739,7 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
         f"{inputs.resource_prefix}-observer",
     )
     observer_outputs = deployment_outputs(observer_result)
-    if saved_outputs is None or pending_installation or complete_installation:
+    if saved_outputs is None or pending_installation:
         platform_outputs = {
             **platform_outputs, **observer_outputs, "pendingInstallation": "observer",
         }
@@ -2720,11 +2758,11 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
     fixed_descriptor = None
     telemetry_settings = None
     delegation = deployment_budget_delegation(runner, inputs, platform_outputs) if (
-        saved_outputs is None or pending_installation or complete_installation
+        saved_outputs is None or pending_installation
         or api_settings.get("BUDGET_EXECUTION_ENABLED", "false").casefold() == "true"
     ) else None
     if recovery is None and (
-        saved_outputs is None or pending_installation or complete_installation
+        saved_outputs is None or pending_installation
     ):
         fixed_descriptor = initialize_fixed_program(
             runner, inputs, {**platform_outputs, **observer_outputs}, api_settings, delegation,
@@ -2796,8 +2834,6 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
         }
         if any(completed_outputs.get(key) != value for key, value in original_outputs.items()):
             raise DeploymentError("Completing installation changed an existing output binding")
-        if pending_stage is None:
-            completed_outputs = original_outputs
     _write_outputs(inputs, completed_outputs)
     print("Turnstile deployment completed.")
     print(f"Open: {api_url}")
@@ -2833,7 +2869,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--complete-installation",
         action="store_true",
-        help="Complete fixed-program installation using the original resources and outputs.",
+        help="Resume an incomplete installation using its original resources and outputs; "
+        "an already completed fixed program is not reinitialized.",
     )
     parser.add_argument(
         "--allow-dirty",
