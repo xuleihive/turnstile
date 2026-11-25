@@ -327,12 +327,15 @@ def test_postgres_successful_connectivity_probe_brings_native_recheck_forward(
 def test_published_model_readback_tracks_initialization_without_unlocking_new_topology(
     pricing_postgres: tuple[str, Event], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from fastapi.testclient import TestClient
+
     from backend.api import app
     from backend.http import service_dependencies
     from backend.http.dependencies import get_repository
     from backend.http.session import get_auth_store
-    from tests.platform.api.api_support import MEMBER_SESSION, OWNER_SESSION, StubAuthStore, client
+    from tests.platform.api.api_support import MEMBER_SESSION, OWNER_SESSION, StubAuthStore
 
+    client = TestClient(app)
     info, _ = pricing_postgres
     gateway, provider, runtime, old, new, deployment = (uuid4() for _ in range(6))
     repository = PostgreSqlOpsDbProxy(info)
@@ -446,6 +449,7 @@ def test_published_model_readback_tracks_initialization_without_unlocking_new_to
             assert denied.status_code == 403
             prepare.assert_not_called()
     finally:
+        client.close()
         repository.close()
 
 
