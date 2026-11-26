@@ -83,9 +83,12 @@ from turnstile_core.persistence.repository_support import ModelActivationValidat
 def test_fixed_route_operation_reader_is_bounded_readonly_and_identity_bound(
     defect: str | None,
 ) -> None:
+    from threading import Barrier
+
     settings = publisher_settings()
     policy = "<policies><inbound><base/></inbound><backend><base/></backend></policies>"
     requests: list[httpx.Request] = []
+    simultaneous = Barrier(2)
     resource = (f"/subscriptions/{settings.azure_subscription_id}/resourceGroups/"
                 f"{settings.apim_resource_group}/providers/Microsoft.ApiManagement/service/"
                 f"{settings.apim_service_name}/apis/{settings.apim_api_id};rev=1/operations/")
@@ -105,11 +108,15 @@ def test_fixed_route_operation_reader_is_bounded_readonly_and_identity_bound(
             if defect == "method":
                 row["properties"]["method"] = "DELETE"
             return httpx.Response(200, json={
-                "value": [row, row] if defect == "duplicate" else [row],
+                "value": [row, row] if defect == "duplicate" else [row, {
+                    "id": resource + "models", "name": "models",
+                    "properties": {"method": "GET", "urlTemplate": "/models"},
+                }],
             })
+        simultaneous.wait(timeout=2)
         if defect == "missing-policy":
             return httpx.Response(404)
-        assert request.url.params["format"] == "rawxml"
+        assert request.url.params["format"] == "xml"
         return httpx.Response(200, json={"properties": {"value": policy}})
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as transport:
@@ -124,8 +131,9 @@ def test_fixed_route_operation_reader_is_bounded_readonly_and_identity_bound(
         else:
             assert client.route_program_operations("1") == {
                 "microsoft-decision": ("POST", "/providers/microsoft/v1/systemone", policy),
+                "models": ("GET", "/models", policy),
             }
-    assert len(requests) <= 2
+    assert len(requests) <= 3
 
 
 @pytest.mark.parametrize("defect", [None, "revision", "etag", "release"])
@@ -236,12 +244,16 @@ def test_route_backend_creation_unknown_is_recoveronly_and_keeps_exact_tls_contr
 def test_route_pool_preparation_caps_four_creates_and_resumes_from_exact_readback(
     maximum_pool: bool,
 ) -> None:
+    from threading import Barrier
+
     settings = publisher_settings().model_copy(update={"apim_gateway_profile_id": APIM_ID})
     scope = RouteScope(target_id=str(APIM_ID), api_id=settings.apim_api_id, gateway_id="managed")
     rows: dict[str, dict[str, Any]] = {}
     writes: list[str] = []
     reads: list[str] = []
     intents: list[dict[str, Any]] = []
+    simultaneous = Barrier(2)
+    verify_parallel = False
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "PUT":
@@ -250,6 +262,10 @@ def test_route_pool_preparation_caps_four_creates_and_resumes_from_exact_readbac
             rows[request.url.path] = json.loads(request.content)["properties"]
             return httpx.Response(201, json={"properties": rows[request.url.path]})
         reads.append(request.url.path)
+        if verify_parallel and request.url.path.rsplit("/", 1)[-1] in {
+            "unit-pool", "unit-member-0",
+        }:
+            simultaneous.wait(timeout=2)
         return httpx.Response(200, json={"properties": rows[request.url.path]}) \
             if request.url.path in rows else httpx.Response(404)
 
@@ -299,7 +315,9 @@ def test_route_pool_preparation_caps_four_creates_and_resumes_from_exact_readbac
         client.prepare_route_pool(connection, backends, lambda intent: intents.append(intent))
         assert len(writes) == resource_count
         reads.clear()
+        verify_parallel = True
         assert client.verify_route_pool(connection) == connection.dependency_sha256
+        verify_parallel = False
         assert len(reads) == resource_count
         assert set(reads) == set(rows)
         if maximum_pool:
@@ -384,6 +402,164 @@ def test_route_pool_waits_for_apim_to_mark_new_key_vault_references_secret() -> 
         assert len(writes) == 1 + len(pool.members) + len(pool.credential_versions)
 
 
+@pytest.mark.parametrize("state", ["Creating", "Updating", "InProgress", "UnknownState"])
+def test_route_pool_public_metadata_waits_for_apim_provisioning(state: str) -> None:
+    properties = {
+        "displayName": "unit-route-data",
+        "secret": False,
+        "value": "unit-deployment",
+        "provisioningState": state,
+    }
+    with pytest.raises(
+        RetryablePublicationError, match="public metadata.*not yet ready",
+    ) as pending:
+        AzureApimPublisherClient._verify_route_header_value(
+            "unit-route-data", "unit-deployment", properties,
+        )
+    assert "provisioningState" in str(pending.value)
+    assert "unit-deployment" not in str(pending.value)
+
+    properties["provisioningState"] = "Succeeded"
+    AzureApimPublisherClient._verify_route_header_value(
+        "unit-route-data", "unit-deployment", properties,
+    )
+    properties["value"] = "unit-unapproved-deployment"
+    with pytest.raises(PolicyCompilationError, match="public metadata readback changed"):
+        AzureApimPublisherClient._verify_route_header_value(
+            "unit-route-data", "unit-deployment", properties,
+        )
+
+
+def test_route_pool_public_metadata_failed_is_terminal() -> None:
+    value = "unit-private-metadata-value"
+    properties = {
+        "displayName": "unit-route-data",
+        "secret": False,
+        "value": value,
+        "provisioningState": "Failed",
+    }
+    with pytest.raises(
+        PolicyCompilationError, match="public metadata readback changed",
+    ) as failed:
+        AzureApimPublisherClient._verify_route_header_value(
+            "unit-route-data", value, properties,
+        )
+    assert "provisioningState" in str(failed.value)
+    assert value not in str(failed.value)
+
+
+@pytest.mark.parametrize("state", ["Succeeded", "InProgress"])
+@pytest.mark.parametrize(("changes", "field"), [
+    ({"displayName": "unit-unapproved-name"}, "displayName"),
+    ({"secret": True}, "secret"),
+    ({"secret": 0}, "secret"),
+    ({"value": "unit-unapproved-value"}, "value"),
+    ({"keyVault": {"secretIdentifier": "unit-private-reference"}}, "keyVault"),
+    ({"unexpected": "unit-private-extra-value"}, "unexpected_fields"),
+])
+def test_route_pool_public_metadata_mismatch_diagnostics_are_safe(
+    state: str, changes: dict[str, Any], field: str,
+) -> None:
+    properties = {
+        "displayName": "unit-route-data",
+        "secret": False,
+        "value": "unit-private-metadata-value",
+        "provisioningState": state,
+        **changes,
+    }
+    with pytest.raises(
+        PolicyCompilationError, match="public metadata readback changed",
+    ) as failed:
+        AzureApimPublisherClient._verify_route_header_value(
+            "unit-route-data", "unit-private-metadata-value", properties,
+        )
+    assert field in str(failed.value)
+    assert "unit-" not in str(failed.value)
+
+
+@pytest.mark.parametrize("include_state", [False, True])
+def test_route_pool_public_metadata_succeeded_readback_is_unchanged(
+    include_state: bool,
+) -> None:
+    properties: dict[str, Any] = {
+        "displayName": "unit-route-data", "secret": False, "value": "unit-deployment",
+    }
+    if include_state:
+        properties["provisioningState"] = "Succeeded"
+    AzureApimPublisherClient._verify_route_header_value(
+        "unit-route-data", "unit-deployment", properties,
+    )
+
+
+def test_route_pool_public_metadata_invalid_properties_are_safe() -> None:
+    with pytest.raises(
+        PolicyCompilationError, match="public metadata readback changed",
+    ) as failed:
+        AzureApimPublisherClient._verify_route_header_value(
+            "unit-route-data", "unit-private-metadata-value", None,
+        )
+    assert "properties" in str(failed.value)
+    assert "unit-" not in str(failed.value)
+
+
+def test_route_pool_public_metadata_recovers_without_repeating_creation() -> None:
+    settings = publisher_settings().model_copy(update={"apim_gateway_profile_id": APIM_ID})
+    scope = RouteScope(target_id=str(APIM_ID), api_id=settings.apim_api_id, gateway_id="managed")
+    rows: dict[str, dict[str, Any]] = {}
+    writes: list[str] = []
+    public_ready = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "PUT":
+            writes.append(path)
+            rows[path] = json.loads(request.content)["properties"]
+            return httpx.Response(202)
+        if path not in rows:
+            return httpx.Response(404)
+        properties = rows[path]
+        if path.endswith("/namedValues/unit-route-data"):
+            properties = {**properties, "provisioningState":
+                          "Succeeded" if public_ready else "Creating"}
+        return httpx.Response(200, json={"properties": properties})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as transport:
+        tokens = Mock()
+        tokens.token.return_value = "unit-only-token"
+        client = AzureApimPublisherClient(settings, token_provider=tokens, client=transport)
+        backends = tuple(BackendResource(
+            f"unit-member-{index}", "unit", "https://unit.example.test", (), None,
+        ) for index in range(2))
+        members = tuple(RoutePoolMember(
+            runtime_id=str(UUID(int=index + 1)), backend_id=backend.id,
+            dependency_sha256=document_digest(client.route_backend_properties(backend)),
+            priority=index, weight=1,
+        ) for index, backend in enumerate(backends))
+        pool = RouteBackendPool(members=members, rate_limit=GatewayRateLimitResilience(
+            max_attempts_per_request=2, retry_interval_seconds=1, first_fast_retry=True,
+            circuit_breaker=GatewayRateLimitCircuitBreaker(failure_count=1, interval_seconds=60,
+                trip_duration_seconds=60, accept_retry_after=True),
+        ), header_values={"unit-route-data": "unit-deployment"})
+        native_pool = BackendPoolResource(id="unit-pool", title="unit", url="", members=tuple(
+            BackendPoolMemberResource(member.backend_id, member.priority, member.weight)
+            for member in members
+        ))
+        connection = ConnectionRevision(
+            scope=scope, revision_id=str(UUID(int=34)), backend_id="unit-pool",
+            origin="https://unit.example.test", path="/chat/completions", pool=pool,
+            credential=RouteCredential(mode="none"),
+            dependency_sha256=document_digest(client.route_backend_properties(native_pool)),
+        )
+        intents: list[dict[str, Any]] = []
+        with pytest.raises(RetryablePublicationError, match="public metadata.*not yet ready"):
+            client.prepare_route_pool(connection, backends, intents.append)
+        assert len(writes) == len(intents) == 1
+        public_ready = True
+        client.prepare_route_pool(connection, backends, intents.append)
+        assert len(writes) == len(set(writes)) == len(intents) == 4
+        assert client.verify_route_pool(connection) == connection.dependency_sha256
+
+
 @pytest.mark.parametrize("payload", [
     {}, {"value": [], "nextLink": "https://example.test/next"},
     {"value": [{"actions": ["*"], "condition": "unverified"}]},
@@ -395,7 +571,10 @@ def test_permission_inventory_rejects_incomplete_evidence(payload: object) -> No
 
 
 @pytest.mark.parametrize("granted", [False, True])
-def test_observer_permission_preflight_is_named_value_scoped(granted: bool) -> None:
+@pytest.mark.parametrize("http_status", [200, 401, 403, 429, 500, 502, 503, 504])
+def test_observer_permission_preflight_is_named_value_scoped(
+    granted: bool, http_status: int,
+) -> None:
     action = "Microsoft.ApiManagement/service/namedValues/listValue/action"
     calls: list[httpx.Request] = []
 
@@ -405,13 +584,22 @@ def test_observer_permission_preflight_is_named_value_scoped(granted: bool) -> N
         assert request.url.path.endswith(
             "/namedValues/unit-observer-key/providers/Microsoft.Authorization/permissions"
         )
-        return httpx.Response(200, json={"value": [{"actions": [action] if granted else []}]})
+        return httpx.Response(http_status, json={
+            "value": [{"actions": [action] if granted else []}],
+        })
 
     client = AzureApimPublisherClient(
         publisher_settings(), cast(Any, StubTokenProvider()),
         httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    if granted:
+    if http_status == 429 or http_status >= 500:
+        with pytest.raises(RetryablePublicationError, match=f"HTTP {http_status}"):
+            client.verify_observer_permissions("unit-observer-key")
+    elif http_status != 200:
+        with pytest.raises(PublisherPermissionError) as failed:
+            client.verify_observer_permissions("unit-observer-key")
+        assert failed.value.missing_actions == ()
+    elif granted:
         client.verify_observer_permissions("unit-observer-key")
     else:
         with pytest.raises(PublisherPermissionError) as failed:
@@ -1778,9 +1966,11 @@ def test_activation_failure_after_promotion_converges_without_failed_state() -> 
 
     repository.activate_gateway_publication = flaky_activate  # type: ignore[method-assign]
     converging = worker.run_once("worker-a")
-    active = worker.run_once("worker-a")
 
     assert converging is not None and converging.status == "promoting"
+    assert worker.run_once("worker-a") is None
+    repository.gateway_publication_outbox[0]["available_at"] = converging.updated_at
+    active = worker.run_once("worker-a")
     assert active is not None and active.status == "active"
 
 def test_arm_client_clones_revision_from_current_api() -> None:
@@ -1860,7 +2050,7 @@ def test_arm_client_reads_current_policy_wire_formats(
         assert request.url.path.endswith(
             "/apis/turnstile-llm;rev=1/policies/policy"
         )
-        assert request.url.params["format"] == "rawxml"
+        assert request.url.params["format"] == "xml"
         return httpx.Response(
             200,
             text=body,
@@ -1878,7 +2068,7 @@ def test_arm_client_reads_current_policy_wire_formats(
     )) == expected
     assert client.current_api_policy() == ("1", expected)
     assert [request.url.params.get("format") for request in requests] == [
-        None, None, "xml", "rawxml", None,
+        None, None, "xml", "xml", None,
     ]
 
 
@@ -1999,7 +2189,7 @@ def test_runtime_fixed_program_verification_reads_raw_policy_with_unchanged_guar
             assert management._policy_value(
                 policy_path, before_request=before_request,
             ) == program.parent_policy
-            assert before_request.call_count == 4 + int(raw_expression_characters)
+            assert before_request.call_count == 4
             with monkeypatch.context() as interrupted:
                 interrupted.setattr(management, "_request", Mock(side_effect=httpx.ReadTimeout(
                     "Offline policy read timeout",
@@ -2033,7 +2223,7 @@ def test_policy_representation_fallback_only_handles_xml_syntax(failure: str) ->
         else:
             with pytest.raises((PolicyCompilationError, httpx.HTTPStatusError)):
                 client._policy_value("/apis/turnstile-llm;rev=1/policies/policy")
-    assert formats == (["rawxml", "xml"] if failure == "invalid-xml" else ["rawxml"])
+    assert formats == (["xml", "rawxml"] if failure == "invalid-xml" else ["xml"])
 
 
 @pytest.mark.parametrize("observed", [
@@ -2383,7 +2573,10 @@ def test_arm_client_inspects_recorded_release_dependencies(
     ) is (failure == "mismatched_named_value")
 
 
-def test_gc_plan_protects_policy_and_pool_references() -> None:
+@pytest.mark.parametrize(
+    "failed_manifest_field", [None, "route_preparation", "route_dependencies", "route_rollback"],
+)
+def test_gc_plan_protects_policy_and_pool_references(failed_manifest_field: str | None) -> None:
     release, _ = _active_bedrock_release()
     assert release.apim_revision is not None
     current = release.model_copy(
@@ -2598,11 +2791,18 @@ def test_gc_plan_protects_policy_and_pool_references() -> None:
         StubTokenProvider(),
         httpx.Client(transport=httpx.MockTransport(handler)),
     )
+    releases = [expired, current, product_linked]
+    if failed_manifest_field is not None:
+        releases.append(release.model_copy(update={
+            "id": UUID("f0000000-0000-4000-8000-000000000004"),
+            "status": "failed", "apim_revision": None, "policy_sha256": None,
+            "resource_manifest": {failed_manifest_field: {}},
+        }))
     evidence = client.plan_release_garbage_collection(
-        [expired, current, product_linked], {str(current.id)}
+        releases, {str(current.id)}
     )
     repeated = client.plan_release_garbage_collection(
-        [expired, current, product_linked], {str(current.id)}
+        releases, {str(current.id)}
     )
     candidates = {
         (value["resource_type"], value["resource_id"])
@@ -2620,6 +2820,25 @@ def test_gc_plan_protects_policy_and_pool_references() -> None:
     assert ("named_value", "named-value-protected") not in candidates
     assert ("named_value", "backend-named-value") not in candidates
     assert ("api_revision", "product-protected-revision") not in candidates
+
+
+@pytest.mark.parametrize(
+    "manifest_field", ["fixed_route_program", "fixed_route_snapshot", "route_configuration"],
+)
+def test_gc_plan_requires_installed_route_evidence(manifest_field: str) -> None:
+    release, _ = _active_bedrock_release()
+    release = release.model_copy(update={
+        "status": "failed", "resource_manifest": {manifest_field: {}},
+    })
+    client = AzureApimPublisherClient(
+        publisher_settings(), StubTokenProvider(),
+        httpx.Client(transport=httpx.MockTransport(
+            lambda request: pytest.fail("Incomplete route evidence must fail before APIM reads"),
+        )),
+    )
+
+    with pytest.raises(PolicyCompilationError, match="complete confirmed configuration evidence"):
+        client.plan_release_garbage_collection([release], {str(release.id)})
 
 
 def test_gc_plan_rejects_pagination_outside_the_configured_apim_service() -> None:

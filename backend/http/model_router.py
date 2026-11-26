@@ -126,7 +126,7 @@ def list_assigned_model_routers(
     settings: Config,
     user_id: Annotated[str | None, Query(min_length=1, max_length=320)] = None,
 ) -> ModelRouterAssignedList:
-    if user_id and user_id != identity.email:
+    if user_id and user_id not in {identity.email, identity.effective_user_id}:
         catalog = merge_application_owners(
             merge_observed_users(enterprise_catalog(), repository.observed_users()),
             repository.application_owners(),
@@ -141,7 +141,7 @@ def list_assigned_model_routers(
             )
         assignee = user_id
     else:
-        assignee = identity.email
+        assignee = identity.effective_user_id
     return service.assigned(assignee)
 
 

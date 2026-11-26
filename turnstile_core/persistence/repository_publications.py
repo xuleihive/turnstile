@@ -31,6 +31,7 @@ from .repository_support import (
     _model_removal_manifest,
     _program_migration_manifest,
     _program_migration_retry,
+    _publication_idempotency_digests,
     _require_program_migration_activation,
     _route_reconcile_credential_read_denied,
     _route_reconcile_preparation_failed,
@@ -211,14 +212,37 @@ class PostgreSqlPublicationRepositoryMixin:
                     manifest = validate_manifest(
                         previous, desired_spec, desired_spec_sha256, initial_manifest,
                     )
-            existing = connection.execute(
-                """SELECT * FROM gateway_publication
+            existing = None
+            for digest in _publication_idempotency_digests(
+                desired_spec, desired_spec_sha256, publication_kind, initial_manifest,
+            ):
+                existing = connection.execute(
+                    """SELECT * FROM gateway_publication
                                      WHERE gateway_profile_id = %s AND desired_spec_sha256 = %s
                                          AND status NOT IN ('superseded', 'rolled_back')
                                      ORDER BY generation DESC
                                      LIMIT 1""",
-                (gateway_profile_id, desired_spec_sha256),
-            ).fetchone()
+                    (gateway_profile_id, digest),
+                ).fetchone()
+                if existing is not None:
+                    break
+            if existing is None and publication_kind == "model_add" and any(
+                binding["model"].get("price_source") == "models_dev"
+                and binding["model"].get("price_source_snapshot") is not None
+                for binding in desired_spec["bindings"]
+            ):
+                previous_quotes = connection.execute(
+                    """SELECT * FROM gateway_publication
+                       WHERE gateway_profile_id = %s AND publication_kind = 'model_add'
+                         AND status NOT IN ('superseded', 'rolled_back')
+                       ORDER BY generation DESC""",
+                    (gateway_profile_id,),
+                ).fetchall()
+                existing = next((row for row in previous_quotes
+                    if row["desired_spec_sha256"] in _publication_idempotency_digests(
+                        desired_spec, desired_spec_sha256, publication_kind, initial_manifest,
+                        legacy_spec=row["desired_spec"],
+                    )), None)
             if existing is not None and model_addition and existing["status"] == "active":
                 removed = connection.execute(
                     """SELECT id FROM gateway_publication
@@ -260,7 +284,12 @@ class PostgreSqlPublicationRepositoryMixin:
                          or preparation_failed)
                     and existing["status"] == "failed"
                     and existing.get("base_release_id") == expected_base_release_id
-                    and existing.get("desired_spec") == dict(desired_spec)
+                    and (existing.get("desired_spec") == dict(desired_spec)
+                        or publication_kind == "model_add"
+                        and existing["desired_spec_sha256"] in _publication_idempotency_digests(
+                            desired_spec, desired_spec_sha256, publication_kind, initial_manifest,
+                            legacy_spec=existing["desired_spec"],
+                        ))
                     and (existing.get("resource_manifest") == manifest
                         or (preparation_failed and not manifest))
                     and existing.get("apim_revision") is None
@@ -1403,15 +1432,17 @@ class PostgreSqlPublicationRepositoryMixin:
         return cast(Sequence[dict[str, Any]], rows)
 
     def claim_gateway_release_operation(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, operation_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         with self._connection() as connection, connection.transaction():
             operation = connection.execute(
                 """SELECT * FROM gateway_release_operation
                    WHERE status NOT IN ('succeeded', 'failed', 'restored')
                      AND (lease_expires_at IS NULL OR lease_expires_at < now())
+                                         AND (%s::uuid IS NULL OR id = %s)
                    ORDER BY created_at, id
-                   FOR UPDATE SKIP LOCKED LIMIT 1"""
+                                     FOR UPDATE SKIP LOCKED LIMIT 1""",
+                                (operation_id, operation_id),
             ).fetchone()
             if operation is None:
                 return None
@@ -1849,7 +1880,7 @@ class PostgreSqlPublicationRepositoryMixin:
         return cast(dict[str, Any] | None, row)
 
     def claim_gateway_publication(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, publication_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         with self._connection() as connection, connection.transaction():
             row = connection.execute(
@@ -1857,11 +1888,11 @@ class PostgreSqlPublicationRepositoryMixin:
                    SELECT outbox.id, outbox.publication_id
                    FROM gateway_publication_outbox outbox
                    JOIN gateway_publication publication ON publication.id = outbox.publication_id
-                   WHERE (
+                   WHERE (%s::uuid IS NULL OR outbox.publication_id = %s) AND ((
                        outbox.status = 'queued' AND outbox.available_at <= now()
                    ) OR (
                        outbox.status = 'leased' AND outbox.lease_expires_at < now()
-                   )
+                   ))
                    ORDER BY outbox.id
                    FOR UPDATE OF outbox SKIP LOCKED
                    LIMIT 1
@@ -1878,7 +1909,7 @@ class PostgreSqlPublicationRepositoryMixin:
                        started_at = COALESCE(publication.started_at, now()), updated_at = now()
                    FROM claimed WHERE publication.id = claimed.publication_id
                    RETURNING publication.*""",
-                (worker_id, lease_seconds),
+                     (publication_id, publication_id, worker_id, lease_seconds),
             ).fetchone()
         return cast(dict[str, Any], row)
 
@@ -2192,9 +2223,13 @@ class PostgreSqlPublicationRepositoryMixin:
             connection.execute(
                 """UPDATE gateway_publication_outbox
                    SET status = %s, lease_owner = NULL, lease_expires_at = NULL,
-                       available_at = now(), updated_at = now()
+                       available_at = now() + make_interval(secs => %s), updated_at = now()
                    WHERE publication_id = %s AND status IN ('queued', 'leased')""",
-                ("completed" if terminal or paused else "queued", publication_id),
+                (
+                    "completed" if terminal or paused else "queued",
+                    10 if expected_status == status and updates.get("error_code") else 0,
+                    publication_id,
+                ),
             )
             connection.execute(
                 """INSERT INTO gateway_publication_audit (
@@ -2768,8 +2803,9 @@ class PostgreSqlPublicationRepositoryMixin:
                            model_id, price_source, price_reference, price_discount_percent,
                            list_input_cost_per_million, list_output_cost_per_million,
                            list_cached_cost_per_million, list_cache_write_cost_per_million,
-                           price_synced_at, price_sync_status, context_price_tiers
-                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                           price_synced_at, price_sync_status, context_price_tiers,
+                           price_source_snapshot
+                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (
                         model["id"], model_spec.get("price_source", "manual"),
                         model_spec.get("price_reference"), model_spec.get("price_discount_percent"),
@@ -2778,11 +2814,21 @@ class PostgreSqlPublicationRepositoryMixin:
                         model_spec.get("list_cached_cost_per_million"),
                         model_spec.get("list_cache_write_cost_per_million"),
                         publication["created_at"]
-                        if model_spec.get("price_source", "manual") != "manual" else None,
-                        "ok" if model_spec.get("price_source", "manual") != "manual" else None,
+                        if model_spec.get("price_source", "manual") != "manual"
+                        and model_spec.get("price_reference") else None,
+                        "ok" if model_spec.get("price_source", "manual") != "manual"
+                        and model_spec.get("price_reference") else None,
                         Jsonb(model_spec.get("context_price_tiers") or []),
+                        Jsonb(model_spec["price_source_snapshot"])
+                        if model_spec.get("price_source_snapshot") is not None else None,
                     ),
                 )
+                if pricing := model_spec.get("price_configuration"):
+                    from .repository_registry import PostgreSqlRegistryRepositoryMixin
+
+                    PostgreSqlRegistryRepositoryMixin._write_price(
+                        connection, "model", model["id"], pricing,
+                    )
             self._sync_active_route_bindings(connection, publication)
             row = self._complete_gateway_activation(
                 connection, publication, publication_id, actor

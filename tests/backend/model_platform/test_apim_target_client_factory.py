@@ -268,3 +268,29 @@ def test_compatibility_credentials_refuse_another_target() -> None:
 def test_observer_target_configuration_is_an_explicit_secure_origin(url: str) -> None:
     with pytest.raises(ValidationError):
         configured(apim_usage_observers={TARGET: {"url": url, "key_named_value": "observer-key"}})
+
+
+@pytest.mark.parametrize(("has_observer", "registry", "error"), [
+    (True, True, None),
+    (False, True, "requires an APIM usage observer"),
+    (True, False, "require the APIM target registry"),
+])
+def test_control_plane_accepts_target_observers_without_a_legacy_observer(
+    has_observer: bool, registry: bool, error: str | None,
+) -> None:
+    changes = {
+        "control_plane_enabled": True,
+        "apim_target_registry_enabled": registry,
+        "apim_usage_observer_url": None,
+        "apim_usage_observer_key_named_value": None,
+        "apim_usage_observers": {
+            TARGET: {"url": "https://observer.example.test", "key_named_value": "observer-key"},
+        } if has_observer else {},
+    }
+    if error is not None:
+        with pytest.raises(ValidationError, match=error):
+            configured(**changes)
+        return
+    settings = configured(**changes)
+    assert settings.control_plane_enabled
+    assert TARGET in settings.apim_usage_observers

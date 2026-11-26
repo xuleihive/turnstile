@@ -37,6 +37,10 @@ class ModelAvailabilityConflict(ValueError):
     pass
 
 
+class ModelAvailabilityCoverageRequired(ModelAvailabilityConflict):
+    pass
+
+
 class ModelAvailabilityUnavailable(RuntimeError):
     pass
 

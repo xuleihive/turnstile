@@ -41,6 +41,7 @@ from turnstile_core.domain.model_availability import (
     ModelAvailabilityConfirmationPlan,
     ModelAvailabilityConflict,
     ModelAvailabilityCoverage,
+    ModelAvailabilityCoverageRequired,
     ModelAvailabilityNodeLease,
     ModelAvailabilityOperation,
     ModelAvailabilityPolicyAdoption,
@@ -103,6 +104,7 @@ from turnstile_core.persistence.repository_registry import PostgreSqlRegistryRep
 from turnstile_core.services.gateway_release_operation_worker import GatewayReleaseOperationWorker
 from turnstile_core.services.model_availability import (
     ModelAvailabilityCoordinator,
+    ModelAvailabilityService,
     ModelAvailabilityWorker,
     project_model_availability,
 )
@@ -155,6 +157,59 @@ def test_model_inventory_requires_every_own_target_without_unrelated_targets() -
     assert _model_inventory(model_id, inventory, {}) == {}
 
 
+@pytest.mark.parametrize("verification_fails", [False, True])
+def test_model_command_verifies_stale_coverage_before_retrying_exact_command(
+    verification_fails: bool,
+) -> None:
+    model_id = UUID(int=2)
+    command = ModelAvailabilityCommand(enabled=False, expected_revision=1, idempotency_key=uuid4())
+    repository, prepared, operation = Mock(), Mock(), Mock()
+    repository.change_model_availability.side_effect = [
+        ModelAvailabilityCoverageRequired("Stale coverage"), operation,
+    ]
+    if verification_fails:
+        prepared.side_effect = ModelAvailabilityUnavailable("Gateway is unavailable")
+    service = ModelAvailabilityService(repository, prepare=prepared)
+    service.inventory()
+    prepared.assert_not_called()
+    repository.list_model_availability.assert_called_once_with(on_demand=True)
+    if verification_fails:
+        with pytest.raises(ModelAvailabilityUnavailable, match="Gateway is unavailable"):
+            service.change(model_id, command, "unit-owner")
+        repository.change_model_availability.assert_called_once_with(
+            model_id, command, "unit-owner",
+        )
+    else:
+        assert service.change(model_id, command, "unit-owner") is operation
+        assert [record.args for record in repository.change_model_availability.call_args_list] == [
+            (model_id, command, "unit-owner"), (model_id, command, "unit-owner"),
+        ]
+    prepared.assert_called_once_with(model_id)
+
+
+@pytest.mark.parametrize("failure", [None, "coverage", "revision", "unavailable"])
+def test_model_command_delegates_once_with_exact_identity_and_preserved_errors(
+    failure: str | None,
+) -> None:
+    model_id = UUID(int=2)
+    command = ModelAvailabilityCommand(enabled=False, expected_revision=1, idempotency_key=uuid4())
+    repository, prepare, submit, operation = Mock(), Mock(), Mock(), Mock()
+    if failure == "revision":
+        submit.side_effect = ModelAvailabilityConflict("revision")
+    elif failure == "unavailable":
+        submit.side_effect = ModelAvailabilityUnavailable("unsupported")
+    submit.return_value = operation
+    service = ModelAvailabilityService(repository, prepare=prepare, submit=submit)
+    if failure in {"revision", "unavailable"}:
+        with pytest.raises((ModelAvailabilityConflict, ModelAvailabilityUnavailable)):
+            service.change(model_id, command, "unit-owner")
+    else:
+        assert service.change(model_id, command, "unit-owner") is operation
+    repository.change_model_availability.assert_not_called()
+    prepare.assert_not_called()
+    submit.assert_called_once_with(model_id, command, "unit-owner")
+
+
 @pytest.mark.parametrize("related", [False, True])
 def test_model_command_does_not_depend_on_unrelated_gateway_coverage(related: bool) -> None:
     model_id, own, other = UUID(int=801), UUID(int=802), UUID(int=803)
@@ -205,6 +260,17 @@ def test_projection_retries_conflicts_and_reads_back_the_exact_revision() -> Non
     assert project_model_availability(repository, store, desired.model_id) == desired
     assert store.replace_if_match.call_args.args[-1] == '"second"'
     assert store.replace_if_match.call_count == 2
+
+
+def test_automatic_recovery_never_rewrites_an_exact_or_superseded_projection() -> None:
+    desired = ModelAvailabilityState(model_id=UUID(int=2), revision=2, enabled=False)
+    repository, store = Mock(), Mock()
+    repository.get_model_availability_state.return_value = desired
+    store.read_versioned_entity.return_value = (desired.entity(), '"exact"')
+    assert project_model_availability(repository, store, desired.model_id) == desired
+    with pytest.raises(ModelAvailabilityUnavailable, match="revision changed"):
+        project_model_availability(repository, store, desired.model_id, expected_revision=1)
+    store.replace_if_match.assert_not_called()
 
 
 @pytest.mark.parametrize("change", [{"revision": 3}, {"enabled": True}])
@@ -683,6 +749,28 @@ def gateway_availability_fixture(
         resource_id=f"/subscriptions/{UUID(int=20)}/resourceGroups/unit/providers/Microsoft.ApiManagement/service/unit",
     )
     return verifier, state, requests
+
+
+@pytest.mark.parametrize("defect", [None, "missing_probe", "missing_revision_policy"])
+def test_target_recovery_repairs_projection_after_admission_before_catalog(
+    defect: str | None,
+) -> None:
+    verifier, _, requests = gateway_availability_fixture(defect)
+
+    def repair() -> None:
+        assert requests and all(request.method == "HEAD" for request in requests)
+
+    verifier.repair_projections = Mock(side_effect=repair)
+    with verifier.client:
+        if defect:
+            with pytest.raises(ModelAvailabilityUnavailable):
+                verifier.verify("a" * 64, [])
+            verifier.repair_projections.assert_not_called()
+            assert verifier.confirmation_plan is None
+        else:
+            assert verifier.verify("a" * 64, []).target_id == verifier.target_id
+            verifier.repair_projections.assert_called_once_with()
+            assert any(request.method == "GET" for request in requests)
 
 
 @pytest.mark.parametrize(
@@ -1433,7 +1521,9 @@ def test_coordinator_preserves_unknown_target_and_includes_retired_deployments()
         coverage = verifier.verify("a" * 64, [])
     repository, clients = Mock(), Mock()
     client = Mock(spec=AzureApimPublisherClient)
-    clients.resolve.return_value = Mock(client=client)
+    clients.resolve.side_effect = lambda target: Mock(
+        client=client if target == UUID(int=12) else None,
+    )
     repository.get_model_availability_coverage.side_effect = (
         lambda target: coverage if target == UUID(int=12) else None
     )
@@ -1446,7 +1536,9 @@ def test_coordinator_preserves_unknown_target_and_includes_retired_deployments()
     assert [result.status for result in results] == ["verified", "unknown"]
     assert results[1].target_id == UUID(int=13)
     assert results[1].reason == "model_availability_capability_unverified"
-    clients.resolve.assert_called_once_with(UUID(int=12))
+    clients.resolve.assert_any_call(UUID(int=12))
+    clients.resolve.assert_any_call(UUID(int=13))
+    assert clients.resolve.call_count == 2
     repository.list_gateway_deployments.assert_called_once_with(UUID(int=12), include_retired=True)
 
 
@@ -1475,7 +1567,7 @@ def test_availability_arm_inventory_never_returns_partial_bounded_results(
 
 def test_publication_compiler_binds_all_diagnostics_to_the_same_immutable_snapshot() -> None:
     repository = InMemoryRepository()
-    publication = GatewayControlPlaneService(repository).publish(
+    publication = GatewayControlPlaneService(repository, image_generation_enabled=True).publish(
         bedrock_publication(), "unit-owner"
     )
     original = ApimPolicyCompiler().compile(publication)
@@ -1551,7 +1643,7 @@ def test_publication_worker_projects_before_probes_and_recovers_promotion_read_o
 ) -> None:
     repository, client = InMemoryRepository(), FakeApimClient()
     repository.models = []
-    publication = GatewayControlPlaneService(repository).publish(
+    publication = GatewayControlPlaneService(repository, image_generation_enabled=True).publish(
         bedrock_publication(), "unit-owner"
     )
     canonical = client.policy
@@ -1635,7 +1727,9 @@ def test_publication_worker_rejects_uninstalled_availability_before_writes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repository, client = InMemoryRepository(), FakeApimClient()
-    GatewayControlPlaneService(repository).publish(bedrock_publication(), "unit-owner")
+    GatewayControlPlaneService(repository, image_generation_enabled=True).publish(
+        bedrock_publication(), "unit-owner",
+    )
     monkeypatch.setattr(repository, "model_availability_supported", lambda: True)
     worker = GatewayPublicationWorker(
         repository, client, client.policy, availability_projector=Mock()
@@ -1671,7 +1765,9 @@ def test_publication_probe_requires_exact_disabled_contract_without_normal_infer
                 row["id"] for row in repository.providers if row["brand_key"] == "microsoft_foundry"
             )
         )
-    publication = GatewayControlPlaneService(repository, apim_principal_id="unit").publish(
+    publication = GatewayControlPlaneService(
+        repository, apim_principal_id="unit", image_generation_enabled=True,
+    ).publish(
         request, "unit-owner"
     )
     snapshot = ModelAvailabilityPublication.capture(publication, repository.registry(), "unit-api")
@@ -1723,7 +1819,7 @@ def test_rollback_keeps_current_disabled_state_and_rejects_unenforced_old_revisi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repository, client = InMemoryRepository(), FakeApimClient()
-    publication = GatewayControlPlaneService(repository).publish(
+    publication = GatewayControlPlaneService(repository, image_generation_enabled=True).publish(
         bedrock_publication(), "unit-owner"
     )
     snapshot = ModelAvailabilityPublication.capture(publication, repository.registry(), "unit-api")
@@ -2152,6 +2248,66 @@ class RecordedAvailabilityRepository(
 
     def fetchall(self) -> Any:
         return self.current or []
+
+
+@pytest.mark.parametrize(("evidence", "proven"), [
+    ("missing", False), ("changed_topology", False), ("expired", True),
+    ("new_publication", True), ("verified_model_after_publication", True),
+])
+def test_on_demand_inventory_requires_previously_verified_topology(
+    evidence: str, proven: bool,
+) -> None:
+    moment = datetime.now(UTC)
+    verified = coverage(verified_at=moment - timedelta(minutes=3),
+                        expires_at=moment - timedelta(minutes=1))
+    target, model = verified.target_id, UUID(int=31)
+    verified_model = evidence == "verified_model_after_publication"
+    repository = RecordedAvailabilityRepository([
+        None,
+        [{"model_id": model, "revision": 1, "lifecycle": "active", "enabled": True,
+          "effective_revision": 1 if verified_model else None,
+          "effective_enabled": True if verified_model else None,
+          "verified_at": verified.verified_at if verified_model else None}],
+        [],
+        [{"model_id": model, "revision": 1, "status": "pending"}],
+        [{"target_id": target, "inventory_digest": "b" * 64, "proven": proven}],
+    ])
+    with patch("turnstile_core.persistence.repository_model_availability._model_targets",
+               return_value={model: {target}}):
+        item, = repository.list_model_availability(on_demand=True)
+    assert item.operation is None and item.status == ("succeeded" if verified_model else "pending")
+    assert item.command_ready is verified_model
+    assert item.reason == (None if proven else "model_availability_capability_unverified")
+
+
+@pytest.mark.parametrize("all_targets_verified", [False, True])
+def test_fresh_coverage_requeues_only_eligible_failed_initializations(
+    all_targets_verified: bool,
+) -> None:
+    moment = datetime.now(UTC)
+    verified = coverage(verified_at=moment, expires_at=moment + timedelta(minutes=2))
+    target, other, model = verified.target_id, UUID(int=30), UUID(int=31)
+    repository = RecordedAvailabilityRepository([
+        {"inventory_digest": verified.inventory_digest, "topology_digest": "b" * 64},
+        {"target_id": target},
+        [{"model_id": model}],
+    ])
+    inventory = {target: verified.inventory_digest, other: "b" * 64}
+    with patch("turnstile_core.persistence.repository_model_availability._coverage",
+               return_value=(inventory, {target: verified})), \
+            patch("turnstile_core.persistence.repository_model_availability._model_targets",
+                  return_value={model: {target} if all_targets_verified else {target, other}}):
+        assert repository.save_model_availability_coverage(verified)
+    find_failed, bindings = repository.calls[2]
+    assert bindings == (target,)
+    assert "model_availability_parked_projection" in find_failed
+    if all_targets_verified:
+        assert len(repository.calls) == 4
+        update, parameters = repository.calls[-1]
+        assert "SET status = 'pending'" in update and "initialization_recovery" in update
+        assert parameters == ([model],)
+    else:
+        assert len(repository.calls) == 3
 
 
 @pytest.mark.parametrize("wait", [False, True])

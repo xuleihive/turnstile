@@ -31,7 +31,33 @@ The frontend uses the Microsoft `organizations` authority. Tenant admission is e
 
 Delegated invocation does not change the authenticated session. A Member remains the recorded actor, while the configured tester becomes the effective `x-user-id` used for model access, budget enforcement, and Request Trace. The tester must exist in the enterprise directory and belong to the selected department; arbitrary or cross-department identities are rejected by the API.
 
+## Organization management
+
+Persistent organization and permission management require `DIRECTORY_SOURCE=database` and
+`DATABASE_URL`. Enable `ORGANIZATION_MANAGEMENT_ENABLED` for the management UI,
+`DIRECTORY_SYNC_ENABLED` for reviewed Entra synchronization and
+`DIRECTORY_IDENTITY_PROJECTION_ENABLED` for Gateway identity projection. Apply the complete
+compatible migration chain before enabling these capabilities. Missing database configuration
+returns an unavailable response; it does not select an implicit local database.
+
+`DIRECTORY_EXPECTED_CORE_DIGEST` binds the API, Control-plane and Telemetry packages to the same
+shared core. Update all three packages and the digest together during a coordinated maintenance
+window. Do not remove the check to publish one incompatible package.
+
+Personal client authorization additionally requires `CLIENT_USER_ENABLED`,
+`CLIENT_GATEWAY_ENABLED`, a trusted HTTPS `CLIENT_GATEWAY_ISSUER`, the existing ledger and an
+approved Gateway program. Gateway tokens remain short-lived; authorization projection freshness
+is not extended to avoid work. Persistent queue scheduling refreshes only issued-token windows
+and stops when those windows expire. Directory synchronization and identity projection use their
+durable connection and instance identities. The Control-plane Function App has no timer triggers.
+
 ## APIM and control plane
+
+Event delivery requires `PUBLISHER_QUEUE_ORIGIN`, `PUBLISHER_API_ORIGIN` and
+`PUBLISHER_AVAILABILITY_KEY` on the API. Use the existing `publisher-work` queue, grant the API
+identity message-sender access only to that queue, and use the key scoped to the availability
+preflight Function. Never substitute a host master key. The API listener recovers persisted work
+at startup and reconnect; queue acknowledgement must succeed before a delivery record is removed.
 
 ### Versioned model availability
 
@@ -45,8 +71,9 @@ an uncertain response must reuse the same intent rather than create a second com
 Apply `016_model_availability` and install compatible policies on every retained Revision before
 using the switch. The Control Plane requires `CONTROL_PLANE_ENABLED`, `LEDGER_TABLE_ENDPOINT`,
 `LEDGER_TABLE_NAME`, registered APIM identities and target-scoped probe credentials. The storage
-endpoint must be the primary Table origin. The worker synchronizes state every two seconds and
-refreshes full coverage at seconds 10 and 40 of each minute. Missing migration, incomplete
+endpoint must be the primary Table origin. Publisher work is delivered through the
+`publisher-work` queue; verification and recovery are driven by durable work, not host timers.
+Missing migration, incomplete
 inventory, expired coverage or missing node enrollment keeps commands unavailable; the in-memory
 repository cannot claim real Gateway enforcement.
 
@@ -333,7 +360,17 @@ Synchronization preserves custom rule versions and configuration times. Every re
 
 ### Governed image generation
 
-Image generation needs no backend setting. Deploy and verify the API, Control-plane package, required migrations and image-ready APIM parent policy together. The Registry advertises `image_generation_supported: true` and `image_configuration_schema_version: 4`; an older backend must not be treated as image-capable. `image_generation_supported` and `decision_supported` describe the backend only. Whether a gateway can publish these models is defined by its installed gateway program: `supported_profiles` must contain `openai-images` (with `image_limits`) or `microsoft-decision`. New installations and APIM gateways onboarded in the web console enable both; see [Enable Decision and image generation](deployment.md#enable-decision-and-image-generation) for earlier installations. The publication dialog blocks a model type the selected gateway lacks, and the publisher rejects it with `gateway_capability_unavailable` and the missing profile before any APIM write; republishing cannot succeed until the gateway is upgraded. Invocation still requires a published model, authorization and available budget.
+`IMAGE_GENERATION_ENABLED` defaults to true. Set it to false until compatible API and
+Control-plane packages, required migrations and a verified image-ready APIM parent policy
+are installed.
+The Registry advertises the backend's image capability and configuration schema version;
+an older or disabled backend must not be treated as image-capable.
+`image_generation_supported` and `decision_supported` describe the backend only.
+The installed Gateway program must also contain `openai-images` with `image_limits`, or
+`microsoft-decision` for Decision models. See
+[Enable Decision and image generation](deployment.md#enable-decision-and-image-generation)
+for earlier installations. Missing profiles are rejected before APIM writes. Invocation still
+requires a published model, authorization and available budget.
 
 `IMAGE_GENERATION_DEFAULTS` is a JSON object containing `max_request_bytes` (24576), `max_response_bytes` (16777216), `output_reservation_tokens` (8192), and `timeout_seconds` (180). Request/response limits cannot exceed 16 MiB, timeout cannot exceed 240 seconds, and request bytes plus output reservation must fit a signed 32-bit counter. The parent policy burst cap must cover that sum. These are transport and accounting limits, not provider size, quality or format defaults. The gateway program's image capacity uses these default values, so a model's limits cannot exceed them.
 

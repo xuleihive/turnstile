@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -779,6 +780,34 @@ def test_apim_subscription_is_resolved_to_immutable_application_attribution() ->
     assert attribution.actor_type == "service"
     assert attribution.actor_id == "service:outline-assistant"
     assert attribution.application_admission == "ok"
+
+
+def test_new_user_credential_first_event_keeps_original_application_despite_a_warm_map_cache(
+) -> None:
+    repository = _service_application_repository()
+    original = repository.gateway_application_attribution_map(GATEWAY_ID)[0]
+    native_id = "turnstile-user-70000000000040008000000000000007"
+    alias = {**original, "apim_subscription_id": native_id}
+    processor = UsageProcessor(repository, CoefficientResolver({"default": 1.0}))
+    processor._application_maps[GATEWAY_ID] = (time.monotonic(), {
+        "outline-assistant": original,
+    })
+    with patch.object(
+        repository, "gateway_application_attribution_map", return_value=[original, alias],
+    ) as read:
+        assert processor.process(_application_event(
+            "direct-user", apim_subscription_id=native_id,
+            application_actor_type="person", application_actor_id="ceo@contoso.com",
+        ))
+        read.assert_called_once_with(GATEWAY_ID)
+    attribution = repository.usage_application_attributions["direct-user-attempt"]
+    assert str(attribution.application_id) == str(original["application_id"])
+    assert str(attribution.application_subscription_id) == str(
+        original["application_subscription_id"],
+    )
+    assert attribution.apim_subscription_id == native_id
+    assert attribution.person_id == "ceo@contoso.com"
+    assert len(repository.usage_records) == 1
 
 
 def _service_application_repository() -> InMemoryRepository:

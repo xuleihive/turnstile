@@ -5,6 +5,7 @@ import binascii
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from email import policy
 from email.parser import BytesParser
@@ -780,11 +781,15 @@ class TableRouteProjection(TableStorageLedger):
         if snapshot.approval.scope != self.scope or program.scope != self.scope:
             raise RouteProjectionConflict("ROUTE_APPROVAL_RENEWAL_SCOPE_CHANGED")
         members_by_alias = {member.alias: member for member in snapshot.members}
-        for route in snapshot.routes:
+
+        def confirm_connection(route: RouteContent) -> None:
             member = members_by_alias[route.alias]
             approval = member.connection_approval
             approval.require_current(route.connection, now)
             self.read_approval_renewal(route, member, program, now)
+
+        with ThreadPoolExecutor(max_workers=8) as reads:
+            tuple(reads.map(confirm_connection, snapshot.routes))
 
     def publish_approval_renewal(
         self, renewal: RouteApprovalRenewal, route: RouteContent, member: RouteMember,

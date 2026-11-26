@@ -452,6 +452,7 @@ class ModelAvailabilityGatewayVerifier:
         staged_program_verifier: Callable[
             [ModelAvailabilityStagedProgram], ProgramCapabilityProof
         ] | None = None,
+        repair_projections: Callable[[], None] | None = None,
     ) -> None:
         self.target_id, self.api_id = target_id, api_id
         self.gateway_url = gateway_url.rstrip("/")
@@ -465,6 +466,7 @@ class ModelAvailabilityGatewayVerifier:
         self.before_proof = before_proof
         self.staged_programs = staged_programs
         self.staged_program_verifier = staged_program_verifier
+        self.repair_projections = repair_projections
         self.confirmation_plan: ModelAvailabilityConfirmationPlan | None = None
         self._catalog_checks: list[ModelAvailabilityCatalogCheck] = []
 
@@ -1411,19 +1413,25 @@ class ModelAvailabilityGatewayVerifier:
             raise ModelAvailabilityUnavailable("Availability source snapshot is incomplete")
         with ThreadPoolExecutor(max_workers=_MAX_CONCURRENT_READS) as executor:
             node_leases = list(executor.map(lambda check: check(), node_checks))
+        staged_proofs = None
         with ThreadPoolExecutor(max_workers=_MAX_CONCURRENT_READS) as executor:
+            admission_checks = [
+                *managed_checks,
+                *self._retired_checks(self._catalog_checks, before_request),
+                *self._protocol_fenced_checks(self._catalog_checks, before_request),
+            ]
+            if self.repair_projections is not None:
+                # Show that the exact policies and serving nodes work before repairing storage.
+                tuple(executor.map(lambda check: check(), admission_checks))
+                staged_proofs = self._verify_staged_programs(self.staged_programs, before_request)
+                self.repair_projections()
+                admission_checks = []
             catalog_checks = [executor.submit(
                 self._check_catalog, check,
                 state_snapshot.get if state_snapshot is not None else self.state_reader,
                 before_request,
             ) for check in self._catalog_checks if not check.protocol_fenced]
-            catalog_checks.extend(executor.submit(check) for check in managed_checks)
-            catalog_checks.extend(executor.submit(check) for check in self._retired_checks(
-                self._catalog_checks, before_request,
-            ))
-            catalog_checks.extend(executor.submit(check) for check in self._protocol_fenced_checks(
-                self._catalog_checks, before_request,
-            ))
+            catalog_checks.extend(executor.submit(check) for check in admission_checks)
             for future in as_completed(catalog_checks):
                 future.result()
         if self.state_batch_reader and self.state_batch_reader(state_ids) != state_snapshot:
@@ -1432,7 +1440,8 @@ class ModelAvailabilityGatewayVerifier:
             raise ModelAvailabilityUnavailable("Native Gateway retirement evidence changed")
         if enrollments != self._enrollments(deployments, retired_deployments):
             raise ModelAvailabilityUnavailable("Node enrollment changed during verification")
-        staged_proofs = self._verify_staged_programs(self.staged_programs, before_request)
+        if staged_proofs is None:
+            staged_proofs = self._verify_staged_programs(self.staged_programs, before_request)
         for staged in self.staged_programs:
             revision = staged.installation.program.api_revision
             surfaces.extend("managed/" + revision + "/" + name

@@ -1,0 +1,382 @@
+from __future__ import annotations
+
+import base64
+import re
+from collections.abc import Sequence
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import UUID
+from xml.etree import ElementTree as ET
+
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+
+from ..domain.client_gateway import gateway_token_audience
+from .apim_policy_components import component_digest, parse_policy, serialize_policy
+from .budget_delegation_headers import DELEGATION_ENCODING_HEADER
+
+GATEWAY_USER_SUBSCRIPTION = (
+    '@(context.Subscription != null && System.Text.RegularExpressions.Regex.IsMatch('
+    'context.Subscription.Id.Split(\'/\').Last(), "^turnstile-user-[a-f0-9]{32}$"))'
+)
+GATEWAY_USER_TOKEN_INVALID = (
+    '@(((Jwt)context.Variables["budgetDelegationToken"]).Algorithm != "RS256"'
+    ' || ((Jwt)context.Variables["budgetDelegationToken"]).Type != "at+jwt")'
+)
+
+GATEWAY_USER_BODY = '''@{
+    try {
+        var body = context.Request.Body.As<JObject>(preserveContent: true);
+        var token = (Jwt)context.Variables["budgetDelegationToken"];
+        var person = token.Claims.GetValueOrDefault("person_id", "");
+        if (context.Operation.Id == "anthropic-messages"
+            || context.Operation.Id == "anthropic-count-tokens") {
+            var metadata = body["metadata"] as JObject ?? new JObject();
+            using (var digest = System.Security.Cryptography.SHA256.Create()) {
+                metadata["user_id"] = BitConverter.ToString(
+                    digest.ComputeHash(Encoding.UTF8.GetBytes(person)))
+                    .Replace("-", "").ToLowerInvariant();
+            }
+            body["metadata"] = metadata;
+            body.Remove("user");
+        } else { body["user"] = person; }
+        return body.ToString(Newtonsoft.Json.Formatting.None);
+    } catch { return ""; }
+}'''
+
+GATEWAY_USER_GRANT_ALLOWED = """@{
+    try {
+        var token = context.Variables.GetValueOrDefault<Jwt>("budgetDelegationToken", null);
+        var response = context.Variables.GetValueOrDefault<IResponse>("gatewayUserGrantRead", null);
+        if (token == null || response == null || response.StatusCode != 200) { return false; }
+        var entity = response.Body.As<JObject>(preserveContent: true);
+        var gateway = token.Claims.GetValueOrDefault("gateway_profile_id", "");
+        var grantId = token.Claims.GetValueOrDefault("grant_id", "");
+        if (context.Subscription == null || context.Subscription.Id.Split('/').Last()
+            != token.Claims.GetValueOrDefault("apim_subscription_id", "")) { return false; }
+        if ((string)entity["PartitionKey"] != "client-user|" + gateway
+            || (string)entity["RowKey"] != "G|" + grantId
+            || entity["Document"]?.Type != JTokenType.String) { return false; }
+        var grant = JObject.Parse((string)entity["Document"]);
+        if (grant["version"]?.Type != JTokenType.Integer || (long)grant["version"] != 1L
+            || grant["active"]?.Type != JTokenType.Boolean || !(bool)grant["active"]
+            || (grant["expires_at"]?.Type != JTokenType.String
+                && grant["expires_at"]?.Type != JTokenType.Date)) { return false; }
+        DateTimeOffset expires;
+        if (grant["expires_at"].Type == JTokenType.Date) {
+            expires = new DateTimeOffset(grant["expires_at"].Value<DateTime>());
+        } else if (!DateTimeOffset.TryParse((string)grant["expires_at"], out expires)) {
+            return false;
+        }
+        if (expires <= DateTimeOffset.UtcNow) { return false; }
+        var identity = grant["identity"] as JObject;
+        if (identity == null) { return false; }
+        var scope = token.Claims.GetValueOrDefault("scp", "");
+        if (scope != "Model.Invoke" && scope != "Model.Invoke.Images") { return false; }
+        if (scope == "Model.Invoke.Images") {
+            long imageRevision;
+            var imageClaim = token.Claims.GetValueOrDefault("image_revision", "");
+            var imageExpiry = grant["image_expires_at"];
+            DateTimeOffset imageExpires;
+            if (context.Operation.Id != "images-generations"
+                || grant["image_revision"]?.Type != JTokenType.Integer
+                || (long)grant["image_revision"] < 1L
+                                || !long.TryParse(imageClaim, out imageRevision)
+                                || imageRevision != (long)grant["image_revision"]
+                                || imageExpiry == null) {
+                            return false;
+                        }
+            if (imageExpiry.Type == JTokenType.Date) {
+                imageExpires = new DateTimeOffset(imageExpiry.Value<DateTime>());
+                        } else {
+                            if (imageExpiry.Type != JTokenType.String) { return false; }
+                            var imageExpiryText = (string)imageExpiry;
+                            if (!DateTimeOffset.TryParse(imageExpiryText, out imageExpires)) {
+                                return false;
+                            }
+                        }
+            if (imageExpires <= DateTimeOffset.UtcNow) { return false; }
+        }
+        var fields = new[] { "user_id", "person_id", "grant_id", "installation_id",
+            "gateway_profile_id", "application_id", "subscription_id", "apim_subscription_id",
+            "organization_id", "department_id", "role",
+            "user_name", "organization_name", "department_name" };
+        foreach (var field in fields) {
+            var expected = identity[field];
+            if (expected?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)expected)
+                || ((string)expected).Length > 255 || ((string)expected).Any(char.IsControl)
+                || (string)expected != token.Claims.GetValueOrDefault(field, "")) { return false; }
+        }
+        if ((string)identity["role"] != "owner" && (string)identity["role"] != "member") {
+            return false;
+        }
+        var versions = new[] { "permission_revision", "user_revision", "grant_revision" };
+        foreach (var field in versions) {
+            var expected = identity[field];
+            long actual;
+            if (expected?.Type != JTokenType.Integer || (long)expected < 0L
+                || (field != "permission_revision" && (long)expected == 0L)
+                || !long.TryParse(token.Claims.GetValueOrDefault(field, ""), out actual)
+                || (long)expected != actual) { return false; }
+        }
+        if (context.Request.Method == "POST") {
+            var allowedModels = grant["role_allowed_models"] as JArray;
+            if (allowedModels == null
+                || allowedModels.Any(alias => alias.Type != JTokenType.String)) {
+                return false;
+            }
+            JObject body = null;
+            try { body = context.Request.Body.As<JObject>(preserveContent: true); }
+            catch { }
+            if (body?["model"]?.Type == JTokenType.String
+                && !allowedModels.Any(alias => (string)alias == (string)body["model"])) {
+                return false;
+            }
+        }
+        return token.Subject == (string)identity["user_id"]
+            && token.Claims.GetValueOrDefault("sid", "") == (string)identity["grant_id"];
+    } catch { return false; }
+}"""
+
+
+def _header(parent: ET.Element, name: str, value: str) -> None:
+    node = ET.SubElement(parent, "set-header", {"name": name, "exists-action": "override"})
+    ET.SubElement(node, "value").text = value
+
+
+def gateway_user_authentication(
+    issuer: str, gateway_profile_id: UUID, public_keys: Sequence[dict[str, Any]],
+) -> tuple[ET.Element, ET.Element]:
+    if not public_keys:
+        raise ValueError("User gateway authentication requires a public signing key")
+    key_ids = set()
+    for public in public_keys:
+        if (
+            set(public) != {"kty", "n", "e", "kid", "use", "alg"}
+            or public["kty"] != "RSA" or public["alg"] != "RS256" or public["use"] != "sig"
+            or not isinstance(public["kid"], str) or not public["kid"]
+            or public["kid"] in key_ids
+            or not isinstance(public["n"], str) or not isinstance(public["e"], str)
+        ):
+            raise ValueError("User gateway signing keys require distinct public RS256 identities")
+        modulus = int.from_bytes(base64.urlsafe_b64decode(
+            public["n"] + "=" * (-len(public["n"]) % 4),
+        ))
+        exponent = int.from_bytes(base64.urlsafe_b64decode(
+            public["e"] + "=" * (-len(public["e"]) % 4),
+        ))
+        key = RSAPublicNumbers(exponent, modulus).public_key()
+        if key.key_size < 2048:
+            raise ValueError("User gateway signing keys require at least 2048-bit RSA")
+        key_ids.add(public["kid"])
+    validator = ET.Element("validate-jwt", {
+        "header-name": "Authorization", "require-scheme": "Bearer",
+        "output-token-variable-name": "budgetDelegationToken",
+        "require-expiration-time": "true", "require-signed-tokens": "true",
+        "clock-skew": "5", "failed-validation-httpcode": "401",
+        "failed-validation-error-message": "Invalid user gateway token",
+    })
+    signing = ET.SubElement(validator, "issuer-signing-keys")
+    for public in public_keys:
+        ET.SubElement(signing, "key", {"id": public["kid"], "n": public["n"], "e": public["e"]})
+    ET.SubElement(ET.SubElement(validator, "audiences"), "audience").text = (
+        gateway_token_audience(gateway_profile_id)
+    )
+    ET.SubElement(ET.SubElement(validator, "issuers"), "issuer").text = issuer
+    required = ET.SubElement(validator, "required-claims")
+    scope = ET.SubElement(required, "claim", {"name": "scp", "match": "any", "separator": " "})
+    for value in ("Model.Invoke", "Model.Invoke.Images"):
+        ET.SubElement(scope, "value").text = value
+    claim = ET.SubElement(required, "claim", {"name": "gateway_profile_id", "match": "all"})
+    ET.SubElement(claim, "value").text = str(gateway_profile_id)
+    verification = ET.Element("choose")
+    denied = ET.SubElement(verification, "when", {"condition": GATEWAY_USER_TOKEN_INVALID})
+    rejection = ET.SubElement(denied, "return-response")
+    ET.SubElement(rejection, "set-status", {"code": "401", "reason": "Unauthorized"})
+    _header(rejection, "Content-Type", "application/json")
+    ET.SubElement(rejection, "set-body").text = '{"error":"Invalid user gateway token"}'
+    return validator, verification
+
+
+def compose_gateway_user_policy(
+    source: str,
+    *,
+    issuer: str,
+    gateway_profile_id: UUID,
+    public_keys: Sequence[dict[str, Any]],
+    ledger_endpoint: str,
+    ledger_table: str,
+) -> str:
+    endpoint = urlsplit(ledger_endpoint)
+    if (
+        endpoint.scheme != "https" or not endpoint.netloc or endpoint.username or endpoint.password
+        or endpoint.path not in {"", "/"} or endpoint.query or endpoint.fragment
+        or not ledger_table.isascii() or not ledger_table.isalnum()
+    ):
+        raise ValueError("User gateway authorization requires its trusted Table endpoint")
+    root = parse_policy(source)
+    inbound = root.find("inbound")
+    if inbound is None:
+        raise ValueError("APIM inbound policy is missing")
+    if root.find(".//set-variable[@name='gatewayUserPolicyVersion']") is not None:
+        raise ValueError("Direct user gateway policy is already installed")
+    delegated = inbound.find("set-variable[@name='budgetDelegatedPerson']")
+    presented = inbound.find("set-variable[@name='budgetDelegationPresented']")
+    if (delegated is None or delegated.get("value") != "@(false)" or presented is None
+        or list(inbound).index(delegated) >= list(inbound).index(presented)):
+        raise ValueError("User gateway authorization requires the existing execution budget parent")
+    if inbound.find("set-variable[@name='availabilityProtocolVersion']") is None:
+        raise ValueError(
+            "User gateway authorization requires existing model availability admission",
+        )
+    version = ET.Element("set-variable", {"name": "gatewayUserPolicyVersion", "value": "@(1)"})
+    selected = ET.Element("set-variable", {
+        "name": "gatewayUserPresented", "value": GATEWAY_USER_SUBSCRIPTION,
+    })
+    authentication = ET.Element("choose")
+    branch = ET.SubElement(authentication, "when", {"condition": (
+        '@((bool)context.Variables["gatewayUserPresented"])'
+    )})
+    branch.extend(gateway_user_authentication(issuer, gateway_profile_id, public_keys))
+    grant_guard = ET.Element("choose")
+    grant_branch = ET.SubElement(grant_guard, "when", {"condition": (
+        '@((bool)context.Variables["gatewayUserPresented"])'
+    )})
+    read = ET.SubElement(grant_branch, "send-request", {
+        "mode": "new", "response-variable-name": "gatewayUserGrantRead",
+        "timeout": "2", "ignore-error": "true",
+    })
+    ET.SubElement(read, "set-url").text = (
+        '@{ var token = (Jwt)context.Variables["budgetDelegationToken"];'
+        ' var partition = "client-user|"'
+        ' + token.Claims.GetValueOrDefault("gateway_profile_id", "");'
+        ' var row = "G|" + token.Claims.GetValueOrDefault("grant_id", "");'
+        f' return "{ledger_endpoint.rstrip("/")}/{ledger_table}'
+        '(PartitionKey=\\u0027" + Uri.EscapeDataString(partition)'
+        ' + "\\u0027,RowKey=\\u0027" + Uri.EscapeDataString(row) + "\\u0027)"; }'
+    )
+    ET.SubElement(read, "set-method").text = "GET"
+    _header(read, "x-ms-version", "2020-12-06")
+    _header(read, "Accept", "application/json;odata=nometadata")
+    ET.SubElement(read, "authentication-managed-identity", {
+        "resource": "https://storage.azure.com/",
+    })
+    ET.SubElement(grant_branch, "set-variable", {
+        "name": "gatewayUserGrantAllowed", "value": GATEWAY_USER_GRANT_ALLOWED,
+    })
+    check = ET.SubElement(grant_branch, "choose")
+    denied = ET.SubElement(check, "when", {"condition": (
+        '@(!(bool)context.Variables["gatewayUserGrantAllowed"])'
+    )})
+    response = ET.SubElement(denied, "return-response")
+    ET.SubElement(response, "set-status", {"code": "403", "reason": "Forbidden"})
+    _header(response, "Content-Type", "application/json")
+    ET.SubElement(response, "set-body").text = (
+        '{"error":"User gateway authorization is unavailable"}'
+    )
+    bodies = ET.SubElement(grant_branch, "choose")
+    post = ET.SubElement(bodies, "when", {"condition": '@(context.Request.Method == "POST")'})
+    ET.SubElement(post, "set-variable", {"name": "gatewayUserBody", "value": GATEWAY_USER_BODY})
+    malformed = ET.SubElement(ET.SubElement(post, "choose"), "when", {"condition": (
+        '@(string.IsNullOrEmpty((string)context.Variables["gatewayUserBody"]))'
+    )})
+    rejected = ET.SubElement(malformed, "return-response")
+    ET.SubElement(rejected, "set-status", {"code": "400", "reason": "Bad Request"})
+    _header(rejected, "Content-Type", "application/json")
+    ET.SubElement(rejected, "set-body").text = '{"error":"A JSON model request is required"}'
+    ET.SubElement(post, "set-body").text = '@((string)context.Variables["gatewayUserBody"])'
+    ET.SubElement(branch, "set-variable", {"name": "budgetDelegatedPerson", "value": "@(true)"})
+    ET.SubElement(branch, "set-variable", {
+        "name": "userBudgetEnforce", "value": (
+            '@(context.Request.Headers.GetValueOrDefault('
+            '"x-turnstile-personal-budget-enforce", "") == "true")'
+        ),
+    })
+    identity_headers = {
+        "x-user-id": "person_id", "x-user-name": "user_name",
+        "x-org-id": "organization_id", "x-org-name": "organization_name",
+        "x-department-id": "department_id", "x-department-name": "department_name",
+    }
+    for header, claim in identity_headers.items():
+        _header(branch, header, '@(((Jwt)'
+                'context.Variables["budgetDelegationToken"]).Claims.'
+                f'GetValueOrDefault("{claim}", ""))')
+    _header(branch, "x-request-source", "aigateway-user")
+    for header in (
+        "Authorization", "x-turnstile-client-context", "x-turnstile-delegation-token",
+        DELEGATION_ENCODING_HEADER,
+    ):
+        ET.SubElement(branch, "set-header", {"name": header, "exists-action": "delete"})
+    position = list(inbound).index(delegated) + 1
+    employee = next((
+        node for node in inbound.findall("./choose/when")
+        if node.find("set-variable[@name='employeeName']") is not None
+    ), None)
+    if employee is None:
+        raise ValueError(
+            "User gateway authorization requires the reviewed person authentication branch",
+        )
+    if inbound.find("set-variable[@name='storageRouteAbi']") is not None:
+        employee.append(grant_guard)
+    else:
+        from .apim_model_availability import _admission_locations
+
+        admission = next(
+            anchor for branch, anchor in _admission_locations(root) if branch is employee
+        )
+        employee.insert(list(employee).index(admission) - 1, grant_guard)
+    for offset, node in enumerate((version, selected, authentication)):
+        inbound.insert(position + offset, node)
+    return serialize_policy(root)
+
+
+def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any] | None]:
+    root = parse_policy(source)
+    markers = root.findall(".//set-variable[@name='gatewayUserPolicyVersion']")
+    if not markers:
+        return source, None
+    inbound = root.find("inbound")
+    if (inbound is None or len(markers) != 1 or markers[0] not in list(inbound)
+        or markers[0].get("value") != "@(1)"):
+        raise ValueError("User gateway policy marker changed")
+    digest = component_digest(root)
+    position = list(inbound).index(markers[0])
+    nodes = list(inbound)[position:position + 3]
+    if len(nodes) != 3:
+        raise ValueError("User gateway authentication is incomplete")
+    validator = nodes[2].find(
+        "./when/validate-jwt[@output-token-variable-name='budgetDelegationToken']",
+    )
+    read_url = root.findtext(
+        ".//send-request[@response-variable-name='gatewayUserGrantRead']/set-url", "",
+    )
+    location = re.search(r'\breturn\s*"(https://[^"()]+)/([A-Za-z0-9]+)\(PartitionKey=', read_url)
+    if validator is None or location is None:
+        raise ValueError("User gateway authentication binding is incomplete")
+    audience = validator.findtext("audiences/audience", "")
+    audience_prefix = "urn:turnstile:gateway:"
+    if not audience.startswith(audience_prefix):
+        raise ValueError("User gateway audience changed")
+    keys = []
+    for key in validator.findall("issuer-signing-keys/key"):
+        if set(key.attrib) != {"id", "n", "e"} or (key.text or "").strip():
+            raise ValueError("User gateway public key changed")
+        keys.append({"kty": "RSA", "alg": "RS256", "use": "sig", "kid": key.attrib["id"],
+                     "n": key.attrib["n"], "e": key.attrib["e"]})
+    configuration: dict[str, Any] = {
+        "issuer": validator.findtext("issuers/issuer", ""),
+        "gateway_profile_id": UUID(audience[len(audience_prefix):]), "public_keys": keys,
+        "ledger_endpoint": location[1], "ledger_table": location[2],
+    }
+    grants = root.findall(".//set-variable[@name='gatewayUserGrantAllowed']")
+    if len(grants) != 1:
+        raise ValueError("User gateway revocation guard is incomplete")
+    parents = {child: parent for parent in root.iter() for child in parent}
+    grant_guard = parents[parents[grants[0]]]
+    parents[grant_guard].remove(grant_guard)
+    for node in nodes:
+        inbound.remove(node)
+    base = serialize_policy(root)
+    rebuilt = compose_gateway_user_policy(base, **configuration)
+    if component_digest(parse_policy(rebuilt)) != digest:
+        raise ValueError("User gateway authentication integrity changed")
+    return base, configuration

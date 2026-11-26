@@ -11,6 +11,8 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, ".", "")
   const apiTarget = env.API_PROXY_TARGET || DEFAULT_API_TARGET
   const apiOrigin = new URL(apiTarget).origin
+  const localCookieName = env.API_PROXY_COOKIE_NAME
+  const sessionCookieName = "turnstile_session"
   const apiProxy: ProxyOptions = {
     target: apiTarget,
     changeOrigin: true,
@@ -24,12 +26,33 @@ export default defineConfig(({ mode }) => {
       if (fetchSite && fetchSite !== "same-origin") return
       request.headers.origin = apiOrigin
     },
+    configure(proxy) {
+      if (!localCookieName) return
+      proxy.on("proxyReq", (proxyRequest, request) => {
+        const cookies = (request.headers.cookie ?? "").split(";")
+          .map(cookie => cookie.trim())
+          .filter(cookie => cookie && !cookie.startsWith(`${sessionCookieName}=`))
+          .map(cookie => cookie.startsWith(`${localCookieName}=`)
+            ? `${sessionCookieName}${cookie.slice(localCookieName.length)}`
+            : cookie)
+        if (cookies.length) proxyRequest.setHeader("cookie", cookies.join("; "))
+        else proxyRequest.removeHeader("cookie")
+      })
+      proxy.on("proxyRes", response => {
+        const cookies = response.headers["set-cookie"]
+        if (cookies) response.headers["set-cookie"] = cookies.map(cookie =>
+          cookie.startsWith(`${sessionCookieName}=`)
+            ? `${localCookieName}${cookie.slice(sessionCookieName.length)}`
+            : cookie)
+      })
+    },
   }
 
   return {
     plugins: [react()],
     server: {
       port: 5173,
+      watch: { usePolling: env.CHOKIDAR_USEPOLLING === "1" },
       proxy: {
         // `cookieDomainRewrite` is what lets the session cookie survive the hop. Without
         // it the backend's Set-Cookie carries whatever host it saw -- and against a cloud

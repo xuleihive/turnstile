@@ -100,6 +100,9 @@ def _schema_contract(value: object) -> object:
     types = result.get("type")
     if isinstance(types, list):
         result = {"anyOf": [{**result, "type": kind} for kind in types]}
+    choices = result.get("enum")
+    if isinstance(choices, list):
+        result["enum"] = sorted(choices, key=lambda item: json.dumps(item, sort_keys=True))
     variants = result.get("anyOf")
     if isinstance(variants, list):
         result["anyOf"] = sorted(variants, key=lambda item: json.dumps(item, sort_keys=True))
@@ -140,6 +143,8 @@ def test_openapi_root_is_a_small_domain_index() -> None:
     assert all(set(value) == {"$ref"} for value in schemas.values())
     assert {path.name for path in (CONTRACT.parent / "openapi" / "paths").glob("*.yaml")} == {
         "application-access.yaml",
+        "client-downloads.yaml",
+        "client-user.yaml",
         "assistant.yaml",
         "authentication.yaml",
         "budgets.yaml",
@@ -147,6 +152,9 @@ def test_openapi_root_is_a_small_domain_index() -> None:
         "model-platform.yaml",
         "model-router.yaml",
         "observability.yaml",
+        "user-settings.yaml",
+        "organization-management.yaml",
+        "permission-management.yaml",
     }
 
 
@@ -170,6 +178,136 @@ def test_router_and_proposal_path_parameters_resolve_to_required_uuid_parameters
                 list[dict[str, object]], cast(dict[str, object], operation)["parameters"],
             )
             assert {"$ref": f"#/components/parameters/{name}"} in operation_parameters
+
+
+def test_split_domains_reference_components_through_the_openapi_root() -> None:
+    def local_component_refs(value: object) -> list[str]:
+        if isinstance(value, list):
+            return [ref for item in value for ref in local_component_refs(item)]
+        if not isinstance(value, dict):
+            return []
+        reference = value.get("$ref")
+        own = (
+            [reference]
+            if isinstance(reference, str) and reference.startswith("#/components/")
+            else []
+        )
+        return own + [ref for item in value.values() for ref in local_component_refs(item)]
+
+    for path in (CONTRACT.parent / "openapi").rglob("*.yaml"):
+        assert not local_component_refs(_yaml_document(path)), path
+
+
+def test_user_settings_contract_matches_served_self_service_routes() -> None:
+    documented = _operations(_documented_paths())
+    served = _operations(app.openapi()["paths"])
+
+    def personal(operations: set[tuple[str, str]]) -> set[tuple[str, str]]:
+        return {operation for operation in operations if "/user-settings/" in operation[0]}
+
+    assert personal(documented) == personal(served)
+    schemas = _documented_schemas()
+    avatar = cast(dict[str, dict[str, object]], schemas["AvatarUpdate"]["properties"])
+    branches = cast(list[dict[str, object]], avatar["avatar_data_url"]["anyOf"])
+    assert any(branch.get("maxLength") == 90_000 for branch in branches)
+    assert "avatar_data_url" in cast(list[str], schemas["AvatarUpdate"]["required"])
+    assert schemas["PasswordUpdate"]["additionalProperties"] is False
+    passwords = cast(dict[str, dict[str, object]], schemas["PasswordUpdate"]["properties"])
+    assert all(value["writeOnly"] for value in passwords.values())
+    actual = app.openapi()["components"]["schemas"]
+    for name in ("PersonalBudget", "AccountInformation", "PersonalUsage"):
+        fields = cast(dict[str, object], schemas[name]["properties"])
+        for field, field_schema in fields.items():
+            assert _schema_contract(field_schema) == _schema_contract(
+                actual[name]["properties"].get(field)
+            ), (name, field)
+        assert _schema_contract(schemas[name]) == _schema_contract(actual[name]), name
+
+
+def test_usage_query_contract_exposes_multiselect_and_distinct_directory_states() -> None:
+    operation = cast(
+        dict[str, object], _documented_paths()["/api/v1/enterprise/query-entities"]["get"],
+    )
+    parameters = cast(list[dict[str, object]], operation["parameters"])
+    repeated = [item for item in parameters if item.get("name") in {
+        "organization_id", "department_id", "user_id", "directory_status",
+    }]
+    assert len(repeated) == 4
+    assert all(item["explode"] is True for item in repeated)
+    assert all(cast(dict[str, object], item["schema"])["type"] == "array" for item in repeated)
+    entity = cast(
+        dict[str, dict[str, object]], _documented_schemas()["UsageQueryEntity"]["properties"],
+    )
+    assert set(cast(list[str], entity["directory_status"]["enum"])) == {
+        "active", "archived", "historical", "unattributed",
+    }
+    generated = app.openapi()["paths"]["/api/v1/observability/requests"]["get"]["parameters"]
+    assert all(any(row["name"] == field for row in generated) for field in (
+        "organization_id", "department_id", "agent_id", "user_id", "directory_status",
+    ))
+
+
+def test_directory_contract_matches_served_routes_and_generated_dtos() -> None:
+    from scripts.export_directory_contract import PREFIX, export
+
+    documented = _operations(_documented_paths())
+    served = _operations(app.openapi()["paths"])
+    assert {op for op in documented if op[0].startswith(PREFIX)} == {
+        op for op in served if op[0].startswith(PREFIX)
+    }
+    generated = export()
+    domain = CONTRACT.parent / "openapi"
+    assert _yaml_document(domain / "paths/organization-management.yaml") == {
+        "paths": generated["paths"],
+    }
+    assert _yaml_document(domain / "schemas/organization-management.yaml") == {
+        "schemas": generated["schemas"],
+    }
+    connection = generated["schemas"]["ConnectionWrite"]["properties"]
+    assert connection["credential_ref"]["writeOnly"]
+    assert (
+        generated["schemas"]["SyncApplyWrite"]["properties"]["approve_missing"]["default"] is False
+    )
+    profile = cast(dict[str, object], _documented_schemas()["AuthProfile"]["properties"])
+    assert {"directory_scope_key", "directory_permission_revision", "governance_user_id"} <= set(
+        profile
+    )
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_assistant_protocol_settings_match_runtime_schemas() -> None:
+    documented = _documented_schemas()
+    actual = app.openapi()["components"]["schemas"]
+    for name in (
+        "AssistantSettingsWrite", "AssistantSettings", "AssistantModelChoice",
+        "InvocationApiFormat",
+    ):
+        assert _schema_contract(documented[name]) == _schema_contract(actual[name]), name
 
 
 def test_model_availability_contract_matches_runtime_constraints_and_owner_routes() -> None:
@@ -537,7 +675,7 @@ def test_publication_contract_describes_catalog_prices_and_discounts() -> None:
     properties = cast(dict[str, dict[str, object]], schema["properties"])
     assert properties["price_source"]["enum"] == ["manual", "azure_retail", "anthropic"]
     assert properties["price_source"]["default"] == "manual"
-    assert properties["price_reference"]["maxLength"] == 1000
+    assert properties["price_reference"]["maxLength"] == 1500
     assert properties["price_discount_percent"]["exclusiveMinimum"] == 0
     assert properties["price_discount_percent"]["maximum"] == 100
     assert properties["price_discount_percent"]["type"] == ["number", "null"]
@@ -641,6 +779,7 @@ def test_image_contract_is_single_nonstreaming_passthrough_and_session_protected
     assert view["retry_can_authorize_image_probes"]["default"] is False
     actual_view = app.openapi()["components"]["schemas"]["GatewayPublicationView"]
     assert "desired_spec" not in actual_view["properties"]
+    assert "retry_can_authorize_image_probes" in actual_view["properties"]
 
 
 def test_direct_publication_vendor_contract_matches_runtime_dto() -> None:

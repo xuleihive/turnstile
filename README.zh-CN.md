@@ -13,7 +13,7 @@
 <p align="center"><strong>通过一个自托管控制平面统一治理 AI 访问、支出与运营。</strong></p>
 
 <p align="center">
-   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.4.1"><img alt="Turnstile v1.4.1 版本" src="https://img.shields.io/badge/release-v1.4.1-2f6fdd.svg"></a>
+   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.0"><img alt="Turnstile v1.5.0 版本" src="https://img.shields.io/badge/release-v1.5.0-2f6fdd.svg"></a>
    <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-2f6fdd.svg"></a>
    <a href="#前置条件"><img alt="Python 3.11 或更高版本" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white"></a>
    <a href="#前置条件"><img alt="Node.js 20.19.x 或 22.12 及更高版本" src="https://img.shields.io/badge/Node.js-20.19.x%20%7C%2022.12%2B-339933?logo=node.js&amp;logoColor=white"></a>
@@ -31,8 +31,10 @@
 
 Turnstile 是一个用于治理 AI 模型访问的自托管控制平面。它整合了 Azure API Management 网关、Token 与成本遥测、预算、应用访问、模型接入、发布控制和运维 Web 控制台。
 
+企业插件的配置、使用和管理请阅读[企业插件使用文档](docs/configuration.md#organization-management)，分别面向终端用户与管理员，并附脱敏界面截图。
+
 > [!NOTE]
-> **Turnstile v1.4.1** 是当前公开版本。版本历史和发行细节见[官网文档](https://turn-stile.com/docs)及 [GitHub Releases](https://github.com/xuleihive/turnstile/releases/tag/v1.4.1)。
+> **Turnstile v1.5.0** 是当前公开版本。版本历史和发行细节见[官网文档](https://turn-stile.com/docs)及 [GitHub Releases](https://github.com/xuleihive/turnstile/releases/tag/v1.5.0)。
 
 > [!IMPORTANT]
 > 本仓库包含的基础设施模板只部署 Turnstile 平台，不会创建 Azure AI Foundry 项目、部署提供商模型，也不会预置客户连接和模型。平台运行后，运维人员需要连接自己的 Foundry 或其他兼容提供商资源。
@@ -168,13 +170,13 @@ npx --yes @redocly/cli@2.38.0 lint contracts/openapi.yaml
 git diff --check
 ```
 
-内存仓库仅用于隔离的单元测试。集成与端到端验证必须使用真实 Turnstile 部署及其配置的 Azure 服务。详情请参阅[测试文档](docs/testing.md)与[端到端验证](docs/e2e-validation.md)。
+内存仓库仅用于隔离的单元测试。集成与端到端验证必须使用真实 Turnstile 部署及其配置的 Azure 服务。详情请参阅[测试文档](docs/testing.md#database-validation)与[端到端验证](docs/e2e-validation.md)。
 
 ## 部署
 
 Bicep 模板会创建 PostgreSQL、Event Hubs、Storage、Key Vault、Application Insights、Web App、Functions 和 APIM 集成等 Turnstile 平台资源，但不会创建 Azure AI Foundry 项目或提供商模型部署。
 
-对于 **Turnstile v1.4.1**，请先选择对应路径：
+对于 **Turnstile v1.5.0**，请先选择对应路径：
 
 - **升级已有安装：**核对[基础设施与协议升级要求](docs/deployment.md#prepare-for-v14)。保留原部署状态、数据库、账本、APIM、身份和历史；除应用包外，还需应用待执行迁移和必要的基础设施配置。
 - **完全从零安装：**按照官网[部署指南](https://turn-stile.com/docs/deployment)逐步操作（仓库参考：[全新部署指南](docs/deployment.md#deploy-v11-from-zero)）。使用独立前缀和新状态，默认新建 StandardV2 APIM；提供商模型与凭据需要另行准备。
@@ -249,13 +251,16 @@ Turnstile不会创建或修改客户的Foundry项目；执行IAM授权的Azure�
 
 ## 文档
 
+公开安装、配置、完整迁移链与运维流程见[文档索引](docs/README.md)。内部方案和验收档案不随公仓分发。
+
 | 指南 | 内容 |
 | --- | --- |
 | [文档索引](docs/README.md) | 运维人员和维护人员的入口 |
+| [组织管理](docs/configuration.md#organization-management) | 数据库组织目录、部门授权、Entra 同步审核、初始化与升级流程 |
 | [架构](docs/architecture.md) | 运行时边界、组件归属与数据流 |
 | [配置](docs/configuration.md) | 环境变量、身份验证与功能开关 |
 | [部署](docs/deployment.md) | Azure 预配、打包、发布与验证 |
-| [测试](docs/testing.md) | 本地、契约、基础设施与端到端验证 |
+| [测试](docs/testing.md#database-validation) | 本地、契约、基础设施与端到端验证 |
 | [安全](docs/security.md) | 威胁边界、密钥处理与部署控制 |
 | [故障排除](docs/troubleshooting.md) | 数据库、身份验证、APIM、遥测与启动检查 |
 

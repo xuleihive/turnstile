@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
@@ -215,6 +216,13 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                 request_id = str(UUID(supplied_id))
             response.raise_for_status()
             missing = missing_management_actions(response.json(), PUBLICATION_OBSERVER_ACTIONS)
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            if status == 429 or status >= 500:
+                raise RetryablePublicationError(
+                    f"APIM Observer permission preflight returned HTTP {status}",
+                ) from None
+            raise PublisherPermissionError(request_id=request_id) from None
         except (httpx.HTTPError, RuntimeError, ValueError, KeyError):
             raise PublisherPermissionError(request_id=request_id) from None
         if missing:
@@ -1182,7 +1190,7 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
         before_request: Callable[[], None] | None = None, record_probe_request: bool = False,
     ) -> tuple[httpx.Response, str]:
         location = urlparse(path)
-        for representation in ("rawxml", "xml"):
+        for representation in ("xml", "rawxml"):
             query = {**dict(parse_qsl(location.query)), "format": representation}
             address = location._replace(query=urlencode(query)).geturl()
             if record_probe_request:
@@ -1195,7 +1203,7 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
             try:
                 return response, self._policy_response_value(response)
             except PolicyCompilationError as error:
-                if representation == "rawxml" and isinstance(error.__cause__, ElementTree.ParseError):
+                if representation == "xml" and isinstance(error.__cause__, ElementTree.ParseError):
                     continue
                 raise
         raise PolicyCompilationError(f"APIM policy {path} returned no XML representation")
@@ -2669,12 +2677,13 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                 raise RetryablePublicationError("Fixed route Pool preparation slice completed")
             body = canonical_document({"properties": properties})
             headers = {**self._headers(), "If-None-Match": "*"}
-            checkpoint({
+            intent = {
                 "version": 1, "method": "PUT", "resource_id": self._resource_id_base + path,
                 "api_version": api_version, "if_none_match": "*",
                 "connection_sha256": document_digest(connection), "body": body,
                 "body_sha256": text_digest(body),
-            })
+            }
+            checkpoint(intent)
             try:
                 result = self._client.request(
                     "PUT", self._base + path, params={"api-version": api_version},
@@ -2683,6 +2692,8 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                 )
             except httpx.HTTPError:
                 result = None
+            if result is not None and result.status_code in {429, 500, 502, 503, 504}:
+                checkpoint({**intent, "retryable_rejection": True})
             if result is not None and result.status_code < 500 and result.status_code not in {
                 200, 201, 202, 204, 409, 412, 429,
             }:
@@ -2784,7 +2795,8 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
             or type(maximum) is not int or not 1 <= maximum <= 151):
             raise PolicyCompilationError("Fixed route Pool readback cursor is invalid")
         end = min(total, cursor + maximum)
-        for index in range(cursor, end):
+
+        def verify_resource(index: int) -> None:
             if index == 0:
                 raw = self._request(
                     "GET", "/backends/" + quote(connection.backend_id, safe=""),
@@ -2816,18 +2828,37 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                     "GET", "/namedValues/" + quote(name, safe=""),
                 ).json().get("properties")
                 self._verify_route_header_value(name, value, raw)
+        with ThreadPoolExecutor(max_workers=8) as reads:
+            tuple(reads.map(verify_resource, range(cursor, end)))
         return end
 
     @staticmethod
     def _verify_route_header_value(name: str, value: str, raw: Any) -> None:
-        if (not isinstance(raw, dict) or raw.get("displayName") != name
-                or raw.get("secret") is not False or raw.get("value") != value
-                or raw.get("keyVault") is not None
-                or raw.get("provisioningState", "Succeeded") != "Succeeded"
-                or set(raw) - {
-                    "displayName", "secret", "value", "tags", "keyVault", "provisioningState",
-                }):
-            raise PolicyCompilationError("Fixed route public metadata readback changed")
+        if not isinstance(raw, dict):
+            raise PolicyCompilationError("Fixed route public metadata readback changed: properties")
+        checks = {
+            "displayName": raw.get("displayName") == name,
+            "secret": raw.get("secret") is False,
+            "value": raw.get("value") == value,
+            "keyVault": raw.get("keyVault") is None,
+            "unexpected_fields": not set(raw) - {
+                "displayName", "secret", "value", "tags", "keyVault", "provisioningState",
+            },
+        }
+        changed_fields = [field for field, matches in checks.items() if not matches]
+        if changed_fields:
+            raise PolicyCompilationError(
+                "Fixed route public metadata readback changed: " + ", ".join(changed_fields),
+            )
+        state = raw.get("provisioningState", "Succeeded")
+        if state == "Failed":
+            raise PolicyCompilationError(
+                "Fixed route public metadata readback changed: provisioningState=Failed",
+            )
+        if state != "Succeeded":
+            raise RetryablePublicationError(
+                "APIM public metadata resource is not yet ready: provisioningState",
+            )
 
     def _verify_route_oauth(self, connection: ConnectionRevision) -> None:
         checked: set[str] = set()
@@ -2941,26 +2972,32 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
     def route_program_operations(self, revision: str) -> dict[str, tuple[str, str, str]]:
         path = self._revision_path(revision) + "/operations"
         prefix = self._resource_id_base + url_unquote(path) + "/"
-        result: dict[str, tuple[str, str, str]] = {}
+        operations: dict[str, tuple[str, str]] = {}
         for operation in self._list_all(path, max_items=30, max_pages=3):
             name = operation.get("name")
             properties = operation.get("properties")
             if (
                 not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,180}", name)
-                or name in result or operation.get("id") != prefix + name
+                or name in operations or operation.get("id") != prefix + name
                 or not isinstance(properties, dict)
                 or properties.get("method") not in {"GET", "POST", "HEAD"}
                 or not isinstance(properties.get("urlTemplate"), str)
             ):
                 raise PolicyCompilationError("Fixed program operation inventory changed")
+            operations[name] = (properties["method"], properties["urlTemplate"])
+
+        def read_operation(item: tuple[str, tuple[str, str]]) -> tuple[str, tuple[str, str, str]]:
+            name, (method, template) = item
             response, policy = self._read_policy(
                 path + "/" + quote(name, safe="") + "/policies/policy",
                 allow_not_found=True,
             )
             if response.status_code == 404:
                 raise PolicyCompilationError("Fixed program operation policy is missing")
-            result[name] = (properties["method"], properties["urlTemplate"], policy)
-        return result
+            return name, (method, template, policy)
+
+        with ThreadPoolExecutor(max_workers=8) as reads:
+            return dict(reads.map(read_operation, operations.items()))
 
     def inspect_revision_dependencies(
         self, publication: GatewayPublication
@@ -3222,10 +3259,13 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
         fixed_revision_ids: set[str] = set()
         fixed_configurations: list[tuple[str, str | None, str | None]] = []
         for release in releases:
-            if not any(field in release.resource_manifest for field in (
+            requires_fixed_evidence = any(field in release.resource_manifest for field in (
                 "fixed_route_program", "route_configuration", "fixed_route_snapshot",
-                "route_preparation", "route_dependencies", "route_rollback",
-            )):
+            )) or (release.status != "failed" and any(
+                field in release.resource_manifest
+                for field in ("route_preparation", "route_dependencies", "route_rollback")
+            ))
+            if not requires_fixed_evidence:
                 continue
             dependencies = (fixed_dependencies or {}).get(str(release.id))
             if (
@@ -3529,6 +3569,8 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
         items: list[GatewayApplicationDiscoveryItem] = []
         for subscription in self._list_all("/subscriptions"):
             apim_subscription_id = self._resource_name(subscription)
+            if re.fullmatch(r"turnstile-user-[a-f0-9]{32}", apim_subscription_id):
+                continue
             raw_properties = subscription.get("properties")
             properties = raw_properties if isinstance(raw_properties, Mapping) else {}
             display_name = str(properties.get("displayName") or apim_subscription_id)
@@ -3668,6 +3710,97 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
             raise RetryablePublicationError(
                 "APIM subscription readback did not match the requested Application"
             )
+
+    def ensure_user_gateway_subscription(
+        self, *, gateway_profile_id: UUID, grant_id: UUID, signing_key_id: UUID,
+        primary_key: str, secondary_key: str,
+    ) -> None:
+        self._user_gateway_subscription(
+            gateway_profile_id, grant_id, signing_key_id, primary_key, secondary_key,
+            activate=False,
+        )
+
+    def activate_user_gateway_subscription(
+        self, *, gateway_profile_id: UUID, grant_id: UUID, signing_key_id: UUID,
+        primary_key: str, secondary_key: str,
+    ) -> None:
+        self._user_gateway_subscription(
+            gateway_profile_id, grant_id, signing_key_id, primary_key, secondary_key,
+            activate=True,
+        )
+
+    def _user_gateway_subscription(
+        self, gateway_profile_id: UUID, grant_id: UUID, signing_key_id: UUID,
+        primary_key: str, secondary_key: str, *, activate: bool,
+    ) -> None:
+        from .client_gateway_policy import split_verified_gateway_user_policy
+
+        api_path = f"/apis/{quote(self._settings.apim_api_id, safe='')}"
+        policy = self._policy_value(api_path + "/policies/policy?format=rawxml")
+        if policy is None:
+            raise PolicyCompilationError("User gateway authentication policy is unavailable")
+        try:
+            root = ElementTree.fromstring(policy)
+            unused_base, user_configuration = split_verified_gateway_user_policy(policy)
+        except ElementTree.ParseError as error:
+            raise PolicyCompilationError("User gateway authentication policy is invalid") from error
+        except ValueError as error:
+            raise PolicyCompilationError("User gateway authentication integrity changed") from error
+        partitions = [node.get("value") for node in root.findall(
+            ".//set-variable[@name='applicationMapPartition']",
+        )]
+        profiles = [node.get("value") for node in root.findall(
+            ".//set-variable[@name='telemetryGatewayProfileId']",
+        )]
+        if user_configuration is None:
+            if (root.find(
+                ".//validate-jwt[@output-token-variable-name='budgetDelegationToken']",
+            ) is not None
+                or root.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None):
+                raise PolicyCompilationError("User gateway authentication is incomplete")
+            raise RetryablePublicationError("User gateway authentication is awaiting controlled installation")
+        if (
+            partitions != [f'@("app-map|{gateway_profile_id}")']
+            or profiles != [str(gateway_profile_id)]
+            or user_configuration["gateway_profile_id"] != gateway_profile_id
+            or user_configuration["issuer"] != self._settings.client_gateway_issuer
+            or not any(key["kid"] == str(signing_key_id)
+                       for key in user_configuration["public_keys"])
+        ):
+            raise PolicyCompilationError("User gateway authentication does not match this target")
+        path = f"/subscriptions/turnstile-user-{grant_id.hex}"
+        scope = self._resource_id_base + api_path
+        marker_text = self._application_pending_name(primary_key, secondary_key).rsplit(" ", 1)[-1]
+        name = f"Turnstile user {grant_id.hex} {marker_text}"
+        observed = self._request("GET", path, allow_not_found=True)
+        etag = None
+        if observed.status_code == 404:
+            if activate:
+                raise PolicyCompilationError("User gateway subscription has not been staged")
+        else:
+            properties = observed.json().get("properties") or {}
+            if (properties.get("displayName") != name
+                or str(properties.get("scope", "")).casefold() != scope.casefold()
+                or properties.get("state") not in {"suspended", "active"}):
+                raise PolicyCompilationError("User gateway subscription is not owned by this grant")
+            if not activate or properties.get("state") == "active":
+                return
+            etag = observed.headers.get("ETag")
+            if not etag:
+                raise RetryablePublicationError("User gateway subscription ETag is unavailable")
+        state = "active" if activate else "suspended"
+        self._request(
+            "PUT", path + "?notify=false",
+            extra_headers={"If-Match": etag} if etag else {"If-None-Match": "*"},
+            json_body={"properties": {
+                "displayName": name, "scope": scope, "state": state, "allowTracing": False,
+                "primaryKey": primary_key, "secondaryKey": secondary_key,
+            }},
+        )
+        readback = self._request("GET", path).json().get("properties") or {}
+        if (readback.get("displayName") != name or readback.get("state") != state
+            or str(readback.get("scope", "")).casefold() != scope.casefold()):
+            raise RetryablePublicationError("User gateway subscription readback differs")
 
     @staticmethod
     def _application_pending_name(primary_key: str, secondary_key: str) -> str:
@@ -3950,6 +4083,7 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
         | None = None,
         before_proof: Callable[[], None],
         staged_programs: tuple[ModelAvailabilityStagedProgram, ...] | None = None,
+        repair_projections: Callable[[], None] | None = None,
     ) -> ModelAvailabilityCoverage:
         def list_resources(path: str) -> list[dict[str, Any]]:
             return self._list_all(path, max_items=2000, max_pages=20,
@@ -3978,6 +4112,7 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                     )
                 ),
                 staged_program_verifier=self._verify_staged_availability_program,
+                repair_projections=repair_projections,
             )
             coverage = verifier.verify(inventory_digest, deployments)
             plan = verifier.confirmation_plan

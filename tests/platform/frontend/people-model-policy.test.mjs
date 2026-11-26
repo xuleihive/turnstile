@@ -1,8 +1,17 @@
 import assert from "node:assert/strict"
-import { createRequire } from "node:module"
+import { createRequire, registerHooks } from "node:module"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
 import { runInNewContext } from "node:vm"
+
+import * as usageFilterScope from "../../../frontend/src/lib/usage-filter-scope.ts"
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    return nextResolve(specifier === "./directory-visibility" ? `${specifier}.ts` : specifier, context)
+  },
+})
+const budgetDirectory = await import("../../../frontend/src/lib/budget-directory.ts")
 
 const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
 const { rolldown } = await import(frontendRequire.resolve("rolldown"))
@@ -49,7 +58,7 @@ function peopleResponse(extra = {}) {
   return {
     period: "2026-11", department_id: "department-a", department_name: "Department A",
     department_token_limit: 10000, department_allocated_tokens: 0, department_available_tokens: 10000,
-    total: 2, offset: 0, limit: 50, assigned_count: 0, unallocated_count: 2,
+    total: extra.items?.length ?? 2, offset: 0, limit: 50, assigned_count: 0, unallocated_count: 2,
     risk_count: 0, model_configured_count: 0,
     items: [person("alice", "Alice"), person("bob", "Bob")], ...extra,
   }
@@ -74,6 +83,12 @@ class HttpFailure extends Error {
 function savedResult(extra = {}) {
   return { period: "2026-11", department_id: "department-a", updated_count: 1,
     token_limit_per_user: null, total_allocated: null, model_policy_updated_count: 1, ...extra }
+}
+
+function modelPolicyWrite(extra = {}) {
+  return { department_id: "department-a", selection: "all_matching", user_ids: [],
+    query: "", status: "all", allocation_mode: "preserve", warning_threshold_percent: 80,
+    model_ids: ["model-a"], ...extra }
 }
 
 function harness(initial = peopleResponse(), { seed = true } = {}) {
@@ -102,17 +117,21 @@ function harness(initial = peopleResponse(), { seed = true } = {}) {
     "./api": { dataSource },
     "../../api/cache-policies": frontendRequire("./src/api/cache-policies.ts"),
     "../../lib/model-availability": {}, "../../lib/timezone": {},
+    "../../lib/usage-filter-scope": usageFilterScope,
   }
   runInNewContext(queryCode, { exports: queryExports, require: name => {
     assert.ok(name in queryImports, `Unexpected query import ${name}`)
     return queryImports[name]
   } })
   const { finopsKeys } = queryExports
-  const key = finopsKeys.peopleBudgets(initial.period, initial.department_id, "", "all", 0, 50)
-  if (seed) client.setQueryData(key, initial)
+  client.setQueryData(["apim", "budget-capabilities"], { usd_available: true })
+  const key = ["finops", "budgets", "people", initial.period, "directory-scope", [initial.department_id]]
+  if (seed) client.setQueryData(key, { departments: [initial], items: initial.items })
   const props = {
     period: initial.period, departmentId: initial.department_id, canManage: true,
-    departments: [{ scope_id: "department-a", scope_name: "Department A" }, { scope_id: "department-b", scope_name: "Department B" }],
+    scope: { type: "department", id: initial.department_id }, scopeName: initial.department_name,
+    teams: [], teamId: "", onTeamChange: teamId => { props.teamId = teamId },
+    departments: [{ scope_id: initial.department_id, scope_name: initial.department_name }],
     models: [{ id: "model-a", display_name: "Alpha", model_key: "alpha", provider_name: "Unit", enabled: true }],
     onDepartmentChange: departmentId => { props.departmentId = departmentId },
   }
@@ -172,6 +191,7 @@ function harness(initial = peopleResponse(), { seed = true } = {}) {
     react: hooks, "react/jsx-runtime": jsxRuntime, "@tanstack/react-query": observerHooks,
     "../api": { dataSource }, "../queries": queryExports,
     "../../../api/client": { ApiError: HttpFailure },
+    "../../../lib/budget-directory": budgetDirectory,
     "../../../locales/index": { getIntlLocale: () => "en-US", useLocale: () => ({ locale: "zh-CN" }) },
   }
   runInNewContext(pageCode, {
@@ -216,9 +236,15 @@ function harness(initial = peopleResponse(), { seed = true } = {}) {
   }
   return {
     client, props, key, finopsKeys, write, writes, reads, render, find, toggle,
+    ready: async () => { render(); for (const read of reads) read.resolve(initial); await tick() },
+    confirmPolicy: async (request, result) => {
+      await queryExports.storePeopleModelPolicy(client, initial.period, request, result)
+      await queryExports.invalidatePeopleBudgetDepartment(client, initial.period, request.department_id)
+      await client.invalidateQueries({ queryKey: finopsKeys.budgets(initial.period) })
+    },
     budgetEditor: properties => { render(); return expand(component(pageExports.BudgetEditor, properties)) },
     finopsQueries: queryExports.finopsQueries,
-    data: () => client.getQueryData(key),
+    data: () => client.getQueryData(key)?.departments[0],
     open: identity => {
       const row = identity ? find(node => node.props?.className === "people-table-row" && node.key === identity) : render()
       const control = nodes(row).find(node => node.props?.className === "people-budget-edit-button")
@@ -241,8 +267,11 @@ function harness(initial = peopleResponse(), { seed = true } = {}) {
     },
     allMatching: () => {
       find(node => node.type === "Checkbox" && node.props["aria-label"] === "选择当前页").props.onCheckedChange(true)
-      find(node => node.type === "button" && text(node).startsWith("选择全部 ")).props.onClick()
-      find(node => node.type === "Button" && text(node).startsWith("批量分配")).props.onClick()
+      const selectAll = find(node => node.type === "button" && text(node).startsWith("选择全部 "))
+      if (selectAll) selectAll.props.onClick()
+      const control = find(node => node.type === "Button" && text(node).startsWith("批量分配"))
+      assert.equal(control.props.disabled, false)
+      control.props.onClick()
     },
     model: checked => find(node => node.type === "Checkbox" && node.props["aria-label"] === "选择模型：Alpha").props.onCheckedChange(checked),
     submit: async () => { find(node => node.type === "form").props.onSubmit({ preventDefault() {} }); await tick() },
@@ -311,6 +340,7 @@ test("confirmed editor save updates the selected visible policy before authorita
   view.open()
   view.toggle("更新模型访问", true)
   view.model(true)
+  const readsBeforeSave = view.reads.length
   await view.submit()
   assert.deepEqual(view.writes, [{ period: "2026-11", request: {
     department_id: "department-a", selection: "ids", user_ids: ["alice"], status: "all",
@@ -327,8 +357,8 @@ test("confirmed editor save updates the selected visible policy before authorita
   assert.ok(text(row).includes("Alpha"))
   assert.ok(!text(row).includes("未配置"))
   assert.ok(text(view.render()).includes("已为 1 人更新模型访问"))
-  assert.equal(view.reads.length, 1, "authoritative People query must still be invalidated")
-  assert.deepEqual(plain(view.reads[0].args), ["2026-11", "department-a", "", "all", 0, 50])
+  assert.equal(view.reads.length, readsBeforeSave + 1, "authoritative People query must still be invalidated once")
+  assert.deepEqual(plain(view.reads.at(-1).args), ["2026-11", "department-a", "", "all", 0, 200])
   assert.equal(view.client.getQueryState(view.key).fetchStatus, "fetching")
 })
 
@@ -374,38 +404,48 @@ test("ID selection synchronizes known pages and budget trees without changing am
   assert.equal(view.data().model_configured_count, 0, "do not invent department summary counts from a page")
 })
 
-test("filtered all_matching submits its search and status and updates only known matching identities", async context => {
+test("filtered all_matching confirmation updates only known matching identities", async context => {
   const alice = person("alice", "Team Alice")
   const bob = person("bob", "Team Bob")
   const charlie = person("charlie", "Charlie")
   const assigned = person("dora", "Team Dora", { token_limit: 100, status: "healthy" })
   const view = harness(peopleResponse({ total: 4, items: [alice, bob, charlie, assigned] }))
   context.after(view.close)
-  await view.search(" Team ")
-  view.reads.at(-1).resolve(peopleResponse({ total: 3, items: [alice] }))
-  await tick()
-  view.status("unallocated")
-  view.reads.at(-1).resolve(peopleResponse({ total: 3, items: [alice] }))
-  await tick()
+  const firstPage = view.finopsKeys.peopleBudgets("2026-11", "department-a", "Team", "unallocated", 0, 50)
+  view.client.setQueryData(firstPage, peopleResponse({ total: 3, items: [alice] }))
   const matchingPage = view.finopsKeys.peopleBudgets("2026-11", "department-a", "Team", "unallocated", 50, 50)
   const wrongStatus = view.finopsKeys.peopleBudgets("2026-11", "department-a", "Team", "assigned", 0, 50)
   view.client.setQueryData(matchingPage, peopleResponse({ total: 3, offset: 50, items: [bob] }))
   view.client.setQueryData(wrongStatus, peopleResponse({ total: 1, items: [assigned] }))
+  await view.confirmPolicy(modelPolicyWrite({ query: "Team", status: "unallocated" }),
+    savedResult({ updated_count: 3, model_policy_updated_count: 3 }))
+  assert.deepEqual(view.data().items.map(item => item.model_policy_configured), [true, true, false, false])
+  assert.equal(view.client.getQueryData(matchingPage).items[0].model_policy_configured, true)
+  assert.equal(view.client.getQueryData(wrongStatus).items[0].model_policy_configured, false)
+  assert.equal(view.data().items.length, 4, "aggregate acknowledgement must not fabricate uncached people")
+  assert.equal(view.reads.length, 0, "cache confirmation must not dispatch its own request")
+})
+
+test("aggregate People filtering submits exact matching IDs without broadening the department selection", async context => {
+  const view = harness(peopleResponse({ items: [person("alice", "Team Alice"), person("bob", "Team Bob"),
+    person("charlie", "Charlie"), person("dora", "Team Dora", { token_limit: 100, status: "healthy" })] }))
+  context.after(view.close)
+  await view.ready()
+  const initialReads = view.reads.length
+  await view.search(" Team ")
+  view.status("unallocated")
   view.allMatching()
   view.toggle("更新月度预算", false)
   view.toggle("更新模型访问", true)
   view.model(true)
   await view.submit()
-  assert.deepEqual(view.writes[0].request, { department_id: "department-a", selection: "all_matching",
-    user_ids: [], query: "Team", status: "unallocated", allocation_mode: "preserve",
-    warning_threshold_percent: 80, model_ids: ["model-a"] })
-  await view.settle(savedResult({ updated_count: 3, model_policy_updated_count: 3 }))
+  assert.deepEqual(view.writes[0].request, plain(modelPolicyWrite({
+    selection: "ids", user_ids: ["alice", "bob"], query: undefined, status: "unallocated",
+  })))
+  assert.equal(view.reads.length, initialReads, "client filtering must not send server filters")
+  await view.settle(savedResult({ updated_count: 2, model_policy_updated_count: 2 }))
   assert.deepEqual(view.data().items.map(item => item.model_policy_configured), [true, true, false, false])
-  assert.equal(view.client.getQueryData(matchingPage).items[0].model_policy_configured, true)
-  assert.equal(view.client.getQueryData(wrongStatus).items[0].model_policy_configured, false)
-  assert.equal(view.data().items.length, 4, "aggregate acknowledgement must not fabricate uncached people")
-  assert.ok(text(view.render()).includes("已为 3 人更新模型访问"))
-  assert.deepEqual(plain(view.reads.at(-1).args), ["2026-11", "department-a", "Team", "unallocated", 0, 50])
+  assert.ok(text(view.render()).includes("已为 2 人更新模型访问"))
 })
 
 test("filtered all_matching excludes invalidated pages after Bob leaves the 52-person unallocated selection", async context => {
@@ -414,9 +454,6 @@ test("filtered all_matching excludes invalidated pages after Bob leaves the 52-p
   const firstPage = matching.slice(0, 50)
   const view = harness(peopleResponse({ total: 52, unallocated_count: 52, items: firstPage }))
   context.after(view.close)
-  view.status("unallocated")
-  view.reads.at(-1).resolve(peopleResponse({ total: 52, unallocated_count: 52, items: firstPage }))
-  await tick()
   const activeKey = view.finopsKeys.peopleBudgets("2026-11", "department-a", "", "unallocated", 0, 50)
   const oldPageKey = view.finopsKeys.peopleBudgets("2026-11", "department-a", "", "unallocated", 50, 50)
   const oldPage = peopleResponse({ total: 52, unallocated_count: 52, offset: 50, items: [matching[50], bob] })
@@ -425,24 +462,16 @@ test("filtered all_matching excludes invalidated pages after Bob leaves the 52-p
   const budgetKey = view.finopsKeys.budgets("2026-11")
   const budget = { period: "2026-11", items: [...matching, assignedBob] }
   view.client.setQueryData(budgetKey, budget)
-  const refreshed = view.client.invalidateQueries({
+  await view.client.invalidateQueries({
     queryKey: ["finops", "budgets", "people", "2026-11", "department-a"],
   })
-  view.reads.at(-1).resolve(peopleResponse({ total: 51, assigned_count: 1, unallocated_count: 51,
-    department_allocated_tokens: 100, department_available_tokens: 9900, items: firstPage }))
-  await refreshed
-  await tick()
+  const refreshed = peopleResponse({ total: 51, assigned_count: 1, unallocated_count: 51,
+    department_allocated_tokens: 100, department_available_tokens: 9900, items: firstPage })
+  view.client.setQueryData(activeKey, refreshed)
   assert.equal(view.client.getQueryState(activeKey).isInvalidated, false)
   assert.equal(view.client.getQueryState(oldPageKey).isInvalidated, true)
-  view.allMatching()
-  view.toggle("更新月度预算", false)
-  view.toggle("更新模型访问", true)
-  view.model(true)
-  await view.submit()
-  assert.deepEqual(view.writes[0].request, { department_id: "department-a", selection: "all_matching",
-    user_ids: [], query: "", status: "unallocated", allocation_mode: "preserve",
-    warning_threshold_percent: 80, model_ids: ["model-a"] })
-  await view.settle(savedResult({ updated_count: 51, model_policy_updated_count: 51 }))
+  await view.confirmPolicy(modelPolicyWrite({ status: "unallocated" }),
+    savedResult({ updated_count: 51, model_policy_updated_count: 51 }))
   const cachedOldPage = view.client.getQueryData(oldPageKey)
   assert.equal(cachedOldPage.items[1].model_policy_configured, false,
     "Bob is now assigned and must not receive the unallocated selection's model policy")
@@ -459,8 +488,7 @@ test("filtered all_matching excludes invalidated pages after Bob leaves the 52-p
   assert.equal(view.client.getQueryState(oldPageKey).isInvalidated, true)
   assert.equal(view.client.getQueryData(activeKey).total, 51)
   assert.equal(view.client.getQueryData(activeKey).model_configured_count, 0)
-  assert.ok(text(view.render()).includes("已为 51 人更新模型访问"))
-  assert.deepEqual(plain(view.reads.at(-1).args), ["2026-11", "department-a", "", "unallocated", 0, 50])
+  assert.equal(view.reads.length, 0)
 })
 
 test("unfiltered all_matching also confirms department members cached only under other searches", async context => {
@@ -471,17 +499,28 @@ test("unfiltered all_matching also confirms department members cached only under
   const budgetKey = view.finopsKeys.budgets("2026-11")
   view.client.setQueryData(budgetKey, { period: "2026-11", items: [person("charlie", "Charlie"),
     person("other", "Other", { parent_scope_id: "department-b" })] })
-  view.allMatching()
-  view.toggle("更新月度预算", false)
-  view.toggle("更新模型访问", true)
-  view.model(true)
-  await view.submit()
-  await view.settle(savedResult({ updated_count: 3, model_policy_updated_count: 3 }))
+  await view.confirmPolicy(modelPolicyWrite(), savedResult({ updated_count: 3, model_policy_updated_count: 3 }))
   assert.equal(view.client.getQueryData(searchKey).items[0].model_policy_configured, true)
   assert.deepEqual(Array.from(view.client.getQueryData(searchKey).items[0].allowed_model_ids), ["model-a"])
   assert.equal(view.client.getQueryData(budgetKey).items[0].model_policy_configured, true)
   assert.deepEqual(Array.from(view.client.getQueryData(budgetKey).items[0].allowed_model_ids), ["model-a"])
   assert.equal(view.client.getQueryData(budgetKey).items[1].model_policy_configured, false)
+})
+
+test("large aggregate all_matching confirms only valid cached status matches", async context => {
+  const matching = Array.from({ length: 501 }, (_value, index) => person(`eligible-${index}`))
+  const assigned = person("assigned", "Assigned", { token_limit: 100, status: "healthy" })
+  const view = harness(peopleResponse({ items: [...matching, assigned] }))
+  context.after(view.close)
+  await view.confirmPolicy(modelPolicyWrite({ status: "unallocated" }),
+    savedResult({ updated_count: 501, model_policy_updated_count: 501 }))
+  assert.ok(view.data().items.slice(0, 501).every(item => item.model_policy_configured))
+  assert.equal(view.data().items.at(-1).model_policy_configured, false)
+  const invalid = harness(peopleResponse({ items: [person("unknown", "Unknown")] }))
+  context.after(invalid.close)
+  await invalid.client.invalidateQueries({ queryKey: invalid.key, exact: true })
+  await invalid.confirmPolicy(modelPolicyWrite({ status: "unallocated" }), savedResult())
+  assert.equal(invalid.data().items[0].model_policy_configured, false)
 })
 
 test("late save confirmation stays bound to its submitted period and department", async context => {
@@ -493,16 +532,18 @@ test("late save confirmation stays bound to its submitted period and department"
     view.model(true)
     await view.submit()
     Object.assign(view.props, change)
-    const activeKey = view.finopsKeys.peopleBudgets(view.props.period, view.props.departmentId, "", "all", 0, 50)
+    view.props.scope = { type: "department", id: view.props.departmentId }
+    view.props.departments = [{ scope_id: view.props.departmentId, scope_name: "Current department" }]
+    const activeKey = ["finops", "budgets", "people", view.props.period, "directory-scope", [view.props.departmentId]]
     const activeData = peopleResponse({ period: view.props.period, department_id: view.props.departmentId,
       items: [person("other", "Other", { parent_scope_id: view.props.departmentId })] })
-    view.client.setQueryData(activeKey, activeData)
+    view.client.setQueryData(activeKey, { departments: [activeData], items: activeData.items })
     view.render()
     await view.settle(savedResult())
     assert.equal(view.writes[0].period, "2026-11")
     assert.equal(view.writes[0].request.department_id, "department-a")
     assert.equal(view.data().items[0].model_policy_configured, true)
-    assert.deepEqual(plain(view.client.getQueryData(activeKey)), activeData)
+    assert.deepEqual(plain(view.client.getQueryData(activeKey)), { departments: [activeData], items: activeData.items })
     assert.equal(view.client.getQueryState(view.key).isInvalidated, true)
     assert.equal(view.client.getQueryState(activeKey).isInvalidated, false)
     assert.ok(!text(view.render()).includes("已为 1 人更新模型访问"))
@@ -546,11 +587,12 @@ test("incomplete or differently bound acknowledgements never invent successful m
     view.open()
     view.toggle("更新模型访问", true)
     view.model(true)
+    const readsBeforeSave = view.reads.length
     await view.submit()
     await view.settle(result)
     assert.equal(view.data().items[0].model_policy_configured, false)
     assert.deepEqual(Array.from(view.data().items[0].allowed_model_ids), [])
-    assert.equal(view.reads.length, 1)
+    assert.equal(view.reads.length, readsBeforeSave + 1)
   }
 })
 
@@ -561,31 +603,29 @@ test("query loading and empty results remain distinct without inventing unconfig
   assert.ok(loading.includes("正在加载人员"))
   assert.ok(!loading.includes("没有符合条件的人员"))
   assert.equal(view.find(node => node.props?.className === "people-table-row"), undefined)
-  assert.deepEqual(plain(view.reads[0].args), ["2026-11", "department-a", "", "all", 0, 50])
+  assert.deepEqual(plain(view.reads[0].args), ["2026-11", "department-a", "", "all", 0, 200])
   view.reads[0].resolve(peopleResponse({ total: 0, items: [] }))
   await tick()
   assert.ok(text(view.render()).includes("没有符合条件的人员"))
   assert.ok(text(view.render()).includes("共 0 人"))
 })
 
-test("O15 local search retains filtered totals and department summaries; stale-count observation is not reproduced", async context => {
-  const summary = { assigned_count: 2, model_configured_count: 3, risk_count: 1 }
-  const view = harness(peopleResponse({ total: 5, ...summary }))
+test("local search derives counts from complete known people without server-filter requests", async context => {
+  const view = harness(peopleResponse({ items: [
+    person("alice", "Alice", { token_limit: 100, model_policy_configured: true, status: "warning" }),
+    person("bob", "Bob"), person("charlie", "Charlie"), person("dora", "Dora"), person("eve", "Eve"),
+  ] }))
   context.after(view.close)
+  await view.ready()
+  const initialReads = view.reads.length
   assert.ok(text(view.render()).includes("共 5 人"))
   await view.search(" Alice ")
-  assert.ok(text(view.render()).includes("正在加载人员"))
-  assert.ok(!text(view.render()).includes("共 5 人"))
-  assert.deepEqual(plain(view.reads.at(-1).args), ["2026-11", "department-a", "Alice", "all", 0, 50])
-  view.reads.at(-1).resolve(peopleResponse({ total: 1, items: [person("alice", "Alice")], ...summary }))
-  await tick()
   const filtered = text(view.render())
-  for (const expected of ["共 1 人", "2 预算已配置", "3 模型已配置", "1 风险"]) assert.ok(filtered.includes(expected), expected)
+  for (const expected of ["共 1 人", "1 预算已配置", "1 模型已配置", "1 风险"]) assert.ok(filtered.includes(expected), expected)
   await view.search("Nobody")
-  view.reads.at(-1).resolve(peopleResponse({ total: 0, items: [], ...summary }))
-  await tick()
   const empty = text(view.render())
-  for (const expected of ["共 0 人", "没有符合条件的人员", "2 预算已配置", "3 模型已配置"]) assert.ok(empty.includes(expected), expected)
+  for (const expected of ["共 0 人", "没有符合条件的人员", "0 预算已配置", "0 模型已配置"]) assert.ok(empty.includes(expected), expected)
+  assert.equal(view.reads.length, initialReads)
 })
 
 test("refresh failure preserves confirmed policy and remains an explicit query failure", async context => {
@@ -596,7 +636,7 @@ test("refresh failure preserves confirmed policy and remains an explicit query f
   view.model(true)
   await view.submit()
   await view.settle(savedResult())
-  view.reads[0].reject(new Error("authoritative refresh unavailable"))
+  view.reads.at(-1).reject(new Error("authoritative refresh unavailable"))
   await tick()
   assert.equal(view.data().items[0].model_policy_configured, true)
   assert.deepEqual(Array.from(view.data().items[0].allowed_model_ids), ["model-a"])
@@ -621,18 +661,20 @@ test("an older in-flight query cannot erase the confirmed policy while authorita
   context.after(view.close)
   view.render()
   const olderRefresh = view.refresh()
-  const older = view.reads[0]
+  const older = view.reads.at(-1)
+  const previousReadCount = view.reads.length
   try {
     view.open()
     view.toggle("更新模型访问", true)
     view.model(true)
     await view.submit()
     await view.settle(savedResult())
-    assert.equal(view.reads.length, 2)
+    assert.equal(view.reads.length, previousReadCount + 1)
+    const authoritativeRead = view.reads.at(-1)
     older.resolve(peopleResponse())
     await tick()
     assert.equal(view.data().items[0].model_policy_configured, true)
-    view.reads[1].resolve(peopleResponse({ model_configured_count: 1, items: [person("alice", "Alice", {
+    authoritativeRead.resolve(peopleResponse({ model_configured_count: 1, items: [person("alice", "Alice", {
       model_policy_configured: true, allowed_model_ids: ["model-a"],
     })] }))
     await olderRefresh
@@ -652,11 +694,12 @@ test("write refusal, allocation conflict and transport failure do not apply or a
     view.open()
     view.toggle("更新模型访问", true)
     view.model(true)
+    const readsBeforeSave = view.reads.length
     await view.submit()
     await view.reject(failure)
     assert.equal(view.data().items[0].model_policy_configured, false)
     assert.deepEqual(Array.from(view.data().items[0].allowed_model_ids), [])
-    assert.equal(view.reads.length, 0)
+    assert.equal(view.reads.length, readsBeforeSave)
     assert.equal(view.writes.length, 1)
     const rendered = text(view.render())
     assert.ok(rendered.includes(failure.status === 409 ? "人员额度合计超过部门可用预算" : failure.message))

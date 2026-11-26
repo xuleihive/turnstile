@@ -13,7 +13,7 @@
 <p align="center"><strong>Governed AI access, spend, and operations through one self-hosted control plane.</strong></p>
 
 <p align="center">
-   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.4.1"><img alt="Turnstile release v1.4.1" src="https://img.shields.io/badge/release-v1.4.1-2f6fdd.svg"></a>
+   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.0"><img alt="Turnstile release v1.5.0" src="https://img.shields.io/badge/release-v1.5.0-2f6fdd.svg"></a>
    <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2f6fdd.svg"></a>
    <a href="#prerequisites"><img alt="Python 3.11 or newer" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white"></a>
    <a href="#prerequisites"><img alt="Node.js 20.19.x or 22.12 and newer" src="https://img.shields.io/badge/Node.js-20.19.x%20%7C%2022.12%2B-339933?logo=node.js&amp;logoColor=white"></a>
@@ -31,8 +31,10 @@
 
 Turnstile is a self-hosted control plane for governed AI model access. It combines an Azure API Management gateway, token and cost telemetry, budgets, application access, model onboarding, release controls, and an operational web console.
 
+For employee setup and administrator workflows, see the [enterprise plugin guides](docs/configuration.md#organization-management) (Simplified Chinese, with redacted screenshots).
+
 > [!NOTE]
-> **Turnstile v1.4.1** is the current public release. Version history and release details are maintained on the [website](https://turn-stile.com/docs) and in [GitHub Releases](https://github.com/xuleihive/turnstile/releases/tag/v1.4.1).
+> **Turnstile v1.5.0** is the current public release. Version history and release details are maintained on the [website](https://turn-stile.com/docs) and in [GitHub Releases](https://github.com/xuleihive/turnstile/releases/tag/v1.5.0).
 
 > [!IMPORTANT]
 > The included infrastructure templates deploy only the Turnstile platform. They do not create an Azure AI Foundry project, deploy provider models, or preload customer connections and models. Operators connect their own Foundry or compatible provider resources after the platform is running.
@@ -56,7 +58,7 @@ Turnstile is a self-hosted control plane for governed AI model access. It combin
 - Versioned gateway releases, integrity checks, rollback, and protected releases
 - Owner-only application subscription provisioning and key management
 - Password-based and Microsoft Entra authentication
-- FinOps Assistant and report collections grounded in stored telemetry
+- AI FinOps with a FinOps Assistant and a directory-based Report Center grounded in stored telemetry ([design](docs/architecture.md))
 - GitHub Copilot usage and governance integration (in active development)
 
 > [!WARNING]
@@ -171,13 +173,13 @@ npx --yes @redocly/cli@2.38.0 lint contracts/openapi.yaml
 git diff --check
 ```
 
-In-memory repositories are used only for isolated unit tests. Integration and end-to-end claims must use a real Turnstile deployment and its configured Azure services. See [Testing](docs/testing.md) and [E2E Validation](docs/e2e-validation.md).
+In-memory repositories are used only for isolated unit tests. Integration and end-to-end claims must use a real Turnstile deployment and its configured Azure services. See [Testing](docs/testing.md#required-checks) and [E2E Validation](docs/e2e-validation.md).
 
 ## Deployment
 
 The Bicep templates create Turnstile platform resources such as PostgreSQL, Event Hubs, Storage, Key Vault, Application Insights, Web App, Functions, and APIM integration. The deployment does not create an Azure AI Foundry project or provider model deployment.
 
-For **Turnstile v1.4.1**, choose the matching deployment path:
+For **Turnstile v1.5.0**, choose the matching deployment path:
 
 - **Upgrading an existing installation:** review the [infrastructure and protocol upgrade requirements](docs/deployment.md#prepare-for-v14). Keep the original state, database, ledger, APIM, identities and history; apply pending migrations and the required infrastructure changes as well as the application packages.
 - **Installing from zero:** follow the step-by-step [website deployment guide](https://turn-stile.com/docs/deployment) (repository reference: [fresh-install guide](docs/deployment.md#deploy-v11-from-zero)). Use a unique prefix and new state; a new StandardV2 APIM is the default. Provider models and credentials must already be available separately.
@@ -211,6 +213,10 @@ uv run python -m scripts.deploy deploy \
 The command prompts for the initial Owner password, runs a subscription-scope what-if, and requires the exact confirmation `deploy`. It stops on any Delete change. The what-if prints the count per change type (for example `What-if: Create=130, Unsupported=9` for a new installation) followed by one line per changed resource; `Unsupported` entries are role assignments for managed identities created by the same deployment. The template also assigns `API Management Service Contributor` to the API and Control-plane managed identities at subscription scope. It then provisions the platform and observer, builds immutable Linux x86-64 packages, deploys the API and Functions, installs the initial fixed routing program, and enables workers after their dependencies exist. Completion checks include the expected frontend version, Function indexing, password Owner login, and the initial model-publication baseline. These startup checks do not replace provider, routing, or financial acceptance tests in your environment. Generated secrets are stored only in `.turnstile/deployments/<resource-group>.json` with mode `0600`; back up that ignored file in an approved secret store.
 
 For automation, copy `infra/owner.credentials.example.json` to `.turnstile/owner.credentials.json`, set the same email as `bootstrapOwnerEmail`, choose the password, run `chmod 600` on the file, and add `--owner-credentials .turnstile/owner.credentials.json`. Plaintext never enters Bicep or deployment state; only its scrypt hash is deployed.
+
+After the Owner changes their password in User settings, supply the current password
+for rerun verification or update that private credentials file. Keep the original
+deployment state and bootstrap hash; reruns do not reset the existing account.
 
 Use `scripts.deploy plan` for a preview without creating resources. See [Deployment](docs/deployment.md) for prerequisites, reruns, and recovery.
 
@@ -252,13 +258,18 @@ See [Troubleshooting](docs/troubleshooting.md) for startup, authentication, data
 
 ## Documentation
 
+The [documentation index](docs/README.md) covers the public installation, configuration,
+complete migration chain and operator workflows. Internal design and acceptance archives are not
+part of the public distribution.
+
 | Guide | What it covers |
 | --- | --- |
 | [Documentation index](docs/README.md) | Entry point for operators and maintainers |
 | [Architecture](docs/architecture.md) | Runtime boundaries, ownership, and data flow |
 | [Configuration](docs/configuration.md) | Environment variables, authentication, and feature gates |
+| [Organization Management](docs/configuration.md#organization-management) | Persistent directory, department delegation, reviewed Entra synchronization, initialization and upgrade |
 | [Deployment](docs/deployment.md) | Azure provisioning, packaging, rollout, and verification |
-| [Testing](docs/testing.md) | Local, contract, infrastructure, and end-to-end validation |
+| [Testing](docs/testing.md#required-checks) | Local, contract, infrastructure, and end-to-end validation |
 | [Security](docs/security.md) | Threat boundaries, secret handling, and deployment controls |
 | [Troubleshooting](docs/troubleshooting.md) | Database, authentication, APIM, telemetry, and startup checks |
 

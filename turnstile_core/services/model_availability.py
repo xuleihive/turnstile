@@ -27,6 +27,7 @@ from ..domain.model_availability import (
     ControlledGatewayFleet,
     ModelAvailabilityCommand,
     ModelAvailabilityCoverage,
+    ModelAvailabilityCoverageRequired,
     ModelAvailabilityNodeEnrollment,
     ModelAvailabilityOperation,
     ModelAvailabilityReadback,
@@ -531,7 +532,9 @@ class ModelAvailabilityRepository(AvailabilityStateReader, Protocol):
         self, target_id: UUID, *, wait: bool,
     ) -> AbstractContextManager[None]: ...
 
-    def list_model_availability(self) -> list[ModelAvailabilityReadback]: ...
+    def list_model_availability(
+        self, *, on_demand: bool = False,
+    ) -> list[ModelAvailabilityReadback]: ...
 
     def change_model_availability(
         self,
@@ -585,10 +588,16 @@ class ModelAvailabilityRepository(AvailabilityStateReader, Protocol):
     ) -> ModelAvailabilityState: ...
 
     def claim_model_availability_task(
-        self,
-        worker_id: str,
-        lease_seconds: int,
+        self, worker_id: str, lease_seconds: int, *, model_id: UUID | None = None,
     ) -> dict[str, Any] | None: ...
+
+    def claim_model_availability_target_recovery(
+        self, target_id: UUID,
+    ) -> tuple[str, dict[UUID, int]] | None: ...
+
+    def finish_model_availability_target_recovery(
+        self, coverage: ModelAvailabilityCoverage,
+    ) -> None: ...
 
     def renew_model_availability_lease(
         self,
@@ -622,9 +631,14 @@ class ModelAvailabilityService:
         self, repository: ModelAvailabilityRepository,
         node_enroller: Callable[[ControlledGatewayFleet, str], ModelAvailabilityNodeEnrollment]
         | None = None,
+        *, prepare: Callable[[UUID], None] | None = None,
+        submit: Callable[[UUID, ModelAvailabilityCommand, str], ModelAvailabilityOperation]
+        | None = None,
     ) -> None:
         self._repository = repository
         self._node_enroller = node_enroller
+        self._prepare = prepare
+        self._submit = submit
 
     def enroll_nodes(
         self, fleet: ControlledGatewayFleet, actor: str,
@@ -640,6 +654,8 @@ class ModelAvailabilityService:
 
     def inventory(self) -> list[ModelAvailabilityReadback]:
         self._require_supported()
+        if self._prepare is not None:
+            return self._repository.list_model_availability(on_demand=True)
         return self._repository.list_model_availability()
 
     def read(self, model_id: UUID) -> ModelAvailabilityReadback:
@@ -655,6 +671,14 @@ class ModelAvailabilityService:
         actor: str,
     ) -> ModelAvailabilityOperation:
         self._require_supported()
+        if self._submit is not None:
+            return self._submit(model_id, command, actor)
+        try:
+            return self._repository.change_model_availability(model_id, command, actor)
+        except ModelAvailabilityCoverageRequired:
+            if self._prepare is None:
+                raise
+        self._prepare(model_id)
         return self._repository.change_model_availability(model_id, command, actor)
 
     def operation(self, operation_id: UUID) -> ModelAvailabilityOperation:
@@ -671,6 +695,12 @@ class ModelAvailabilityService:
         actor: str,
     ) -> ModelAvailabilityOperation:
         self._require_supported()
+        try:
+            return self._repository.retry_model_availability(operation_id, expected_revision, actor)
+        except ModelAvailabilityCoverageRequired:
+            if self._prepare is None:
+                raise
+        self._prepare(self.operation(operation_id).model_id)
         return self._repository.retry_model_availability(operation_id, expected_revision, actor)
 
 
@@ -687,9 +717,13 @@ class ModelAvailabilityWorker:
         self._store_factory = store_factory
         self._verify = verify
 
-    def run_once(self, worker_id: str, lease_seconds: int = 180) -> bool:
+    def run_once(
+        self, worker_id: str, lease_seconds: int = 180, *, model_id: UUID | None = None,
+    ) -> bool:
         owner = f"{worker_id}:{uuid4().hex}"
-        task = self._repository.claim_model_availability_task(owner, lease_seconds)
+        task = self._repository.claim_model_availability_task(
+            owner, lease_seconds, **({"model_id": model_id} if model_id else {}),
+        )
         if task is None:
             return False
         model_id, revision = UUID(str(task["model_id"])), int(task["revision"])
@@ -793,7 +827,9 @@ class ModelAvailabilityCoordinator:
                 raise ModelAvailabilityUnavailable("Fixed route availability inventory changed")
             return coverage
 
-    def _verify_target(self, target_id: UUID, digest: str) -> ModelAvailabilityCoverage:
+    def verify_target(
+        self, target_id: UUID, digest: str, *, repair_projections: Callable[[], None] | None = None,
+    ) -> ModelAvailabilityCoverage:
         fixed = self._fixed_coverage(target_id, digest)
         if fixed is not None:
             return fixed
@@ -815,6 +851,7 @@ class ModelAvailabilityCoordinator:
                 before_proof=lambda: proofs.enter_context(
                     self._availability.model_availability_proof_guard(target_id, wait=True),
                 ),
+                repair_projections=repair_projections,
             )
             if not self._availability.save_model_availability_coverage(coverage):
                 raise ModelAvailabilityUnavailable("Availability target inventory changed")
@@ -841,6 +878,21 @@ class ModelAvailabilityCoordinator:
                 raise ModelAvailabilityUnavailable("Availability target inventory changed")
             return coverage
 
+    def prepare_model(self, model_id: UUID) -> None:
+        inventory = self._availability.get_model_availability_inventory(model_id)
+        if not inventory:
+            raise ModelAvailabilityUnavailable("Model has no registered serving Gateway")
+        now = datetime.now(UTC)
+        unverified = [(target, digest) for target, digest in inventory.items() if not (
+            (coverage := self._availability.get_model_availability_coverage(target)) is not None
+            and coverage.target_id == target and coverage.current(now, digest)
+        )]
+        if unverified:
+            with ThreadPoolExecutor(
+                max_workers=min(_MAX_CONCURRENT_TARGETS, len(unverified)),
+            ) as pool:
+                list(pool.map(lambda item: self.verify_target(*item), unverified))
+
     def refresh(self, *, renew: bool = False) -> int:
         inventory = self._availability.get_model_availability_inventory()
         now_mono = monotonic()
@@ -864,7 +916,7 @@ class ModelAvailabilityCoordinator:
                 if renew:
                     self._renew_target(target_id, digest)
                 else:
-                    self._verify_target(target_id, digest)
+                    self.verify_target(target_id, digest)
             except Exception as error:
                 return error
             return None
@@ -927,7 +979,12 @@ class ModelAvailabilityCoordinator:
                     )
                 coverage = self._availability.get_model_availability_coverage(target_id)
                 if coverage is None or not coverage.current(datetime.now(UTC), digest):
-                    raise ModelAvailabilityUnavailable("Availability coverage is stale")
+                    coverage = self.verify_target(target_id, digest)
+                if (coverage.target_id != target_id
+                        or not coverage.current(datetime.now(UTC), digest)):
+                    raise ModelAvailabilityUnavailable(
+                        "Availability coverage does not match target",
+                    )
                 resolved = self._clients.resolve(target_id)
                 if not isinstance(resolved.client, AzureApimPublisherClient):
                     raise ModelAvailabilityUnavailable("Availability verifier is unavailable")
@@ -977,6 +1034,7 @@ def project_model_availability(
     repository: AvailabilityStateReader,
     store: TableStorageLedger,
     model_id: UUID,
+    *, expected_revision: int | None = None,
 ) -> ModelAvailabilityState:
     for _ in range(3):
         current = store.read_versioned_entity(AVAILABILITY_PARTITION, str(model_id))
@@ -984,12 +1042,16 @@ def project_model_availability(
         desired = repository.get_model_availability_state(model_id)
         if desired is None or desired.model_id != model_id:
             raise ModelAvailabilityUnavailable("Model availability source is missing")
+        if expected_revision is not None and desired.revision != expected_revision:
+            raise ModelAvailabilityUnavailable("Automatic model availability revision changed")
         if projected is not None and (
             projected.revision > desired.revision
             or projected.revision == desired.revision
             and projected != desired
         ):
             raise ModelAvailabilityUnavailable("Model availability revision cannot roll back")
+        if projected == desired:
+            return desired
         if not store.replace_if_match(
             AVAILABILITY_PARTITION,
             str(model_id),

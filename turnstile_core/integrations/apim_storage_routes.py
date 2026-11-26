@@ -2442,9 +2442,18 @@ def upgrade_fixed_program_parent(
     from .apim_budget_execution import _admission, _completion, budget_execution_fence
     from .apim_model_availability import _admission_locations, admission_guard
     from .apim_policy_components import compose_image_parent_policy
+    from .client_gateway_policy import (
+        compose_gateway_user_policy,
+        split_verified_gateway_user_policy,
+    )
 
     if policy_document_digest(source) != previous_document_sha256:
         raise PolicyCompilationError("Fixed program upgrade source policy changed")
+    expected_canonical = canonical_parent
+    source, installed_user_configuration = split_verified_gateway_user_policy(source)
+    canonical_parent, user_configuration = split_verified_gateway_user_policy(canonical_parent)
+    if installed_user_configuration is not None and user_configuration is None:
+        raise PolicyCompilationError("A fixed program upgrade cannot remove user gateway authentication")
     root = _baseline_root(source)
     inbound = root.find("inbound")
     assert inbound is not None
@@ -2495,6 +2504,14 @@ def upgrade_fixed_program_parent(
     if len(mapping_nodes) != 1 or len(expected_mapping) != 1:
         raise PolicyCompilationError("Fixed program upgrade subscription mapping is ambiguous")
     mapping_nodes[0].set("value", expected_mapping[0].attrib["value"])
+    consumers = [policy.findall(".//set-variable[@name='consumerId']")
+                 for policy in (root, outcome_template)]
+    if [len(nodes) for nodes in consumers] != [1, 1]:
+        raise PolicyCompilationError("Fixed program upgrade subscription rate is ambiguous")
+    actual_rate = parents[consumers[0][0]]
+    expected_rate = expected_parents[consumers[1][0]]
+    rate_parent = parents[actual_rate]
+    rate_parent[list(rate_parent).index(actual_rate)] = deepcopy(expected_rate)
     application_states = root.findall(".//set-variable[@name='applicationLedgerState']")
     expected_states = outcome_template.findall(".//set-variable[@name='applicationLedgerState']")
     if len(application_states) != 1 or len(expected_states) != 1:
@@ -2556,8 +2573,18 @@ def upgrade_fixed_program_parent(
         if node.text:
             for parameter, replacement in values.items():
                 node.text = node.text.replace(parameter, replacement)
+    if inbound.find("set-header[@name='x-turnstile-metadata-encoding']") is None:
+        position = next(index for index, node in enumerate(inbound) if (
+            node.tag == "set-header" and node.get("name") == "x-turnstile-delegation-token"
+        ))
+        inbound.insert(position + 1, ET.Element("set-header", {
+            "name": "x-turnstile-metadata-encoding", "exists-action": "delete",
+        }))
     candidate = serialize_policy(root)
     validate_parent_policy(candidate, canonical_parent, image_program_profiles(binding))
+    if user_configuration is not None:
+        candidate = compose_gateway_user_policy(candidate, **user_configuration)
+        validate_parent_policy(candidate, expected_canonical, image_program_profiles(binding))
     validate_policy_upload(
         candidate, gateway_profile_id=UUID(binding.scope.target_id),
         api_id=binding.scope.api_id, api_revision=binding.api_revision,
@@ -3033,6 +3060,8 @@ def upgrade_fixed_pool_program(
         baseline, normalize_text_defaults=False,
     ):
         raise PolicyCompilationError("Pool upgrade changed protected authentication or accounting")
+    if any(len(policy.encode()) > PLATFORM_POLICY_BYTES for policy in (parent, *operations.values())):
+        raise PolicyCompilationError("Fixed program upgrade exceeds the per-policy byte limit")
     return FixedRouteProgram(
         enabled, text_digest(serialize_policy(baseline)), parent, tuple(operations.items()), contracts,
     )

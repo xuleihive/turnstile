@@ -40,6 +40,10 @@ param eventHubName string = 'llm-usage'
 param ledgerStorageName string
 param ledgerTableName string = 'TurnstileLedger'
 param ledgerTableEndpoint string
+@allowed(['legacy', 'database'])
+param directorySource string = 'legacy'
+param directoryExpectedCoreDigest string = ''
+param apiPrincipalId string = ''
 
 var storageName = 'stturnstilecp${take(suffix, 11)}'
 var planName = 'plan-${resourcePrefix}-control-${suffix}'
@@ -89,6 +93,26 @@ resource deploymentContainer 'Microsoft.Storage/storageAccounts/blobServices/con
   name: deploymentContainerName
   properties: {
     publicAccess: 'None'
+  }
+}
+
+resource queueService 'Microsoft.Storage/storageAccounts/queueServices@2023-05-01' existing = {
+  parent: storage
+  name: 'default'
+}
+
+resource publisherWorkQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01' = {
+  parent: queueService
+  name: 'publisher-work'
+}
+
+resource publisherWorkSender 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(apiPrincipalId)) {
+  name: guid(publisherWorkQueue.id, apiPrincipalId, 'publisher-work-message-sender')
+  scope: publisherWorkQueue
+  properties: {
+    principalId: apiPrincipalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a')
   }
 }
 
@@ -164,6 +188,10 @@ resource functionApp 'Microsoft.Web/sites@2024-11-01' = {
         { name: 'CREDENTIAL_ENCRYPTION_KEY', value: '@Microsoft.KeyVault(SecretUri=${credentialEncryptionKeySecretUri})' }
         { name: 'DATA_BACKEND', value: 'postgresql' }
         { name: 'PRODUCTION', value: 'true' }
+        { name: 'DIRECTORY_SOURCE', value: directorySource }
+        { name: 'DIRECTORY_EXPECTED_CORE_DIGEST', value: directoryExpectedCoreDigest }
+        { name: 'DIRECTORY_SYNC_ENABLED', value: 'false' }
+        { name: 'DIRECTORY_IDENTITY_PROJECTION_ENABLED', value: 'false' }
         { name: 'CONTROL_PLANE_ENABLED', value: string(effectiveEnabled) }
         { name: 'GATEWAY_PUBLICATION_WORKER_ENABLED', value: string(effectivePublicationWorkerEnabled) }
         { name: 'GATEWAY_RELEASE_WORKER_ENABLED', value: string(effectiveReleaseWorkerEnabled) }
@@ -413,5 +441,6 @@ resource functionProbeSecretReader 'Microsoft.Authorization/roleAssignments@2022
 output functionName string = functionApp.name
 output principalId string = functionApp.identity.principalId
 output storageName string = storage.name
+output publisherQueueOrigin string = storage.properties.primaryEndpoints.queue
 output appServicePlanName string = plan.name
 output deploymentContainerName string = deploymentContainer.name

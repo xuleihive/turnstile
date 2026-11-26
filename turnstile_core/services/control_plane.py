@@ -6,6 +6,8 @@ import json
 import re
 import secrets
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -18,6 +20,7 @@ from ..domain.application_access import (
     GatewayApplicationSubscriptionCreate,
     GatewayApplicationSubscriptionProvisionSpec,
     application_id_for,
+    application_organization,
     application_subscription_id_for,
 )
 from ..domain.control_plane import (
@@ -160,6 +163,7 @@ from ..persistence.repository import QueryRepository
 from ..pricing.catalog import CompositeCatalog, build_default_catalog, parse_context_tier
 from ..pricing.context import context_price_reference, resolve_context_prices
 from ..security import CredentialCipher
+from .directory_catalog import catalog_for
 
 
 class ControlPlaneConflictError(ValueError):
@@ -198,8 +202,21 @@ _MANUAL_PRICE_FIELDS = (
 )
 
 
+def _publication_price_snapshot(snapshot: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if snapshot is None:
+        return None
+    return {key: value for key, value in snapshot.items() if key in {
+        "source", "reference", "label", "entry_digest", "url",
+        "provider_id", "model_id", "canonical_model_id",
+    }}
+
+
 def _stored_model_target(row: Mapping[str, Any]) -> ModelTarget:
     values = {key: row[key] for key in ModelTarget.model_fields if key in row}
+    if "price_source_snapshot" in values:
+        values["price_source_snapshot"] = _publication_price_snapshot(
+            values["price_source_snapshot"]
+        )
     # Stored rows keep the tier schedule but not the selection and rule it was built from.
     if values.get("context_price_tiers"):
         tiers = [StoredContextPriceTier.model_validate(tier)
@@ -235,7 +252,7 @@ def _price_differences(left: Mapping[str, object], right: Mapping[str, object]) 
 
 def _states_price(model: ModelCreateTarget) -> bool:
     return (
-        model.price_source is not PriceSource.MANUAL
+        model.price_source is not None and model.price_source is not PriceSource.MANUAL
         or bool(model.context_price_references) or model.context_price_rule is not None
         or any(getattr(model, name) is not None for name in (
             *_MANUAL_PRICE_FIELDS, "price_reference", "price_discount_percent",
@@ -268,6 +285,7 @@ class GatewayControlPlaneService:
         application_default_token_limit: int = 100_000,
         application_default_tokens_per_minute: int = 100_000,
         application_product_id: str = _APPLICATION_PRODUCT_ID,
+        image_generation_enabled: bool = True,
         image_generation_defaults: ImageGenerationLimits | None = None,
         databricks_oauth_enabled: bool = False,
         target_inventory_sync_enabled: bool = False,
@@ -293,6 +311,7 @@ class GatewayControlPlaneService:
         self._application_default_tokens_per_minute = application_default_tokens_per_minute
         self._application_product_id = application_product_id
         self._image_generation_defaults = image_generation_defaults
+        self._image_generation_enabled = image_generation_enabled
         self._target_inventory_sync_enabled = target_inventory_sync_enabled
         self._deployment_scoping_enabled = deployment_scoping_enabled
         self._target_registry_enabled = target_registry_enabled
@@ -481,11 +500,12 @@ class GatewayControlPlaneService:
         row = self._repository.get_gateway_publication(release_id)
         if row is None:
             raise ControlPlaneNotFoundError("Gateway publication not found")
-        audit_rows = self._repository.list_gateway_publication_audit(release_id)
-        publication = self._materialize_publication(
-            GatewayPublication.model_validate(row), audit_rows,
-        )
-        related = self.publications(publication.gateway_profile_id, 1000)
+        publication = GatewayPublication.model_validate(row)
+        with ThreadPoolExecutor(max_workers=2) as reads:
+            audit_read = reads.submit(self._repository.list_gateway_publication_audit, release_id)
+            related_read = reads.submit(self.publications, publication.gateway_profile_id, 1000)
+            audit_rows, related = audit_read.result(), related_read.result()
+        publication = self._materialize_publication(publication, audit_rows)
         context = self._release_contexts(related)[publication.gateway_profile_id]
         retention = self._release_retention(
             related, {publication.gateway_profile_id: context}
@@ -1421,6 +1441,10 @@ class GatewayControlPlaneService:
             )
         ):
             raise ControlPlaneConflictError("APIM subscription ID already exists")
+        try:
+            application_organization(request.tags, catalog=catalog_for(self._repository))
+        except ValueError as error:
+            raise ControlPlaneConflictError(str(error)) from error
         spec = GatewayApplicationSubscriptionProvisionSpec(
             provisioning_version=2,
             gateway_profile_id=gateway_profile_id,
@@ -1823,13 +1847,18 @@ class GatewayControlPlaneService:
         grouped: dict[UUID, list[GatewayPublication]] = {}
         for publication in publications:
             grouped.setdefault(publication.gateway_profile_id, []).append(publication)
+        with ThreadPoolExecutor(max_workers=2) as reads:
+            profiles = reads.submit(self._repository.get_gateway_profiles, list(grouped))
+            effective = reads.submit(self._repository.effective_gateway_publications, list(grouped))
+            gateway_rows = profiles.result()
+            effective_rows = effective.result()
         gateway_names = {
             UUID(str(row["id"])): str(row["name"])
-            for row in self._repository.get_gateway_profiles(list(grouped))
+            for row in gateway_rows
         }
         current_publications = {
             publication.gateway_profile_id: publication
-            for row in self._repository.effective_gateway_publications(list(grouped))
+            for row in effective_rows
             if (publication := GatewayPublication.model_validate(row))
         }
         candidates = {publication.id: publication for publication in publications}
@@ -1884,21 +1913,27 @@ class GatewayControlPlaneService:
         publications: Sequence[GatewayPublication],
         contexts: Mapping[UUID, Mapping[str, object]],
     ) -> dict[UUID, dict[str, object]]:
-        protections = {
-            UUID(str(row["publication_id"])): row
-            for row in self._repository.list_gateway_release_protections(
-                [publication.id for publication in publications]
-            )
-        }
         grouped: dict[UUID, list[GatewayPublication]] = {}
         for publication in publications:
             grouped.setdefault(publication.gateway_profile_id, []).append(publication)
+        with ThreadPoolExecutor(max_workers=2) as reads:
+            protections_read = reads.submit(
+                self._repository.list_gateway_release_protections,
+                [publication.id for publication in publications],
+            )
+            operations_read = reads.submit(
+                self._repository.list_gateway_release_operations_for_gateways, list(grouped), 1000,
+            )
+            protection_rows = protections_read.result()
+            operations = operations_read.result()
+        protections = {
+            UUID(str(row["publication_id"])): row
+            for row in protection_rows
+        }
         operation_ids_by_gateway: dict[UUID, set[UUID]] = {
             gateway_id: set() for gateway_id in grouped
         }
-        for operation in self._repository.list_gateway_release_operations_for_gateways(
-            list(grouped), 1000
-        ):
+        for operation in operations:
             if str(operation["status"]) in {"succeeded", "failed", "restored"}:
                 continue
             operation_ids = operation_ids_by_gateway[UUID(str(operation["gateway_profile_id"]))]
@@ -2365,6 +2400,8 @@ class GatewayControlPlaneService:
         effective = GatewayPublication.model_validate(effective_row)
         declared_profiles = {}
         for model_id, configuration in (image_configurations or {}).items():
+            if not self._image_generation_enabled:
+                raise ControlPlaneUnavailableError("Image generation is not enabled")
             model = self._find(registry["models"], model_id)
             if model is None or model.get("capabilities") != ["image_generation"]:
                 raise ControlPlaneConflictError("An image profile requires an existing image model")
@@ -3468,11 +3505,15 @@ class GatewayControlPlaneService:
         return GatewayReleaseSpec.model_validate(payload)
 
     def publish(
-        self, write: GatewayPublicationCreate, created_by: str
+        self, write: GatewayPublicationCreate, created_by: str,
+        *, pricing_values: dict[str, Any] | None = None,
     ) -> GatewayPublication:
+        if write.model.operation == "image_generation" and not self._image_generation_enabled:
+            raise ControlPlaneUnavailableError("Image generation is not enabled")
         logical_model_id = uuid4() if self._target_registry_enabled else None
         prepared = self._prepare_model_publication(
             write, logical_model_id, reuse_existing_model=self._target_registry_enabled,
+            pricing_values=pricing_values,
         )
         return self._queue_release(
             prepared.spec,
@@ -3487,6 +3528,7 @@ class GatewayControlPlaneService:
         write: GatewayPublicationCreate,
         logical_model_id: UUID | None,
         *, reuse_existing_model: bool = False,
+        pricing_values: dict[str, Any] | None = None,
     ) -> _PreparedModelPublication:
         from ..persistence.repository_support import _managed_program_publication
 
@@ -3565,8 +3607,27 @@ class GatewayControlPlaneService:
                         model = model.model_copy(update={
                             "context_price_tiers": previous_model.context_price_tiers,
                         })
-        if not reused:
-            model = self._price_model(model, runtime)
+        if pricing_values is not None and not reused:
+            # A retry of the same quote must retain the same publication digest.
+            configuration = {
+                key: value for key, value in pricing_values.items() if key != "price_synced_at"
+            }
+            model = ModelTarget.model_validate({
+                **model.model_dump(mode="python"),
+                **{key: value for key, value in pricing_values.items()
+                   if key in ModelTarget.model_fields},
+                "price_configuration": configuration,
+            })
+        elif not reused:
+            if model.price_source is PriceSource.MODELS_DEV and not model.price_reference:
+                if not write.model.allow_unpriced:
+                    raise ControlPlaneConflictError(
+                        "Synchronize pricing or explicitly confirm an unpriced model"
+                    )
+            else:
+                model = self._price_model(
+                    model, runtime, expected_digest=write.model.price_entry_digest,
+                )
         binding_runtime = self._model_binding_runtime(provider, runtime, model)
 
         previous_row = self._repository.effective_gateway_publication(
@@ -3676,6 +3737,13 @@ class GatewayControlPlaneService:
             runtime = publication["runtime"]
             runtime.pop("api_key", None)
             runtime.pop("oauth_client_secret", None)
+            model = publication["model"]
+            if model["price_source"] is None:
+                model["price_source"] = PriceSource.MANUAL.value
+            if model["price_entry_digest"] is None:
+                del model["price_entry_digest"]
+            if not model["allow_unpriced"]:
+                del model["allow_unpriced"]
             request_items.append(item)
         request_sha256 = hashlib.sha256(
             json.dumps(
@@ -3846,6 +3914,7 @@ class GatewayControlPlaneService:
                 "price_source": canonical.price_source,
                 "price_reference": canonical.price_reference,
                 "price_discount_percent": canonical.price_discount_percent,
+                "price_source_snapshot": deepcopy(canonical.price_source_snapshot),
                 "context_price_references": list(canonical.context_price_references),
                 "context_price_rule": canonical.context_price_rule,
                 "context_price_tiers": [
@@ -5005,12 +5074,13 @@ class GatewayControlPlaneService:
                 output_cost_per_million=model.output_cost_per_million,
                 cached_cost_per_million=model.cached_cost_per_million,
                 cache_write_cost_per_million=model.cache_write_cost_per_million,
-                price_source=model.price_source,
+                price_source=model.price_source or PriceSource.MANUAL,
                 price_reference=model.price_reference,
                 price_discount_percent=model.price_discount_percent,
                 context_price_references=model.context_price_references,
                 context_price_rule=model.context_price_rule,
                 allowed_roles=["owner", "admin", "member"],
+                price_entry_digest=model.price_entry_digest,
                 assignment_required=True,
                 image_profile=profile,
             )
@@ -5042,7 +5112,12 @@ class GatewayControlPlaneService:
         return ModelTarget(
             **model.model_dump(exclude={
                 "deployment_name", "operation", "image_configuration",
+                "price_source", "price_reference", "price_discount_percent",
+                "price_entry_digest", "allow_unpriced",
             }),
+            price_source=model.price_source or PriceSource.MANUAL,
+            price_reference=model.price_reference,
+            price_discount_percent=model.price_discount_percent,
             family_key=family,
             capabilities=capabilities,
             allowed_roles=["owner", "admin", "member"],
@@ -5340,7 +5415,12 @@ class GatewayControlPlaneService:
         }:
             return ApiFormat.ANTHROPIC_MESSAGES
         return ApiFormat.OPENAI_CHAT
-    def _price_model(self, model: ModelTarget, runtime: Mapping[str, Any]) -> ModelTarget:
+
+
+    def _price_model(
+        self, model: ModelTarget, runtime: Mapping[str, Any],
+        *, expected_digest: str | None = None,
+    ) -> ModelTarget:
         if model.price_source is PriceSource.MANUAL:
             return model
         percent = model.price_discount_percent
@@ -5375,8 +5455,12 @@ class GatewayControlPlaneService:
                 "The selected price source is unavailable"
             ) from error
         if (
-            entry is None or not entry.complete or not entry.priced
+            entry is None or not entry.complete or not entry.priced or entry.unsupported
             or entry.source != model.price_source
+            or entry.operation != (
+                "image_generation" if "image_generation" in model.capabilities else "chat"
+            )
+            or model.price_source is PriceSource.MODELS_DEV and "decision" in model.capabilities
             or model.image_profile is not None
             and (not entry.text_to_image or entry.cached_per_million is None)
         ):
@@ -5387,8 +5471,15 @@ class GatewayControlPlaneService:
             raise ControlPlaneConflictError(
                 "Select the complete context price schedule, not one tier"
             )
+        quote_digests = (entry.digest, entry.source_digest)
+        if any(
+            digest is not None and digest not in quote_digests
+            for digest in (expected_digest, model.price_entry_digest)
+        ):
+            raise ControlPlaneConflictError("Catalog quote changed; synchronize and confirm again")
         charged = entry.discounted(percent)
-        return model.model_copy(update={
+        publication_snapshot = _publication_price_snapshot(entry.provenance)
+        values: dict[str, Any] = {
             "input_cost_per_million": charged.input_per_million,
             "output_cost_per_million": charged.output_per_million,
             "cached_cost_per_million": charged.cached_per_million,
@@ -5397,4 +5488,21 @@ class GatewayControlPlaneService:
             "list_output_cost_per_million": entry.output_per_million,
             "list_cached_cost_per_million": entry.cached_per_million,
             "list_cache_write_cost_per_million": entry.cache_write_per_million,
+        }
+        if model.price_source is PriceSource.MODELS_DEV:
+            values["price_configuration"] = {
+                **values,
+                "price_source": model.price_source.value,
+                "price_reference": entry.reference,
+                "match_metadata": {
+                    "reference": entry.reference, "provider_id": entry.provider_id,
+                    "model_id": entry.model_id, "name": entry.label,
+                    "canonical_model_id": entry.canonical_model_id,
+                    "method": "manual",
+                },
+                "source_snapshot": {"version": 1, **(publication_snapshot or {})},
+            }
+        return model.model_copy(update={
+            **values, "price_entry_digest": None,
+            "price_source_snapshot": publication_snapshot,
         })

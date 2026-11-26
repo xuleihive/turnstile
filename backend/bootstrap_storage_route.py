@@ -39,6 +39,7 @@ from turnstile_core.domain.storage_routes import (
     text_digest,
 )
 from turnstile_core.integrations.apim_budget_execution import bind_budget_delegation
+from turnstile_core.integrations.apim_control_plane import RetryablePublicationError
 from turnstile_core.integrations.apim_publisher_client import AzureApimPublisherClient
 from turnstile_core.integrations.apim_storage_routes import (
     FixedRouteBinding,
@@ -244,7 +245,7 @@ def bootstrap(descriptor: FixedInstallationDescriptor, settings: Settings) -> di
         if owner.execute(
             "SELECT pg_try_advisory_lock(hashtextextended(%s,0))", (lock,)
         ).fetchone() != (True,):
-            raise RuntimeError("FIXED_INSTALLATION_WRITER_BUSY")
+            raise RetryablePublicationError("FIXED_INSTALLATION_WRITER_BUSY")
         repository = PostgreSqlOpsDbProxy(database_url, apim_api_id=registration.api_id)
         try:
             existing = repository.get_gateway_publication(publication_id)
@@ -548,8 +549,10 @@ _CONVERGED_REFRESH: dict[UUID, tuple[str, ...]] = {}
 
 
 def configure_budget_delegation(repository: Any, settings: Settings, target_id: UUID) -> None:
+    from turnstile_core.services.client_gateway_authorization import configured_gateway_user_parent
+
     trust = settings.budget_delegation_trust.get(target_id)
-    if trust is None:
+    if trust is None and not settings.client_gateway_enabled:
         return
     previous = repository.effective_gateway_publication(target_id)
     gateways = repository.get_gateway_profiles([target_id])
@@ -595,16 +598,18 @@ def configure_budget_delegation(repository: Any, settings: Settings, target_id: 
                 settings.apim_usage_observer_key_named_value,
             )
             template = onboarding_template_path(settings).read_text(encoding="utf-8")
-            converged = (
-                native_digest, document_digest(installed), binding.model_dump_json(),
-                text_digest(template), trust.model_dump_json(),
-            )
-            if not recovering and _CONVERGED_REFRESH.get(target_id) == converged:
-                return
             canonical = compose_availability_parent(onboarding_canonical_parent(
                 template, binding.scope.api_id,
             ))
             canonical = bind_budget_delegation(canonical, trust, gateway_profile_id=target_id)
+            canonical = configured_gateway_user_parent(canonical, target_id, settings)
+            converged = (
+                native_digest, document_digest(installed), binding.model_dump_json(),
+                text_digest(template), trust.model_dump_json() if trust is not None else "",
+                text_digest(canonical),
+            )
+            if not recovering and _CONVERGED_REFRESH.get(target_id) == converged:
+                return
             refreshed_program = upgrade_fixed_pool_program(
                 refresh_fixed_budget_execution_policy(parent, binding, canonical), binding,
             )

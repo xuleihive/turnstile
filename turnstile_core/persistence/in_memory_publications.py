@@ -35,6 +35,7 @@ from .repository_support import (
     _model_removal_manifest,
     _program_migration_manifest,
     _program_migration_retry,
+    _publication_idempotency_digests,
     _require_program_migration_activation,
     _route_reconcile_credential_read_denied,
     _route_reconcile_preparation_failed,
@@ -161,13 +162,29 @@ class InMemoryPublicationRepositoryMixin:
         existing = next(
             (
                 item
+                for digest in _publication_idempotency_digests(
+                    desired_spec, desired_spec_sha256, publication_kind, initial_manifest,
+                )
                 for item in reversed(self.gateway_publications)
                 if item["gateway_profile_id"] == gateway_profile_id
-                and item["desired_spec_sha256"] == desired_spec_sha256
+                and item["desired_spec_sha256"] == digest
                 and item["status"] not in {"superseded", "rolled_back"}
             ),
             None,
         )
+        if existing is None and publication_kind == "model_add" and any(
+            binding["model"].get("price_source") == "models_dev"
+            and binding["model"].get("price_source_snapshot") is not None
+            for binding in desired_spec["bindings"]
+        ):
+            existing = next((item for item in reversed(self.gateway_publications)
+                if item["gateway_profile_id"] == gateway_profile_id
+                and item["publication_kind"] == "model_add"
+                and item["status"] not in {"superseded", "rolled_back"}
+                and item["desired_spec_sha256"] in _publication_idempotency_digests(
+                    desired_spec, desired_spec_sha256, publication_kind, initial_manifest,
+                    legacy_spec=item["desired_spec"],
+                )), None)
         if existing is not None and model_addition and existing["status"] == "active":
             removed = next((item for item in reversed(self.gateway_publications)
                 if item["gateway_profile_id"] == gateway_profile_id
@@ -204,7 +221,12 @@ class InMemoryPublicationRepositoryMixin:
                  or preparation_failed)
             and existing["status"] == "failed"
                 and existing.get("base_release_id") == expected_base_release_id
-                and existing.get("desired_spec") == dict(desired_spec)
+                 and (existing.get("desired_spec") == dict(desired_spec)
+                     or publication_kind == "model_add"
+                     and existing["desired_spec_sha256"] in _publication_idempotency_digests(
+                        desired_spec, desired_spec_sha256, publication_kind, initial_manifest,
+                        legacy_spec=existing["desired_spec"],
+                     ))
                 and (existing.get("resource_manifest") == manifest
                      or (preparation_failed and not manifest))
                 and existing.get("apim_revision") is None
@@ -1176,7 +1198,7 @@ class InMemoryPublicationRepositoryMixin:
         ]
 
     def claim_gateway_release_operation(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, operation_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         now = datetime.now(UTC)
         available = sorted(
@@ -1184,6 +1206,7 @@ class InMemoryPublicationRepositoryMixin:
                 row
                 for row in self.gateway_release_operations
                 if row["status"] not in {"succeeded", "failed", "restored"}
+                and (operation_id is None or row["id"] == operation_id)
                 and (
                     row["lease_expires_at"] is None
                     or row["lease_expires_at"] < now
@@ -1498,10 +1521,12 @@ class InMemoryPublicationRepositoryMixin:
         )
 
     def claim_gateway_publication(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, publication_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         now = datetime.now(UTC)
         for outbox in self.gateway_publication_outbox:
+            if publication_id is not None and outbox["publication_id"] != publication_id:
+                continue
             expired = (
                 outbox["status"] == "leased"
                 and outbox["lease_expires_at"] is not None
@@ -1807,7 +1832,9 @@ class InMemoryPublicationRepositoryMixin:
         )
         outbox.update(
             status="completed" if terminal or paused else "queued",
-            available_at=publication["updated_at"],
+            available_at=publication["updated_at"] + timedelta(
+                seconds=10 if expected_status == status and updates.get("error_code") else 0,
+            ),
             lease_owner=None,
             lease_expires_at=None,
             updated_at=publication["updated_at"],
@@ -2125,6 +2152,7 @@ class InMemoryPublicationRepositoryMixin:
                     "allowed_roles": ["owner", "admin", "member"],
                 },
             )
+        model_spec = {**model_spec, **(model_spec.get("price_configuration") or {})}
         logical_model_id = (
             UUID(str(binding["logical_model_id"]))
             if binding.get("logical_model_id") is not None
@@ -2206,6 +2234,7 @@ class InMemoryPublicationRepositoryMixin:
                         "cache_write_cost_per_million"
                     ),
                     "price_source": model_spec.get("price_source", "manual"),
+                    "price_source_snapshot": model_spec.get("price_source_snapshot"),
                     "price_reference": model_spec.get("price_reference"),
                     "price_discount_percent": model_spec.get("price_discount_percent"),
                     "context_price_tiers": model_spec.get("context_price_tiers") or [],
@@ -2216,11 +2245,14 @@ class InMemoryPublicationRepositoryMixin:
                         "list_cache_write_cost_per_million"
                     ),
                     "price_synced_at": publication["created_at"]
-                    if model_spec.get("price_source", "manual") != "manual" else None,
+                    if model_spec.get("price_source", "manual") != "manual"
+                    and model_spec.get("price_reference") else None,
                     "price_sync_status": "ok"
-                    if model_spec.get("price_source", "manual") != "manual" else None,
+                    if model_spec.get("price_source", "manual") != "manual"
+                    and model_spec.get("price_reference") else None,
                     "allowed_roles": model_spec["allowed_roles"],
                     "publication_id": publication_id,
+                    **(model_spec.get("price_configuration") or {}),
                 },
             )
             model["publication_id"] = publication_id

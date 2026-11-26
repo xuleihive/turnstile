@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import pytest
+from pydantic import ValidationError
 
 from tests.backend.model_platform.control_plane_support import (
     TEST_CIPHER,
@@ -73,6 +74,35 @@ def multi_request(target_ids: list[UUID]) -> MultiTargetPublicationCreate:
     )
 
 
+def test_unspecified_price_source_does_not_claim_a_different_price() -> None:
+    from turnstile_core.services.control_plane import _states_price
+
+    model = ModelCreateTarget(deployment_name="unit-model")
+    assert model.price_source is None
+    assert not _states_price(model)
+    assert _states_price(model.model_copy(update={"input_cost_per_million": 0}))
+    assert _states_price(model.model_copy(update={"price_source": PriceSource.MODELS_DEV}))
+    assert _states_price(model.model_copy(update={"price_reference": "models_dev:unit:model"}))
+
+
+@pytest.mark.parametrize(("digest", "accepted"), [
+    (None, True), ("0123456789abcdef" * 4, True),
+    ("", False), ("z" * 64, False), ("a" * 63, False),
+    ("a" * 65, False), ("A" * 64, False),
+])
+def test_model_create_quote_digest_requires_lowercase_hex64(
+    digest: str | None, accepted: bool,
+) -> None:
+    if not accepted:
+        with pytest.raises(ValidationError, match="price_entry_digest"):
+            ModelCreateTarget(deployment_name="unit-model", price_entry_digest=digest)
+        return
+    model = ModelCreateTarget(deployment_name="unit-model", price_entry_digest=digest)
+    assert model.price_entry_digest == digest
+    assert model.price_source is None
+    assert model.allow_unpriced is False
+
+
 def test_multi_target_service_binds_stable_identity_and_canonical_manual_prices() -> None:
     repository, children = rollout_fixture()
     service = GatewayControlPlaneService(repository, TEST_CIPHER, multi_target_rollout_enabled=True)
@@ -112,6 +142,87 @@ def test_multi_target_service_binds_stable_identity_and_canonical_manual_prices(
     repository.gateway_publications[0]["status"] = "active"
     repository.gateway_publications[1]["status"] = "failed"
     assert service.multi_target_rollout(rollout.id)[0].status == "partial"
+
+
+@pytest.mark.parametrize("explicit_defaults", [False, True])
+def test_omitted_quote_digest_preserves_the_pre_pricing_rollout_identity(
+    explicit_defaults: bool,
+) -> None:
+    repository, children = rollout_fixture()
+    service = GatewayControlPlaneService(repository, TEST_CIPHER, multi_target_rollout_enabled=True)
+    write = multi_request([child["gateway_profile_id"] for child in children])
+    if explicit_defaults:
+        for child in write.children:
+            child.publication.model.price_source = PriceSource.MANUAL
+            child.publication.model.price_entry_digest = None
+            child.publication.model.allow_unpriced = False
+    original = write.model_dump(mode="json")
+    rollout, publications = service.publish_multi_target(write, "owner")
+    assert rollout.id == UUID("dae43f60-b87d-5367-9a4c-efe9898fe1fe")
+    assert rollout.logical_model_id == UUID("26598bf1-851a-5b47-841b-b99ec353ef1a")
+    repeated, _ = service.publish_multi_target(write, "another-owner")
+    assert repeated.id == rollout.id and len(publications) == 2
+    assert len(repository.gateway_publications) == 2
+    assert write.model_dump(mode="json") == original
+
+
+@pytest.mark.parametrize("change", ["quote", "catalog_source", "allow_unpriced"])
+def test_rollout_identity_preserves_explicit_pricing_choices(
+    monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    repository, children = rollout_fixture()
+    service = GatewayControlPlaneService(repository, TEST_CIPHER, multi_target_rollout_enabled=True)
+    write = multi_request([child["gateway_profile_id"] for child in children])
+    lookup = MagicMock(side_effect=LookupError("Captured rollout identity"))
+    monkeypatch.setattr(repository, "get_multi_target_rollout", lookup)
+    with pytest.raises(LookupError, match="Captured rollout identity"):
+        service.publish_multi_target(write, "owner")
+    original_id = lookup.call_args.args[0]
+    for child in write.children:
+        if change == "quote":
+            child.publication.model.price_entry_digest = "a" * 64
+        elif change == "catalog_source":
+            child.publication.model.price_source = PriceSource.AZURE_RETAIL
+            child.publication.model.price_reference = "azure_retail:Unit:Price:Global:*"
+        else:
+            child.publication.model.allow_unpriced = True
+    with pytest.raises(LookupError, match="Captured rollout identity"):
+        service.publish_multi_target(write, "another-owner")
+    assert lookup.call_args.args[0] != original_id
+    assert lookup.call_count == 2
+    assert repository.gateway_publications == []
+
+
+def test_catalog_rollout_inherits_provenance_before_either_child_activates() -> None:
+    from tests.platform.pricing.test_models_dev import document
+    from turnstile_core.pricing.models_dev import ModelsDevCatalog
+
+    repository, children = rollout_fixture()
+    adapter = ModelsDevCatalog(fetch=document)
+    entry = adapter.entries()[0]
+    write = multi_request([child["gateway_profile_id"] for child in children])
+    canonical = min(write.children, key=lambda child: str(child.publication.gateway_profile_id))
+    canonical.publication.model.price_source = PriceSource.MODELS_DEV
+    canonical.publication.model.price_reference = entry.reference
+    canonical.publication.model.price_entry_digest = entry.digest
+    service = GatewayControlPlaneService(
+        repository, TEST_CIPHER, price_catalog=CompositeCatalog([adapter]),
+        multi_target_rollout_enabled=True,
+    )
+    _, publications = service.publish_multi_target(write, "owner")
+    models = [publication.desired_spec.bindings[-1].model for publication in publications]
+    snapshot = models[0].price_source_snapshot
+    assert snapshot is not None
+    assert snapshot["entry_digest"] == entry.digest
+    assert snapshot["reference"] == entry.reference
+    assert all(model.price_source_snapshot == snapshot for model in models)
+    for _publication in publications:
+        assert repository.claim_gateway_publication("unit-worker", 180) is not None
+    promote_and_activate(repository, publications[-1].id)
+    accepted = deepcopy(repository.models[0])
+    assert accepted["price_source_snapshot"] == snapshot
+    promote_and_activate(repository, publications[0].id)
+    assert repository.models == [accepted]
 
 
 def test_multi_target_canonical_prices_include_complete_catalog_tiers_and_discounts() -> None:

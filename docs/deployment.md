@@ -222,6 +222,17 @@ the API or Control-plane code. Complete both parts of the selected path.
   Confirm prior migration checksums, subscriptions, model routes, budgets and historical usage
   remain intact. Test an existing client as well as the newly installed features.
 
+For installations predating event-driven Publisher delivery, the same `plan` and `deploy`
+commands also reconcile [publisher-work-upgrade.bicep](../infra/publisher-work-upgrade.bicep)
+when the saved outputs lack `publisherQueueOrigin`. Review the resource-group what-if:
+only the existing Control-plane host storage's `publisher-work` queue and the original API
+identity's queue-scoped Storage Queue Data Message Sender assignment belong in this increment.
+The deploy command saves the resulting queue origin before uploading application packages,
+so a subsequent run uses that binding. Keep the original API principal ID and Control-plane
+storage settings available; do not substitute telemetry storage or another installation's state.
+`--complete-installation` resumes unfinished stages; it does not reinstall a completed fixed
+program and is not required for this queue upgrade.
+
 Keep images disabled and the evidence-v2 cutoff unchanged during the ordinary upgrade.
 Enabling images or setting the one-time future cutoff requires the separate
 [image/evidence procedure](#image-and-evidence-upgrade-boundary). Do not move an existing cutoff.
@@ -287,7 +298,7 @@ Review a subscription-scope what-if before deployment and require that only the 
 three private endpoints and their DNS zone groups are created.
 
 After deployment, verify approved endpoint connections and the corresponding private DNS records,
-then verify actual timer listener activity and the original publication's transition out of
+then verify the `publisher-work` queue listener and the original publication's transition out of
 `queued`. A Function App showing `Running` and indexed functions is not sufficient: a listener
 can fail to acquire its host-storage lease while the application still reports `Running`.
 Do not submit another publication to work around a task that has never been claimed.
@@ -557,7 +568,8 @@ Apply pending migrations `004_apim_usage_identity_guard`, `005_billable_request_
 
 The API and Control-plane packages both require the pinned Pillow dependency for full image validation. The Control-plane artifact includes the public canonical parent policy at `policies/foundry-finops-policy.xml`; publication and image rollback read it through `CONTROL_PLANE_PARENT_POLICY_PATH`. The publisher verifies the live policy and its readback, and refuses incompatible image policies instead of transforming an unknown live template. Use the APIM infrastructure upgrade below before publishing image models on an older installation; do not rerun the bootstrap template against customer routing.
 
-Image generation needs no backend setting. The gateway program enables it at installation or
+Keep `IMAGE_GENERATION_ENABLED=false` during an incompatible code or policy rollout.
+Enable it only with matching packages and a verified Gateway program installed at setup or
 through [`enable-capabilities`](#enable-decision-and-image-generation). Keep the evidence-v2 cutoff unset during the code and migration rollout; authorizing paid publication probes and scheduling the future evidence cutoff remain separate operational decisions. This upgrade does not provision a Foundry account or model, modify an upstream deployment, or grant new provider roles.
 
 ### Incremental APIM infrastructure upgrade
@@ -696,6 +708,16 @@ gateways onboarded in the web console by an earlier release.
 7. Complete the real workflow in [E2E Validation](e2e-validation.md).
 
 ## Reruns and recovery
+
+Early PR35 installations may have recorded the older duplicate-prefix migration filenames.
+Before using the canonical migration chain on one of those installations, enter a coordinated
+maintenance window and inspect `uv run python -m backend.migrate --align-pr35-identities`.
+The command is read-only unless `--apply` is supplied. After independently verifying the exact
+database target, backup, complete migration checksums and proposed mapping, run the same command
+with `--apply`, then apply pending migrations and update the compatible three-package runtime.
+The alignment rejects unknown checksums and occupied target versions, and changes only approved
+version names; checksums, application timestamps and business records are retained. Ordinary
+startup does not perform identity alignment. Never use another installation's migration ledger.
 
 The command is idempotent for the same parameter and state files. Keep the state file available: generating replacement platform keys during a rerun can invalidate database credentials, encrypted provider credentials, APIM subscriptions, and observer authentication.
 

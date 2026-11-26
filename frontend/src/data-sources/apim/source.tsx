@@ -9,6 +9,7 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import type { ReactNode } from "react"
+import { usageArchiveFilter } from "../../lib/usage-filter-scope"
 
 import { usageWindow, type UsageWindowRange } from "./api"
 import { prefetchPage, type PrefetchablePage } from "./queries"
@@ -38,6 +39,7 @@ const apimPageIds = new Set([
   "models",
   "pinned-report",
   "settings",
+  "organization-management",
 ])
 
 export function normalizeApimPage(page: string) {
@@ -69,7 +71,7 @@ export function prefetchApimPage(
 }
 
 export function defaultApimFilters(days: UsageWindowRange = "month", scope: FinOpsScope = {}): UsageFilters {
-  return { ...usageWindow(days), ...scope }
+  return { ...usageWindow(days), ...scope, directory_status: usageArchiveFilter(scope.directory_status) }
 }
 
 export function renderApimPage({
@@ -94,6 +96,7 @@ export function renderApimPage({
   }
   if (!page.startsWith("finops-")) return null
   return <FinOpsDashboard
+    key={page}
     initialTab={page.replace("finops-", "") as "overview" | "analytics" | "trends" | "governance" | "requests" | "invoke"}
     onToggleSidebar={onToggleSidebar}
     days={days}

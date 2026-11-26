@@ -72,11 +72,14 @@ function InvocationModelLogo({ model, runtime }: { model: ManagedModel; runtime?
 export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalog }) {
   const queryClient = useQueryClient();
   const { user: sessionUser } = useAuth();
+  const selfUserId = sessionUser?.governance_user_id ?? sessionUser?.email ?? "";
   const [draft] = useState(() => sessionUser && invocationDraft?.owner === sessionUser.email ? invocationDraft : null);
   const registry = useQuery(finopsQueries.registry());
   const [departmentId, setDepartmentId] = useState(
     entities.departments[0]?.id ?? "",
   );
+  const invocationDepartment = entities.departments.find(item => item.id === departmentId);
+  const invocationOrganization = entities.organizations.find(item => item.id === invocationDepartment?.parent_id);
   const projects = entities.projects.filter(
     (item) => item.parent_id === departmentId,
   );
@@ -85,11 +88,11 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
   const [agentId, setAgentId] = useState(agents[0]?.id ?? "");
   const users = useMemo(() => {
     if (!sessionUser) return [];
-    if (sessionUser.role === "owner" && entities.users.some((person) => person.id === sessionUser.email)) {
+    if (sessionUser.role === "owner" && entities.users.some((person) => person.id === selfUserId)) {
       return entities.users;
     }
     const sessionIdentity = {
-      id: sessionUser.email,
+      id: selfUserId,
       name: sessionUser.name ?? sessionUser.email,
       parent_id: null,
     };
@@ -97,15 +100,18 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
     return [
       sessionIdentity,
       ...(entities.invocation_testers ?? []).filter(
-        (person) => person.parent_id === departmentId && person.id !== sessionUser.email,
+        (person) => person.parent_id === departmentId && person.id !== sessionUser.email
+          && person.id !== selfUserId,
       ),
     ];
-  }, [departmentId, entities.invocation_testers, entities.users, sessionUser]);
-  const [userId, setUserId] = useState(sessionUser?.email ?? users[0]?.id ?? "");
+  }, [departmentId, entities.invocation_testers, entities.users, sessionUser, selfUserId]);
+  const [userId, setUserId] = useState(selfUserId || users[0]?.id || "");
   useEffect(() => {
     if (users.some((person) => person.id === userId)) return;
-    setUserId(sessionUser?.email ?? users[0]?.id ?? "");
-  }, [sessionUser?.email, userId, users]);
+    setUserId(selfUserId || users[0]?.id || "");
+  }, [selfUserId, userId, users]);
+  const personalInvocation = Boolean(sessionUser?.governance_user_id && invocationDepartment && invocationOrganization) && userId === selfUserId
+    && projects.length === 0 && agents.length === 0;
   const [mode, setMode] = useState<"chat" | "image" | "decision">(draft?.mode ?? "chat");
   const imageMode = mode === "image";
   const decisionMode = mode === "decision";
@@ -187,7 +193,7 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
     setDepartmentId(nextDepartmentId);
     setProjectId(nextProjectId);
     setAgentId(nextAgentId);
-    setUserId(sessionUser?.email ?? "");
+    setUserId(selfUserId);
   };
   const selectProject = (value: string | undefined) => {
     const nextProjectId = value ?? "";
@@ -209,12 +215,12 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
     const runtime = registry.data.runtimes.find(
       (item) => item.id === model?.runtime_id,
     );
-    const project = entities.projects.find((item) => item.id === projectId)!;
-    const department = entities.departments.find(
-      (item) => item.id === departmentId,
-    )!;
-    const agent = entities.agents.find((item) => item.id === agentId)!;
+    const project = entities.projects.find((item) => item.id === projectId);
+    const department = invocationDepartment;
+    const agent = entities.agents.find((item) => item.id === agentId);
     const invocationUser = users.find((item) => item.id === userId)!;
+    if (!department || !invocationOrganization || !personalInvocation && (!project || !agent)) return;
+    const effectiveProjectId = project?.id ?? "unattributed";
     setIsInvoking(true);
     setInvokeError(null);
     setResult(null);
@@ -225,7 +231,7 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
           ? {
               router_id: routerId,
               router_context: {
-                task_type: `${project.id}-interactive`,
+                task_type: `${effectiveProjectId}-interactive`,
                 request_parameter: prompt,
                 user_id: invocationUser.id,
                 required_capability: "chat",
@@ -237,17 +243,17 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
               gateway_deployment_id: explicitGateway ? gatewaySelection.deploymentId! : undefined,
               router_context: { session_id: sessionId } }),
         metadata: {
-          organization_id: entities.organizations[0].id,
-          organization: entities.organizations[0].name,
+          organization_id: invocationOrganization.id,
+          organization: invocationOrganization.name,
           department_id: department.id,
           department: department.name,
-          project_id: project.id,
-          project: project.name,
-          agent_id: agent.id,
-          agent: agent.name,
+          project_id: effectiveProjectId,
+          project: project?.name ?? "unattributed",
+          agent_id: agent?.id ?? "unattributed",
+          agent: agent?.name ?? "unattributed",
           user_id: invocationUser.id,
           user: invocationUser.name,
-          workflow: decisionMode ? "decision" : imageMode ? "image-generation" : `${project.id}-interactive`,
+          workflow: decisionMode ? "decision" : imageMode ? "image-generation" : `${effectiveProjectId}-interactive`,
           model_id: routerId ?? model!.id,
           // These two are display values, so they must carry names. Sending the registry
           // UUID here put a bare UUID in the model column of every denial trace; the
@@ -316,7 +322,7 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
     ? Math.max(result.usage.cached_tokens - cacheWriteTokens, 0)
     : null;
   const exhaustedOutputBudget = mode === "chat" && !!result?.usage && result.usage.output_tokens >= (result.requested_max_output_tokens ?? 64);
-  const canInvoke = !isInvoking && gatewayReady && Boolean(invocationModel || selectedRouter) && (mode !== "chat" || validOutputLimit) && Boolean(prompt.trim() && userId && projectId && agentId)
+  const canInvoke = !isInvoking && gatewayReady && Boolean(invocationModel || selectedRouter) && (mode !== "chat" || validOutputLimit) && Boolean(invocationDepartment && invocationOrganization && prompt.trim() && userId && (personalInvocation || projectId && agentId))
     && (!decisionMode || (registry.data?.decision_supported === true && Boolean(questions.trim())))
     && (!imageMode || (registry.data?.image_generation_supported === true && registry.data.image_configuration_schema_version === 4 && Boolean(selectedModel) && Boolean(imageProfile && effectiveImageOptions)));
   const sampleRuntime = registry.data?.runtimes.find(runtime => runtime.id === invocationModel?.runtime_id);
@@ -345,8 +351,8 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
       };
       sampleRequest = { payload, headers: {
         "x-org-id": entities.organizations[0]?.id ?? "",
-        "x-department-id": departmentId, "x-project-id": projectId,
-        "x-agent-id": agentId, "x-user-id": userId,
+        "x-department-id": departmentId, "x-project-id": personalInvocation ? "unattributed" : projectId,
+        "x-agent-id": personalInvocation ? "unattributed" : agentId, "x-user-id": userId,
       } };
     } catch (error) {
       sampleError = queryError(error);

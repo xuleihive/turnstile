@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from tests.support.paths import REPOSITORY_ROOT
+from turnstile_core.config import Settings
 
 EXPECTED_DOCUMENTS = {
     "README.md",
@@ -115,7 +116,8 @@ def test_image_upgrade_documents_independent_defaults_and_validation_limits() ->
     configuration = (REPOSITORY_ROOT / "docs/configuration.md").read_text()
     architecture = (REPOSITORY_ROOT / "docs/architecture.md").read_text()
     testing = (REPOSITORY_ROOT / "docs/testing.md").read_text()
-    assert "Image generation needs no backend setting" in configuration
+    assert Settings.model_fields["image_generation_enabled"].default is True
+    assert "`IMAGE_GENERATION_ENABLED` defaults to true" in configuration
     assert "`image_generation_supported` and `decision_supported` describe the backend only" in (
         configuration
     )

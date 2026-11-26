@@ -4,12 +4,12 @@ import json
 import logging
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime
 from functools import partial
-from threading import Lock
-from time import monotonic, time
+from time import time
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid5
@@ -28,6 +28,7 @@ from ..domain.control_plane import (
     GatewayPublication,
     GatewayReleaseDependencies,
     PublicationKind,
+    PublicationStatus,
     program_migration_spec_matches,
 )
 from ..domain.image_profiles import ImageGenerationLimits, validate_image_profile
@@ -171,6 +172,9 @@ class _PoolWriteIntent(RouteModel):
     connection_sha256: Digest
     body: str = Field(min_length=1, max_length=65536)
     body_sha256: Digest
+    retryable_rejection: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+    )
 
 
 class _OAuthWriteIntent(RouteModel):
@@ -340,6 +344,11 @@ def _validate_program_cutover(
         canonical = bind_budget_delegation(
             canonical, config.settings.budget_delegation_trust.get(config.gateway_profile_id),
             gateway_profile_id=config.gateway_profile_id,
+        )
+        from .client_gateway_authorization import configured_gateway_user_parent
+
+        canonical = configured_gateway_user_parent(
+            canonical, config.gateway_profile_id, config.settings,
         )
         refreshed = upgrade_fixed_pool_program(
             refresh_fixed_budget_execution_policy(original_parent_policy, binding, canonical),
@@ -689,9 +698,6 @@ def _default_route_clock() -> int:
     return int(time())
 
 
-_PROGRAM_RENEW_BACKOFF_SECONDS = 300.0
-_PROGRAM_RENEW_BACKOFF_LOCK = Lock()
-_PROGRAM_RENEW_BACKOFF_UNTIL: dict[tuple[UUID, str], float] = {}
 # Releases that absorb the target's active model additions into one route set.
 _FULL_ROUTE_RELEASES = frozenset({
     PublicationKind.ROUTE_RECONCILE, PublicationKind.MODEL_REMOVE,
@@ -914,6 +920,7 @@ class FixedRoutePublisherFactory:
         projected: ModelAvailabilityState | None = None,
         before_proof: Callable[[], None] | None = None, *, renew: bool = False,
         scope_installation: FixedProgramInstallation | None = None,
+        repair_projections: Callable[[], None] | None = None,
     ) -> ModelAvailabilityCoverage:
         from ..domain.model_availability import ModelAvailabilityStagedProgram
         from ..persistence.repository_support import _managed_program_publication
@@ -939,6 +946,7 @@ class FixedRoutePublisherFactory:
         if installation.native_gateway_scope is True and scope_installation is None:
             return self._verify_native_scope_availability(
                 target_id, inventory_digest, projected, before_proof, renew=renew,
+                repair_projections=repair_projections,
             )
         base_scope = installation.program.scope
         if scope_installation is not None:
@@ -1042,6 +1050,7 @@ class FixedRoutePublisherFactory:
                 config.settings.ledger_table_endpoint, config.settings.ledger_table_name,
                 token_provider=self._tokens, timeout=2,
             ) as store,
+            ThreadPoolExecutor(max_workers=8) as reads,
         ):
             acquired = False
 
@@ -1080,21 +1089,33 @@ class FixedRoutePublisherFactory:
                             availability.list_model_availability_node_enrollments(target_id)
                         ),
                         before_proof=acquire_proof,
+                        repair_projections=repair_projections,
                         staged_programs=(ModelAvailabilityStagedProgram(
                             installation=installation,
                             expected_current_revision=initialized.previous_revision,
                         ),),
                     )
             acquire_proof()
-            proof = port._verifier.verify()
+            cached = port.projection.read_program_proof(installation.program) if (
+                (projected is not None or not renew) and repair_projections is None
+            ) else None
+            if (cached is not None
+                    and cached[0].issued_epoch <= self._clock() < cached[0].expires_epoch
+                    and cached[0].supported_profiles == installation.supported_profiles):
+                proof = cached[0]
+            else:
+                proof = port._verifier.verify()
             started = self._clock()
             port.projection.require_current_connections(snapshot, installation.program, started)
             observed_head = port.projection.read_active()
             if observed_head is None or observed_head[0] != head:
                 raise PolicyCompilationError("Fixed route availability head changed")
             observed_models = {}
+            model_observations = dict(zip(
+                model_heads, reads.map(port.projection.read_model_active, model_heads), strict=True,
+            ))
             for alias, model_head in model_heads.items():
-                model_observation = port.projection.read_model_active(alias)
+                model_observation = model_observations[alias]
                 if model_observation is None or model_observation[0] != model_head:
                     raise PolicyCompilationError("Model route availability head changed")
                 observed_models[alias] = model_observation
@@ -1104,10 +1125,16 @@ class FixedRoutePublisherFactory:
                 port.projection.require_current_connections(
                     source_snapshot, installation.program, started,
                 )
-            for model_id in ordered:
+            if repair_projections is not None:
+                if not started <= self._clock() < min(started + 60, proof.expires_epoch):
+                    raise PolicyCompilationError("Fixed route availability verification expired")
+                repair_projections()
+            state_observations = reads.map(
+                partial(store.read_versioned_entity, AVAILABILITY_PARTITION), map(str, ordered),
+            )
+            for model_id, observed in zip(ordered, state_observations, strict=True):
                 if self._clock() >= min(started + 60, proof.expires_epoch):
                     raise PolicyCompilationError("Fixed route availability verification expired")
-                observed = store.read_versioned_entity(AVAILABILITY_PARTITION, str(model_id))
                 actual_state = (
                     ModelAvailabilityState.from_entity(observed[0], model_id) if observed else None
                 )
@@ -1135,10 +1162,10 @@ class FixedRoutePublisherFactory:
             ):
                 raise PolicyCompilationError("Fixed route availability catalog changed")
             port._verifier.confirm(head)
-            for model_head in model_heads.values():
-                port._verifier.confirm_model(model_head)
-            if any(port.projection.read_model_active(alias) != observed
-                   for alias, observed in observed_models.items()):
+            tuple(reads.map(port._verifier.confirm_model, model_heads.values()))
+            if dict(zip(
+                model_heads, reads.map(port.projection.read_model_active, model_heads), strict=True,
+            )) != observed_models:
                 raise PolicyCompilationError("Model route availability changed during verification")
             if installation.model_additions_enabled and addition_digests != [
                 document_digest(GatewayPublication.model_validate(row).model_dump(mode="json"))
@@ -1194,7 +1221,7 @@ class FixedRoutePublisherFactory:
 
     def inspect_integrity(
         self, publication: GatewayPublication, checkpoint: object = None,
-        *, maximum_reads: int = 16,
+        require_fresh_dependencies: bool = True, *, maximum_reads: int = 16,
     ) -> GatewayReleaseDependencies:
         from ..services.route_publication import (
             RouteIntegrityCheckpoint,
@@ -1284,7 +1311,7 @@ class FixedRoutePublisherFactory:
             dependency_source, baseline = self._rollback_source(
                 publication, previous, installation, baseline,
             )
-            references = self._credential_references(publication, dependency_source, installation)
+            references = self._credential_references(publication, publication, installation)
             approvals = self.approved_connections(
                 publication, captured_installation, management,
                 baseline=baseline, verify_readback=False,
@@ -1338,7 +1365,8 @@ class FixedRoutePublisherFactory:
                     raise PolicyCompilationError("Fixed route Pool integrity progress is invalid")
             if progress.dependencies_started_epoch is not None and not (
                 progress.dependencies_started_epoch <= now
-                < progress.dependencies_started_epoch + 120
+                and (not require_fresh_dependencies
+                     or now < progress.dependencies_started_epoch + 120)
             ):
                 raise PolicyCompilationError("Fixed route integrity dependency evidence expired")
             remaining = min(maximum_reads, max(0, min(60, proof.expires_epoch - now - 10) // 10))
@@ -1352,6 +1380,22 @@ class FixedRoutePublisherFactory:
                     raise PolicyCompilationError("Fixed route integrity returned an invalid cursor")
                 remaining -= end - progress.entities
                 progress = progress.model_copy(update={"entities": end})
+            ordinary_connections = []
+            if progress.entities == total and remaining and self._clock() < now + 60:
+                for connection in connections[
+                    progress.connections:progress.connections + remaining
+                ]:
+                    if connection.pool is not None:
+                        break
+                    ordinary_connections.append(connection)
+            ordinary_observations = {}
+            if ordinary_connections:
+                with ThreadPoolExecutor(max_workers=min(8, len(ordinary_connections))) as reads:
+                    ordinary_observations = dict(zip(
+                        (connection.revision_id for connection in ordinary_connections),
+                        reads.map(management.verify_route_connection, ordinary_connections),
+                        strict=True,
+                    ))
             for connection in connections[progress.connections:]:
                 if progress.entities != total or not remaining or self._clock() >= now + 60:
                     break
@@ -1369,7 +1413,9 @@ class FixedRoutePublisherFactory:
                     completed = end == resources
                     remaining -= end - cursor
                 else:
-                    observed_dependency = management.verify_route_connection(connection)
+                    observed_dependency = ordinary_observations[connection.revision_id] if (
+                        connection.revision_id in ordinary_observations
+                    ) else management.verify_route_connection(connection)
                     if observed_dependency != connection.dependency_sha256:
                         raise PolicyCompilationError("Fixed route integrity dependency changed")
                     completed = True
@@ -1408,7 +1454,8 @@ class FixedRoutePublisherFactory:
             snapshot.require_valid(checked_at)
             if progress.dependencies_started_epoch is not None and not (
                 progress.dependencies_started_epoch <= checked_at
-                < progress.dependencies_started_epoch + 120
+                and (not require_fresh_dependencies
+                     or checked_at < progress.dependencies_started_epoch + 120)
             ):
                 raise PolicyCompilationError("Fixed route integrity dependency evidence expired")
             if (progress.entities, progress.connections, progress.credentials) != (
@@ -1422,6 +1469,7 @@ class FixedRoutePublisherFactory:
     def _verify_native_scope_availability(
         self, target_id: UUID, inventory_digest: str, projected: ModelAvailabilityState | None,
         before_proof: Callable[[], None] | None, *, renew: bool,
+        repair_projections: Callable[[], None] | None = None,
     ) -> ModelAvailabilityCoverage:
         from ..domain.control_plane import GatewayReleaseSpec
         from ..services.route_publication import recorded_route_scopes
@@ -1430,7 +1478,7 @@ class FixedRoutePublisherFactory:
         source = self._repository.effective_gateway_publication(target_id)
         if source is None:
             raise PolicyCompilationError("Native scope fixed baseline is unavailable")
-        installed, _ = self.installed(target_id, UUID(str(source["id"])))
+        installed, config = self.installed(target_id, UUID(str(source["id"])))
         enrollments = availability.list_model_availability_node_enrollments(target_id)
         deployments = self._repository.list_gateway_deployments(target_id)
         specification = GatewayReleaseSpec.model_validate(source["desired_spec"])
@@ -1460,10 +1508,29 @@ class FixedRoutePublisherFactory:
         with guard:
             if before_proof is not None:
                 before_proof()
-            for program in programs:
+
+            peer_proofs = []
+            if repair_projections is not None:
+                for peer in programs[1:]:
+                    with self._open(peer, config) as (port, _):
+                        peer_proofs.append(port._verifier.verify())
+
+            def repair_after_peer_admission() -> None:
+                assert repair_projections is not None
+                now = self._clock()
+                if any(
+                    not proof.issued_epoch <= now < proof.expires_epoch for proof in peer_proofs
+                ):
+                    raise RetryablePublicationError("Native scope admission expired before repair")
+                repair_projections()
+
+            for index, program in enumerate(programs):
                 coverage.append(self.verify_availability(
                     target_id, inventory_digest, projected, lambda: None,
                     renew=renew, scope_installation=program,
+                    **({"repair_projections": (
+                        repair_after_peer_admission if index == 0 else repair_projections
+                    )} if repair_projections is not None else {}),
                 ))
             if (
                 availability.list_model_availability_node_enrollments(target_id) != enrollments
@@ -1487,96 +1554,37 @@ class FixedRoutePublisherFactory:
             verified_at=finished, expires_at=expires,
         )
 
-    def renew_program_proofs(self) -> None:
+    def initialize_native_gateway_program(
+        self, deployment_id: UUID, *, verify_availability: Callable[[UUID, str], None],
+    ) -> bool:
         from ..persistence.repository_support import _managed_program_publication
 
-        targets = self._repository.list_apim_targets()
-        if len(targets) > 32:
-            raise PolicyCompilationError("Fixed route proof renewal target batch exceeds its bound")
-        repository = cast("ModelAvailabilityRepository", self._repository)
-        network_error: httpx.HTTPError | None = None
-        last_error: Exception | None = None
-        use_backoff = self._clock is _default_route_clock
-        now_mono = monotonic()
-        for target in targets:
-            target_id = UUID(str(target["gateway_profile_id"]))
-            gateways = self._repository.get_gateway_profiles([target_id])
-            if any(gateway["id"] == target_id and gateway["enabled"] is False
-                   for gateway in gateways):
-                continue
-            current = self._repository.effective_gateway_publication(target_id)
-            if (current is not None and "fixed_route_program" not in current.get(
-                    "resource_manifest", {},
-            ) and len(gateways) == 1 and gateways[0]["id"] == target_id):
-                current = _managed_program_publication(current, gateways[0].get("config") or {})
-            if current is None or "fixed_route_program" not in current.get("resource_manifest", {}):
-                continue
-            backoff_key = (target_id, str(current["id"]))
-            if use_backoff:
-                with _PROGRAM_RENEW_BACKOFF_LOCK:
-                    if _PROGRAM_RENEW_BACKOFF_UNTIL.get(backoff_key, 0.0) > now_mono:
-                        continue
-            attempt_started = monotonic()
-            try:
-                with repository.model_availability_proof_guard(target_id, wait=False):
-                    installed, config = self.installed(target_id, UUID(str(current["id"])))
-                    with self._open(installed, config) as (port, _):
-                        observed = port.projection.read_program_proof(installed.program)
-                        if observed is None or observed[0].expires_epoch <= self._clock() + 30:
-                            proof = port._verifier.verify()
-                            port.projection.publish_program_proof(
-                                proof, installed.program,
-                                observed[1] if observed is not None else None, self._clock(),
-                            )
-                    if installed.native_gateway_scope:
-                        self._renew_native_gateway_programs(installed, config)
-                if use_backoff:
-                    with _PROGRAM_RENEW_BACKOFF_LOCK:
-                        _PROGRAM_RENEW_BACKOFF_UNTIL.pop(backoff_key, None)
-            except ModelAvailabilityUnavailable as error:
-                if str(error) != "Availability proof writer is busy":
-                    if use_backoff:
-                        with _PROGRAM_RENEW_BACKOFF_LOCK:
-                            _PROGRAM_RENEW_BACKOFF_UNTIL[backoff_key] = (
-                                monotonic() + _PROGRAM_RENEW_BACKOFF_SECONDS
-                            )
-                    raise
-                logging.getLogger(__name__).warning(
-                    "Fixed route proof renewal deferred target=%s reason=writer_busy", target_id,
-                )
-            except httpx.HTTPError as error:
-                if use_backoff:
-                    with _PROGRAM_RENEW_BACKOFF_LOCK:
-                        _PROGRAM_RENEW_BACKOFF_UNTIL[backoff_key] = (
-                            monotonic() + _PROGRAM_RENEW_BACKOFF_SECONDS
-                        )
-                network_error = error
-                logging.getLogger(__name__).warning(
-                    "Fixed route proof renewal failed target=%s error_type=%s "
-                    "elapsed_seconds=%.1f",
-                    target_id, type(error).__name__, monotonic() - attempt_started,
-                )
-            except Exception as error:
-                if use_backoff:
-                    with _PROGRAM_RENEW_BACKOFF_LOCK:
-                        _PROGRAM_RENEW_BACKOFF_UNTIL[backoff_key] = (
-                            monotonic() + _PROGRAM_RENEW_BACKOFF_SECONDS
-                        )
-                    last_error = error
-                    from .model_availability import loggable_reason
-
-                    logging.getLogger(__name__).warning(
-                        "Fixed route proof renewal failed target=%s error_type=%s "
-                        "elapsed_seconds=%.1f reason=%s",
-                        target_id, type(error).__name__, monotonic() - attempt_started,
-                        loggable_reason(error),
-                    )
-                else:
-                    raise
-        if last_error is not None:
-            raise last_error
-        if network_error is not None:
-            raise network_error
+        deployment = self._repository.get_gateway_deployment(deployment_id)
+        if (deployment is None or deployment.get("kind") != "self_hosted"
+                or deployment.get("retired_at") is not None
+                or deployment.get("declared_state") != "present"
+                or not deployment.get("native_gateway_id") or not deployment.get("endpoint_url")):
+            return False
+        target_id = UUID(str(deployment["apim_target_id"]))
+        gateways = self._repository.get_gateway_profiles([target_id])
+        if len(gateways) != 1 or gateways[0]["id"] != target_id or not gateways[0]["enabled"]:
+            return False
+        current = self._repository.effective_gateway_publication(target_id)
+        if current is None:
+            return False  # Activating the first publication delivers another binding event.
+        current = _managed_program_publication(current, gateways[0].get("config") or {})
+        availability = cast("ModelAvailabilityRepository", self._repository)
+        if current is not None and "fixed_route_program" in current.get("resource_manifest", {}):
+            with availability.model_availability_proof_guard(target_id, wait=False):
+                installed, config = self.installed(target_id, UUID(str(current["id"])))
+                if installed.native_gateway_scope:
+                    return self._renew_native_gateway_programs(installed, config, [deployment])
+        if any(item.deployment_id == deployment_id for item in
+               availability.list_model_availability_node_enrollments(target_id)):
+            digest = availability.get_model_availability_inventory().get(target_id)
+            if digest is not None:
+                verify_availability(target_id, digest)
+        return False
 
     def _renew_native_program_proof(
         self, installed: FixedProgramInstallation, node: FixedProgramInstallation,
@@ -1635,15 +1643,23 @@ class FixedRoutePublisherFactory:
 
     def _renew_native_gateway_programs(
         self, installed: FixedProgramInstallation, config: ApimTargetClientConfig,
-    ) -> None:
+        deployments: Sequence[dict[str, Any]],
+    ) -> bool:
         target_id = UUID(installed.program.scope.target_id)
         availability = cast("ModelAvailabilityRepository", self._repository)
         enrollments = availability.list_model_availability_node_enrollments(target_id)
-        deployments = self._repository.list_gateway_deployments(target_id)
         for deployment in deployments:
-            if deployment.get("kind") != "self_hosted" or deployment.get("retired_at") is not None:
-                continue
             programs = self.bound_gateway_programs(installed, deployment, enrollments)
+            with self._open(programs[0], config) as (port, _):
+                try:
+                    if port.projection.read_active() is not None and all(
+                        port.projection.read_program_proof(node.program) is not None
+                        for node in programs
+                    ):
+                        continue
+                except RouteProjectionConflict as error:
+                    if str(error) != "ROUTE_PROGRAM_PROOF_IDENTITY_CHANGED":
+                        raise
             for node in programs:
                 with self._open(node, config) as (port, _):
                     self._renew_native_program_proof(installed, node, port)
@@ -1688,6 +1704,9 @@ class FixedRoutePublisherFactory:
             for node in programs:
                 with self._open(node, config) as (port, _):
                     port._verifier.confirm(head)
+        # An unenrolled container can acquire a different InstanceId without a DB event.
+        enrolled = {str(item.deployment_id) for item in enrollments}
+        return any(str(deployment["id"]) not in enrolled for deployment in deployments)
 
     def queue_approval_renewals(self) -> None:
         from ..persistence.repository_support import _managed_program_publication
@@ -1905,6 +1924,14 @@ class FixedRoutePublisherFactory:
         registry: Mapping[str, Sequence[dict[str, Any]]] | None = None,
         fence: Mapping[str, Any] | None = None,
     ) -> BudgetPublicationContracts:
+        if publication.status in {
+            PublicationStatus.ACTIVE, PublicationStatus.SUPERSEDED, PublicationStatus.ROLLED_BACK,
+        } and publication.resource_manifest.get("budget_contracts") is not None:
+            recorded = BudgetPublicationContracts.model_validate(
+                publication.resource_manifest["budget_contracts"],
+            )
+            recorded.validate_publication(publication)
+            previous = publication
         return BudgetPublicationContracts.capture(
             publication, registry if registry is not None else self._repository.registry(),
             fence if fence is not None else self._active_fence(publication.gateway_profile_id),
@@ -2873,22 +2900,34 @@ class FixedRoutePublisherFactory:
                     ):
                         raise PolicyCompilationError("Fixed route Pool request intent is invalid")
                     if resource_id in requests:
-                        if requests[resource_id] != intent:
+                        previous_request = dict(requests[resource_id])
+                        previous_rejection = previous_request.pop("retryable_rejection", False)
+                        next_request = dict(candidate_intent)
+                        next_rejection = next_request.pop("retryable_rejection", False)
+                        if previous_request != next_request:
                             raise PolicyCompilationError("Fixed route Pool request intent changed")
-                        raise RetryablePublicationError(
-                            "Fixed route Pool requires read-only recovery",
-                        )
-                    if len(requests) >= 151:
+                        if not previous_rejection and not next_rejection:
+                            raise RetryablePublicationError(
+                                "Fixed route Pool requires read-only recovery",
+                            )
+                    elif len(requests) >= 151:
                         raise PolicyCompilationError("Fixed route Pool request limit exceeded")
                     requests[resource_id] = candidate_intent
+                    requests = {
+                        identity: request for identity, request in requests.items()
+                        if not request.get("retryable_rejection", False)
+                    }
                     candidate_intent = {"requests": requests}
                 elif prior is not None:
                     raise PolicyCompilationError("Route connection request is recovery-only")
-                candidate = checkpoint.model_copy(update={"connections": {
-                    **checkpoint.connections, key: _ConnectionPreparation(
+                connections = dict(checkpoint.connections)
+                if connection.pool is not None and not candidate_intent["requests"]:
+                    connections.pop(key, None)
+                else:
+                    connections[key] = _ConnectionPreparation(
                         connection=connection, issued_epoch=instant, intent=candidate_intent,
-                    ),
-                }})
+                    )
+                candidate = checkpoint.model_copy(update={"connections": connections})
                 heartbeat()
                 recorded = candidate.model_dump(mode="json")
                 if not self._repository.checkpoint_gateway_publication_preparation(
@@ -2897,6 +2936,11 @@ class FixedRoutePublisherFactory:
                     raise RetryablePublicationError("Route connection preparation lease changed")
                 checkpoint, stored = candidate, recorded
 
+            if prior is not None and connection.pool is not None:
+                for intent in prior.intent["requests"].values():
+                    if intent.get("retryable_rejection") is True:
+                        persist(intent)
+                        break
             heartbeat()
             if connection.pool is not None:
                 management.prepare_route_pool(connection, backends, persist)
@@ -3225,6 +3269,8 @@ class FixedRoutePublisherFactory:
                 or fence.get("epoch") != snapshot.approval.budget_epoch):
             raise PolicyCompilationError("Independent model removal budget fence changed")
         with self._open(installed, config) as (port, _):
+            if installed.native_gateway_scope:
+                self._ensure_model_scope_proofs(port, programs, config)
             proof = port._verifier.verify()
             instant = self._clock()
             if not proof.issued_epoch <= instant < proof.expires_epoch:
@@ -3503,9 +3549,11 @@ class FixedRoutePublisherFactory:
                         or route.alias != marker["alias"]
                         or fence.get("epoch") != snapshot.approval.budget_epoch):
                     raise PolicyCompilationError("Model scope removal source changed")
-                peers = []
+                peers: list[FixedRoutePublisherPort] = []
                 for node in nodes:
                     port, _ = readers.enter_context(self._open(node, config))
+                    if not peers:
+                        self._ensure_model_scope_proofs(port, tuple(nodes), config)
                     proof = port.projection.read_program_proof(node.program)
                     now = self._clock()
                     if (proof is None or proof[0].identity != node.program
@@ -3752,6 +3800,39 @@ class FixedRoutePublisherFactory:
             raise PolicyCompilationError("Model dependency checkpoint changed")
         return prepared
 
+    def _ensure_model_scope_proofs(
+        self, port: FixedRoutePublisherPort, programs: tuple[FixedProgramInstallation, ...],
+        config: ApimTargetClientConfig,
+    ) -> None:
+        now = self._clock()
+        due = [node for node in programs if not (
+            (current := port.projection.read_program_proof(node.program)) is not None
+            and current[0].identity == node.program
+            and current[0].issued_epoch <= now < current[0].expires_epoch
+        )]
+        if not due:
+            return
+        target_id = UUID(programs[0].program.scope.target_id)
+        availability = cast("ModelAvailabilityRepository", self._repository)
+        try:
+            with availability.model_availability_proof_guard(target_id, wait=False):
+                for node in due:
+                    with self._open(node, config) as (node_port, _):
+                        current = node_port.projection.read_program_proof(node.program)
+                        now = self._clock()
+                        if (current is not None and current[0].identity == node.program
+                            and current[0].issued_epoch <= now < current[0].expires_epoch):
+                            continue
+                        proof = node_port._verifier.verify()
+                        node_port.projection.publish_program_proof(
+                            proof, node.program, current[1] if current is not None else None,
+                            self._clock(),
+                        )
+        except ModelAvailabilityUnavailable as error:
+            if str(error) != "Availability proof writer is busy":
+                raise
+            raise RetryablePublicationError("Installed program proof writer is busy") from error
+
     def _prepare_model_scope(
         self, publication: GatewayPublication, previous: GatewayPublication,
         programs: tuple[FixedProgramInstallation, ...], config: ApimTargetClientConfig,
@@ -3769,6 +3850,7 @@ class FixedRoutePublisherFactory:
                 raise PolicyCompilationError(
                     "Model addition is already active; read back its intent",
                 )
+            self._ensure_model_scope_proofs(port, programs, config)
             observed = port.projection.read_program_proof(installed.program)
             instant = self._clock()
             if (observed is None or observed[0].identity != installed.program
@@ -3874,6 +3956,8 @@ class FixedRoutePublisherFactory:
             expected_current_revision=open_options.get("expected_current_revision"),
             serving_programs=programs,
         ) as (port, _):
+            if task.model_addition:
+                self._ensure_model_scope_proofs(port, programs or (installation,), config)
             if raw is not None and row.get("resource_manifest", {}).get(
                 "route_program_promotion",
             ) is not None:

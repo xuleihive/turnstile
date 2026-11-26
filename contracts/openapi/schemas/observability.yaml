@@ -576,6 +576,28 @@ schemas:
           type:
           - string
           - 'null'
+  UsageRequestCounts:
+    properties:
+      total_requests:
+        type: integer
+        minimum: 0.0
+      success_requests:
+        type: integer
+        minimum: 0.0
+      client_error_requests:
+        type: integer
+        minimum: 0.0
+      server_error_requests:
+        type: integer
+        minimum: 0.0
+    additionalProperties: false
+    type: object
+    required:
+    - total_requests
+    - success_requests
+    - client_error_requests
+    - server_error_requests
+    title: UsageRequestCounts
   UsageRequestListResponse:
     properties:
       items:
@@ -584,11 +606,14 @@ schemas:
         type: array
       page:
         $ref: ../../openapi.yaml#/components/schemas/PageInfo
+      counts:
+        $ref: ../../openapi.yaml#/components/schemas/UsageRequestCounts
     additionalProperties: false
     type: object
     required:
     - items
     - page
+    - counts
     title: UsageRequestListResponse
   TimeInterval:
     type: string
@@ -1410,3 +1435,124 @@ schemas:
     - items
     - page
     title: OptimizationEventListResponse
+  UsageQueryEntity:
+    type: object
+    additionalProperties: false
+    required:
+    - id
+    - name
+    - directory_status
+    - source
+    properties:
+      id:
+        type: string
+      name:
+        type: string
+      parent_id:
+        type:
+        - string
+        - 'null'
+        default: null
+      parent_ids:
+        type: array
+        items:
+          type: string
+        default: []
+      directory_status:
+        type: string
+        enum:
+        - active
+        - archived
+        - historical
+        - unattributed
+      source:
+        type: string
+        enum:
+        - directory
+        - historical
+  UsageQueryEntityCatalog:
+    type: object
+    additionalProperties: false
+    required:
+    - organizations
+    - departments
+    - projects
+    - agents
+    - users
+    properties:
+      organizations:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/UsageQueryEntity
+      departments:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/UsageQueryEntity
+      projects:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/UsageQueryEntity
+      agents:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/UsageQueryEntity
+      users:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/UsageQueryEntity
+      invocation_testers:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/EnterpriseEntity
+        default: []
+  EnterpriseEntity:
+    type: object
+    additionalProperties: false
+    required:
+    - id
+    - name
+    properties:
+      id:
+        type: string
+      name:
+        type: string
+      parent_id:
+        type:
+        - string
+        - 'null'
+        default: null
+  EnterpriseEntityCatalog:
+    type: object
+    additionalProperties: false
+    required:
+    - organizations
+    - departments
+    - projects
+    - agents
+    - users
+    properties:
+      organizations:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/EnterpriseEntity
+      departments:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/EnterpriseEntity
+      projects:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/EnterpriseEntity
+      agents:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/EnterpriseEntity
+      users:
+        type: array
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/EnterpriseEntity
+      invocation_testers:
+        type: array
+        default: []
+        items:
+          $ref: ../../openapi.yaml#/components/schemas/EnterpriseEntity

@@ -172,9 +172,17 @@ class UsageRequestSummary(StrictModel):
     selected_model_name: str | None = None
 
 
+class UsageRequestCounts(StrictModel):
+    total_requests: int = Field(ge=0)
+    success_requests: int = Field(ge=0)
+    client_error_requests: int = Field(ge=0)
+    server_error_requests: int = Field(ge=0)
+
+
 class UsageRequestListResponse(StrictModel):
     items: list[UsageRequestSummary]
     page: PageInfo
+    counts: UsageRequestCounts
 
 
 class UsageRequestDetail(UsageRequestSummary):
@@ -275,6 +283,21 @@ class EnterpriseEntityCatalog(StrictModel):
     projects: list[EnterpriseEntity]
     agents: list[EnterpriseEntity]
     users: list[EnterpriseEntity]
+    invocation_testers: list[EnterpriseEntity] = Field(default_factory=list)
+
+
+class UsageQueryEntity(EnterpriseEntity):
+    directory_status: Literal["active", "archived", "historical", "unattributed"]
+    source: Literal["directory", "historical"]
+    parent_ids: list[str] = Field(default_factory=list)
+
+
+class UsageQueryEntityCatalog(StrictModel):
+    organizations: list[UsageQueryEntity]
+    departments: list[UsageQueryEntity]
+    projects: list[UsageQueryEntity]
+    agents: list[UsageQueryEntity]
+    users: list[UsageQueryEntity]
     invocation_testers: list[EnterpriseEntity] = Field(default_factory=list)
 
 
@@ -399,6 +422,7 @@ class DepartmentEnforcementAuditEvent(StrictModel):
 
 
 class TokenBudgetResponse(StrictModel):
+    coverage: Literal["global", "department"] = "global"
     period: str
     period_start: date
     period_end: date

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url"
 import { runInNewContext } from "node:vm"
 
 import { clientSampleFor, gatewayApiOperations, modelSampleOperations, operationSampleModels } from "../../../frontend/src/lib/application-client-samples.ts"
+import * as invocationTopology from "../../../frontend/src/lib/gateway-topology.ts"
 
 const endpoint = "https://gateway.example.test/llm"
 const headers = { "x-user-id": "person@example.test", "x-project-id": "project-unit" }
@@ -17,6 +18,80 @@ const cases = [
   { operation: "decision", payload: { model: "decision-model", state: "The checkout service is unavailable.", questions: { team: { type: "choice", instructions: "Which team?", criteria: { engineering: "Errors" } } } } },
   { operation: "image_generations", payload: { model: "image-model", prompt: messages[0].content, size: "1024x1024", quality: "low", n: 1, stream: false } },
 ]
+
+test("linked personal invocation does not require management projects or fabricate identities", async () => {
+  const require = createRequire(new URL("../../../frontend/package.json", import.meta.url))
+  const { rolldown } = await import(require.resolve("rolldown"))
+  const entry = fileURLToPath(new URL("../../../frontend/src/data-sources/apim/pages/dashboard-invocation.tsx", import.meta.url))
+  const bundle = await rolldown({ input: entry, external: name => name !== entry, transform: { jsx: { runtime: "automatic" } } })
+  let code
+  try { code = (await bundle.generate({ format: "cjs" })).output[0].code }
+  finally { await bundle.close() }
+  const model = { id: "model-unit", runtime_id: "runtime-unit", provider_id: "provider-unit", enabled: true,
+    is_default: true, family_key: "generic", capabilities: ["chat"], model_key: "unit-model", display_name: "Unit model" }
+  const registry = { models: [model], gateways: [{ id: "gateway-unit", enabled: true, is_default: true,
+    implementation: "apim", base_url: "https://gateway.example.test/llm" }], runtimes: [{ id: "runtime-unit",
+    gateway_profile_id: "gateway-unit", name: "Unit runtime", config: { max_tokens_field: "max_tokens" } }] }
+  const entities = { organizations: [{ id: "org-unit", name: "Unit organization" }],
+    departments: [{ id: "department-unit", name: "Unit department", parent_id: "org-unit" }],
+    projects: [], agents: [], users: [], invocation_testers: [] }
+  const states = [], exports = {}, requests = []
+  let cursor = 0
+  let user = { email: "member@example.test", name: "Member", role: "member", governance_user_id: "stable-person-unit" }
+  const queries = { registry: () => ({ kind: "registry" }), assignedModelRouters: () => ({ kind: "routers" }),
+    apimTargetTopologies: () => ({ kind: "topology" }) }
+  runInNewContext(code, { exports, crypto: { randomUUID: () => "unit-request" }, require(name) {
+    if (name === "react") return { useEffect() {}, useMemo: callback => callback(), useState(initial) {
+      const index = cursor++
+      if (!(index in states)) states[index] = typeof initial === "function" ? initial() : initial
+      return [states[index], value => { states[index] = typeof value === "function" ? value(states[index]) : value }]
+    } }
+    if (name === "react/jsx-runtime") return require(name)
+    if (name === "@tanstack/react-query") return { useQueryClient: () => ({}), useQuery(options) {
+      return { isLoading: false, data: options.kind === "registry" ? registry : options.kind === "routers" ? { items: [] }
+        : options.kind === "topology" ? undefined : { items: [{ scope_type: "user", scope_id: user.governance_user_id ?? user.email,
+          model_policy_configured: true, allowed_model_ids: [model.id] }] } }
+    } }
+    if (name === "../../../providers/auth-provider") return { useAuth: () => ({ user }) }
+    if (name === "../../../lib/gateway-topology") return invocationTopology
+    if (name === "../../../lib/application-client-samples") return { clientSampleFor: () => "unit sample" }
+    if (name === "../queries") return { finopsQueries: queries, finopsKeys: { budgets: period => ["budgets", period] }, invalidateFinOps() {} }
+    if (name === "../api") return { dataSource: { budgets() {}, async invokeModel(request) {
+      requests.push(request)
+      return { usage: { input_tokens: 1, cached_tokens: 0, output_tokens: 1 } }
+    } } }
+    if (name === "./dashboard-shared") return { compact: String, formatLatency: String, queryError: String }
+    return new Proxy({}, { get: (_target, key) => key })
+  } })
+  const find = (node, predicate) => {
+    if (!node || typeof node !== "object") return undefined
+    if (predicate(node)) return node
+    return [node.props?.children].flat(Infinity).map(child => find(child, predicate)).find(Boolean)
+  }
+  const render = () => { cursor = 0; return exports.AgentInvocation({ entities }) }
+  const submit = () => find(render(), node => node.type === "button" && node.props.className === "primary-button" && node.props.onClick)
+  const linked = submit()
+  assert.ok(linked)
+  assert.equal(linked.props.disabled, false)
+  await linked.props.onClick()
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].metadata.user_id, "stable-person-unit")
+  assert.equal(requests[0].metadata.project_id, "unattributed")
+  assert.equal(requests[0].metadata.agent_id, "unattributed")
+  states.length = 0
+  user = { email: "member@example.test", name: "Member", role: "member" }
+  assert.equal(submit().props.disabled, true)
+  assert.equal(requests.length, 1)
+  states.length = 0
+  user = { email: "member@example.test", name: "Member", role: "member", governance_user_id: "stable-person-unit" }
+  entities.organizations = []
+  assert.equal(submit().props.disabled, true)
+  assert.equal(requests.length, 1)
+  states.length = 0
+  entities.departments = []
+  assert.equal(submit().props.disabled, true)
+  assert.equal(requests.length, 1)
+})
 
 for (const { operation, payload } of cases) {
   test(`JavaScript preserves the current ${payload.model} request without sending it`, async () => {

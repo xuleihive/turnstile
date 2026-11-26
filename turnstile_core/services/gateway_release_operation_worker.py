@@ -78,7 +78,7 @@ class GatewayReleaseOperationWorker:
         availability_projector: Callable[[UUID], ModelAvailabilityState] | None = None,
         probe_request_limits: Mapping[UUID, int] | None = None,
         route_integrity_verifier: (
-            Callable[[GatewayPublication, object], GatewayReleaseDependencies] | None
+            Callable[[GatewayPublication, object, bool], GatewayReleaseDependencies] | None
         ) = None,
     ) -> None:
         self._repository = repository
@@ -107,11 +107,12 @@ class GatewayReleaseOperationWorker:
         )
 
     def run_once(
-        self, worker_id: str, lease_seconds: int = 180, max_attempts: int = 30
+        self, worker_id: str, lease_seconds: int = 180, max_attempts: int = 30,
+        *, operation_id: UUID | None = None,
     ) -> GatewayReleaseOperation | None:
         worker_id = f"{worker_id}:{uuid4().hex}"
         row = self._repository.claim_gateway_release_operation(
-            worker_id, lease_seconds
+            worker_id, lease_seconds, **({"operation_id": operation_id} if operation_id else {}),
         )
         if row is None:
             return None
@@ -376,7 +377,9 @@ class GatewayReleaseOperationWorker:
         if any(field in target.resource_manifest for field in (
             "fixed_route_program", "route_configuration", "fixed_route_snapshot",
         )):
-            dependencies = self._fixed_integrity_slice(row, target, worker_id)
+            dependencies = self._fixed_integrity_slice(
+                row, target, worker_id, require_fresh_dependencies=False,
+            )
             if dependencies is None:
                 return
         else:
@@ -406,12 +409,13 @@ class GatewayReleaseOperationWorker:
 
     def _fixed_integrity_slice(
         self, row: Mapping[str, Any], target: GatewayPublication, worker_id: str,
+        *, require_fresh_dependencies: bool,
     ) -> GatewayReleaseDependencies | None:
         if self._route_integrity_verifier is None:
             raise PolicyCompilationError("Fixed route integrity verifier is unavailable")
         checkpoint = (row.get("checkpoint") or {}).get("route_integrity")
         try:
-            return self._route_integrity_verifier(target, checkpoint)
+            return self._route_integrity_verifier(target, checkpoint, require_fresh_dependencies)
         except RouteIntegrityDeferred as deferred:
             progress = RouteIntegrityCheckpoint.model_validate(deferred.checkpoint)
             previous = (
@@ -717,7 +721,9 @@ class GatewayReleaseOperationWorker:
             raise PolicyCompilationError(
                 "Fixed route rollback requires a configuration publication",
             )
-        dependencies = self._fixed_integrity_slice(row, target, worker_id)
+        dependencies = self._fixed_integrity_slice(
+            row, target, worker_id, require_fresh_dependencies=True,
+        )
         if dependencies is None:
             return
         if not dependencies.recorded_complete or dependencies.live_status != "healthy":
@@ -949,7 +955,9 @@ class GatewayReleaseOperationWorker:
                 str(release.id): recorded_route_dependencies(release)
                 for release in releases if any(field in release.resource_manifest for field in (
                     "fixed_route_program", "route_configuration", "fixed_route_snapshot",
-                    "route_preparation", "route_dependencies", "route_rollback",
+                )) or (release.status != "failed" and any(
+                    field in release.resource_manifest
+                    for field in ("route_preparation", "route_dependencies", "route_rollback")
                 ))
             }
             evidence = client.plan_release_garbage_collection(

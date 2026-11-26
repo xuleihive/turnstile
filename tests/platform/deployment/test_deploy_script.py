@@ -50,6 +50,7 @@ from scripts.deploy import (
     observer_source_version,
     owner_credentials_password,
     pip_linux_dependency_command,
+    repeated_startup_failure,
     restart_runtime_apps,
     runtime_release_parameters,
     temporary_parameter_file,
@@ -107,6 +108,39 @@ def test_secret_state_is_private_stable_and_excludes_plaintext(tmp_path: Path) -
     assert first.values["observerAdapterSharedKey"] != first.values["credentialEncryptionKey"]
     assert "a-secure-owner-password" not in inputs.state_path.read_text(encoding="utf-8")
     assert stat.S_IMODE(inputs.state_path.stat().st_mode) == 0o600
+
+
+def test_existing_state_accepts_changed_owner_password_without_resetting_secrets(
+    tmp_path: Path,
+) -> None:
+    inputs = DeploymentInputs.load(
+        "subscription",
+        _parameters(tmp_path / "parameters.json"),
+        tmp_path / "state.json",
+    )
+    first = load_or_create_secret_material(
+        inputs,
+        read_password=lambda _: "original-owner-password",
+        require_owner_password=True,
+    )
+    original_state = inputs.state_path.read_bytes()
+    prompts: list[str] = []
+
+    def current_password(prompt: str) -> str:
+        prompts.append(prompt)
+        return "changed-owner-password"
+
+    resumed = load_or_create_secret_material(
+        inputs,
+        read_password=current_password,
+        require_owner_password=True,
+    )
+
+    assert resumed.owner_password == "changed-owner-password"
+    assert resumed.values == first.values
+    assert inputs.state_path.read_bytes() == original_state
+    assert prompts == ["Owner password for verification: "]
+    assert "changed-owner-password" not in original_state.decode()
 
 
 def test_public_parameter_file_rejects_secure_values(tmp_path: Path) -> None:
@@ -203,9 +237,7 @@ def test_flex_preflight_accepts_registered_supported_region(
     runner = CommandRunner()
     responses = iter(("Registered\n", "eastus2\nwestus3\n"))
 
-    def run(
-        command: Sequence[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(command: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(command, 0, stdout=next(responses))
 
     monkeypatch.setattr(runner, "run", run)
@@ -224,9 +256,7 @@ def test_flex_preflight_rejects_unsupported_region(
     runner = CommandRunner()
     responses = iter(("Registered\n", "westus3\n"))
 
-    def run(
-        command: Sequence[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(command: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(command, 0, stdout=next(responses))
 
     monkeypatch.setattr(runner, "run", run)
@@ -254,9 +284,7 @@ def test_postgres_preflight_accepts_requested_sku_and_zone(
             "editions": [
                 {
                     "name": "Burstable",
-                    "skus": [
-                        {"name": "Standard_B1ms", "zones": ["1", "2", "3"]}
-                    ],
+                    "skus": [{"name": "Standard_B1ms", "zones": ["1", "2", "3"]}],
                 }
             ],
         }
@@ -282,10 +310,7 @@ def test_owner_credentials_are_private_and_match_public_email(tmp_path: Path) ->
     )
     path.chmod(0o600)
 
-    assert (
-        owner_credentials_password(path, "owner@example.com")
-        == "a-secure-owner-password"
-    )
+    assert owner_credentials_password(path, "owner@example.com") == "a-secure-owner-password"
     with pytest.raises(DeploymentError, match="does not match"):
         owner_credentials_password(path, "other@example.com")
 
@@ -348,25 +373,18 @@ def test_external_apim_still_provisions_a_clean_platform(tmp_path: Path) -> None
         apim_gateway_url="https://apim-existing.azure-api.net",
     )
 
-    parameters = deployment_parameters(
-        inputs, material, existing_core=core
-    )["parameters"]
+    parameters = deployment_parameters(inputs, material, existing_core=core)["parameters"]
 
     assert parameters["provisionApimService"]["value"] is False
     assert parameters["provisionPostgres"]["value"] is True
     assert parameters["deployApimBootstrap"]["value"] is True
     assert parameters["existingApimName"]["value"] == core.apim_name
-    assert (
-        parameters["existingApimResourceGroupName"]["value"]
-        == core.apim_resource_group_name
-    )
+    assert parameters["existingApimResourceGroupName"]["value"] == core.apim_resource_group_name
     assert parameters["existingApimPrincipalId"]["value"] == core.apim_principal_id
     assert parameters["existingApimGatewayUrl"]["value"] == core.apim_gateway_url
     assert parameters["apimApiId"]["value"] == "turnstile-llm"
     assert parameters["gatewayApiRelativePath"]["value"] == "turnstile/llm"
-    assert parameters["observerAdapterKeyNamedValueName"]["value"] == (
-        "turnstile-observer-key"
-    )
+    assert parameters["observerAdapterKeyNamedValueName"]["value"] == ("turnstile-observer-key")
 
 
 def test_external_apim_adoption_rejects_partial_configuration(tmp_path: Path) -> None:
@@ -414,6 +432,140 @@ def test_resume_skips_existing_platform_and_gateway_bootstrap(tmp_path: Path) ->
     assert parameters["deployApimBootstrap"]["value"] is False
 
 
+@pytest.mark.parametrize("existing", [True, "platform", "observer"])
+def test_incomplete_installation_parameters_keep_new_directory_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool | str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import deploy
+
+    test_deployment_initializes_fixed_program_only_for_a_new_platform(
+        tmp_path, monkeypatch, existing, True, "plan", capsys,
+    )
+    parameters = deploy.deployment_parameters
+    assert isinstance(parameters, Mock)
+    assert parameters.call_args.kwargs["resume_existing_environment"] is (existing is True)
+
+
+def test_observer_pending_plan_does_not_treat_prior_core_as_a_runtime_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    test_deployment_initializes_fixed_program_only_for_a_new_platform(
+        tmp_path, monkeypatch, "observer", True, "plan", capsys, True,
+    )
+
+
+@pytest.mark.parametrize("origin", [
+    "https://platform.example.test",
+    "https://platform.example.test/",
+    "https://platform.example.test///",
+])
+@pytest.mark.parametrize(("preference", "enabled", "personal_enabled", "directory_source"), [
+    (None, True, "True", "database"),
+    ("false", False, "True", "database"),
+    ("False", False, "True", "database"),
+    ("true", True, "True", "database"),
+    ("True", True, "True", "database"),
+    (None, False, "False", "database"),
+    (None, False, "True", "legacy"),
+])
+def test_runtime_release_user_gateway_origin_is_normalized(
+    origin: str, preference: str | None, enabled: bool,
+    personal_enabled: str, directory_source: str,
+) -> None:
+    from turnstile_core.config import Settings
+
+    api = {
+        "CLIENT_USER_ENABLED": personal_enabled,
+        "DIRECTORY_SOURCE": directory_source,
+        "CLIENT_PLATFORM_ORIGIN": origin,
+        "keep": "api",
+    }
+    if preference is not None:
+        api["CLIENT_GATEWAY_ENABLED"] = preference
+    original = dict(api)
+    publisher = {"keep": "publisher"}
+    values = runtime_release_parameters(
+        SecretMaterial({"apimSubscriptionKey": "test-key"}, None),
+        {
+            "apiName": "api-test",
+            "controlPlaneFunctionName": "publisher-test",
+            "gatewayApiPath": "https://gateway.example.test/llm",
+        },
+        {
+            "webAppUrl": "https://observer.example.test",
+            "adapterKeyNamedValueName": "observer-key",
+        },
+        api,
+        publisher,
+    )["parameters"]
+    for name in ("currentApiSettings", "currentControlPlaneSettings"):
+        current = values[name]["value"]
+        assert current["CLIENT_GATEWAY_ENABLED"] == str(enabled).lower()
+        assert current["CLIENT_GATEWAY_ISSUER"] == (
+            "https://platform.example.test" if enabled else ""
+        )
+        settings = Settings.model_validate({
+            "directory_source": directory_source,
+            "database_url": "postgresql://localhost/unused",
+            "ledger_table_endpoint": "https://ledger.example.test",
+            "client_gateway_enabled": current["CLIENT_GATEWAY_ENABLED"],
+            "client_gateway_issuer": current["CLIENT_GATEWAY_ISSUER"],
+        })
+        assert settings.client_gateway_enabled is enabled
+    assert values["currentApiSettings"]["value"]["CLIENT_PLATFORM_ORIGIN"] == origin
+    assert values["currentApiSettings"]["value"]["keep"] == "api"
+    assert values["currentControlPlaneSettings"]["value"]["keep"] == "publisher"
+    assert api == original
+    assert publisher == {"keep": "publisher"}
+
+
+def test_fixed_installation_binds_database_directory_digest_to_all_three_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import deploy
+    from turnstile_core.config import core_runtime_digest
+
+    observed = Mock(wraps=deploy.runtime_release_parameters)
+    monkeypatch.setattr(sys.modules[__name__], "runtime_release_parameters", observed)
+    test_initial_fixed_program_binds_compiled_policies_before_registration(
+        tmp_path, monkeypatch, False, "StandardV2",
+    )
+    arguments = list(observed.call_args.args)
+    old = {"DIRECTORY_SOURCE": "database", "DIRECTORY_EXPECTED_CORE_DIGEST": "d" * 64}
+    for index in (3, 4, 6):
+        arguments[index] = {**arguments[index], **old, "keep": "unchanged"}
+    values = deploy.runtime_release_parameters(*arguments)["parameters"]
+    for name in ("currentApiSettings", "currentControlPlaneSettings", "currentTelemetrySettings"):
+        settings = values[name]["value"]
+        assert settings["DIRECTORY_EXPECTED_CORE_DIGEST"] == core_runtime_digest()
+        assert settings["DIRECTORY_SOURCE"] == "database"
+        assert settings["keep"] == "unchanged"
+    assert all(arguments[index]["DIRECTORY_EXPECTED_CORE_DIGEST"] == "d" * 64
+               for index in (3, 4, 6))
+    arguments[4] = {**arguments[4], "DIRECTORY_SOURCE": "legacy"}
+    with pytest.raises(DeploymentError, match="compatible three-package"):
+        deploy.runtime_release_parameters(*arguments)
+    arguments[4] = {**arguments[4], "DIRECTORY_SOURCE": "database"}
+    arguments[3] = {**arguments[3], "DIRECTORY_SOURCE": "legacy"}
+    with pytest.raises(DeploymentError, match="compatible three-package"):
+        deploy.runtime_release_parameters(*arguments)
+
+
+@pytest.mark.parametrize("initialization", [False, True])
+def test_pending_directory_install_defers_only_early_api_health(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    initialization: bool,
+) -> None:
+    from scripts import deploy
+
+    test_deployment_initializes_fixed_program_only_for_a_new_platform(
+        tmp_path, monkeypatch, "observer", True, "readiness", capsys, False, initialization,
+    )
+    assert isinstance(deploy.deploy_packages, Mock)
+    assert deploy.deploy_packages.call_args.kwargs["defer_api_health"] is initialization
+
+
 @pytest.mark.parametrize(
     ("existing", "complete_installation", "failure_stage"),
     [
@@ -426,25 +578,36 @@ def test_resume_skips_existing_platform_and_gateway_bootstrap(tmp_path: Path) ->
         for failure in (None, "readiness")
     ] + [
         (False, False, "packages"), (False, False, "observer"),
+        (True, False, "missing_queue"), (True, True, "missing_queue"),
+        (True, False, "missing_queue_plan"), (True, False, "missing_queue_packages"),
         (False, False, "plan"), ("platform", False, "plan"), ("observer", False, "plan"),
     ],
 )
 def test_deployment_initializes_fixed_program_only_for_a_new_platform(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool | str,
     complete_installation: bool, failure_stage: str | None, capsys: pytest.CaptureFixture[str],
+    directory_active: bool = False,
+    directory_initialization: bool = False,
 ) -> None:
     program_ready = failure_stage != "readiness"
     outputs: dict[str, object] = {
         "resourceGroupName": "turnstile-test",
         "apiName": "api-test",
+        "apiPrincipalId": "00000000-0000-4000-8000-000000000091",
         "apiUrl": "https://api-test.example.test",
         "controlPlaneFunctionName": "control-test",
         "telemetryFunctionName": "telemetry-test",
+        "publisherQueueOrigin": "https://unitstore.queue.core.windows.net/",
         "webAppUrl": "https://observer-test.example.test",
         "apimPrincipalId": "00000000-0000-0000-0000-000000000002",
         "acrName": "retained-registry",
     }
     deployed_outputs = dict(outputs)
+    missing_queue = failure_stage in {
+        "missing_queue", "missing_queue_plan", "missing_queue_packages",
+    }
+    if missing_queue:
+        outputs.pop("publisherQueueOrigin")
     if existing == "pending":
         outputs["pendingFixedBootstrap"] = {}
     elif existing in {"platform", "observer", "platform-with-observer"}:
@@ -453,12 +616,16 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
             outputs.pop("webAppUrl")
             outputs.pop("acrName")
     arguments = build_parser().parse_args([
-        "plan" if failure_stage == "plan" else "deploy",
+        "plan" if failure_stage in {"plan", "missing_queue_plan"} else "deploy",
         "--subscription", "00000000-0000-0000-0000-000000000001",
         "--parameters", str(_parameters(tmp_path / "parameters.json")),
         "--state", str(tmp_path / "state.json"), "--yes",
         *(["--complete-installation"] if complete_installation else []),
     ])
+    if directory_initialization:
+        values = json.loads(arguments.parameters.read_text())
+        values["parameters"]["directoryEmptyInitializationAllowed"] = {"value": True}
+        arguments.parameters.write_text(json.dumps(values))
     for name in (
         "require_prerequisites", "validate_source_snapshot", "gateway_upgrade",
         "deployment_budget_delegation",
@@ -478,14 +645,19 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
     ))
     for name in (
         "deployment_parameters", "runtime_release_parameters", "observer_parameters",
-        "deploy_template", "build_packages", "current_app_settings",
+        "deploy_template", "build_packages", "current_app_settings", "publisher_delivery_settings",
     ):
         monkeypatch.setattr(f"scripts.deploy.{name}", Mock(return_value={}))
+    if directory_active:
+        monkeypatch.setattr("scripts.deploy.current_app_settings", Mock(return_value={
+            "DIRECTORY_SOURCE": "database", "DIRECTORY_EXPECTED_CORE_DIGEST": "d" * 64,
+        }))
+    if missing_queue:
+        execute.__globals__["current_app_settings"].return_value[
+            "AzureWebJobsStorage__accountName"
+        ] = "unitpublisher"
     monkeypatch.setattr("scripts.deploy.deployment_outputs", Mock(return_value={
-        **{key: value for key, value in deployed_outputs.items()
-              if not complete_installation or existing is not True or key != "acrName"},
-        **({"controlPlanePrincipalId": "00000000-0000-4000-8000-000000000011"}
-              if complete_installation and existing is True else {}),
+        **deployed_outputs,
     }))
     for name in ("source_version", "observer_source_version", "frontend_asset"):
         monkeypatch.setattr(f"scripts.deploy.{name}", Mock(return_value="offline-candidate"))
@@ -493,7 +665,8 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
 
     def record_event(*args: object, event: str) -> None:
         events.append(event)
-        if (failure_stage == "packages" and event == "deploy_packages") or (
+        if (failure_stage in {"packages", "missing_queue_packages"}
+            and event == "deploy_packages") or (
             failure_stage == "observer" and event == "build_and_start_observer"
         ):
             raise DeploymentError("Checkpoint interruption")
@@ -543,17 +716,41 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
     ))
     monkeypatch.setattr("scripts.deploy.wait_for_health", readiness)
     monkeypatch.setattr("scripts.deploy.verify_frontend_asset", isolated_frontend_read)
-    initializes_program = existing is not True or complete_installation
-    if failure_stage in {"packages", "observer"} or (initializes_program and not program_ready):
+    initializes_program = existing is not True
+    if failure_stage in {"packages", "observer", "missing_queue_packages"} or (
+        initializes_program and not program_ready
+    ):
         with pytest.raises(DeploymentError):
             execute(arguments, CommandRunner())
     else:
         execute(arguments, CommandRunner())
 
-    if failure_stage == "plan":
+    if missing_queue:
+        upgrade_previews = [call for call in execute.__globals__[
+            "what_if_resource_group"
+        ].call_args_list if call.args[2].name == "publisher-work-upgrade.bicep"]
+        assert len(upgrade_previews) == 1
+        assert upgrade_previews[0].args[3]["parameters"] == {
+            "storageAccountName": {"value": "unitpublisher"},
+            "apiPrincipalId": {"value": outputs["apiPrincipalId"]},
+        }
+    if failure_stage in {"plan", "missing_queue_plan"}:
         assert events == []
         assert checkpoints == []
         assert not (tmp_path / "state.outputs.json").exists()
+        return
+    if failure_stage == "missing_queue_packages":
+        assert events == ["deploy_resource_group_template", "_write_outputs", "deploy_packages"]
+        assert checkpoints == [deployed_outputs]
+        assert json.loads((tmp_path / "state.outputs.json").read_text()) == deployed_outputs
+        execute.__globals__["load_saved_outputs"].return_value = deployed_outputs
+        failure_stage = None
+        execute(arguments, CommandRunner())
+        upgrade_writes = [call for call in execute.__globals__[
+            "deploy_resource_group_template"
+        ].call_args_list if call.args[2].name == "publisher-work-upgrade.bicep"]
+        assert len(upgrade_writes) == 1
+        execute.__globals__["initialize_fixed_program"].assert_not_called()
         return
     if checkpoints:
         outputs_path = tmp_path / "state.outputs.json"
@@ -577,9 +774,12 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
     )
     isolated_frontend_read.assert_not_called()
     expected = []
-    platform_deployed = not existing or (complete_installation and existing is True)
+    platform_deployed = not existing
     if platform_deployed:
         expected.append("_write_outputs")
+    if missing_queue:
+        expected.extend(("deploy_resource_group_template", "_write_outputs"))
+        assert checkpoints[0]["publisherQueueOrigin"] == deployed_outputs["publisherQueueOrigin"]
     expected.append("deploy_packages")
     if initializes_program:
         expected.append("_write_outputs")
@@ -617,6 +817,110 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
         else:
             assert observer["acrName"] == "retained-registry"
         assert execute.__globals__["_write_outputs"].call_args.args[1] == deployed_outputs
+    if missing_queue:
+        upgrade_writes = [call for call in execute.__globals__[
+            "deploy_resource_group_template"
+        ].call_args_list if call.args[2].name == "publisher-work-upgrade.bicep"]
+        assert len(upgrade_writes) == 1
+        execute.__globals__["load_saved_outputs"].return_value = checkpoints[-1]
+        execute(arguments, CommandRunner())
+        assert len([call for call in execute.__globals__[
+            "deploy_resource_group_template"
+        ].call_args_list if call.args[2].name == "publisher-work-upgrade.bicep"]) == 1
+        execute.__globals__["initialize_fixed_program"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "missing_account", "invalid_account", "missing_id", "invalid_id"],
+)
+def test_publisher_queue_upgrade_uses_original_storage_and_api_identity(
+    tmp_path: Path, fault: str | None,
+) -> None:
+    from scripts.deploy import publisher_queue_upgrade_parameters
+
+    inputs = DeploymentInputs.load(
+        "00000000-0000-0000-0000-000000000001", _parameters(tmp_path / "parameters.json"),
+        tmp_path / "state.json",
+    )
+    principal_id = "00000000-0000-4000-8000-000000000091"
+    outputs = {"controlPlaneFunctionName": "unit-publisher", "apiPrincipalId": principal_id}
+    settings = {"AzureWebJobsStorage__accountName": "unitpublisher"}
+    if fault == "missing_account":
+        settings.clear()
+    elif fault == "invalid_account":
+        settings["AzureWebJobsStorage__accountName"] = "https://foreign.example/storage"
+    elif fault == "missing_id":
+        outputs.pop("apiPrincipalId")
+    elif fault == "invalid_id":
+        outputs["apiPrincipalId"] = "not-a-principal"
+    runner = Mock(spec=CommandRunner)
+    runner.run_json.return_value = {"properties": settings}
+    if fault:
+        with pytest.raises(DeploymentError, match="is missing|is invalid"):
+            publisher_queue_upgrade_parameters(runner, inputs, outputs)
+    else:
+        actual = publisher_queue_upgrade_parameters(runner, inputs, outputs)
+        assert actual["parameters"] == {
+            "storageAccountName": {"value": "unitpublisher"},
+            "apiPrincipalId": {"value": principal_id},
+        }
+    runner.run_json.assert_called_once_with([
+        "az", "rest", "--method", "post", "--url",
+        "https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000001"
+        "/resourceGroups/turnstile-test/providers/Microsoft.Web/sites/unit-publisher"
+        "/config/appsettings/list?api-version=2024-11-01",
+        "--subscription", inputs.subscription, "--output", "json",
+    ])
+
+
+def test_delivery_settings_bind_only_the_scoped_preflight_function(tmp_path: Path) -> None:
+    from scripts.deploy import publisher_delivery_settings
+
+    inputs = DeploymentInputs.load(
+        "unit-subscription", _parameters(tmp_path / "parameters.json"), tmp_path / "state.json",
+    )
+    runner = Mock(spec=CommandRunner)
+    runner.run_json.return_value = {"default": "unit-function-only"}
+    target = "00000000-0000-0000-0000-000000000037"
+    actual = publisher_delivery_settings(runner, inputs, {
+        "resourceGroupName": "unit-resource-group", "controlPlaneFunctionName": "unit-publisher",
+        "publisherQueueOrigin": "https://unitstore.queue.core.windows.net/",
+    }, {"registration": {"gateway_profile_id": target}})
+    assert actual == {
+        "PUBLISHER_QUEUE_ORIGIN": "https://unitstore.queue.core.windows.net/",
+        "PUBLISHER_API_ORIGIN": "https://unit-publisher.azurewebsites.net",
+        "PUBLISHER_AVAILABILITY_KEY": "unit-function-only",
+        "PUBLISHER_BOOTSTRAP_TARGET_ID": target,
+    }
+    runner.run_json.assert_called_once_with([
+        "az", "functionapp", "function", "keys", "list", "--subscription", "unit-subscription",
+        "--resource-group", "unit-resource-group", "--name", "unit-publisher",
+        "--function-name", "prepare_model_availability", "--output", "json",
+    ])
+
+
+@pytest.mark.parametrize("action", ["plan", "deploy"])
+def test_existing_directory_runtime_never_replays_empty_initialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    action: str,
+) -> None:
+    monkeypatch.setattr("scripts.deploy.core_runtime_digest", lambda: "d" * 64)
+    test_deployment_initializes_fixed_program_only_for_a_new_platform(
+        tmp_path, monkeypatch, existing=True, complete_installation=False,
+        failure_stage="plan" if action == "plan" else None, capsys=capsys,
+        directory_active=True, directory_initialization=True,
+    )
+    execute.__globals__["deployment_parameters"].assert_not_called()
+
+
+def test_existing_installation_still_rejects_empty_directory_initialization(tmp_path: Path) -> None:
+    path = _parameters(tmp_path / "parameters.json")
+    document = json.loads(path.read_text())
+    document["parameters"]["directoryEmptyInitializationAllowed"] = {"value": True}
+    path.write_text(json.dumps(document))
+    inputs = DeploymentInputs.load("00000000-0000-0000-0000-000000000001", path)
+    with pytest.raises(DeploymentError, match="reviewed directory upgrade"):
+        deployment_parameters(inputs, Mock(), resume_existing_environment=True)
 
 
 def test_invalid_installation_checkpoint_is_rejected_before_cloud_actions(
@@ -652,7 +956,7 @@ def test_saved_outputs_enable_existing_core_on_rerun(tmp_path: Path) -> None:
     outputs_path.write_text(
         json.dumps(
             {
-                    "resourceGroupName": "turnstile-test",
+                "resourceGroupName": "turnstile-test",
                 "apimName": "apim-existing",
                 "apimPrincipalId": "00000000-0000-4000-8000-000000000010",
                 "apimGatewayUrl": "https://apim-existing.azure-api.net",
@@ -668,6 +972,31 @@ def test_saved_outputs_enable_existing_core_on_rerun(tmp_path: Path) -> None:
     assert core.apim_resource_group_name == "turnstile-test"
 
 
+def test_initial_fixed_program_adopts_prior_bootstrap_subscription_tpm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_initial_fixed_program_binds_compiled_policies_before_registration(
+        tmp_path, monkeypatch, False, "StandardV2", True,
+    )
+
+
+@pytest.mark.parametrize("change", ["identity", "counter", "rate", "unknown"])
+def test_initial_fixed_program_rejects_unreviewed_raw_bootstrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from scripts import deploy
+    from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
+
+    with pytest.raises(PolicyCompilationError):
+        test_initial_fixed_program_binds_compiled_policies_before_registration(
+            tmp_path, monkeypatch, False, "StandardV2", True, change,
+        )
+    assert isinstance(deploy.what_if, Mock)
+    assert isinstance(deploy.deploy_template, Mock)
+    deploy.what_if.assert_not_called()
+    deploy.deploy_template.assert_not_called()
+
+
 @pytest.mark.parametrize("sku", ["Developer", "StandardV2"])
 @pytest.mark.parametrize("installation_fails", [False, True])
 def test_initial_fixed_program_binds_compiled_policies_before_registration(
@@ -675,6 +1004,8 @@ def test_initial_fixed_program_binds_compiled_policies_before_registration(
     monkeypatch: pytest.MonkeyPatch,
     installation_fails: bool,
     sku: str,
+    legacy_snapshot: bool = False,
+    bootstrap_change: str | None = None,
 ) -> None:
     from uuid import UUID
 
@@ -686,10 +1017,14 @@ def test_initial_fixed_program_binds_compiled_policies_before_registration(
     )
     from turnstile_core.domain.budget_delegation import BudgetDelegationTrust
     from turnstile_core.integrations.apim_onboarding_policy import _render_onboarding_parent
-    from turnstile_core.integrations.apim_policy_components import parse_policy
+    from turnstile_core.integrations.apim_policy_components import parse_policy, serialize_policy
     from turnstile_core.integrations.apim_storage_routes import fixed_policy_digest
 
     configuration = onboarding_configuration()
+    configuration = configuration.model_copy(update={
+        "ledger_table_resource_id": configuration.ledger_table_resource_id.rsplit("/", 1)[0]
+        + "/UnitLongUsageLedgerTable",
+    })
     request = onboarding_plan().request
     inputs = DeploymentInputs.load(
         str(request.subscription_id),
@@ -717,10 +1052,33 @@ def test_initial_fixed_program_binds_compiled_policies_before_registration(
         "APIM_DASHBOARD_SUBSCRIPTION_ID": request.dashboard_subscription_id,
     }
     canonical = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    snapshot_template = canonical
+    if legacy_snapshot:
+        from tests.backend.model_platform.test_application_tpm_policy import _legacy_policy
+
+        snapshot_template = _legacy_policy()
+    parent_policy = _render_onboarding_parent(request, configuration, snapshot_template)
+    if bootstrap_change:
+        root = parse_policy(parent_policy)
+        consumer = root.find(".//set-variable[@name='consumerId']")
+        assert consumer is not None
+        limit = next(node for node in root.iter("llm-token-limit")
+                     if "finops:subscription:" in node.get("counter-key", ""))
+        if bootstrap_change == "identity":
+            consumer.set("value", "@(context.RequestId.ToString())")
+        elif bootstrap_change == "counter":
+            limit.set("counter-key", "@(context.RequestId.ToString())")
+        elif bootstrap_change == "rate":
+            limit.set("tokens-per-minute", "2147483647")
+        else:
+            status = root.find(".//set-variable[@name='applicationTokensPerMinute']")
+            assert status is not None
+            status.set("name", "unknownApplicationRate")
+        parent_policy = serialize_policy(root)
     snapshot = GatewaySnapshot(
         "1",
         {"path": request.api_path, "subscriptionRequired": False},
-        _render_onboarding_parent(request, configuration, canonical),
+        parent_policy,
         {},
         {},
     )
@@ -793,6 +1151,17 @@ def test_initial_fixed_program_binds_compiled_policies_before_registration(
     assert descriptor.api_name == "control-test"
     assert descriptor.expected_server == "unit-server.postgres.database.azure.com"
     parent = parse_policy(parameters["parentPolicy"]["value"])
+    token_limit = next(
+        node for node in parent.iter("llm-token-limit")
+        if "finops:subscription:" in node.get("counter-key", "")
+    )
+    assert token_limit.get("tokens-per-minute") == (
+        '@((int)(long)context.Variables["applicationTokensPerMinute"])'
+    )
+    assert parent.find(".//set-variable[@name='effectiveApplicationTpm']") is None
+    assert parent.find(
+        ".//send-request[@response-variable-name='applicationRateLimitRead']",
+    ) is not None
     router_marker = parent.find(".//set-variable[@name='routeRouterEnabled']")
     assert router_marker is not None and router_marker.get("value") == "@(true)"
     assert descriptor.binding.pool_enabled is True
@@ -1153,6 +1522,7 @@ def test_existing_program_delegation_uses_guarded_cutover(
     "router_upgrade", "router_registered",
     "trace_upgrade", "trace_current", "trace_candidate_operation", "trace_etag", "trace_partial",
     "trace_written",
+    "user_refresh",
 ])
 def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_state: str,
@@ -1208,7 +1578,10 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         )
         parameters = cast(Mock, deploy.deploy_template).call_args.args[3]["parameters"]
         deployment_inputs = cast(Mock, deploy.deploy_template).call_args.args[1]
-        deployment_outputs = {**runtime.call_args.args[1], "apiUrl": "https://api-test.example.test"}
+        deployment_outputs = {
+            **runtime.call_args.args[1], "apiUrl": "https://api-test.example.test",
+            "publisherQueueOrigin": "https://unitstore.queue.core.windows.net/",
+        }
         descriptor = bootstrap.FixedInstallationDescriptor.model_validate_json(
             json.dumps(runtime.call_args.args[5]),
         )
@@ -1327,6 +1700,25 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         ledger_table_name=descriptor.binding.ledger_table_name,
         apim_usage_observer_key_named_value=descriptor.binding.observer_key_named_value,
     )
+    if native_state == "user_refresh":
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        from backend.services.client_user_gateway import gateway_verification_key
+
+        signing = gateway_verification_key(
+            rsa.generate_private_key(public_exponent=65537, key_size=2048), "unit-user-signer",
+        )
+        authorization_store = Mock()
+        authorization_store.gateway_authorizations.return_value = [{"gateway_profile_id": target}]
+        authorization_store.active_gateway_signing_key.return_value = {"public_key": signing}
+        monkeypatch.setattr(
+            "turnstile_core.services.client_gateway_authorization.ClientGatewayStore",
+            Mock(return_value=authorization_store),
+        )
+        settings = settings.model_copy(update={
+            "client_gateway_enabled": True, "client_gateway_issuer": "https://platform.example.com",
+            "database_url": "postgresql:///isolated", "budget_delegation_trust": {target: trust},
+        })
     prior_config: dict[str, Any] = {}
     current_installation = previous
     if native_state in {"pool_registered", "router_registered"}:
@@ -1516,6 +1908,9 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     configurations.resolve.return_value = SimpleNamespace(
         gateway_profile_id=target, route_target_identity_sha256=previous.target_identity_sha256,
         settings=SimpleNamespace(apim_api_id=previous.program.scope.api_id,
+            client_gateway_enabled=settings.client_gateway_enabled,
+            client_gateway_issuer=settings.client_gateway_issuer,
+            database_url=settings.database_url,
             apim_gateway_url=previous.gateway_endpoint,
             apim_probe_subscription_id=previous.publisher_subscription_id,
             apim_probe_subscription_key=SecretStr("unit-key"),
@@ -1569,7 +1964,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     monkeypatch.setattr(bootstrap, "register_verified_program_upgrade", entry_registration)
     monkeypatch.setattr(bootstrap, "apim_target_client_config_resolver", lambda *_: configurations)
     def cutover() -> None:
-        if entry or native_state.startswith(("pool_", "router_", "trace_")):
+        if entry or native_state.startswith(("pool_", "router_", "trace_", "user_")):
             bootstrap.configure_budget_delegation(repository, settings, target)
             return
         routes.register_verified_program_upgrade(
@@ -1723,7 +2118,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         monkeypatch.setattr(deploy, "print", printed, raising=False)
         for name in (
             "deployment_parameters", "runtime_release_parameters", "observer_parameters",
-            "build_packages", "deploy_template",
+            "build_packages", "deploy_template", "publisher_delivery_settings",
         ):
             monkeypatch.setattr(deploy, name, Mock(return_value={}))
         for name in ("source_version", "observer_source_version", "frontend_asset"):
@@ -1731,7 +2126,8 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         monkeypatch.setattr(deploy, "deployment_outputs", lambda *_: {
             "webAppUrl": "https://observer.example.test",
         })
-        def uploaded(*args: Any) -> None:
+        def uploaded(*args: Any, defer_api_health: bool = False) -> None:
+            assert defer_api_health is False
             assert not writes and not recorded
             deployment_events.append("packages")
             if native_state == "deployment_etag":
@@ -1869,7 +2265,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     assert len(writes) == (
         len(operations) + 1 if native_state in {
             "pool_upgrade", "pool_registered", "router_upgrade", "router_registered",
-            "trace_upgrade",
+            "trace_upgrade", "user_refresh",
         } else
         len(operations) + 2 if native_state in {"pool_partial", "trace_partial"} else
         2 * len(operations) + 1 if native_state in {"pool_written", "trace_written"} else
@@ -1902,6 +2298,11 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         side_effect=AssertionError("converged refresh recompiled"),
     ))
     bootstrap.configure_budget_delegation(repository, settings, target)
+    if native_state == "user_refresh":
+        with pytest.raises(AssertionError, match="converged refresh recompiled"):
+            bootstrap.configure_budget_delegation(repository, settings.model_copy(update={
+                "client_gateway_issuer": "https://other.example.com",
+            }), target)
     with pytest.raises(AssertionError, match="converged refresh recompiled"):
         bootstrap.configure_budget_delegation(repository, settings.model_copy(update={
             "apim_usage_observer_key_named_value": "changed-observer-key",
@@ -2681,10 +3082,7 @@ def test_observer_parameters_reuse_apps_but_isolate_the_observer_plan(
     assert document["parameters"]["adapterKeyNamedValueName"]["value"] == (
         "turnstile-test-observer-key"
     )
-    assert (
-        document["parameters"]["appServicePlanName"]["value"]
-        == observer_plan_name(inputs)
-    )
+    assert document["parameters"]["appServicePlanName"]["value"] == observer_plan_name(inputs)
     assert document["parameters"]["appServicePlanName"]["value"] != "plan-turnstile-test"
     assert document["parameters"]["appServicePlanSkuName"]["value"] == "P0v3"
     assert document["parameters"]["appServicePlanWorkerCount"]["value"] == 1
@@ -2765,22 +3163,45 @@ def test_observer_version_is_scoped_to_its_source_tree(
     runner = CommandRunner()
     commands: list[Sequence[str]] = []
 
-    def run(
-        command: Sequence[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(command: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, stdout="ee355910a942\n")
 
     monkeypatch.setattr(runner, "run", run)
 
     assert observer_source_version(runner) == hashlib.sha256(b"ee355910a942").hexdigest()[:12]
-    assert commands == [
-        ["git", "rev-parse", "HEAD:infra/envoy-cache-adapter",
-         *(f"HEAD:{path}" for path in OBSERVER_SHARED_PATHS)]
-    ]
+    assert commands == [["git", "rev-parse", "HEAD:infra/envoy-cache-adapter",
+                         *(f"HEAD:{path}" for path in OBSERVER_SHARED_PATHS)]]
 
 
-def test_observer_context_contains_only_runtime_and_shared_stdlib_modules() -> None:
+@pytest.mark.parametrize("budget_mode", ["tokens", "usd"])
+def test_observer_context_contains_only_runtime_and_shared_stdlib_modules(
+    budget_mode: str,
+) -> None:
+    import base64
+    from decimal import Decimal
+    from uuid import UUID
+
+    from tests.backend.telemetry.test_atomic_ledger import EPOCH, identity
+    from tests.platform.infrastructure.test_envoy_cache_adapter import execution_row
+    from turnstile_core.domain.ledger import BudgetPriceProjection, LedgerAdmissionReceipt
+    from turnstile_core.domain.models import ModelPrice
+
+    row = execution_row()
+    if budget_mode == "usd":
+        admitted = identity(model_id=str(UUID(int=4)))
+        row = execution_row(model_id=admitted.model_id)
+        projection = BudgetPriceProjection.create(
+            UUID(admitted.model_id), ModelPrice(input_price_per_million=2,
+                cached_price_per_million=0.5, cache_write_price_per_million=2,
+                output_price_per_million=6), admitted.admitted_at,
+        )
+        receipt = LedgerAdmissionReceipt(identity=admitted, epoch=EPOCH, reserved_tokens=2000,
+            budget_mode="usd", reserved_usd=Decimal("0.012"), price_snapshot=projection)
+        row["budget_execution"] = base64.b64encode(
+            json.dumps([receipt.model_dump(mode="json")]).encode(),
+        ).decode()
+
     with observer_build_context() as context:
         files = {
             path.relative_to(context).as_posix() for path in context.rglob("*") if path.is_file()
@@ -2792,9 +3213,13 @@ def test_observer_context_contains_only_runtime_and_shared_stdlib_modules() -> N
             sys.executable, "-I", "-S", "-c",
             "import sys; sys.path.insert(0, sys.argv[1]); import shipper; "
             "from turnstile_core.integrations.budget_completion import BudgetCompletionClient; "
-            "BudgetCompletionClient('https://ledger.example.test', 'TurnstileLedger', lambda: '')",
+            "BudgetCompletionClient('https://ledger.example.test', 'TurnstileLedger', lambda: ''); "
+            "import json; event = shipper.normalize_access_row(json.load(sys.stdin)); "
+            "assert event['usage_complete'] is True; "
+            "assert len(event['budget_execution']) == 1",
             str(context),
-        ], check=True, capture_output=True, text=True, timeout=10)
+        ], input=json.dumps(row), check=True, capture_output=True, text=True,
+           timeout=10)
     assert not context.exists()
 
 
@@ -2809,9 +3234,7 @@ def test_existing_observer_image_skips_rebuild_and_restart(
     runner = CommandRunner()
     commands: list[Sequence[str]] = []
 
-    def run(
-        command: Sequence[str], **_kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def run(command: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(command)
         return subprocess.CompletedProcess(command, 0)
 
@@ -2822,10 +3245,7 @@ def test_existing_observer_image_skips_rebuild_and_restart(
         inputs,
         {
             "acrName": "acrexisting",
-            "image": (
-                "acrexisting.azurecr.io/turnstile/"
-                "envoy-cache-adapter:ee355910a942"
-            ),
+            "image": ("acrexisting.azurecr.io/turnstile/envoy-cache-adapter:ee355910a942"),
             "webAppName": "observer-existing",
         },
         "ee355910a942",
@@ -2835,12 +3255,41 @@ def test_existing_observer_image_skips_rebuild_and_restart(
     assert commands[0][:4] == ["az", "acr", "repository", "show"]
 
 
+@pytest.mark.parametrize("defer", [False, True])
+def test_package_upload_api_health_is_deferred_only_for_initial_runtime_binding(
+    monkeypatch: pytest.MonkeyPatch, defer: bool,
+) -> None:
+    from scripts import deploy
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        deploy, "deploy_webapp_package", lambda *_args: events.append("api"),
+    )
+    monkeypatch.setattr(
+        deploy, "deploy_function_package", lambda *_args: events.append("function"),
+    )
+    monkeypatch.setattr(
+        deploy, "wait_for_health", lambda *_args, **_kwargs: events.append("health"),
+    )
+    deploy.deploy_packages(
+        Mock(), Mock(),
+        {"resourceGroupName": "unit-group", "apiName": "unit-api",
+         "apiUrl": "https://unit-api.example.test", "telemetryFunctionName": "unit-telemetry",
+         "controlPlaneFunctionName": "unit-control"},
+        {"api": Path("api.zip"), "telemetry": Path("telemetry.zip"),
+         "control-plane": Path("control.zip")},
+        defer_api_health=defer,
+    )
+    assert events == (["api", "function", "function"] if defer else
+                      ["api", "health", "function", "function"])
+
+
 def test_api_deployment_uses_entra_publish_and_turnstile_health_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     commands: list[list[str]] = []
     api_deployments: list[tuple[str, Path]] = []
-    health_calls: list[tuple[str, int]] = []
+    health_calls: list[tuple[str, int, bool]] = []
 
     class Runner:
         def run(self, command: Sequence[str], **_: object) -> None:
@@ -2848,13 +3297,13 @@ def test_api_deployment_uses_entra_publish_and_turnstile_health_gate(
 
     monkeypatch.setattr(
         "scripts.deploy.wait_for_health",
-        lambda url, timeout_seconds=180: health_calls.append((url, timeout_seconds)),
+        lambda url, timeout_seconds=180, startup_failure=None: health_calls.append(
+            (url, timeout_seconds, callable(startup_failure))
+        ),
     )
     monkeypatch.setattr(
         "scripts.deploy.deploy_webapp_package",
-        lambda _runner, _inputs, app_name, package: api_deployments.append(
-            (app_name, package)
-        ),
+        lambda _runner, _inputs, app_name, package: api_deployments.append((app_name, package)),
     )
     deploy_packages(
         Runner(),  # type: ignore[arg-type]
@@ -2878,7 +3327,144 @@ def test_api_deployment_uses_entra_publish_and_turnstile_health_gate(
         ("telemetry", Path("telemetry.zip")),
         ("control", Path("control-plane.zip")),
     ]
-    assert health_calls == [("https://api.example.test", 1800)]
+    assert health_calls == [("https://api.example.test", 1800, True)]
+
+
+def _startup_log(*attempts: tuple[str, str]) -> str:
+    lines = ["========== New Cold Start Attempt (2026-11-07T07:40:00+00:00) =========="]
+    for stamp, output in attempts:
+        lines += [
+            f"{stamp}.1+00:00 ContainerStream: Traceback (most recent call last):",
+            f"{stamp}.2+00:00 ContainerStream: {output}",
+            f"{stamp}.3+00:00 ContainerStatus: Container has finished running with exit code: 1.",
+            f"========== New Cold Start Attempt ({stamp}.4+00:00) ==========",
+        ]
+    return "\n".join(lines)
+
+
+def test_repeated_startup_failure_needs_three_identical_exits_after_publish() -> None:
+    dns = (
+        "psycopg.OperationalError: failed to resolve host 'pg.postgres.database.azure.com': "
+        "[Errno -3] Temporary failure in name resolution"
+    )
+    before = [
+        ("2026-11-07T07:41:31", "/opt/python/bin/python: Error while finding module "
+         "specification for 'backend.migrate' (ModuleNotFoundError: No module named "
+         "'backend')"),
+        ("2026-11-07T07:43:45", dns),
+        ("2026-11-07T07:45:24", dns),
+    ]
+    after = "2026-11-07T07:55:27"
+    assert repeated_startup_failure(_startup_log(*before), after) is None
+    two = [("2026-11-07T07:58:40", dns), ("2026-11-07T08:03:05", dns)]
+    assert repeated_startup_failure(_startup_log(*before, *two), after) is None
+    three = [*two, ("2026-11-07T08:06:52", dns)]
+    assert repeated_startup_failure(_startup_log(*before, *three), after) == dns
+    changed = [*two, ("2026-11-07T08:06:52", "RuntimeError: bootstrap failed")]
+    assert repeated_startup_failure(_startup_log(*changed), after) is None
+    silent = [(stamp, "INFO: Waiting for application startup.") for stamp, _ in three]
+    assert repeated_startup_failure(_startup_log(*silent), after) is None
+    leaked = "ValueError: invalid dsn postgresql://owner:hunter2@db/turnstile"
+    redacted = repeated_startup_failure(
+        _startup_log(*[(stamp, leaked) for stamp, _ in three]), after,
+    )
+    assert redacted is not None and "hunter2" not in redacted and "redacted" in redacted
+
+
+def test_api_health_gate_stops_early_when_startup_keeps_crashing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import deploy
+
+    elapsed = [0.0]
+    probes: list[float] = []
+    repeated: list[str | None] = [None, None, "psycopg.OperationalError: failed"]
+
+    def unavailable(request: urllib.request.Request, _timeout: float) -> bytes:
+        raise urllib.error.URLError("HTTP Error 503: Service Unavailable")
+
+    def advance(seconds: float) -> None:
+        elapsed[0] += seconds
+
+    def startup_failure() -> str | None:
+        probes.append(elapsed[0])
+        return repeated[len(probes) - 1] if len(probes) <= len(repeated) else None
+
+    monkeypatch.setattr(deploy, "_open_without_proxy", unavailable)
+    monkeypatch.setattr("scripts.deploy.time.monotonic", lambda: elapsed[0])
+    monkeypatch.setattr("scripts.deploy.time.sleep", advance)
+    with pytest.raises(DeploymentError) as failure:
+        wait_for_health(
+            "https://api.example.test", timeout_seconds=1800, startup_failure=startup_failure,
+        )
+    assert "stopped early" in str(failure.value)
+    assert "psycopg.OperationalError: failed" in str(failure.value)
+    assert len(probes) == 3
+    assert all(later - earlier >= 60 for earlier, later in zip(probes, probes[1:], strict=False))
+    assert elapsed[0] < 300
+
+    elapsed[0] = 0.0
+    probes.clear()
+    repeated.clear()
+
+    def slow_start(request: urllib.request.Request, _timeout: float) -> bytes:
+        if elapsed[0] < 900:
+            raise TimeoutError("read timed out")
+        return b'{"status":"ok"}'
+
+    monkeypatch.setattr(deploy, "_open_without_proxy", slow_start)
+    assert wait_for_health(
+        "https://api.example.test", timeout_seconds=1800, startup_failure=startup_failure,
+    ) == '{"status":"ok"}'
+    assert len(probes) >= 10
+
+
+def test_startup_failure_probe_reads_newest_failure_log_with_one_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import deploy
+
+    commands: list[list[str]] = []
+    requests: list[tuple[str, str | None]] = []
+    dns = "psycopg.OperationalError: failed to resolve host 'pg': [Errno -3] Temporary failure"
+    listing = [
+        {"name": "2026_11_07_old_failure.log", "mtime": "2026-11-07T07:00:00Z"},
+        {"name": "2026_11_07_new_failure.log", "mtime": "2026-11-07T08:26:00Z"},
+        {"name": "../escape_failure.log", "mtime": "2026-11-07T09:00:00Z"},
+        {"name": "2026_11_07_later_success.log", "mtime": "2026-11-07T09:30:00Z"},
+    ]
+    log = _startup_log(*[(f"2026-11-07T08:0{minute}:00", dns) for minute in (1, 4, 7)])
+    listing_missing = [False]
+
+    class Runner:
+        def run_json(self, command: Sequence[str], **_: object) -> dict[str, str]:
+            commands.append(list(command))
+            return {"accessToken": "secret-token"}
+
+    def request(request: urllib.request.Request, _timeout: float) -> bytes:
+        requests.append((request.full_url, request.get_header("Authorization")))
+        if request.full_url.endswith("/StartupLogs/"):
+            if listing_missing[0]:
+                raise urllib.error.URLError("HTTP Error 404: Not Found")
+            return json.dumps(listing).encode()
+        return log.encode()
+
+    monkeypatch.setattr(deploy, "_open_without_proxy", request)
+    probe = deploy._startup_failure_probe(
+        Runner(),  # type: ignore[arg-type]
+        type("Inputs", (), {"subscription": "sub"})(),
+        "api-unit",
+        "2026-11-07T07:55:27",
+    )
+    assert probe() == dns
+    base = "https://api-unit.scm.azurewebsites.net/api/vfs/LogFiles/StartupLogs/"
+    assert requests == [
+        (base, "Bearer secret-token"),
+        (base + "2026_11_07_new_failure.log", "Bearer secret-token"),
+    ]
+    listing_missing[0] = True
+    assert probe() is None
+    assert len(commands) == 1 and "--subscription" in commands[0]
 
 
 def test_webapp_package_deployment_uses_entra_without_logging_token(
@@ -2929,8 +3515,7 @@ def test_webapp_package_deployment_uses_entra_without_logging_token(
     ]
     request, timeout = requests[0]
     assert request.full_url == (
-        "https://api.scm.azurewebsites.net/api/publish"
-        "?type=zip&clean=true&restart=true"
+        "https://api.scm.azurewebsites.net/api/publish?type=zip&clean=true&restart=true"
     )
     assert request.get_header("Authorization") == "Bearer secret-token"
     assert request.data == b"package-bytes"
@@ -2948,9 +3533,7 @@ def test_function_package_deployment_restarts_and_retries_after_failure(
         def run(self, command: Sequence[str], **_: object) -> None:
             commands.append(list(command))
 
-    def deploy_package(
-        _runner: object, _inputs: object, app_name: str, package: Path
-    ) -> None:
+    def deploy_package(_runner: object, _inputs: object, app_name: str, package: Path) -> None:
         if app_name == "api":
             return
         deployments.append((app_name, package))
@@ -3232,7 +3815,10 @@ def test_linux_install_locks_primary_and_fallback_dependencies(
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(runner, "run", run)
-    monkeypatch.setattr("scripts.deploy.shutil.which", lambda _: "/usr/bin/pip3")
+    monkeypatch.setattr(
+        "scripts.deploy.subprocess.run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, "", ""),
+    )
     _install_linux_dependencies(runner, staged)
     if fallback:
         assert commands[-2] == [sys.executable, "-I", "-m", "ensurepip", "--upgrade"]
@@ -3266,10 +3852,12 @@ def test_linux_fallback_accepts_locked_pillow_and_older_binary_wheels(tmp_path: 
     lock = tomllib.loads((REPOSITORY_ROOT / "uv.lock").read_text(encoding="utf-8"))
     for package_name in ("pillow", "cryptography", "psycopg-binary"):
         package = next(item for item in lock["package"] if item["name"] == package_name)
-        available = set().union(*(
-            parse_wheel_filename(wheel["url"].rsplit("/", 1)[-1])[3]
-            for wheel in package["wheels"]
-        ))
+        available = set().union(
+            *(
+                parse_wheel_filename(wheel["url"].rsplit("/", 1)[-1])[3]
+                for wheel in package["wheels"]
+            )
+        )
         assert compatible.intersection(available), f"No compatible locked wheel for {package_name}"
 
 
@@ -3422,7 +4010,8 @@ def test_upgrade_files_are_private_and_concurrent_execution_is_rejected(tmp_path
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
     with (
-        _upgrade_lock(directory), pytest.raises(DeploymentError, match="Another process"),
+        _upgrade_lock(directory),
+        pytest.raises(DeploymentError, match="Another process"),
         _upgrade_lock(directory),
     ):
         pass
@@ -3432,14 +4021,23 @@ def test_upgrade_files_are_private_and_concurrent_execution_is_rejected(tmp_path
 
 @pytest.mark.parametrize("action", ["plan-upgrade", "upgrade", "rollback-upgrade"])
 def test_incremental_commands_do_not_recreate_secrets_or_deploy_packages(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
 ) -> None:
     from scripts import deploy
 
-    arguments = build_parser().parse_args([
-        action, "--subscription", "subscription", "--parameters",
-        str(_parameters(tmp_path / "parameters.json")), "--state", str(tmp_path / "state.json"),
-    ])
+    arguments = build_parser().parse_args(
+        [
+            action,
+            "--subscription",
+            "subscription",
+            "--parameters",
+            str(_parameters(tmp_path / "parameters.json")),
+            "--state",
+            str(tmp_path / "state.json"),
+        ]
+    )
     outputs = {"resourceGroupName": "turnstile-test"}
     monkeypatch.setattr(deploy, "require_prerequisites", lambda *_: None)
     monkeypatch.setattr(deploy, "validate_source_snapshot", lambda *_: None)
@@ -3462,14 +4060,20 @@ def test_incremental_commands_do_not_recreate_secrets_or_deploy_packages(
 
 
 def test_rerun_checks_apim_upgrade_before_secrets_or_packages(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from scripts import deploy
 
-    arguments = build_parser().parse_args([
-        "deploy", "--subscription", "subscription", "--parameters",
-        str(_parameters(tmp_path / "parameters.json")),
-    ])
+    arguments = build_parser().parse_args(
+        [
+            "deploy",
+            "--subscription",
+            "subscription",
+            "--parameters",
+            str(_parameters(tmp_path / "parameters.json")),
+        ]
+    )
     monkeypatch.setattr(deploy, "require_prerequisites", lambda *_: None)
     monkeypatch.setattr(deploy, "validate_source_snapshot", lambda *_: None)
     monkeypatch.setattr(deploy, "load_saved_outputs", lambda *_: {
@@ -3539,19 +4143,18 @@ def test_repository_parameter_example_and_generated_documents_match_bicep(
     release_declared = set(
         re.findall(
             r"(?m)^param\s+(\w+)",
-            (REPOSITORY_ROOT / "infra" / "runtime-release.bicep").read_text(
-                encoding="utf-8"
-            ),
+            (REPOSITORY_ROOT / "infra" / "runtime-release.bicep").read_text(encoding="utf-8"),
         )
     )
 
     assert set(root_document["parameters"]) <= root_declared
     assert set(observer_document["parameters"]) <= observer_declared
     assert set(release_document["parameters"]) <= release_declared
-    assert (
-        release_document["parameters"]["currentApiSettings"]["value"]
-        == {"EXISTING_API_SETTING": "preserved"}
-    )
+    assert release_document["parameters"]["currentApiSettings"]["value"] == {
+        "EXISTING_API_SETTING": "preserved",
+        "CLIENT_GATEWAY_ENABLED": "false",
+        "CLIENT_GATEWAY_ISSUER": "",
+    }
 
 
 class WhatIfRunner(CommandRunner):

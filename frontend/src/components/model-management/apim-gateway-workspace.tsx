@@ -195,6 +195,8 @@ export function ApimGatewayWorkspace({
     queryFn: dataSource.selfHostedGatewayProvisions,
     enabled: canManage && mode === "gateways" && topology !== null && "self_hosted_gateway_provisioning_available" in topology,
     retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     refetchInterval: query => query.state.data?.items.some(pendingApimOnboarding) ? 2000 : false,
   })
   const onboarding = useQuery({
@@ -202,6 +204,8 @@ export function ApimGatewayWorkspace({
     queryFn: dataSource.apimOnboardingOperations,
     enabled: canManage && mode === "apim" && topology !== null && "onboarding_available" in topology,
     retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     refetchInterval: query => query.state.data?.items.some(pendingApimOnboarding) ? 1500 : false,
   })
   const operation = useQuery(finopsQueries.gatewayReleaseOperation(syncOperationId))

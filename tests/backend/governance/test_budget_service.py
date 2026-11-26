@@ -1,12 +1,14 @@
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from backend.services.budget_service import BudgetConflictError, TokenBudgetService
+from turnstile_core.domain.data_access import DataAccessScope
+from turnstile_core.domain.enterprise import enterprise_catalog
 from turnstile_core.domain.ledger import BudgetReservationFinalization
 from turnstile_core.domain.models import (
     BudgetScopeType,
@@ -100,6 +102,52 @@ def test_compact_budget_overview_includes_people_in_risk_summary() -> None:
         "usage_percent": 125.0,
         "forecast_percent": 125.0,
     }
+
+
+@pytest.mark.parametrize("mode", ["tokens", "usd"])
+@pytest.mark.parametrize("department_access", [False, True])
+def test_synthetic_budget_parents_do_not_grant_original_history(
+    mode: Literal["tokens", "usd"], department_access: bool,
+) -> None:
+    repository = InMemoryRepository()
+    service = TokenBudgetService(repository)
+    user_id = "test.user01@contoso.com"
+    other_user = next(
+        person.id for person in enterprise_catalog().users
+        if person.parent_id == "department-platform" and person.id != user_id
+    )
+    for scope_type, scope_id, amount in (
+        ("organization", "org-contoso-global", 20_000),
+        ("department", "department-platform", 10_000),
+        ("user", user_id, 1_000),
+        ("user", other_user, 2_000),
+    ):
+        write = TokenBudgetWrite(
+            budget_mode=mode,
+            token_limit=amount if mode == "tokens" else None,
+            usd_limit=Decimal(amount) if mode == "usd" else None,
+        )
+        service.save("2026-07", cast(BudgetScopeType, scope_type), scope_id, write, "owner")
+    scope = DataAccessScope(
+        department_ids=("department-platform",) if department_access else (),
+        user_ids=(user_id,),
+        visible_department_ids=("department-platform",),
+    )
+    response = service.overview("2026-07", include_users=True, data_scope=scope)
+    history = {
+        (row.model_dump().get("scope_type"), row.model_dump().get("scope_id"))
+        for row in response.history
+    }
+    assert ("organization", "org-contoso-global") not in history
+    assert ("user", user_id) in history
+    if department_access:
+        assert ("department", "department-platform") in history
+        assert ("user", other_user) in history
+    else:
+        assert history == {("user", user_id)}
+        parent = next(item for item in response.items if item.scope_type == "department")
+        assert parent.token_limit == (1_000 if mode == "tokens" else None)
+        assert parent.usd_limit == (Decimal(1_000) if mode == "usd" else None)
 
 
 def test_budget_risk_summary_is_bounded_without_losing_total_count() -> None:
@@ -701,6 +749,7 @@ def test_postgres_usd_bulk_write_binds_only_usd_child_limits() -> None:
     context = MagicMock()
     context.__enter__.return_value = connection
     connection.execute.side_effect = [
+        MagicMock(fetchone=MagicMock(return_value={"present": None})),
         MagicMock(fetchone=MagicMock(return_value=None)),
         MagicMock(fetchone=MagicMock(return_value=None)),
         MagicMock(

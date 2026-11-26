@@ -9,28 +9,38 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 from unittest.mock import MagicMock, Mock, patch
-from uuid import UUID
+from uuid import UUID, uuid4
+from xml.etree import ElementTree as ET
 
 import httpx
 import pytest
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import ValidationError
 
+from backend.services.client_user_gateway import gateway_verification_key
 from tests.backend.model_platform.control_plane_support import (
     APIM_ID,
     FakeApimClient,
     StubTokenProvider,
     publisher_settings,
 )
+from tests.support.paths import REPOSITORY_ROOT
 from turnstile_core.domain.application_access import (
     GatewayApplicationSubscriptionCreate,
     GatewayApplicationSubscriptionProvisionSpec,
 )
+from turnstile_core.integrations.apim_budget_execution import compose_budget_execution_parent
 from turnstile_core.integrations.apim_control_plane_contract import (
     PolicyCompilationError,
     RetryablePublicationError,
 )
+from turnstile_core.integrations.apim_model_availability import compose_availability_parent
 from turnstile_core.integrations.apim_publisher_client import AzureApimPublisherClient
+from turnstile_core.integrations.client_gateway_policy import (
+    compose_gateway_user_policy,
+    split_verified_gateway_user_policy,
+)
 from turnstile_core.integrations.ledger import (
     TableStorageLedger,
     application_map_partition_key,
@@ -840,6 +850,8 @@ def test_initial_admission_projection_does_not_reset_consumption_or_other_consum
     assert ledger.rows[(application_rate_limit_partition_key(spec.application_id), "T")] == {
         "TokensPerMinute": 24_000,
     }
+    quota_revision = ledger.rows[(partition, "Q")]["ConfigurationUpdatedAt"]
+    assert datetime.fromisoformat(quota_revision).tzinfo is not None
     ledger.rows[(partition, "C")] = {"ConfirmedUsed": 123}
     ledger.rows[(partition, "R|unit")] = {"Reserved": 456}
     ledger.rows[("other-consumer", "Q")] = {"Limit": 999}
@@ -847,6 +859,7 @@ def test_initial_admission_projection_does_not_reset_consumption_or_other_consum
     assert completed is not None and completed.status == "succeeded"
     assert ledger.rows[(partition, "Q")] == {
         "Limit": 420_000, "TokensPerMinute": 24_000, "Enforce": True,
+        "ConfigurationUpdatedAt": quota_revision,
     }
     assert ledger.rows[(partition, "C")] == {"ConfirmedUsed": 123}
     assert ledger.rows[(partition, "R|unit")] == {"Reserved": 456}
@@ -928,6 +941,104 @@ def admission_policy(gateway_id: UUID) -> str:
     )
 
 
+@pytest.mark.parametrize("mutation", [
+    "valid", "gateway", "signing_key", "missing_policy", "allow", "issuer", "not_installed",
+])
+def test_user_gateway_subscription_stages_only_on_its_api_and_verified_signer(
+    mutation: str,
+) -> None:
+    signing_key_id, grant_id = uuid4(), uuid4()
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    source = compose_availability_parent(
+        compose_budget_execution_parent(template, template, enabled=True),
+    )
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    policy = compose_gateway_user_policy(
+        source, issuer="https://platform.example.com", gateway_profile_id=APIM_ID,
+        public_keys=[gateway_verification_key(private_key, str(signing_key_id))],
+        ledger_endpoint="https://ledger.example.com", ledger_table="Ledger",
+    ).replace("__GATEWAY_PROFILE_ID__", str(APIM_ID))
+    root = ET.fromstring(policy)
+    inbound = root.find("inbound")
+    assert inbound is not None
+    if mutation == "missing_policy":
+        marker = inbound.find("set-variable[@name='gatewayUserPolicyVersion']")
+        assert marker is not None
+        inbound.remove(marker)
+    elif mutation == "gateway":
+        signing_key_id = uuid4()
+        marker = inbound.find("set-variable[@name='telemetryGatewayProfileId']")
+        assert marker is not None
+        marker.set("value", str(uuid4()))
+    elif mutation == "signing_key":
+        signing_key_id = uuid4()
+    elif mutation == "allow":
+        marker = root.find(".//set-variable[@name='gatewayUserGrantAllowed']")
+        assert marker is not None
+        marker.set("value", "@(true)")
+    elif mutation == "issuer":
+        marker = root.find(".//validate-jwt/issuers/issuer")
+        assert marker is not None
+        marker.text = "https://other.example.com"
+    policy = ET.tostring(root, encoding="unicode")
+    if mutation == "not_installed":
+        policy = split_verified_gateway_user_policy(policy)[0]
+    requests: list[httpx.Request] = []
+    current: dict[str, Any] | None = None
+    base = ("/subscriptions/00000000-0000-0000-0000-000000000001/"
+            "resourceGroups/rg-finops/providers/Microsoft.ApiManagement/service/apim-finops")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal current
+        requests.append(request)
+        if request.url.path.endswith("/policies/policy"):
+            return httpx.Response(200, json={"properties": {"value": policy}})
+        assert request.url.path == base + "/subscriptions/turnstile-user-" + grant_id.hex
+        if request.method == "GET":
+            return httpx.Response(404) if current is None else httpx.Response(
+                200, json={"properties": current}, headers={"ETag": '"user-etag"'},
+            )
+        assert request.method == "PUT"
+        properties = json.loads(request.content)["properties"]
+        assert properties["scope"] == base + "/apis/turnstile-llm"
+        assert properties["allowTracing"] is False
+        if current is None:
+            assert request.headers["If-None-Match"] == "*"
+            assert properties["state"] == "suspended"
+        else:
+            assert request.headers["If-Match"] == '"user-etag"'
+            assert properties["state"] == "active"
+        current = properties
+        return httpx.Response(201, json={"properties": current})
+
+    settings = publisher_settings()
+    settings.client_gateway_issuer = "https://platform.example.com"
+    client = AzureApimPublisherClient(
+        settings, StubTokenProvider(),
+        httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    arguments: dict[str, Any] = {
+        "gateway_profile_id": APIM_ID, "grant_id": grant_id,
+        "signing_key_id": signing_key_id, "primary_key": "user-primary",
+        "secondary_key": "user-secondary",
+    }
+    if mutation != "valid":
+        with pytest.raises(
+            RetryablePublicationError if mutation == "not_installed" else PolicyCompilationError,
+        ):
+            client.ensure_user_gateway_subscription(**arguments)
+        assert all(request.method == "GET" for request in requests)
+        return
+    client.ensure_user_gateway_subscription(**arguments)
+    client.ensure_user_gateway_subscription(**arguments)
+    assert current is not None and current["state"] == "suspended"
+    client.activate_user_gateway_subscription(**arguments)
+    client.activate_user_gateway_subscription(**arguments)
+    assert current["state"] == "active"
+    assert sum(request.method == "PUT" for request in requests) == 2
+    assert all("listSecrets" not in str(request.url) for request in requests)
+
+
 @pytest.mark.parametrize("content_type", [
     "application/vnd.ms-azure-apim.policy.raw+xml; charset=utf-8", "application/xml",
 ])
@@ -936,7 +1047,7 @@ def test_policy_read_keeps_xml_entities_until_the_xml_parser(content_type: str) 
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
-        assert request.url.params["format"] == "rawxml"
+        assert request.url.params["format"] == "xml"
         return httpx.Response(
             200, text=admission_policy(APIM_ID), headers={"Content-Type": content_type}
         )

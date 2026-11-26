@@ -22,6 +22,7 @@ from tests.backend.persistence.test_price_sync_concurrency import (
 from tests.backend.telemetry.test_atomic_ledger import EPOCH, NOW, completion, identity, summary
 from tests.platform.api.test_model_router_api import router_repository as router_repository
 from tests.platform.infrastructure.test_envoy_cache_adapter import execution_row, load_shipper
+from turnstile_core.domain.budget_delegation import BudgetDelegationTrust
 from turnstile_core.domain.gateway_targets import canonical_usage_id_v2
 from turnstile_core.domain.ledger import (
     BudgetPriceProjection,
@@ -41,6 +42,12 @@ from turnstile_core.integrations import apim_model_availability as availability
 from turnstile_core.integrations import apim_storage_routes as storage_routes
 from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
 from turnstile_core.integrations.apim_policy_components import parse_policy
+from turnstile_core.integrations.client_gateway_policy import (
+    GATEWAY_USER_BODY,
+    GATEWAY_USER_GRANT_ALLOWED,
+    GATEWAY_USER_SUBSCRIPTION,
+    GATEWAY_USER_TOKEN_INVALID,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -93,6 +100,26 @@ sealed class Headers : Dictionary<string, string> {
   public string GetValueOrDefault(string key, string fallback) {
     string value; return TryGetValue(key, out value) ? value : fallback;
   }
+}
+sealed class Claims : Dictionary<string, string[]> {
+    public string GetValueOrDefault(string key, string fallback) {
+        string[] value; return TryGetValue(key, out value) ? string.Join(",", value) : fallback;
+    }
+}
+sealed class Jwt {
+    public Claims Claims = new Claims();
+    public string Subject;
+    public string Algorithm;
+    public string Type;
+    public Jwt(JObject source) {
+        Algorithm = (string)source["__algorithm"];
+        Type = (string)source["__type"];
+        foreach (var item in source.Properties()) {
+            Claims[item.Name] = item.Value is JArray ? item.Value.Values<string>().ToArray()
+                : new[] { item.Value.ToString() };
+        }
+        Subject = Claims.GetValueOrDefault("sub", "");
+    }
 }
 sealed class Body {
   readonly string text;
@@ -154,7 +181,8 @@ sealed class Context {
             new JProperty("body", (string)source["response"] ?? "{}")));
     Operation = new Operation { Id = (string)source["operation"] ?? "responses" };
     Subscription = (bool?)source["subscription"] == true
-      ? new Subscription { Id = "unit-subscription" } : null;
+            ? new Subscription { Id = (string)source["subscription_id"] ?? "unit-subscription" }
+            : null;
     if (source["headers"] is JObject) {
       foreach (var item in ((JObject)source["headers"]).Properties()) {
         Request.Headers[item.Name] = (string)item.Value;
@@ -162,7 +190,9 @@ sealed class Context {
     }
     foreach (var item in ((JObject)source["variables"]).Properties()) {
       var value = item.Value;
-      Variables[item.Name] = item.Name == "requestStarted"
+            Variables[item.Name] = item.Name == "budgetDelegationToken" && value is JObject
+                ? (object)new Jwt((JObject)value)
+                : item.Name == "requestStarted"
         ? (object)DateTime.Parse((string)value).ToUniversalTime()
                 : item.Name == "budgetExecutionVersion"
                     || item.Name == "availabilityProtocolVersion"
@@ -186,8 +216,10 @@ static class Program {
         var context = new Context(item);
         if (item["steps"] is JArray) {
           foreach (JObject step in (JArray)item["steps"]) {
-            context.Variables[(string)step["variable"]] = Expressions.Run(
-              (string)step["expression"], context);
+                        var value = Expressions.Run((string)step["expression"], context);
+                        if (step["header"] != null) {
+                            context.Request.Headers[(string)step["header"]] = (string)value;
+                        } else { context.Variables[(string)step["variable"]] = value; }
           }
         }
         results.Add(new JObject(new JProperty("value", JToken.FromObject(
@@ -1232,6 +1264,25 @@ def test_shared_fence_executes_version_and_validation_scope_gates(
         assert json.loads(result) == document
 
 
+def direct_identity_policy() -> ET.Element:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from backend.services.client_user_gateway import gateway_verification_key
+    from turnstile_core.integrations.client_gateway_policy import compose_gateway_user_policy
+
+    template = (ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    source = availability.compose_availability_parent(
+        compiler.compose_budget_execution_parent(template, template, enabled=True),
+    )
+    public = gateway_verification_key(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048), "identity-test-key",
+    )
+    return parse_policy(compose_gateway_user_policy(
+        source, issuer="https://platform.example.com", gateway_profile_id=EPOCH,
+        public_keys=[public], ledger_endpoint="https://ledger.example.com", ledger_table="Ledger",
+    ))
+
+
 @pytest.fixture(scope="module")
 def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
     executable = shutil.which("dotnet")
@@ -1247,6 +1298,10 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     expressions.update(native_router_expressions().values())
     expressions.update(business_denial_expressions().values())
     expressions.add(text_usage_expression())
+    expressions.add(GATEWAY_USER_GRANT_ALLOWED)
+    expressions.add(GATEWAY_USER_BODY)
+    expressions.add(GATEWAY_USER_SUBSCRIPTION)
+    expressions.add(GATEWAY_USER_TOKEN_INVALID)
     expressions.update(value for name, value in vars(availability).items()
                        if name.isupper() and isinstance(value, str) and value.startswith("@"))
     expressions.add(storage_routes.READ_FIXED_CONTENT)
@@ -1256,6 +1311,26 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     assembled.append(compiler._admission())
     assembled.append(compiler._completion())
     assembled.append(compiler.budget_execution_fence(["unit-turnstile"]))
+    delegated = parse_policy(compiler.compose_budget_execution_parent(
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(), enabled=True,
+        delegation=BudgetDelegationTrust(
+            tenant_id=EPOCH, audience="api://unit", client_ids=(EPOCH,), object_ids=(EPOCH,),
+        ),
+    ))
+    for node in delegated.findall(".//set-header"):
+        value = node.findtext("value", "")
+        if "Uri.UnescapeDataString" in value:
+            expressions.add(value)
+    direct = direct_identity_policy()
+    branch = direct.find("./inbound/choose/when/validate-jwt/..")
+    assert branch is not None
+    expressions.update(node.findtext("value", "") for node in branch.findall("set-header")
+                       if node.findtext("value", "").startswith("@"))
+    for name in ("employeeName", "ledgerPartition", "ledgerUrl"):
+        identity_node = direct.find(f".//set-variable[@name='{name}']")
+        assert identity_node is not None
+        expressions.add(identity_node.attrib["value"])
     for node in assembled.iter():
         for expression in [*node.attrib.values(), node.text or ""]:
             if expression.strip().startswith("@"):
@@ -1320,6 +1395,219 @@ def run_cases(
     for case, evaluated in zip(cases, results, strict=True):
         assert evaluated["body_after"] == case["body"]
     return [result["value"] for result in results]
+
+
+@pytest.mark.parametrize("person_id", ["person@example.test", "person%40example.test"])
+def test_direct_gateway_identity_headers_keep_original_person_model_and_budget_partition(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, person_id: str,
+) -> None:
+    from urllib.parse import unquote
+
+    root = direct_identity_policy()
+    branch = root.find("./inbound/choose/when/validate-jwt/..")
+    assert branch is not None
+    steps = [
+        {"header": node.attrib["name"], "expression": expression_id(node.findtext("value", ""))}
+        for node in branch.findall("set-header") if node.findtext("value", "").startswith("@")
+    ]
+    for name in ("employeeName", "ledgerPartition"):
+        node = root.find(f".//set-variable[@name='{name}']")
+        assert node is not None
+        steps.append({"variable": name, "expression": expression_id(node.attrib["value"])})
+    ledger = root.find(".//set-variable[@name='ledgerUrl']")
+    assert ledger is not None
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(ledger.attrib["value"]), "body": "{}", "steps": steps,
+        "variables": {
+            "budgetDelegationToken": {"person_id": person_id}, "budgetDelegatedPerson": True,
+        },
+    }])[0]
+    query = unquote(result.split("$filter=", 1)[1])
+    assert f"PartitionKey eq '{person_id}|{datetime.now(UTC):%Y-%m}'" in query
+
+
+@pytest.mark.parametrize("header,claim", [
+    ("x-user-name", "user_name"), ("x-org-name", "organization_name"),
+    ("x-department-name", "department_name"),
+])
+def test_direct_gateway_verified_unicode_identity_names_are_not_transport_encoded(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, header: str, claim: str,
+) -> None:
+    root = direct_identity_policy()
+    node = root.find(f"./inbound/choose/when/validate-jwt/../set-header[@name='{header}']/value")
+    assert node is not None
+    name = "\u7814\u53d1 %2F Original Name"
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(node.text or ""), "body": "{}",
+        "variables": {"budgetDelegationToken": {claim: name}},
+    }])[0]
+    assert result == name
+
+
+@pytest.mark.parametrize("operation", [
+    "responses", "chat-completions", "anthropic-messages", "images-generations",
+])
+def test_direct_gateway_attributes_request_body_like_the_old_trusted_server(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, operation: str,
+) -> None:
+    from backend.http.client_user import attributed_body
+
+    body = {"model": "model-alias", "user": "forged-person", "input": "private prompt",
+            "metadata": {"user_id": "forged-anthropic-person", "keep": "metadata"}}
+    person = "person-original"
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(GATEWAY_USER_BODY), "body": json.dumps(body),
+        "operation": operation, "variables": {"budgetDelegationToken": {"person_id": person}},
+    }])[0]
+    protocol = "anthropic_messages" if operation == "anthropic-messages" else "openai_responses"
+    assert json.loads(result) == json.loads(attributed_body(body, person, protocol))
+
+
+@pytest.mark.parametrize("subscription_id,allowed", [
+    ("turnstile-user-70000000000040008000000000000007", True),
+    ("/subscriptions/turnstile-user-70000000000040008000000000000007", True),
+    ("turnstile-dashboard", False), ("turnstile-user-reports", False),
+    ("turnstile-user-7000000000004000800000000000000", False),
+    ("turnstile-user-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", False), (None, False),
+])
+def test_direct_gateway_subscription_classifier_in_native_policy(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    subscription_id: str | None, allowed: bool,
+) -> None:
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(GATEWAY_USER_SUBSCRIPTION), "body": '{"model":"test-model"}',
+        "variables": {}, "subscription": subscription_id is not None,
+        "subscription_id": subscription_id,
+    }])[0]
+    assert result is allowed
+
+
+@pytest.mark.parametrize("algorithm,token_type,denied", [
+    ("RS256", "at+jwt", False), ("HS256", "at+jwt", True),
+    ("none", "at+jwt", True), ("RS256", "JWT", True), ("RS256", None, True),
+])
+def test_direct_gateway_token_type_in_native_policy(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    algorithm: str, token_type: str | None, denied: bool,
+) -> None:
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(GATEWAY_USER_TOKEN_INVALID), "body": '{"model":"test-model"}',
+        "variables": {"budgetDelegationToken": {"__algorithm": algorithm, "__type": token_type}},
+    }])[0]
+    assert result is denied
+
+
+@pytest.mark.parametrize("mutation", [
+    "valid", "revoked", "expired", "permission_revision", "user_revision", "grant_revision",
+    "application_id",
+    "subscription_id", "person_id", "organization_id", "department_id", "gateway_profile_id",
+    "user_id", "installation_id", "role", "missing_field", "wrong_partition", "wrong_row",
+    "missing_document", "wrong_version", "string_revision", "boolean_revision", "wrong_sub",
+    "wrong_sid", "missing_token", "read_failure", "missing_read",
+    "apim_subscription_id", "missing_native_subscription",
+    "user_name", "organization_name", "department_name",
+    "image_valid", "image_text_denied", "image_revoked", "image_revision", "image_expired",
+    "text_image_revoked", "text_image_revision",
+    "missing_scope", "wrong_scope",
+    "model_role_restricted", "runtime_role_restricted", "tightened_role_restricted",
+    "owner_role_valid", "missing_role_models", "invalid_role_models",
+])
+def test_direct_gateway_grant_checks_revoke_and_binding_in_native_policy(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, mutation: str,
+) -> None:
+    identity_fields: dict[str, Any] = {
+        "user_id": "10000000-0000-4000-8000-000000000001", "person_id": "person-test",
+        "user_name": "Test Person",
+        "grant_id": "20000000-0000-4000-8000-000000000002",
+        "installation_id": "30000000-0000-4000-8000-000000000003",
+        "gateway_profile_id": "40000000-0000-4000-8000-000000000004",
+        "application_id": "50000000-0000-4000-8000-000000000005",
+        "subscription_id": "60000000-0000-4000-8000-000000000006",
+        "apim_subscription_id": "turnstile-user-70000000000040008000000000000007",
+        "organization_id": "org-test", "organization_name": "Test Organization",
+        "department_id": "department-test", "department_name": "Test Department", "role": "member",
+        "permission_revision": 7, "user_revision": 2, "grant_revision": 3,
+    }
+    if mutation == "owner_role_valid":
+        identity_fields["role"] = "owner"
+    claims = {key: str(value) for key, value in identity_fields.items()}
+    claims.update(sub=identity_fields["user_id"], sid=identity_fields["grant_id"])
+    claims["scp"] = "Model.Invoke.Images" if mutation.startswith("image_") else "Model.Invoke"
+    claims["image_revision"] = "2"
+    if mutation == "missing_scope":
+        del claims["scp"]
+    elif mutation == "wrong_scope":
+        claims["scp"] = "Other.Permission"
+    document = {
+        "version": 1, "identity": dict(identity_fields), "active": True,
+        "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        "image_revision": 2,
+        "image_expires_at": (datetime.now(UTC) + timedelta(minutes=2)).isoformat(),
+        "role_allowed_models": ["test-model"],
+    }
+    if mutation.endswith("role_restricted"):
+        document["role_allowed_models"] = []
+    elif mutation == "missing_role_models":
+        del document["role_allowed_models"]
+    elif mutation == "invalid_role_models":
+        document["role_allowed_models"] = "test-model"
+    if mutation in {"image_revoked", "text_image_revoked"}:
+        document["image_expires_at"] = None
+    elif mutation in {"image_revision", "text_image_revision"}:
+        document["image_revision"] = 3
+    elif mutation == "image_expired":
+        document["image_expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    if mutation == "revoked":
+        document["active"] = False
+    elif mutation == "expired":
+        document["expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    elif mutation in identity_fields:
+        fields = cast(dict[str, Any], document["identity"])
+        fields[mutation] = fields[mutation] + 1 if isinstance(fields[mutation], int) else "other"
+    elif mutation == "missing_field":
+        del cast(dict[str, Any], document["identity"])["person_id"]
+    elif mutation == "wrong_version":
+        document["version"] = 2
+    elif mutation == "string_revision":
+        cast(dict[str, Any], document["identity"])["grant_revision"] = "3"
+    elif mutation == "boolean_revision":
+        cast(dict[str, Any], document["identity"])["permission_revision"] = True
+    elif mutation == "wrong_sub":
+        claims["sub"] = "other"
+    elif mutation == "wrong_sid":
+        claims["sid"] = "other"
+    entity: dict[str, Any] = {
+        "PartitionKey": "client-user|" + identity_fields["gateway_profile_id"],
+        "RowKey": "G|" + identity_fields["grant_id"], "Document": json.dumps(document),
+    }
+    if mutation == "wrong_partition":
+        entity["PartitionKey"] = "client-user|other"
+    elif mutation == "wrong_row":
+        entity["RowKey"] = "G|other"
+    elif mutation == "missing_document":
+        del entity["Document"]
+    variables: dict[str, Any] = {
+        "budgetDelegationToken": claims,
+        "gatewayUserGrantRead": {
+            "__response": True, "status": 503 if mutation == "read_failure" else 200,
+            "headers": {}, "body": json.dumps(entity),
+        },
+    }
+    if mutation == "missing_token":
+        del variables["budgetDelegationToken"]
+    elif mutation == "missing_read":
+        del variables["gatewayUserGrantRead"]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(GATEWAY_USER_GRANT_ALLOWED),
+        "body": '{"model":"test-model"}', "variables": variables,
+        "subscription": mutation != "missing_native_subscription",
+        "subscription_id": identity_fields["apim_subscription_id"],
+        "operation": "images-generations" if mutation.startswith("image_")
+            and mutation != "image_text_denied" else "responses",
+    }])[0]
+    assert result is (mutation in {
+        "valid", "image_valid", "text_image_revoked", "text_image_revision", "owner_role_valid",
+    })
 
 
 @pytest.mark.parametrize("change,status,outcome", [
@@ -1936,6 +2224,68 @@ def test_plan_uses_shared_analysis_and_keeps_complete_byte_estimate(
     assert result["count_assurance"] == ("estimate" if legacy else "verified_upper_bound")
 
 
+@pytest.mark.parametrize("samples", [1, 3])
+def test_whole_request_bound_reaches_usd_reservation_without_rewriting_output(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, samples: int,
+) -> None:
+    case = planned_case({
+        "model": "unit-model", "messages": [{"role": "user", "content": "hello"}],
+        "n": samples, "max_completion_tokens": 17,
+    }, operation="chat-completions")
+    fence = json.loads(case["variables"]["budgetExecutionFence"])
+    contract = fence["model_contracts"]["unit-model"]
+    contract.update(algorithm="request_total_ceiling_v1", output_field="none",
+                    request_token_ceiling=10000)
+    case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == ""
+    assert plan["request_token_ceiling"] == 10000 * samples
+    assert plan["receipts"][0]["reserved_tokens"] == 10000 * samples
+    assert plan["output_field"] == ""
+    assert "normalized_body" not in plan
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(compiler.USD_RESERVATION),
+        "variables": {
+            "executionPlan": plan,
+            "executionPriceProjection": {"error": "", "etag": 'W/"unit"', "document": {
+                "rate_schedules": [{"input_rate_units": 200000000, "cached_rate_units": 0,
+                                    "cache_write_rate_units": 0, "output_rate_units": 400000000}],
+            }},
+        },
+    }])[0]
+    assert result["error"] == ""
+    assert result["reserved_usd"] == pytest.approx(0.04 * samples)
+
+
+def test_usd_reservation_refuses_unverified_legacy_estimates(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(compiler.USD_RESERVATION),
+        "variables": {
+            "executionPlan": {"algorithm": "legacy_request_estimate_v1",
+                              "body_bytes_estimate": 10, "output_limit": 32, "output_samples": 1},
+            "executionPriceProjection": {"error": "", "etag": 'W/"unit"', "document": {
+                "rate_schedules": [{"input_rate_units": 200000000, "cached_rate_units": 0,
+                                    "cache_write_rate_units": 0, "output_rate_units": 400000000}],
+            }},
+        },
+    }])[0]
+    assert result["error"] == "budget_count_bound_unavailable"
+    assert "reserved_usd" not in result
+
+
+def test_delegated_unicode_metadata_decodes_exactly_once(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    expression = ('@(Uri.UnescapeDataString(context.Request.Headers.GetValueOrDefault('
+                  '"x-user-name", "")))')
+    assert run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(expression), "variables": {},
+        "headers": {"x-user-name": "%E7%A0%94%E5%8F%91%20%2520"},
+    }]) == ["研发 %20"]
+
+
 @pytest.mark.parametrize("remote", [False, True])
 def test_native_count_uses_protocol_remote_state_not_business_urls(
     compiled_expressions: tuple[Path, str],
@@ -2129,6 +2479,51 @@ def stored_response(document: dict[str, Any], etag: str = 'W/"unit"') -> dict[st
         "headers": {"ETag": etag},
         "body": json.dumps({"Document": json.dumps(document)}),
     }
+
+
+@pytest.mark.parametrize("budget_mode", ["tokens", "usd"])
+@pytest.mark.parametrize("forced,opt_in,user_client,scope_type,denied", [
+    (True, "false", True, "person", True),
+    (False, "false", True, "person", False),
+    (False, "true", True, "person", True),
+    (False, "true", False, "person", False),
+    (False, "true", True, "application", False),
+])
+def test_direct_user_budget_opt_in_only_tightens_its_person_scope_without_changing_policy(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, budget_mode: str,
+    forced: bool, opt_in: str, user_client: bool, scope_type: str, denied: bool,
+) -> None:
+    document = summary().model_dump(mode="json")
+    document.update(
+        enforce=forced, token_limit=10, confirmed_tokens=0, active_reserved_tokens=0,
+        upper_bound_tokens=0, budget_mode=budget_mode, require_verified_bound=False,
+    )
+    document["scope"]["scope_type"] = scope_type
+    receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=500)
+    receipt_document = receipt.model_dump(mode="json")
+    receipt_document["identity"]["scope"] = document["scope"]
+    variables: dict[str, Any] = {
+        "executionSummaryRead": stored_response(document), "executionReceipt": receipt_document,
+        "userBudgetEnforce": user_client and opt_in == "true",
+    }
+    if budget_mode == "usd":
+        document.update(
+            usd_limit="1", confirmed_usd="0", active_reserved_usd="0", upper_bound_usd="0",
+        )
+        variables["executionSummaryRead"] = stored_response(document)
+        variables["executionUsdReservation"] = {
+            "error": "", "reserved_usd": 2, "price_snapshot": {}, "price_etag": '"unit-price"',
+        }
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(compiler.RESERVATION), "body": "{}", "variables": variables,
+        "headers": {"x-turnstile-personal-budget-enforce": opt_in},
+    }])[0]
+    assert result["error"] == ("budget_request_bound_exceeds_balance" if denied else "")
+    if denied:
+        assert "summary" not in result and "attempt" not in result
+    else:
+        assert result["summary"]["enforce"] is forced
+        assert result["summary"]["scope"]["scope_type"] == scope_type
 
 
 @pytest.mark.parametrize("actual", [0, 100, 1200])

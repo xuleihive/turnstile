@@ -7,6 +7,7 @@ import { runInNewContext } from "node:vm"
 import { availabilityPresentation, availabilityRefetchInterval } from "../../../frontend/src/lib/model-availability.ts"
 import { personMayInvoke, resolveInvocationModel } from "../../../frontend/src/lib/gateway-topology.ts"
 import * as runtimeHealth from "../../../frontend/src/lib/runtime-health.ts"
+import * as assistantSettings from "../../../frontend/src/components/assistant/settings-update.ts"
 
 const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
 const { rolldown } = await import(frontendRequire.resolve("rolldown"))
@@ -19,11 +20,17 @@ finally { await bundle.close() }
 const settingsEntry = fileURLToPath(new URL("../../../frontend/src/pages/settings-page.tsx", import.meta.url))
 const settingsBundle = await rolldown({ input: settingsEntry, external: path => path !== settingsEntry,
   transform: { jsx: { runtime: "automatic" } }, treeshake: false,
-  plugins: [{ name: "settings-test-export", transform(source, id) { return id === settingsEntry ? `${source}\nexport { AssistantSection }` : null } }],
+  plugins: [{ name: "settings-test-export", transform(source, id) { return id === settingsEntry ? `${source}\nexport { AssistantSection, useAssistantEditor }` : null } }],
 })
 let settingsComponent
 try { settingsComponent = (await settingsBundle.generate({ format: "cjs" })).output[0].code }
 finally { await settingsBundle.close() }
+
+const queriesEntry = fileURLToPath(new URL("../../../frontend/src/data-sources/apim/queries.ts", import.meta.url))
+const queriesBundle = await rolldown({ input: queriesEntry, external: path => path !== queriesEntry, treeshake: false })
+let queriesComponent
+try { queriesComponent = (await queriesBundle.generate({ format: "cjs" })).output[0].code }
+finally { await queriesBundle.close() }
 
 class ApiError extends Error {
   constructor(status) { super(`HTTP ${status}`); this.status = status }
@@ -86,6 +93,7 @@ function componentHarness(initial = readback(), send = async (_modelId, value) =
     "../../locales": { getIntlLocale: () => "en-US" },
     "../../providers/auth-provider": { useAuth: () => ({ user: { role: "owner" } }) },
     "../../providers/timezone-provider": { useTimezone: () => ({ timezone: "Asia/Shanghai" }) },
+    "../../providers/auth-provider": { useAuth: () => ({ user: { role: "owner" } }) },
     "../assistant/queries": { assistantSettingsKey: ["assistant", "settings"] },
   }
   const exports = {}
@@ -157,8 +165,50 @@ test("missing backend and polling errors retain unknown state without hot retrie
   assert.equal(state.checked, true)
   assert.equal(state.state, "unknown")
   assert.equal(state.canChange, false)
-  assert.equal(availabilityRefetchInterval(undefined), 15000)
+  assert.equal(availabilityRefetchInterval(undefined), false)
   assert.equal(availabilityRefetchInterval([readback()], new Error("offline")), 15000)
+})
+
+test("idle model statuses never poll, including empty, failed and unverified reads", () => {
+  assert.equal(availabilityRefetchInterval([]), false)
+  for (const status of ["succeeded", "failed", "unknown"]) {
+    assert.equal(availabilityRefetchInterval([readback({ status })]), false)
+    assert.equal(availabilityRefetchInterval([readback({ status })], new Error("offline")), false)
+  }
+  assert.equal(availabilityRefetchInterval([readback({
+    reason: "model_availability_capability_unverified", operation: null,
+  })]), false)
+  assert.equal(availabilityRefetchInterval([ready(), readback()]), 2000)
+})
+
+test("model management owning queries do not refresh on focus or reconnect", () => {
+  const exports = {}
+  const imports = {
+    "@tanstack/react-query": { queryOptions: options => options, infiniteQueryOptions: options => options },
+    "../../api/cache-policies": { cachePolicies: { aggregate: { staleTime: 300000 } } },
+    "../../lib/model-availability": { availabilityRefetchInterval },
+    "../../lib/timezone": { resolveTimezone: value => value },
+    "./api": { dataSource: new Proxy({}, { get: () => () => {} }), usageWindow: () => ({}) },
+  }
+  runInNewContext(queriesComponent, { exports, require: name => imports[name] })
+  const queries = exports.finopsQueries
+  for (const options of [queries.registry(), queries.apimTargetTopologies(), queries.modelAvailability(),
+    queries.gatewayPublications(), queries.gatewayPublication("unit-publication"),
+    queries.gatewayProgramUpgradePreview("unit-gateway"), queries.gatewayReleaseOperation("unit-operation")]) {
+    assert.equal(options.refetchOnWindowFocus, false)
+    assert.equal(options.refetchOnReconnect, false)
+  }
+  const availability = queries.modelAvailability()
+  assert.equal(availability.refetchInterval({ state: { data: { items: [ready()] } } }), false)
+  assert.equal(availability.refetchInterval({ state: { data: { items: [readback()] } } }), 2000)
+  const publications = queries.gatewayPublications()
+  const publication = queries.gatewayPublication("unit-publication")
+  for (const status of ["active", "failed", "awaiting_authorization", "rolled_back", "superseded"]) {
+    assert.equal(publications.refetchInterval({ state: { data: { items: [{ status }] } } }), false)
+    assert.equal(publication.refetchInterval({ state: { data: { status } } }), false)
+  }
+  assert.equal(publications.refetchInterval({ state: { data: { items: [{ status: "queued" }] } } }), 2000)
+  assert.equal(publication.refetchInterval({ state: { data: { status: "publishing" } } }), 2000)
 })
 
 test("retry requires the existing failed operation and fresh command readiness", () => {
@@ -319,22 +369,28 @@ test("assistant settings preserve an unavailable pin when changing auto-title", 
   const value = { model_id: "disabled-model", model_available: false, effective_model_id: null,
     effective_model_name: null, auto_title: true, available_models: [{ id: "other", display_name: "Other", runtime_name: "Connection" }] }
   const imports = {
+    react: { useState: () => [draft, value => { draft = value }], useEffect() {} },
     "react/jsx-runtime": frontendRequire("react/jsx-runtime"),
     "@tanstack/react-query": {
       useQueryClient: () => ({ setQueryData() {} }),
       useQuery: () => ({ data: value, isPending: false }),
-      useMutation: options => ({ isPending: false, mutate: payload => options.mutationFn(payload) }),
+      useMutation: options => ({ isPending: false, reset() {}, mutate: payload => options.mutationFn(payload) }),
     },
     "../components/assistant/api": { assistantApi: { saveSettings: async payload => { writes.push(payload); return value } } },
     "../components/assistant/queries": { assistantSettingsKey: ["assistant", "settings"], assistantSettingsQuery: () => ({}) },
+    "../components/assistant/settings-update": assistantSettings,
   }
+  let draft = null
   const exports = {}
   runInNewContext(settingsComponent, { exports, require: name => imports[name] ?? new Proxy({}, { get: (_target, key) => key }) })
-  const nodes = componentHarness().nodes(exports.AssistantSection())
+  const render = () => exports.AssistantSection({ editor: exports.useAssistantEditor(true), canEdit: true })
+  const nodes = componentHarness().nodes(render())
   assert.equal(nodes.find(node => node.type === "Select").props.value, "disabled-model")
   const option = nodes.find(node => node.type === "SelectItem" && node.props.value === "disabled-model")
   assert.equal(option.props.disabled, true)
   assert.equal(option.props.children, "指定模型不可用")
   await nodes.find(node => node.type === "Switch").props.onCheckedChange(false)
+  assert.equal(writes.length, 0)
+  componentHarness().nodes(render()).find(node => node.type === "form").props.onSubmit({ preventDefault() {} })
   assert.deepEqual(JSON.parse(JSON.stringify(writes)), [{ model_id: "disabled-model", auto_title: false }])
 })

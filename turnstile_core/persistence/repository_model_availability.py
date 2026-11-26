@@ -15,6 +15,7 @@ from ..domain.model_availability import (
     ModelAvailabilityCommand,
     ModelAvailabilityConflict,
     ModelAvailabilityCoverage,
+    ModelAvailabilityCoverageRequired,
     ModelAvailabilityNodeEnrollment,
     ModelAvailabilityOperation,
     ModelAvailabilityReadback,
@@ -30,36 +31,16 @@ _STATE_SQL = """SELECT identity.model_id, identity.revision, identity.lifecycle,
     FROM model_availability_identity identity
     LEFT JOIN managed_model model ON model.id = identity.model_id"""
 
-_INVENTORY_SQL = """SELECT inventory.* FROM model_availability_inventory() inventory
+_INVENTORY_SQL = """SELECT inventory.* FROM model_availability_inventory_digests() inventory
     JOIN gateway_profile profile ON profile.id = inventory.target_id
     WHERE profile.enabled OR EXISTS (
         SELECT 1 FROM gateway_deployment deployment
         WHERE deployment.apim_target_id = inventory.target_id AND deployment.retired_at IS NULL
     )"""
 
-_MODEL_TARGETS_SQL = """SELECT logical_model_id AS model_id, apim_target_id AS target_id
-    FROM apim_target_route_binding WHERE current_publication_id IS NOT NULL
-    UNION
-    SELECT model.id, runtime.gateway_profile_id
-    FROM managed_model model JOIN model_runtime runtime ON runtime.id = model.runtime_id
-    WHERE runtime.gateway_profile_id IS NOT NULL
-    UNION
-    SELECT identity.model_id, publication.gateway_profile_id
-    FROM model_availability_identity identity
-    JOIN gateway_publication publication ON publication.id = identity.staged_publication_id
-    WHERE identity.lifecycle = 'staged'
-    UNION
-    SELECT identity.model_id, publication.gateway_profile_id
-    FROM model_availability_identity identity
-    JOIN gateway_publication publication
-        ON publication.desired_spec #>> '{removed_models,0,model_id}' = identity.model_id::text
-    WHERE identity.lifecycle = 'deleted' AND publication.publication_kind = 'model_remove'
-        AND publication.status IN ('active', 'superseded')"""
-
-
 def _model_targets(connection: Any) -> dict[UUID, set[UUID]]:
     result: dict[UUID, set[UUID]] = {}
-    for row in connection.execute(_MODEL_TARGETS_SQL).fetchall():
+    for row in connection.execute("SELECT * FROM model_availability_target_binding").fetchall():
         result.setdefault(row["model_id"], set()).add(row["target_id"])
     return result
 
@@ -284,7 +265,8 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
     def save_model_availability_coverage(self, coverage: ModelAvailabilityCoverage) -> bool:
         with self._connection() as connection, connection.transaction():
             inventory = connection.execute(
-                "SELECT inventory_digest FROM model_availability_inventory() WHERE target_id = %s",
+                """SELECT inventory_digest, topology_digest
+                   FROM model_availability_inventory_digests() WHERE target_id = %s""",
                 (coverage.target_id,),
             ).fetchone()
             if not inventory or not coverage.current(
@@ -292,17 +274,56 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
             ):
                 return False
             row = connection.execute(
-                """INSERT INTO model_availability_capability AS existing (target_id, coverage)
-                   VALUES (%s, %s) ON CONFLICT (target_id) DO UPDATE SET
-                       coverage = EXCLUDED.coverage, updated_at = now()
+                """INSERT INTO model_availability_capability AS existing
+                       (target_id, coverage, topology_digest)
+                   VALUES (%s, %s, %s) ON CONFLICT (target_id) DO UPDATE SET
+                       coverage = EXCLUDED.coverage, topology_digest = EXCLUDED.topology_digest,
+                       updated_at = now()
                    WHERE (existing.coverage->>'verified_at')::TIMESTAMPTZ
                        <= (EXCLUDED.coverage->>'verified_at')::TIMESTAMPTZ
                    RETURNING target_id""",
-                (coverage.target_id, Jsonb(coverage.model_dump(mode="json"))),
+                (coverage.target_id, Jsonb(coverage.model_dump(mode="json")),
+                 inventory["topology_digest"]),
             ).fetchone()
+            if row is not None:
+                self._recover_availability_initializations(connection, coverage.target_id)
         return row is not None
 
-    def list_model_availability(self) -> list[ModelAvailabilityReadback]:
+    @staticmethod
+    def _recover_availability_initializations(connection: Any, target_id: UUID) -> None:
+        candidates = connection.execute(
+            "SELECT model_id FROM model_availability_parked_projection WHERE target_id = %s",
+            (target_id,),
+        ).fetchall()
+        if not candidates:
+            return
+        inventory, capabilities = _coverage(connection)
+        targets, now = _model_targets(connection), datetime.now(UTC)
+        ready = [row["model_id"] for row in candidates if _ready(
+            _model_inventory(row["model_id"], inventory, targets), capabilities, now,
+        )]
+        if ready:
+            connection.execute(
+                """WITH resumed AS (
+                    UPDATE model_availability_task task SET status = 'pending',
+                        available_at = now(), updated_at = now()
+                    FROM model_availability_identity identity
+                    WHERE task.model_id = identity.model_id AND task.model_id = ANY(%s)
+                      AND task.status = 'failed' AND task.operation_id IS NULL
+                      AND task.lease_owner IS NULL AND identity.lifecycle IN ('active', 'deleted')
+                      AND identity.revision = task.revision
+                    RETURNING task.model_id, task.revision, task.attempt_count, task.retry_count
+                ) INSERT INTO model_availability_audit (model_id, event, actor, detail)
+                  SELECT model_id, 'initialization_recovery', 'coverage-verification',
+                         jsonb_build_object('revision', revision, 'attempt_count', attempt_count,
+                                            'retry_count', retry_count)
+                  FROM resumed""",
+                (ready,),
+            )
+
+    def list_model_availability(
+        self, *, on_demand: bool = False,
+    ) -> list[ModelAvailabilityReadback]:
         with self._connection() as connection, connection.transaction():
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             rows = connection.execute(
@@ -322,7 +343,21 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
                 ).fetchall()
             }
             targets = _model_targets(connection)
-            inventory, capabilities = _coverage(connection)
+            if on_demand:
+                serving = connection.execute(
+                    f"""SELECT inventory.target_id, inventory.inventory_digest,
+                               capability.coverage->>'target_id' = inventory.target_id::text
+                               AND (capability.coverage->>'verified_at')::timestamptz <= now()
+                               AND (capability.topology_digest = inventory.topology_digest
+                                    OR capability.coverage->>'inventory_digest'
+                                        = inventory.inventory_digest) AS proven
+                        FROM ({_INVENTORY_SQL}) inventory
+                        LEFT JOIN model_availability_capability capability USING (target_id)""",
+                ).fetchall()
+                inventory = {row["target_id"]: row["inventory_digest"] for row in serving}
+                prior_targets = {row["target_id"] for row in serving if row["proven"]}
+            else:
+                inventory, capabilities = _coverage(connection)
         now = datetime.now(UTC)
         result = []
         for row in rows:
@@ -337,14 +372,16 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
                     initial_status = "failed"
                 elif task["status"] in {"pending", "leased"}:
                     initial_status = "pending"
-            ready = _ready(
-                _model_inventory(current.model_id, inventory, targets), capabilities, now,
-            )
+            scoped = _model_inventory(current.model_id, inventory, targets)
             verified = (
                 row["effective_revision"] == current.revision
                 and row["effective_enabled"] is current.enabled
                 and row["verified_at"] is not None
             )
+            if on_demand:
+                ready = bool(scoped) and scoped.keys() <= prior_targets
+            else:
+                ready = _ready(scoped, capabilities, now)
             result.append(
                 ModelAvailabilityReadback(
                     model_id=current.model_id,
@@ -361,6 +398,7 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
                         else initial_status
                     ),
                     command_ready=ready
+                    and not (on_demand and not verified and initial_status == "pending")
                     and (
                         operation is None
                         or operation.status
@@ -442,7 +480,9 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
                 inventory = _model_inventory(model_id, inventory, _model_targets(connection))
                 now = datetime.now(UTC)
                 if not _ready(inventory, capabilities, now):
-                    raise ModelAvailabilityConflict("Model availability capability is not verified")
+                    error = (ModelAvailabilityCoverageRequired if inventory
+                             else ModelAvailabilityConflict)
+                    raise error("Model availability capability is not verified")
                 operation = ModelAvailabilityOperation(
                     id=uuid4(),
                     model_id=model_id,
@@ -534,7 +574,7 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
         return current
 
     def claim_model_availability_task(
-        self, worker_id: str, lease_seconds: int
+        self, worker_id: str, lease_seconds: int, *, model_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         with self._connection() as connection, connection.transaction():
             row = connection.execute(
@@ -542,57 +582,78 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
                        SELECT model_id FROM model_availability_task
                        WHERE status IN ('pending', 'leased') AND available_at <= now()
                            AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+                           AND (%s::uuid IS NULL OR model_id = %s)
                        ORDER BY available_at, model_id FOR UPDATE SKIP LOCKED LIMIT 1
                    ) UPDATE model_availability_task task SET status = 'leased', lease_owner = %s,
                        lease_expires_at = now() + (%s * interval '1 second'),
                        attempt_count = task.attempt_count + 1, updated_at = now()
                    FROM candidate WHERE task.model_id = candidate.model_id RETURNING task.*""",
-                (worker_id, lease_seconds),
+                (model_id, model_id, worker_id, lease_seconds),
             ).fetchone()
-            if row is None:
-                inventory, capabilities = _coverage(connection)
-                targets = _model_targets(connection)
-                now = datetime.now(UTC)
-                recoverable = [model_id for model_id in targets if _ready(
-                    _model_inventory(model_id, inventory, targets), capabilities, now,
-                )]
-                if recoverable:
-                    row = connection.execute(
-                        """WITH candidate AS (
-                               SELECT task.model_id FROM model_availability_task task
-                               JOIN model_availability_identity identity
-                                   ON identity.model_id = task.model_id
-                               WHERE task.status = 'failed' AND task.operation_id IS NULL
-                                   AND task.model_id = ANY(%s)
-                                   AND identity.lifecycle IN ('active', 'deleted')
-                                   AND task.revision = identity.revision
-                                   AND task.available_at <= now()
-                                   AND task.lease_owner IS NULL
-                               ORDER BY task.available_at, task.model_id
-                               FOR UPDATE OF task SKIP LOCKED LIMIT 1
-                           ) UPDATE model_availability_task task
-                           SET status = 'leased', lease_owner = %s,
-                               lease_expires_at = now() + (%s * interval '1 second'),
-                               attempt_count = task.attempt_count + 1, updated_at = now()
-                           FROM candidate WHERE task.model_id = candidate.model_id
-                           RETURNING task.*""",
-                        (recoverable, worker_id, lease_seconds),
-                    ).fetchone()
-                    if row is not None:
-                        connection.execute(
-                            """INSERT INTO model_availability_audit
-                               (model_id, event, actor, detail)
-                               VALUES (%s, 'initialization_recovery', %s, %s)""",
-                            (
-                                row["model_id"], worker_id,
-                                Jsonb({
-                                    "revision": row["revision"],
-                                    "attempt_count": row["attempt_count"],
-                                    "retry_count": row["retry_count"],
-                                }),
-                            ),
-                        )
         return cast(dict[str, Any] | None, row)
+
+    def claim_model_availability_target_recovery(
+        self, target_id: UUID,
+    ) -> tuple[str, dict[UUID, int]] | None:
+        with self._connection() as connection, connection.transaction():
+            dispatched = connection.execute(
+                """UPDATE model_availability_target_recovery SET dispatched = FALSE
+                   WHERE target_id = %s AND dispatched RETURNING target_id""",
+                (target_id,),
+            ).fetchone()
+            if dispatched is None:
+                return None
+            inventory = connection.execute(
+                f"SELECT inventory_digest FROM ({_INVENTORY_SQL}) inventory WHERE target_id = %s",
+                (target_id,),
+            ).fetchone()
+            parked = connection.execute(
+                """SELECT model_id, revision FROM model_availability_parked_projection
+                   WHERE target_id = %s ORDER BY model_id""",
+                (target_id,),
+            ).fetchall()
+            if inventory and parked:
+                return inventory["inventory_digest"], {
+                    row["model_id"]: row["revision"] for row in parked
+                }
+            connection.execute(
+                "DELETE FROM model_availability_target_recovery WHERE target_id = %s",
+                (target_id,),
+            )
+        return None
+
+    def finish_model_availability_target_recovery(
+        self, coverage: ModelAvailabilityCoverage,
+    ) -> None:
+        with self._connection() as connection, connection.transaction():
+            # Coverage saved concurrently for another serving target is now visible.
+            self._recover_availability_initializations(connection, coverage.target_id)
+            parameters = (coverage.target_id,)
+            recovery = connection.execute(
+                "SELECT 1 FROM model_availability_target_recovery WHERE target_id = %s FOR UPDATE",
+                parameters,
+            ).fetchone()
+            if recovery is None:
+                return
+            pending = connection.execute(
+                "SELECT 1 FROM model_availability_parked_projection WHERE target_id = %s LIMIT 1",
+                parameters,
+            ).fetchone()
+            if pending is None:
+                connection.execute(
+                    "DELETE FROM model_availability_target_recovery WHERE target_id = %s",
+                    parameters,
+                )
+            else:
+                # This target is healthy, but another serving target may still be unverified.
+                connection.execute(
+                    """UPDATE model_availability_target_recovery SET available_at = LEAST(
+                           available_at, GREATEST(clock_timestamp() + interval '30 seconds',
+                                                   %s::timestamptz - interval '30 seconds'))
+                       WHERE target_id = %s""",
+                    (coverage.expires_at, coverage.target_id),
+                )
+                connection.execute("SELECT pg_notify('turnstile_publisher_work', '')")
 
     def renew_model_availability_lease(
         self,
@@ -825,9 +886,13 @@ class PostgreSqlModelAvailabilityRepositoryMixin:
             inventory = _model_inventory(
                 operation.model_id, inventory, _model_targets(connection),
             )
-            if task["retry_count"] >= 3 or not _ready(inventory, capabilities, datetime.now(UTC)):
+            if task["retry_count"] >= 3 or not inventory:
                 raise ModelAvailabilityConflict(
                     "Model availability retry is not ready or exhausted"
+                )
+            if not _ready(inventory, capabilities, datetime.now(UTC)):
+                raise ModelAvailabilityCoverageRequired(
+                    "Model availability retry requires verification",
                 )
             connection.execute(
                 """UPDATE model_availability_task SET status = 'pending',

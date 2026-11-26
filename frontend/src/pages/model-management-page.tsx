@@ -105,6 +105,7 @@ import {
 } from "../components/model-management/model-publication-dialog"
 import { ConnectionDialog } from "../components/model-management/connection-dialog"
 import { ModelEditDialog } from "../components/model-management/model-edit-dialog"
+import { ModelPriceSyncDialog } from "../components/model-management/model-price-sync-dialog"
 import { RuntimeDiagnosticDialog, useRuntimeDiagnostics } from "../components/model-management/runtime-diagnostic-dialog"
 import { runtimeDiagnostic, runtimeHealthDescription, runtimeHealthLabels, runtimeHealthState, runtimeWithTelemetryHealth, type RuntimeHealthState } from "../lib/runtime-health"
 import { ModelAvailabilityDialog, ModelAvailabilityStatus, ModelAvailabilitySwitch, useModelAvailabilityCommand } from "../components/model-management/model-availability"
@@ -143,7 +144,7 @@ type Tab = ModelManagementTab
 type ModelTableTab = Tab
 
 const MODEL_TABLE_COLUMN_MIN_WIDTHS = {
-  models: [160, 120, 120, 160, 80, 125],
+  models: [160, 120, 120, 160, 80, 85],
   connections: [180, 160, 180, 140],
   apim: [180, 120, 160, 80, 48],
   gateways: [180, 120, 160, 80, 48],
@@ -205,6 +206,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
   const { user } = useAuth()
   const { data, isLoading, error } = useQuery({
     ...finopsQueries.registry(),
+    meta: { automaticRefresh: true },
     refetchInterval: query => query.state.data?.runtimes.some(runtime => runtimeHealthState(runtime) === "checking") ? 2_000 : false,
   })
   const availability = useQuery({ ...finopsQueries.modelAvailability(), enabled: Boolean(user) })
@@ -228,7 +230,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
   }, [])
   const [credentialModel, setCredentialModel] = useState<ManagedModel | null>(null)
   const [deletingModel, setDeletingModel] = useState<ManagedModel | null>(null)
-  const deletingRouters = useQuery({ ...finopsQueries.modelRouters(), enabled: deletingModel != null })
+  const deletingRouters = useQuery({ ...finopsQueries.modelRouters(), enabled: deletingModel != null, refetchOnWindowFocus: false, refetchOnReconnect: false })
   const [archivingPublication, setArchivingPublication] = useState<GatewayPublication | null>(null)
   const [deletingConnection, setDeletingConnection] = useState<ModelRuntime | null>(null)
   const [deletingGateway, setDeletingGateway] = useState<GatewayProfile | null>(null)
@@ -321,6 +323,9 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
           : current)
       }
       void client.invalidateQueries({ queryKey: finopsKeys.registry })
+      if (publication.publication_kind === "model_add" || publication.publication_kind === "model_remove") {
+        void client.invalidateQueries({ queryKey: finopsKeys.modelAvailability })
+      }
       void client.invalidateQueries({ queryKey: finopsKeys.gatewayPublications })
       if (publication.publication_kind === "model_remove") {
         void client.invalidateQueries({ queryKey: ["finops", "budgets"] })
@@ -356,7 +361,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
     } else if (publication) {
       setNotice(null)
     }
-  }, [client, trackedPublication.data?.display_name, trackedPublication.data?.model_key, trackedPublication.data?.publication_kind, trackedPublication.data?.status, trackedPublication.data?.failure?.message])
+  }, [client, trackedPublication.data?.id, trackedPublication.data?.display_name, trackedPublication.data?.model_key, trackedPublication.data?.publication_kind, trackedPublication.data?.status, trackedPublication.data?.failure?.message])
 
   const save = useMutation({
     mutationFn: async ({ kind, id, value }: { kind: RegistryKind; id?: string; value: Record<string, unknown> }) => {
@@ -681,6 +686,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
       onToggleGateway={(gateway) => updateGateway(gateway, { enabled: !gateway.enabled })}
       onDefaultGateway={(gateway) => updateGateway(gateway, { is_default: true, enabled: true })}
       onDeleteGateway={setDeletingGateway}
+      onPricesSynced={user?.role === "owner" ? (registry) => { void storeRegistry(client, registry) } : undefined}
     />
     {overlays}
   </>
@@ -1047,7 +1053,7 @@ function CredentialRotationDialog({ model, oauth = false, busy, error, onClose, 
   </Dialog>
 }
 
-function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds, diagnosticGatewayDeploymentId, diagnosticRuntimeId, removingModelKey, publications, topology, topologyAvailable, availabilityByModel, availabilityLoading, onOpenAvailability, onTabChange, onDismissNotice, onNoticeAction, onToggleSidebar, onAdd, onEdit, onRotateCredential, onDeleteModel, onOpenPublication, onArchivePublication, onToggleRuntime, onCheckRuntime, onDeleteConnection, onToggleGateway, onDefaultGateway, onDeleteGateway }: {
+function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds, diagnosticGatewayDeploymentId, diagnosticRuntimeId, removingModelKey, publications, topology, topologyAvailable, availabilityByModel, availabilityLoading, onOpenAvailability, onTabChange, onDismissNotice, onNoticeAction, onToggleSidebar, onAdd, onEdit, onRotateCredential, onDeleteModel, onOpenPublication, onArchivePublication, onToggleRuntime, onCheckRuntime, onDeleteConnection, onToggleGateway, onDefaultGateway, onDeleteGateway, onPricesSynced }: {
   registry: ModelRegistry
   tab: Tab
   notice: Notice | null
@@ -1079,6 +1085,7 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
   onToggleGateway: (gateway: GatewayProfile) => void
   onDefaultGateway: (gateway: GatewayProfile) => void
   onDeleteGateway: (gateway: GatewayProfile) => void
+  onPricesSynced?: (registry: ModelRegistry) => void
 }) {
   const activeTab: ModelTableTab = tab
   const compactLayout = useIsMobile(761)
@@ -1221,7 +1228,7 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
   return <div className="smh-workspace model-workspace">
     <header className="smh-page-header">
       <div><Button type="button" variant="ghost" size="icon-sm" className="model-mobile-sidebar-toggle" aria-label="切换导航栏" title="切换导航栏" onClick={onToggleSidebar}><PanelLeft size={16} /></Button><span className="smh-header-icon"><Cpu size={17} /></span><h1>模型管理</h1><span>{modelTotal}</span></div>
-      {activeTab !== "gateways" && onAdd && <div className="smh-header-actions"><button onClick={() => onAdd(kind)}><Plus size={14} />添加{addLabel}</button></div>}
+      {activeTab !== "gateways" && (onAdd || onPricesSynced) && <div className="smh-header-actions">{activeTab === "models" && onPricesSynced && <ModelPriceSyncDialog onComplete={onPricesSynced} />}{onAdd && <button onClick={() => onAdd(kind)}><Plus size={14} />添加{addLabel}</button>}</div>}
     </header>
     <div className="model-toolbar">
       <ButtonGroup className="model-tabs usage-metric-segment" aria-label="模型管理类型">{tabs.map((value) => <button key={value} data-tab={value} className={activeTab === value ? "active" : ""} aria-pressed={activeTab === value} onClick={() => onTabChange(value)}>{value === "models" ? "模型" : value === "connections" ? "连接" : value === "apim" ? "APIM 实例" : "网关"}<span>{value === "connections" ? scopedConnections.length : value === "apim" ? topology?.total ?? "—" : value === "gateways" ? topologyAvailable && !topology ? "—" : gatewayCount : modelTotal}</span></button>)}</ButtonGroup>

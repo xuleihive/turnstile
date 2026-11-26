@@ -26,16 +26,24 @@ recognises 1037 of the same 1625 and, more importantly, *reports* what it could 
 of hiding it.
 """
 
+
+
+
+
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 import time
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from importlib.resources import files
-from typing import Any, NamedTuple, Protocol
+from typing import Any, Literal, NamedTuple, Protocol
 
 import httpx
 
@@ -49,9 +57,20 @@ from turnstile_core.domain.runtime_models import (
 AZURE_RETAIL_ENDPOINT = "https://prices.azure.com/api/retail/prices"
 ANTHROPIC_PRICING_URL = "https://platform.claude.com/docs/en/about-claude/pricing.md"
 CATALOG_TTL_SECONDS = 6 * 60 * 60
+CATALOG_DEADLINE: ContextVar[float | None] = ContextVar("catalog_deadline", default=None)
+
+
 _CONTEXT_RULES: dict[str, Any] = json.loads(
     files("turnstile_core.pricing").joinpath("context-rules.json").read_text(encoding="utf-8")
 )
+
+
+def price_request_timeout(maximum: float) -> float:
+    deadline = CATALOG_DEADLINE.get()
+    remaining = maximum if deadline is None else deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Pricing operation deadline exceeded")
+    return min(maximum, remaining)
 
 # The index is read from one region because a model's Global rate is identical in every region --
 # measured across 24 to 28 regions per model, always one figure. This region is chosen for
@@ -187,16 +206,47 @@ class CatalogEntry:
     text_to_image: bool = False
 
     @property
+    def digest(self) -> str:
+        document = {
+            "reference": self.reference, "source": self.source, "label": self.label,
+            "input": self.input_per_million, "output": self.output_per_million,
+            "cached": self.cached_per_million, "cache_write": self.cache_write_per_million,
+            "text_to_image": self.text_to_image,
+            "context_tier": self.context_tier.model_dump(mode="json")
+            if self.context_tier else None,
+        }
+        return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
+
+    @property
+    def provenance(self) -> dict[str, Any]:
+        return {
+            **self.metadata, "source": self.source.value, "reference": self.reference,
+            "label": self.label, "entry_digest": self.digest,
+        }
+
+    @property
     def priced(self) -> bool:
-        return self.input_per_million is not None and self.output_per_million is not None
+        return (
+            self.input_per_million is not None and self.output_per_million is not None
+            and all(
+                value is None or not isinstance(value, bool)
+                and math.isfinite(value) and 0 <= value < 10**10
+                for value in (
+                    self.input_per_million, self.output_per_million,
+                    self.cached_per_million, self.cache_write_per_million,
+                )
+            )
+        )
 
     def discounted(self, percent: float | None) -> CatalogEntry:
         if percent is None or percent == 100:
             return self
-        factor = percent / 100
+        factor = Decimal(str(percent)) / Decimal(100)
 
         def apply(value: float | None) -> float | None:
-            return None if value is None else round(value * factor, 8)
+            return None if value is None else float(
+                (Decimal(str(value)) * factor).quantize(Decimal("0.00000001"))
+            )
 
         return replace(
             self,
@@ -205,6 +255,32 @@ class CatalogEntry:
             cached_per_million=apply(self.cached_per_million),
             cache_write_per_million=apply(self.cache_write_per_million),
         )
+
+    context_window: int | None = None
+
+    provider_id: str | None = None
+
+    model_id: str | None = None
+
+    canonical_model_id: str | None = None
+
+    unsupported: str | None = None
+
+    operation: Literal["chat", "image_generation"] = "chat"
+
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.text_to_image:
+            object.__setattr__(self, "operation", "image_generation")
+
+    @property
+    def source_digest(self) -> str:
+        return str(self.metadata.get("entry_digest") or hashlib.sha256(json.dumps(
+            [self.reference, self.input_per_million, self.output_per_million,
+             self.cached_per_million, self.cache_write_per_million, self.context_window],
+            separators=(",", ":"),
+        ).encode()).hexdigest())
 
 
 @dataclass(frozen=True)
@@ -229,6 +305,13 @@ class CatalogOption:
     regions: tuple[str, ...]
     region_required: bool
     references_by_region: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def entry_digests_by_reference(self) -> dict[str, str]:
+        return {
+            reference: replace(self.entry, reference=reference).digest
+            for reference in self.references_by_region.values()
+        }
 
 
 @dataclass(frozen=True)
@@ -264,6 +347,8 @@ class _ParsedMeter:
 class PriceCatalog(Protocol):
     source: PriceSource
 
+    def invalidate(self) -> None: ...
+
     def models(self) -> Sequence[CatalogModel]: ...
 
     def options(self, model: CatalogModel) -> CatalogOptions: ...
@@ -272,7 +357,7 @@ class PriceCatalog(Protocol):
 
 
 def _http_get_json(url: str, *, timeout: float = 40.0) -> dict[str, Any]:
-    response = httpx.get(url, timeout=timeout, follow_redirects=True)
+    response = httpx.get(url, timeout=price_request_timeout(timeout), follow_redirects=True)
     response.raise_for_status()
     payload = response.json()
     return payload if isinstance(payload, dict) else {}
@@ -418,6 +503,10 @@ class AzureRetailCatalog:
         self._models: tuple[float, tuple[CatalogModel, ...]] | None = None
         self._options: dict[str, tuple[float, CatalogOptions]] = {}
 
+    def invalidate(self) -> None:
+        self._models = None
+        self._options = {}
+
     # -- index -------------------------------------------------------------------------------
 
     def models(self) -> Sequence[CatalogModel]:
@@ -562,6 +651,7 @@ class AzureRetailCatalog:
                             ),
                             complete=fetched.complete,
                             text_to_image=text_to_image,
+                            operation="image_generation" if text_to_image else "chat",
                         ),
                         regions=regions_sorted,
                         region_required=region_required,
@@ -600,6 +690,7 @@ class AzureRetailCatalog:
             label=stem,
             product=product,
             source=PriceSource.AZURE_RETAIL,
+            context_tier=parse_context_tier(stem),
         )
         for option in self.options(model).options:
             if option.deployment != deployment:
@@ -607,7 +698,7 @@ class AzureRetailCatalog:
             if anchor == "*" and not option.region_required:
                 return option.entry
             if anchor in option.regions:
-                return option.entry
+                return replace(option.entry, reference=reference)
         return None
 
     # -- plumbing ----------------------------------------------------------------------------
@@ -722,6 +813,9 @@ class AnthropicCatalog:
         self._ttl = ttl_seconds
         self._cache: tuple[float, tuple[CatalogEntry, ...]] | None = None
 
+    def invalidate(self) -> None:
+        self._cache = None
+
     def _entries(self) -> Sequence[CatalogEntry]:
         now = time.monotonic()
         if self._cache is not None and now - self._cache[0] < self._ttl:
@@ -774,7 +868,7 @@ class AnthropicCatalog:
     def _build(self) -> Iterable[CatalogEntry]:
         response = httpx.get(
             ANTHROPIC_PRICING_URL,
-            timeout=40.0,
+            timeout=price_request_timeout(40.0),
             follow_redirects=True,
             headers={"User-Agent": "turnstile-price-sync"},
         )
@@ -873,12 +967,48 @@ class CompositeCatalog:
 
     def __init__(self, catalogs: Sequence[PriceCatalog]) -> None:
         self._catalogs = list(catalogs)
+        self._sync_entries: dict[str, CatalogEntry | None] = {}
+        self._sync_failures: dict[str, Exception] = {}
 
-    def search_models(self, query: str, *, limit: int = 60) -> ModelSearch:
+    @staticmethod
+    def _sync_key(reference: str) -> str:
+        parts = reference.split(":")
+        return ":".join(parts[:3]) if parts[0] == PriceSource.AZURE_RETAIL else parts[0]
+
+    def for_sync(
+        self, references: Sequence[str], *, sources: Iterable[PriceSource] = (),
+    ) -> CompositeCatalog:
+        from copy import copy
+
+        selected = {reference.partition(":")[0] for reference in references} | set(sources)
+        catalogs = [copy(catalog) for catalog in self._catalogs if str(catalog.source) in selected]
+        for catalog in catalogs:
+            catalog.invalidate()
+        snapshot = CompositeCatalog(catalogs)
+        for reference in dict.fromkeys(references):
+            key = snapshot._sync_key(reference)
+            if key in snapshot._sync_failures:
+                continue
+            try:
+                snapshot._sync_entries[reference] = snapshot.lookup(reference)
+            except Exception as error:  # noqa: BLE001 - preserve prices on any source failure
+                snapshot._sync_failures[key] = error
+        return snapshot
+
+    def invalidate(self, sources: Sequence[PriceSource]) -> None:
+        for catalog in self._catalogs:
+            if catalog.source in sources:
+                catalog.invalidate()
+
+    def search_models(
+        self, query: str, *, limit: int = 60, source: PriceSource | None = None,
+    ) -> ModelSearch:
         terms = [term for term in re.split(r"[^a-z0-9.]+", query.lower()) if term]
         scored: list[tuple[int, int, str, CatalogModel]] = []
         unavailable: list[str] = []
         for catalog in self._catalogs:
+            if source is not None and getattr(catalog, "source", None) != source:
+                continue
             try:
                 candidates = catalog.models()
             except (httpx.HTTPError, ValueError):
@@ -900,25 +1030,74 @@ class CompositeCatalog:
         )
 
     def options(self, model_key: str) -> CatalogOptions | None:
+        key = self._sync_key(model_key)
+        if key in self._sync_failures:
+            raise self._sync_failures[key]
         for catalog in self._catalogs:
-            try:
-                models = catalog.models()
-            except (httpx.HTTPError, ValueError):
+            if model_key.partition(":")[0] != str(getattr(catalog, "source", "")):
                 continue
+            if catalog.source == PriceSource.AZURE_RETAIL and any(
+                entry is not None and reference.startswith(model_key + ":")
+                for reference, entry in self._sync_entries.items()
+            ):
+                _, product, stem = model_key.split(":", 2)
+                return catalog.options(CatalogModel(
+                    key=model_key, label=stem, product=product, source=PriceSource.AZURE_RETAIL,
+                    context_tier=parse_context_tier(stem),
+                ))
+            models = catalog.models()
             for model in models:
                 if model.key == model_key:
                     return catalog.options(model)
         return None
 
-    def lookup(self, reference: str) -> CatalogEntry | None:
+    def public_entries(self) -> Sequence[CatalogEntry]:
+        from turnstile_core.pricing.models_dev import ModelsDevCatalog
+
+        failure = self._sync_failures.get(PriceSource.MODELS_DEV)
+        if failure is not None:
+            raise failure
         for catalog in self._catalogs:
-            try:
-                found = catalog.entry(reference)
-            except (httpx.HTTPError, ValueError):
+            if isinstance(catalog, ModelsDevCatalog):
+                return catalog.entries()
+        raise ValueError("Public price catalog is not configured")
+
+    def lookup(self, reference: str) -> CatalogEntry | None:
+        key = self._sync_key(reference)
+        if key in self._sync_failures:
+            raise self._sync_failures[key]
+        if reference in self._sync_entries:
+            return self._sync_entries[reference]
+        for catalog in self._catalogs:
+            if reference.partition(":")[0] != str(getattr(catalog, "source", "")):
                 continue
+            found = catalog.entry(reference)
             if found is not None:
                 return found
         return None
+
+    def public_catalog(self) -> Any:
+        return next(
+            (catalog for catalog in self._catalogs if catalog.source is PriceSource.MODELS_DEV),
+            None,
+        )
+
+    def refresh(self, sources: set[PriceSource]) -> dict[PriceSource, str]:
+        failures: dict[PriceSource, str] = {}
+        for catalog in self._catalogs:
+            if catalog.source not in sources:
+                continue
+            try:
+                if refresh := getattr(catalog, "refresh", None):
+                    refresh()
+                elif isinstance(catalog, AzureRetailCatalog):
+                    catalog._options.clear()
+                    catalog._models = None
+                elif isinstance(catalog, AnthropicCatalog):
+                    catalog._cache = None
+            except (httpx.HTTPError, ValueError, OSError):
+                failures[catalog.source] = "价格来源刷新失败，保留现有单价"
+        return failures
 
 
 def _term_score(term: str, tokens: Sequence[str]) -> int:
@@ -933,4 +1112,6 @@ def _term_score(term: str, tokens: Sequence[str]) -> int:
 
 
 def build_default_catalog() -> CompositeCatalog:
-    return CompositeCatalog([AzureRetailCatalog(), AnthropicCatalog()])
+    from turnstile_core.pricing.models_dev import ModelsDevCatalog
+
+    return CompositeCatalog([AzureRetailCatalog(), AnthropicCatalog(), ModelsDevCatalog()])

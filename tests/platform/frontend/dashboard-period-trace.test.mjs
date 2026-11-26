@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import { runInNewContext } from "node:vm"
 
 import * as pricing from "../../../frontend/src/lib/pricing.ts"
+import * as usageScope from "../../../frontend/src/lib/usage-filter-scope.ts"
 
 const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
 const { rolldown } = await import(frontendRequire.resolve("rolldown"))
@@ -14,6 +15,7 @@ const paths = {
   source: "data-sources/apim/source.tsx",
   shared: "data-sources/apim/pages/dashboard-shared.tsx",
   dashboard: "data-sources/apim/pages/dashboard-page.tsx",
+  menuAccess: "lib/menu-access.ts",
   app: "app.tsx",
 }
 const compiled = {}
@@ -27,6 +29,7 @@ for (const [name, path] of Object.entries(paths)) {
 
 const now = Date.parse("2026-11-05T12:00:00Z")
 const dayMs = 86_400_000
+const refreshLabel = "5 minutes"
 class FixedDate extends Date {
   constructor(...values) { super(...(values.length ? values : [now])) }
   static now() { return now }
@@ -81,7 +84,10 @@ function harness(initial = {}) {
     history: { replaceState(_value, _title, url) { location = new URL(url, location) } },
     addEventListener(name, callback) { listeners.set(name, callback) },
     removeEventListener(name) { listeners.delete(name) },
-    dispatchEvent(event) { listeners.get(event.type)?.(event) },
+    dispatchEvent(event) {
+      listeners.get(event.type)?.(event)
+      return !event.defaultPrevented
+    },
   }
   const document = { cookie: "", addEventListener() {}, removeEventListener() {} }
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) }
@@ -89,7 +95,7 @@ function harness(initial = {}) {
   const locale = { getIntlLocale: () => "en-US", useLocale: () => ({ locale: "en" }) }
   const load = (name, imports = {}) => {
     const exports = {}
-    runInNewContext(compiled[name], { exports, Error, Date: FixedDate, URL, URLSearchParams, Event,
+    runInNewContext(compiled[name], { exports, Error, Date: FixedDate, URL, URLSearchParams, Event, CustomEvent,
       window, document, localStorage, require: identity => identity === "react/jsx-runtime"
         ? frontendRequire(identity) : imports[identity] ?? primitives })
     return exports
@@ -97,19 +103,23 @@ function harness(initial = {}) {
   const api = load("api", { "../../locales/index": locale })
   const call = (name, args, value) => { state.calls.push({ name, args }); return value }
   const entities = {
-    organizations: [{ id: "org", name: "Organization" }],
-    departments: [{ id: "dept", name: "Department" }],
-    agents: [{ id: "agent", name: "Agent" }],
-    users: [{ id: "person", name: "Person", parent_id: "dept" }],
+    organizations: [{ id: "org", name: "Organization", parent_ids: [] }],
+    departments: [{ id: "dept", name: "Department", parent_ids: ["org"] }],
+    projects: [{ id: "project", name: "Project", parent_ids: ["dept"] }],
+    agents: [{ id: "agent", name: "Agent", parent_ids: ["project"] }],
+    users: [{ id: "person", name: "Person", parent_ids: ["dept"] }],
   }
   const overview = { totals: {
     total_requests: 20, success_requests: 17, client_error_requests: 2, server_error_requests: 1,
     p50_latency_ms: 120, p95_latency_ms: 7200, p99_latency_ms: 9200,
     latency_under_1s: 10, latency_1_to_2s: 4, latency_2_to_5s: 2, latency_over_5s: 4,
+    ...state.overviewTotals,
   } }
-  const page = () => ({ items: state.rows, page: { next_cursor: state.nextCursor } })
+  const page = () => ({ items: state.rows, page: { next_cursor: state.nextCursor },
+    counts: state.requestCounts ?? overview.totals })
   const transport = {
     entities: () => entities,
+    queryEntities: () => entities,
     registry: () => ({ models: [] }),
     anomalies: (filters, limit) => {
       const days = filters.range ?? Math.round((Date.parse(filters.to) - Date.parse(filters.from)) / dayMs)
@@ -202,20 +212,32 @@ function harness(initial = {}) {
   }
   const queries = load("queries", {
     "@tanstack/react-query": queryHooks, "./api": apiImports,
+    "../../lib/usage-filter-scope": usageScope,
     "../../api/cache-policies": { cachePolicies: { reference: {}, aggregate: {}, requestList: {}, requestDetail: {} } },
   })
-  const auth = { useAuth: () => ({ user: { email: "member@unit.test", role: "member" } }) }
+  const auth = { useAuth: () => ({ user: {
+    email: "member@unit.test", role: "member",
+    menu_permissions: ["finops-overview", "finops-requests", "finops-governance"],
+  } }) }
+  const menuAccess = load("menuAccess", { "../api/auth": { canDownloadPlugin: () => false } })
   const shared = load("shared", { "../../../locales/index": locale })
   const dashboard = load("dashboard", {
     react: hooks, "@tanstack/react-query": queryHooks, "../api": apiImports, "../queries": queries,
     "../../../locales/index": locale, "../../../lib/pricing": pricing,
+    "../../../lib/usage-filter-scope": usageScope,
+    "../../../providers/timezone-provider": { useTimezone: () => ({ timezone: "UTC" }) },
+    "../../../providers/data-refresh-provider": { useDataRefresh: () => ({ label: refreshLabel }) },
     "../../../providers/auth-provider": auth, "./dashboard-shared": shared,
   })
-  const source = load("source", { "./api": apiImports, "./queries": queries, "./pages/dashboard-page": dashboard })
+  const source = load("source", {
+    "./api": apiImports, "./queries": queries, "./pages/dashboard-page": dashboard,
+    "../../lib/usage-filter-scope": usageScope,
+  })
   const app = load("app", {
     react: hooks, "@tanstack/react-query": queryHooks, "./providers/auth-provider": auth,
     "./data-sources/apim/api": apiImports, "./data-sources/apim/queries": queries,
     "./data-sources/apim/source": source, "./hooks/use-mobile": { useIsMobile: () => false },
+    "./lib/menu-access": menuAccess,
     "./locales/index": locale, "./lib/navigation": { FINOPS_NAVIGATE_EVENT: "finops-navigate" },
     "./components/assistant/queries": { pinnedChartsQuery: () => ({ queryKey: ["pinned"], queryFn: () => [] }) },
     "./data-sources/github-copilot/source": { githubCopilotPages: [], normalizeGithubCopilotPage: () => "finops-overview", githubCopilotOwnsPage: () => false },
@@ -248,7 +270,11 @@ function harness(initial = {}) {
   }
   const find = predicate => nodes(tree).find(predicate)
   const control = predicate => { const result = find(predicate); assert.ok(result, "Expected rendered control"); return result }
-  const filter = (label, value) => { control(node => node.type === "FilterMenuField" && node.props.label === label).props.onChange(value); render() }
+  const filter = (label, value) => {
+    const choice = control(node => ["FilterMenuField", "MultiSelectFilterField"].includes(node.type) && node.props.label === label)
+    choice.props.onChange(choice.type === "MultiSelectFilterField" ? [value] : value)
+    render()
+  }
   const search = value => { control(node => node.type === "input" && node.props["aria-label"] === labels.search).props.onChange({ target: { value } }); render() }
   render()
   return {
@@ -283,12 +309,14 @@ test("AUD-01: real period and scope controls bind the badge to the dashboard que
   for (const [label, value] of [[labels.organization, "org"], [labels.department, "dept"], [labels.agent, "agent"], [labels.user, "person"]]) view.filter(label, value)
   for (const name of ["anomalies", "requestPage", "executiveOverview", "trendPoints"]) {
     const filters = view.lastCall(name).args[0]
-    assert.deepEqual([filters.organization_id, filters.department_id, filters.agent_id, filters.user_id], ["org", "dept", "agent", "person"])
+    assert.deepEqual([filters.organization_id, filters.department_id, filters.agent_id, filters.user_id]
+      .map(value => Array.from(value ?? [])), [["org"], ["dept"], ["agent"], ["person"]])
   }
   assert.equal(text(view.control(node => node.props?.["data-page"] === "finops-governance").props.children.at(-1)), "2")
   view.control(node => node.props?.className === "finops-header-refresh").props.onClick()
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(view.state.refetches.map(options => Array.from(options.queryKey)), [["finops"], ["reference", "enterprise-entities"], ["reference", "model-registry"]])
+  assert.deepEqual(view.state.refetches.map(options => Array.from(options.queryKey).slice(0, 2)),
+    [["finops"], ["reference", "enterprise-entities"], ["reference", "enterprise-query-entities"], ["reference", "model-registry"]])
   const calls = view.state.calls.filter(item => item.name === "anomalies").length
   view.control(node => node.type === "DropdownMenuItem" && text(node) === "GitHub Copilot").props.onClick()
   view.render()
@@ -330,6 +358,22 @@ test("An empty deep-link window retains controls and restores the ID after clear
   assert.equal(view.selected(), "")
   view.search("")
   assert.equal(view.selected(), "outside")
+})
+
+test("TRC-02: status KPIs use full-window Trace counts, not billing status or loaded rows", () => {
+  const view = harness({
+    rows: [request("denied", { status_code: 403 }),
+      request("platform-failed", { status_code: 200, platform_outcome: "failed" })],
+    overviewTotals: { total_requests: 5, success_requests: 1,
+      client_error_requests: 4, server_error_requests: 0 },
+    requestCounts: { total_requests: 5, success_requests: 0,
+      client_error_requests: 4, server_error_requests: 1 },
+  })
+  view.status("error")
+  const failure = view.control(node => node.props?.label === "失败请求")
+  assert.equal(failure.props.value, "5")
+  assert.equal(failure.props.note, "4xx 4 · 5xx 1")
+  assert.equal(view.control(node => node.props?.title === "请求记录").props.meta, `2 / 5 条 · ${refreshLabel}`)
 })
 
 test("User selection follows search, status and empty-list changes", () => {

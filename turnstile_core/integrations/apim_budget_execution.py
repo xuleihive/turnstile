@@ -18,6 +18,7 @@ from .apim_policy_components import (
   serialize_policy,
   validate_parent_policy,
 )
+from .budget_delegation_headers import DELEGATION_ENCODING_HEADER, DELEGATION_METADATA_HEADERS
 
 VERSION = 2
 
@@ -636,7 +637,7 @@ PLAN = """@{
         result["error"] = "budget_output_limit_invalid"; return result;
       }
       long samples = 1L;
-      if (!passthrough && operation == "chat-completions") {
+      if (operation == "chat-completions") {
         foreach (var sampleField in new[] { "n", "best_of" }) {
           var count = body[sampleField];
           if (count == null) { continue; }
@@ -674,7 +675,7 @@ PLAN = """@{
           inputReserveTokens = contextWindow;
         }
       } else if (passthrough) {
-        inputReserveTokens = (long)contract["request_token_ceiling"];
+        inputReserveTokens = checked((long)contract["request_token_ceiling"] * samples);
       } else if (mediaItemCount > 0 && contract["multimodal_item_ceiling"]?.Type == JTokenType.Integer
         && requiredFeatures.All(feature => feature == "multimodal_input")) {
         inputReserveTokens = Math.Min((long)contract["input_ceiling"], checked(nonMediaBodyBytes + mediaReserveTokens));
@@ -731,6 +732,7 @@ PLAN = """@{
       if (rejectionPolicy != null) { result["rejection_policy"] = rejectionPolicy; }
       result["output_samples"] = samples;
       result["algorithm"] = algorithm;
+      if (algorithm == "request_total_ceiling_v1") { result["request_token_ceiling"] = bound; }
       result["count_assurance"] = legacyEstimate ? "estimate" : "verified_upper_bound";
       result["contract_sha256"] = contract["evidence_sha256"];
       result["input_ceiling"] = contract["input_ceiling"];
@@ -910,9 +912,6 @@ USD_RESERVATION = """@{
         amount = (input * maxInputRate + output * maxOutputRate) / 100000000000000m;
       } else if ((string)plan["algorithm"] == "request_total_ceiling_v1") {
         amount = (long)plan["request_token_ceiling"] * maxAnyRate / 100000000000000m;
-      } else if ((string)plan["algorithm"] == "legacy_request_estimate_v1") {
-        amount = (long)((JObject)((JArray)plan["receipts"])[0])["reserved_tokens"]
-          * maxAnyRate / 100000000000000m;
       } else { result["error"] = "budget_count_bound_unavailable"; return result; }
       amount = Math.Ceiling(amount * 100000000000000m) / 100000000000000m;
       if (amount < 0m) { return result; }
@@ -935,6 +934,9 @@ RESERVATION = """@{
       var receipt = (JObject)context.Variables["executionReceipt"];
       if ((int?)state["protocol_version"] != 2 || (string)state["epoch"] != (string)receipt["epoch"]
         || !JToken.DeepEquals(state["scope"], receipt["identity"]["scope"])) { return result; }
+      var enforce = (bool?)state["enforce"] == true
+        || ((string)state["scope"]["scope_type"] == "person"
+          && context.Variables.GetValueOrDefault<bool>("userBudgetEnforce", false));
       var mode = (string)state["budget_mode"] ?? "tokens";
       if (mode != "tokens" && mode != "usd") { return result; }
       if (state["require_verified_bound"] != null && state["require_verified_bound"].Type != JTokenType.Null
@@ -944,7 +946,7 @@ RESERVATION = """@{
         result["error"] = "budget_consumer_disabled"; return result;
       }
       if ((bool?)state["require_verified_bound"] == true && (bool?)state["enabled"] == true
-        && (bool?)state["enforce"] == true) {
+        && enforce) {
         var plan = context.Variables.GetValueOrDefault<JObject>("executionPlan", null);
         if ((string)plan?["count_assurance"] != "verified_upper_bound") {
           result["snapshot"] = state.DeepClone();
@@ -986,7 +988,7 @@ RESERVATION = """@{
         decimal reservedUsd = amounts[2];
         decimal upperBoundUsd = amounts[3];
         decimal availableUsd = checked(limitUsd - confirmedUsd - reservedUsd - upperBoundUsd);
-        if ((bool)state["enforce"] && requestedUsd > availableUsd) {
+        if (enforce && requestedUsd > availableUsd) {
           decimal unreservedUsd = checked(limitUsd - confirmedUsd - upperBoundUsd);
           result["error"] = unreservedUsd <= 0m ? "budget_exhausted"
             : requestedUsd <= unreservedUsd ? "budget_temporarily_reserved"
@@ -1005,7 +1007,7 @@ RESERVATION = """@{
       if (mode == "tokens") {
         long unreserved = checked((long)state["token_limit"] - (long)state["confirmed_tokens"] - (long)state["upper_bound_tokens"]);
         long available = checked(unreserved - (long)state["active_reserved_tokens"]);
-        if ((bool)state["enforce"] && requested > available) {
+        if (enforce && requested > available) {
           result["error"] = unreserved <= 0 ? "budget_exhausted"
             : requested <= unreserved ? "budget_temporarily_reserved" : "budget_request_bound_exceeds_balance";
           return result;
@@ -2196,6 +2198,16 @@ def _delegation_validation(branch: ET.Element, trust: BudgetDelegationTrust | No
   )
   for object_id in trust.object_ids:
     ET.SubElement(claims, "value").text = str(object_id)
+  encoding = ET.SubElement(ET.SubElement(branch, "choose"), "when", {
+    "condition": '@(context.Request.Headers.GetValueOrDefault("'
+    + DELEGATION_ENCODING_HEADER + '", "") == "percent-v1")',
+  })
+  for header in DELEGATION_METADATA_HEADERS:
+    _header(
+      encoding, header,
+      '@(Uri.UnescapeDataString(context.Request.Headers.GetValueOrDefault("'
+      + header + '", "")))',
+    )
   _deny(branch, """@{
     var person = context.Request.Headers.GetValueOrDefault("x-user-id", "");
     return string.IsNullOrWhiteSpace(person) || person == "unattributed" || person.Length > 255
@@ -2332,6 +2344,9 @@ def _delegation(inbound: ET.Element, trust: BudgetDelegationTrust | None) -> Non
             "set-header", {"name": "x-turnstile-delegation-token", "exists-action": "delete"}
         )
     )
+    inbound.append(ET.Element(
+        "set-header", {"name": DELEGATION_ENCODING_HEADER, "exists-action": "delete"},
+    ))
 
 
 def compose_budget_execution_parent(

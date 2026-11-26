@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import Mock, create_autospec
@@ -59,6 +60,37 @@ def router_repository() -> Iterator[tuple[InMemoryRepository, dict[str, SessionI
     yield repository, current
     app.dependency_overrides.pop(get_repository, None)
     app.dependency_overrides.pop(require_authenticated_session, None)
+
+
+def test_assigned_router_reads_use_verified_self_governance_identity(
+    router_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, current = router_repository
+    current["identity"] = replace(
+        identity(MEMBER_ID, "member@example.test", "member"),
+        governance_user_id="stable-person-unit", directory_person_active=True,
+    )
+    observed: list[str] = []
+    original = ModelRouterService.assigned
+
+    def assigned(service: ModelRouterService, user_id: str) -> Any:
+        observed.append(user_id)
+        return original(service, user_id)
+
+    monkeypatch.setattr(ModelRouterService, "assigned", assigned)
+    for user_id in (None, "member@example.test", "stable-person-unit"):
+        response = client.get(
+            "/api/v1/model-routers/assigned",
+            params={} if user_id is None else {"user_id": user_id},
+        )
+        assert response.status_code == 200
+        assert observed[-1] == "stable-person-unit"
+    denied = client.get(
+        "/api/v1/model-routers/assigned", params={"user_id": "other-person@example.test"},
+    )
+    assert denied.status_code == 403
+    assert observed == ["stable-person-unit"] * 3
 
 
 def test_router_list_keeps_missing_model_display_metadata_without_changing_candidates(

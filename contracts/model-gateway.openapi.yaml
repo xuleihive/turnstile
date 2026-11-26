@@ -388,6 +388,10 @@ components:
           type: object
           maxProperties: 50
           title: Router Context
+        api_format:
+          anyOf:
+          - $ref: '#/components/schemas/InvocationApiFormat'
+          - type: 'null'
       additionalProperties: false
       type: object
       required:
@@ -554,6 +558,13 @@ components:
       - gateway
       - latency_ms
       - usage
+    InvocationApiFormat:
+      type: string
+      enum:
+      - openai_chat
+      - openai_responses
+      - anthropic_messages
+      title: InvocationApiFormat
 x-gateway-adapters:
   internal-schema: ModelInvocationRequest
   implementations:

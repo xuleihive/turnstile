@@ -440,6 +440,91 @@ def budget_publication_contract_fixture() -> tuple[GatewayPublication, dict[str,
     }
 
 
+@pytest.mark.parametrize("status", [
+    PublicationStatus.ACTIVE, PublicationStatus.SUPERSEDED, PublicationStatus.ROLLED_BACK,
+])
+@pytest.mark.parametrize("kind", [PublicationKind.MODEL_ADD, PublicationKind.ROUTE_RECONCILE])
+def test_published_budget_contracts_keep_models_missing_from_predecessor(
+    status: PublicationStatus, kind: PublicationKind,
+) -> None:
+    from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
+
+    publication, fence = budget_publication_contract_fixture()
+    approved = BudgetPublicationContracts.capture(publication, {"models": []}, fence)
+    binding = publication.desired_spec.bindings[0]
+    contract = approved.model_contracts[binding.model.model_key]
+    publication = publication.model_copy(update={
+        "status": status, "publication_kind": kind,
+        "resource_manifest": {"budget_contracts": approved.model_dump(mode="json")},
+    })
+    previous = publication.model_copy(update={
+        "id": UUID(int=6101),
+        "desired_spec": publication.desired_spec.model_copy(update={"bindings": []}),
+        "resource_manifest": {},
+    })
+    repository = Mock()
+    repository.registry.return_value = {"models": [{
+        "id": str(contract.model_id), "model_key": binding.model.model_key,
+        "runtime_id": binding.runtime_id,
+    }]}
+    repository.active_model_route_publications.return_value = []
+    factory = FixedRoutePublisherFactory(
+        repository, Mock(), active_fence=lambda _: fence, availability_projector=Mock(),
+    )
+
+    observed = factory._budget_contracts(publication, previous)
+
+    assert observed == approved
+    observed.validate_publication(publication)
+
+
+@pytest.mark.parametrize("fault", [
+    "publication", "gateway", "specification", "binding", "epoch", "queued", "fence",
+])
+def test_published_budget_contracts_do_not_bypass_approval_validation(fault: str) -> None:
+    from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
+
+    publication, fence = budget_publication_contract_fixture()
+    approved = BudgetPublicationContracts.capture(publication, {"models": []}, fence)
+    binding = publication.desired_spec.bindings[0]
+    contract = approved.model_contracts[binding.model.model_key]
+    recorded = approved.model_dump(mode="json")
+    if fault == "publication":
+        recorded["publication_id"] = str(UUID(int=6102))
+    elif fault == "gateway":
+        recorded["gateway_profile_id"] = str(UUID(int=6102))
+    elif fault == "specification":
+        recorded["release_spec_sha256"] = "f" * 64
+    elif fault == "binding":
+        recorded["binding_sha256"][binding.model.model_key] = "f" * 64
+    elif fault == "epoch":
+        recorded["epoch"] = str(UUID(int=6102))
+    elif fault == "fence":
+        fence = {**fence, "mode": "prepared"}
+    publication = publication.model_copy(update={
+        "status": PublicationStatus.QUEUED if fault == "queued" else PublicationStatus.ACTIVE,
+        "publication_kind": PublicationKind.ROUTE_RECONCILE,
+        "resource_manifest": {"budget_contracts": recorded},
+    })
+    previous = publication.model_copy(update={
+        "id": UUID(int=6101),
+        "desired_spec": publication.desired_spec.model_copy(update={"bindings": []}),
+        "resource_manifest": {},
+    })
+    repository = Mock()
+    repository.registry.return_value = {"models": [{
+        "id": str(contract.model_id), "model_key": binding.model.model_key,
+        "runtime_id": binding.runtime_id,
+    }]}
+    repository.active_model_route_publications.return_value = []
+    factory = FixedRoutePublisherFactory(
+        repository, Mock(), active_fence=lambda _: fence, availability_projector=Mock(),
+    )
+
+    with pytest.raises(ValueError):
+        factory._budget_contracts(publication, previous)
+
+
 def test_budget_publication_default_is_explicit_estimate_with_public_model_identity() -> None:
     publication, fence = budget_publication_contract_fixture()
     snapshot = BudgetPublicationContracts.capture(publication, {"models": []}, fence)
@@ -1113,10 +1198,9 @@ def test_fixed_program_verifier_bounds_evidence_age_on_slow_management_reads() -
 
 @pytest.mark.parametrize("parent_seconds", [25, 150])
 def test_program_proof_renewal_completes_or_reports_slow_management_reads(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, parent_seconds: int,
+    monkeypatch: pytest.MonkeyPatch, parent_seconds: int,
 ) -> None:
     from contextlib import nullcontext
-    from types import SimpleNamespace
 
     import turnstile_core.services.storage_route_publisher as publisher_module
 
@@ -1136,22 +1220,15 @@ def test_program_proof_renewal_completes_or_reports_slow_management_reads(
     factory = publisher_module.FixedRoutePublisherFactory(
         repository, Mock(), active_fence=Mock(), availability_projector=Mock(),
     )
-    monkeypatch.setattr(publisher_module, "_PROGRAM_RENEW_BACKOFF_UNTIL", {})
-    monkeypatch.setattr(factory, "installed", Mock(return_value=(
-        SimpleNamespace(program=program, native_gateway_scope=False), Mock(),
-    )))
     monkeypatch.setattr(factory, "_open", Mock(return_value=nullcontext((port, Mock()))))
     if parent_seconds == 25:
-        factory.renew_program_proofs()
+        factory._ensure_model_scope_proofs(port, (verifier.installation,), Mock())
         published = port.projection.publish_program_proof.call_args.args[0]
         assert (published.issued_epoch, published.expires_epoch) == (1038, 1150)
     else:
         with pytest.raises(ValueError, match="after 163 of 150 seconds"):
-            factory.renew_program_proofs()
+            factory._ensure_model_scope_proofs(port, (verifier.installation,), Mock())
         port.projection.publish_program_proof.assert_not_called()
-        assert ("reason=Fixed route program verification exceeded its time window after "
-                "163 of 150 seconds") in caplog.text
-        assert "elapsed_seconds=" in caplog.text and "unit-only" not in caplog.text
 
 
 def test_fixed_program_operations_and_digest_preserve_exact_source_native_contract() -> None:
@@ -1197,6 +1274,12 @@ def test_route_preparation_checkpoints_keep_encrypted_intents_strict_and_bounded
     pool = _PoolWriteIntent(version=1, method="PUT", resource_id="unit-pool",
                             api_version="2024-05-01", if_none_match="*",
                             connection_sha256="a" * 64, body="{}", body_sha256="b" * 64)
+    assert "retryable_rejection" not in pool.model_dump(mode="json")
+    for rejection in (200, 202, 403, 409, 412, "true", 1, None):
+        with pytest.raises(ValueError):
+            _PoolWriteIntent.model_validate_json(canonical_document({
+                **pool.model_dump(mode="json"), "retryable_rejection": rejection,
+            }))
     with pytest.raises(ValueError):
         _PoolWriteIntent.model_validate_json(canonical_document({
             **pool.model_dump(mode="json"), "version": True,
@@ -1602,6 +1685,20 @@ def test_native_decision_budget_contract_never_injects_chat_output_parameters() 
     intent = RouteActivationIntent(transition, route_head, content_type, body,
                                    text_digest(body.decode()), task.storage_endpoint,
                                    task.storage_table)
+    dependency_record = publication.model_copy(update={
+        "apim_revision": program.api_revision, "policy_sha256": program.program_sha256,
+        "resource_manifest": {
+            "fixed_route_program": installation.model_dump(mode="json"),
+            "route_configuration": task.model_dump(mode="json"),
+            "route_activation": {"version": 1, "context_sha256": task.context_sha256,
+                                 "intent": intent.to_record(), "outcome": "confirmed"},
+        },
+    })
+    with patch.object(
+        RoutePublicationTask, "model_validate_json", wraps=RoutePublicationTask.model_validate_json,
+    ) as parse_task:
+        assert recorded_route_dependencies(dependency_record).recorded_complete
+        assert parse_task.call_count == 1
     publication_row["resource_manifest"] = {
         "route_commit_approval": _CommitApprovalCheckpoint(
             context_sha256=task.context_sha256, approval=approved_snapshot.approval,
@@ -1919,6 +2016,9 @@ def test_native_decision_budget_contract_never_injects_chat_output_parameters() 
     with (
         patch.object(factory, "_preflight_dependencies"),
         patch.object(factory, "_open", return_value=scope_context),
+        patch.object(repository, "model_availability_proof_guard", create=True,
+                     return_value=MagicMock()),
+        patch.object(port._verifier, "verify", side_effect=RuntimeError("proof is not current")),
         patch.object(factory, "_prepare_credentials") as prepare_scope_credentials,
         pytest.raises(RuntimeError, match="proof is not current"),
     ):
@@ -2271,6 +2371,224 @@ def test_connection_renewal_uses_activated_materialized_credential(
         management.verify_route_connection.assert_called_once_with(
             approved[binding.model.model_key].connection,
         )
+
+
+@pytest.mark.parametrize(("status", "legacy_checkpoint"), [
+    (429, False), (500, False), (502, False), (503, False), (504, False),
+    ("timeout", False), ("retry-timeout", False), ("alternating", False), (503, True),
+])
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("prior_writes", [0, 2])
+def test_pool_preparation_recovers_transient_responses_without_replaying_unknown_writes(
+    status: int | str, committed: bool, monkeypatch: pytest.MonkeyPatch, prior_writes: int,
+    legacy_checkpoint: bool,
+) -> None:
+    from copy import deepcopy
+
+    from tests.backend.model_platform.test_storage_route_projection import snapshot_fixture
+    from turnstile_core.domain.storage_routes import RouteBackendPool, RoutePoolMember
+    from turnstile_core.integrations.apim_control_plane_contract import (
+        BackendPoolMemberResource,
+        BackendResource,
+        RetryablePublicationError,
+    )
+
+    publication, _ = budget_publication_contract_fixture()
+    _, program, _ = snapshot_fixture()
+    target = UUID(program.scope.target_id)
+    pool_config = GatewayBackendPoolConfig(members=[GatewayBackendPoolMember(
+        runtime_id=UUID(int=923 + index), runtime_name=f"unit-runtime-{index}",
+        backend_url=HttpUrl("https://unit.example.test"),
+        auth_strategy=AuthStrategy.MANAGED_IDENTITY, priority=0, weight=1,
+    ) for index in range(2)], rate_limit=GatewayRateLimitResilience(
+        max_attempts_per_request=2, retry_interval_seconds=1, first_fast_retry=True,
+        circuit_breaker=GatewayRateLimitCircuitBreaker(
+            failure_count=1, interval_seconds=60, trip_duration_seconds=60,
+            accept_retry_after=True,
+        ),
+    ))
+    binding = publication.desired_spec.bindings[0].model_copy(update={
+        "runtime_config": {"apim_backend_pool": pool_config.model_dump(mode="json")},
+    })
+    installation = FixedProgramInstallation(
+        program=program, target_identity_sha256="f" * 64,
+        storage_endpoint="https://unitstore.table.core.windows.net", storage_table="Routes",
+        gateway_endpoint="https://unit.azure-api.net/turnstile", publisher_subscription_id="unit",
+        parent_policy_sha256="a" * 64, operation_policies_sha256={"models": "b" * 64},
+        operation_contracts={"models": ("GET", "/models")}, supported_profiles=("openai-v1",),
+        pool_enabled=True,
+    )
+    settings = Settings.model_construct(
+        azure_subscription_id=str(UUID(int=1)), apim_resource_group="unit-group",
+        apim_service_name="unit-apim", apim_api_id=program.scope.api_id,
+        apim_gateway_profile_id=target, apim_gateway_url=installation.gateway_endpoint,
+    )
+    configuration = ApimTargetClientConfig(target, "f" * 64, True, settings)
+    rows: dict[str, dict[str, Any]] = {}
+    writes: list[httpx.Request] = []
+    first_write = True
+    historical_checkpoint: dict[str, Any] | None = None
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal first_write, historical_checkpoint
+        path = request.url.path
+        if request.method == "PUT":
+            writes.append(request)
+            assert request.headers["If-None-Match"] == "*"
+            recorded = repository.checkpoint_gateway_publication_preparation.call_args.args[3]
+            pending = recorded["connections"][connection.revision_id]["intent"]["requests"][path]
+            assert "retryable_rejection" not in pending
+            assert pending["body"].encode() == request.content
+            if first_write and len(writes) > prior_writes:
+                first_write = False
+                if legacy_checkpoint:
+                    historical_checkpoint = deepcopy(recorded)
+                    historical_intent = historical_checkpoint["connections"][
+                        connection.revision_id
+                    ]["intent"]["requests"][path]
+                    historical_intent["retryable_rejection"] = True
+                if committed:
+                    rows[path] = json.loads(request.content)["properties"]
+                if status == "timeout":
+                    raise httpx.ReadTimeout("unit-only uncertain write")
+                return httpx.Response(
+                    503 if status in {"retry-timeout", "alternating"} else int(status),
+                )
+            if not first_write and path == writes[prior_writes].url.path:
+                if status == "retry-timeout":
+                    raise httpx.ReadTimeout("unit-only uncertain retry")
+                if status == "alternating":
+                    return httpx.Response(503 if len(writes) % 2 else 502)
+            rows[path] = json.loads(request.content)["properties"]
+            return httpx.Response(201)
+        return (httpx.Response(200, json={"properties": rows[path]})
+                if path in rows else httpx.Response(404))
+
+    repository = Mock()
+    repository.checkpoint_gateway_publication_preparation.return_value = True
+    factory = FixedRoutePublisherFactory(
+        repository, Mock(), active_fence=Mock(), availability_projector=Mock(), clock=lambda: 1100,
+    )
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        tokens = Mock()
+        tokens.token.return_value = "unit-only-token"
+        management = AzureApimPublisherClient(settings, token_provider=tokens, client=transport)
+        backends = tuple(BackendResource(
+            f"unit-member-{index}", "unit", "https://unit.example.test", (), None,
+        ) for index in range(2))
+        pool = RouteBackendPool(members=tuple(RoutePoolMember(
+            runtime_id=str(UUID(int=index + 1)), backend_id=backend.id,
+            dependency_sha256=document_digest(management.route_backend_properties(backend)),
+            priority=index, weight=1,
+        ) for index, backend in enumerate(backends)), rate_limit=pool_config.rate_limit,
+            header_values={"unit-route-data": "unit-deployment"})
+        native_pool = BackendPoolResource(id="unit-pool", title="unit", url="", members=tuple(
+            BackendPoolMemberResource(member.backend_id, member.priority, member.weight)
+            for member in pool.members
+        ))
+        connection = ConnectionRevision(
+            scope=program.scope, revision_id=str(UUID(int=932)), backend_id="unit-pool",
+            origin="https://unit.example.test", path="/chat/completions", pool=pool,
+            credential=RouteCredential(mode="none"),
+            dependency_sha256=document_digest(management.route_backend_properties(native_pool)),
+        )
+        monkeypatch.setattr(factory, "_new_pool_connection", lambda *args: (connection, backends))
+        prepare = factory._connection_preparer(
+            publication, installation, configuration, management, "unit-worker", lambda: None,
+        )
+        if committed:
+            assert prepare(binding)[0] == connection
+        else:
+            with pytest.raises(RetryablePublicationError, match="read-only recovery"):
+                prepare(binding)
+        checkpoint = deepcopy(
+            repository.checkpoint_gateway_publication_preparation.call_args.args[3],
+        )
+        if legacy_checkpoint:
+            assert historical_checkpoint is not None
+            checkpoint = historical_checkpoint
+        resumed = publication.model_copy(update={"resource_manifest": {
+            **publication.resource_manifest, "route_preparation": checkpoint,
+        }})
+        prepare = factory._connection_preparer(
+            resumed, installation, configuration, management, "unit-worker", lambda: None,
+        )
+        if status == "alternating" and not committed:
+            worker_repository = InMemoryRepository()
+            queued = GatewayControlPlaneService(worker_repository).publish(
+                bedrock_publication(), "unit-owner",
+            )
+            queued_row = worker_repository.get_gateway_publication(queued.id)
+            assert queued_row is not None
+            queued_row["resource_manifest"] = {
+                "route_preparation": deepcopy(checkpoint), "route_last_progress_attempt": 0,
+            }
+
+            def checkpoint_worker(
+                publication_id: UUID, worker_id: str, previous: Any, latest: Any,
+            ) -> bool:
+                assert queued_row["resource_manifest"]["route_preparation"] == previous
+                queued_row["resource_manifest"]["route_preparation"] = deepcopy(latest)
+                return True
+
+            repository.checkpoint_gateway_publication_preparation.side_effect = checkpoint_worker
+
+            def execute(current: GatewayPublication, worker_id: str, heartbeat: Any) -> Any:
+                current_preparation = publication.model_copy(update={
+                    "resource_manifest": deepcopy(current.resource_manifest),
+                })
+                factory._connection_preparer(
+                    current_preparation, installation, configuration, management,
+                    worker_id, heartbeat,
+                )(binding)
+                raise AssertionError("Continuously rejected Pool must not become prepared")
+
+            worker = GatewayPublicationWorker(worker_repository, FakeApimClient(), "unit-policy")
+            worker._route_configuration_executor = execute
+            monkeypatch.setattr(worker, "_uses_route_configuration", lambda current: True)
+            for _attempt in range(3):
+                result = worker.run_once("unit-worker", max_attempts=2)
+                assert result is not None
+                worker_repository.gateway_publication_outbox[0]["available_at"] = result.updated_at
+            assert result is not None and result.status is PublicationStatus.FAILED
+            assert result.error_code == "max_attempts_exceeded"
+            assert queued_row["resource_manifest"]["route_last_progress_attempt"] == 0
+            assert len(writes) == prior_writes + 3
+        elif status in {"timeout", "retry-timeout"} and not committed:
+            with pytest.raises(RetryablePublicationError, match="read-only recovery"):
+                prepare(binding)
+            expected_writes = prior_writes + (2 if status == "retry-timeout" else 1)
+            assert len(writes) == expected_writes
+            latest = repository.checkpoint_gateway_publication_preparation.call_args.args[3]
+            unknown = publication.model_copy(update={"resource_manifest": {
+                **publication.resource_manifest, "route_preparation": deepcopy(latest),
+            }})
+            prepare = factory._connection_preparer(
+                unknown, installation, configuration, management, "unit-worker", lambda: None,
+            )
+            with pytest.raises(RetryablePublicationError, match="read-only recovery"):
+                prepare(binding)
+            assert len(writes) == expected_writes
+        else:
+            assert prepare(binding)[0] == connection
+            assert management.verify_route_pool(connection) == connection.dependency_sha256
+            assert len(writes) == (4 if committed else 5)
+            if not committed:
+                assert writes[prior_writes].url == writes[prior_writes + 1].url
+                assert writes[prior_writes].content == writes[prior_writes + 1].content
+            rows[writes[0].url.path]["value"] = "unit-unapproved-deployment"
+            with pytest.raises(PolicyCompilationError, match="public metadata readback changed"):
+                prepare(binding)
+            assert len(writes) == (4 if committed else 5)
+        for recorded_call in repository.checkpoint_gateway_publication_preparation.call_args_list:
+            for state in recorded_call.args[3]["connections"].values():
+                assert set(state["intent"]) == {"requests"}
+                assert state["intent"]["requests"]
+                for pending in state["intent"]["requests"].values():
+                    assert set(pending) == {
+                        "version", "method", "resource_id", "api_version", "if_none_match",
+                        "connection_sha256", "body", "body_sha256",
+                    }
 
 
 def test_aliases_of_one_existing_connection_share_one_route_approval() -> None:

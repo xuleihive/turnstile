@@ -4,10 +4,13 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 from uuid import UUID
 
+import psycopg
 import pytest
+from azure.functions import QueueMessage
+from pydantic import ValidationError
 
 from functions.control_plane import function_app
 from tests.backend.model_platform.test_apim_onboarding import (
@@ -18,12 +21,29 @@ from tests.backend.model_platform.test_apim_target_inventory import arm_inventor
 from tests.backend.model_platform.test_gateway_targets import TARGET
 from tests.support.paths import REPOSITORY_ROOT
 from turnstile_core.config import Settings
-from turnstile_core.domain.model_availability import ModelAvailabilityState
+from turnstile_core.domain.model_availability import (
+    ModelAvailabilityCommand,
+    ModelAvailabilityConflict,
+    ModelAvailabilityOperation,
+    ModelAvailabilityState,
+    ModelAvailabilityUnavailable,
+)
+from turnstile_core.integrations.apim_control_plane import (
+    PolicyCompilationError,
+    RetryablePublicationError,
+)
 from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_parent
 from turnstile_core.integrations.apim_policy_components import validate_parent_policy
 from turnstile_core.persistence.in_memory import InMemoryRepository
 from turnstile_core.security import CredentialCipher
 from turnstile_core.services.budget_settlement import BudgetScopeRepository
+
+
+@pytest.fixture(autouse=True)
+def clear_availability_context() -> Any:
+    function_app._model_availability_context.cache_clear()
+    yield
+    function_app._model_availability_context.cache_clear()
 
 
 @pytest.mark.parametrize("change", [
@@ -111,6 +131,206 @@ def test_protocol_enrollment_only_uses_enabled_target_configuration(
         ledger.__exit__.assert_called_once()
 
 
+def test_publisher_has_no_periodic_triggers() -> None:
+    queues = []
+    for function in function_app.app.get_functions():
+        trigger = function.get_trigger()
+        assert trigger is not None and trigger.type != "timerTrigger"
+        if trigger.type == "queueTrigger":
+            queues.append((function.get_function_name(), trigger.get_dict_repr()["queueName"]))
+    assert queues == [("process_publisher_work", "publisher-work")]
+    host = json.loads((REPOSITORY_ROOT / "functions/control_plane/host.json").read_text())
+    assert host["extensions"]["queues"] == {
+        "maxPollingInterval": "00:00:01", "visibilityTimeout": "00:03:00",
+    }
+
+
+@pytest.mark.parametrize(("kind", "handler", "delay"), [
+    ("directory_sync", "synchronize_directory", 0),
+    ("directory_projection", "project_directory_identities", 0),
+    ("user_gateway", "process_user_gateway_authorizations", 20),
+])
+@pytest.mark.parametrize("fails", [False, True])
+def test_directory_queue_work_uses_exact_identity_and_persistent_rescheduling(
+    monkeypatch: pytest.MonkeyPatch, kind: str, handler: str, delay: int, fails: bool,
+) -> None:
+    subject = UUID(int=6181)
+    settings = Settings.model_construct(
+        control_plane_enabled=True, client_gateway_enabled=True, directory_sync_enabled=True,
+        directory_identity_projection_enabled=True, database_url="unit-db",
+    )
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    operation = Mock(side_effect=RuntimeError("Unit work interrupted") if fails else None)
+    monkeypatch.setattr(function_app, handler, operation)
+    connection = MagicMock()
+    monkeypatch.setattr(psycopg, "connect", Mock(return_value=connection))
+    message = QueueMessage(body=json.dumps({"kind": kind, "work_id": str(subject)}))
+    if fails:
+        with pytest.raises(RuntimeError, match="Unit work interrupted"):
+            function_app.process_publisher_work(message)
+    else:
+        function_app.process_publisher_work(message)
+    operation.assert_called_once_with(subject)
+    connection.__enter__.return_value.execute.assert_called_once_with(
+        "SELECT schedule_directory_publisher_work(%s,%s,%s)",
+        (kind, subject, 30 if fails else delay),
+    )
+
+
+@pytest.mark.parametrize("kind", ["directory_sync", "directory_projection", "user_gateway"])
+def test_disabled_directory_queue_work_does_not_open_dependencies(
+    monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    monkeypatch.setattr(function_app, "get_settings", lambda: Settings.model_construct())
+    connect = Mock(side_effect=AssertionError("Disabled work must not open a database"))
+    monkeypatch.setattr(psycopg, "connect", connect)
+    function_app.process_publisher_work(QueueMessage(body=json.dumps({
+        "kind": kind, "work_id": str(UUID(int=6182)),
+    })))
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize("process", [None, "true", "false", "invalid"])
+@pytest.mark.parametrize("processed", [False, True])
+def test_availability_endpoint_processes_only_requested_approved_work(
+    monkeypatch: pytest.MonkeyPatch, process: str | None, processed: bool,
+) -> None:
+    import azure.functions as func
+
+    model_id = UUID(int=37)
+    runner = MagicMock(return_value=processed)
+    monkeypatch.setattr(function_app, "_run_model_availability", runner)
+    request = func.HttpRequest(
+        method="POST", url="https://unit.azurewebsites.net/api/model-availability/prepare",
+        params={"process": process} if process is not None else {},
+        route_params={"model_id": str(model_id)}, body=b"",
+    )
+    response = function_app.prepare_model_availability(request)
+    runner.assert_called_once_with(model_id=model_id, prepare=process != "true")
+    assert response.status_code == (204 if processed or process == "true" else 503)
+
+
+@pytest.mark.parametrize(("error", "expected"), [(LookupError("unknown"), 404),
+    (ModelAvailabilityConflict("revision"), 409)])
+def test_availability_endpoint_preserves_missing_and_conflicting_work(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, expected: int,
+) -> None:
+    import azure.functions as func
+
+    runner = MagicMock(side_effect=error)
+    monkeypatch.setattr(function_app, "_run_model_availability", runner)
+    request = func.HttpRequest(method="POST", url="https://unit.azurewebsites.net/prepare",
+        route_params={"model_id": str(UUID(int=37))}, body=b"")
+    assert function_app.prepare_model_availability(request).status_code == expected
+    runner.assert_called_once()
+
+
+@pytest.mark.parametrize(("kind", "handler"), [
+    ("publication", "publish_gateway_changes"),
+    ("availability", "synchronize_model_availability"),
+    ("release", "process_gateway_release_operations"),
+    ("native_gateway", "initialize_native_gateway_program"),
+    ("bootstrap", "publish_gateway_changes"),
+    ("invalid", None),
+])
+def test_publisher_work_message_invokes_only_its_bound_job(
+    monkeypatch: pytest.MonkeyPatch, kind: str, handler: str | None,
+) -> None:
+    subject = UUID(int=42)
+    monkeypatch.setattr(function_app, "get_settings", lambda: Settings.model_construct(
+        control_plane_enabled=True, gateway_publication_worker_enabled=True,
+        gateway_release_worker_enabled=True,
+    ))
+    message = MagicMock()
+    message.get_body.return_value = json.dumps({"kind": kind, "work_id": str(subject)}).encode()
+    handlers = (
+        "publish_gateway_changes", "synchronize_model_availability",
+        "process_gateway_release_operations", "initialize_native_gateway_program",
+    )
+    operations = {name: MagicMock() for name in handlers}
+    operations["initialize_native_gateway_program"].return_value = False
+    for name, operation in operations.items():
+        monkeypatch.setattr(function_app, name, operation)
+    if handler is None:
+        with pytest.raises(ValidationError):
+            function_app.process_publisher_work(message)
+    else:
+        function_app.process_publisher_work(message)
+    for name, operation in operations.items():
+        if name != handler:
+            operation.assert_not_called()
+        elif kind == "bootstrap":
+            operation.assert_called_once_with(bootstrap_target=subject)
+        else:
+            operation.assert_called_once_with(subject)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_publisher_work_keeps_an_unclaimed_message_for_the_same_job(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    subject = UUID(int=43)
+    message, connection = MagicMock(), MagicMock()
+    message.get_body.return_value = json.dumps({
+        "kind": "availability", "work_id": str(subject),
+    }).encode()
+    monkeypatch.setattr(function_app, "get_settings", lambda: Settings.model_construct(
+        control_plane_enabled=enabled, database_url="unit-db",
+    ))
+    worker = MagicMock(return_value=False)
+    monkeypatch.setattr(function_app, "synchronize_model_availability", worker)
+    connect = MagicMock(return_value=connection)
+    monkeypatch.setattr(psycopg, "connect", connect)
+    if not enabled:
+        with pytest.raises(RuntimeError, match="Publisher worker is not enabled"):
+            function_app.process_publisher_work(message)
+        worker.assert_not_called()
+        connect.assert_not_called()
+        return
+    function_app.process_publisher_work(message)
+    worker.assert_called_once_with(subject)
+    connection.__enter__.return_value.execute.assert_called_once_with(
+        "SELECT defer_unclaimed_publisher_work(%s, %s)", ("availability", subject),
+    )
+
+
+@pytest.mark.parametrize(("kind", "failure", "recheck"), [
+    ("native_gateway", PolicyCompilationError("Container still starting"), True),
+    ("native_gateway", None, True),
+    ("bootstrap", RetryablePublicationError("Writer busy"), True),
+    ("bootstrap", PolicyCompilationError("Wrong bound target"), False),
+])
+def test_native_recheck_and_bootstrap_retry_use_durable_delivery(
+    monkeypatch: pytest.MonkeyPatch, kind: str, failure: Exception | None, recheck: bool,
+) -> None:
+    subject = UUID(int=44)
+    message, connection = MagicMock(), MagicMock()
+    message.get_body.return_value = json.dumps({
+        "kind": kind, "work_id": str(subject),
+    }).encode()
+    monkeypatch.setattr(function_app, "get_settings", lambda: Settings.model_construct(
+        control_plane_enabled=True, gateway_publication_worker_enabled=True, database_url="unit-db",
+    ))
+    handler = MagicMock(return_value=True, side_effect=failure)
+    name = "initialize_native_gateway_program" if kind == "native_gateway" else (
+        "publish_gateway_changes"
+    )
+    monkeypatch.setattr(function_app, name, handler)
+    monkeypatch.setattr(psycopg, "connect", MagicMock(return_value=connection))
+    execute = connection.__enter__.return_value.execute
+    if recheck:
+        function_app.process_publisher_work(message)
+        assert execute.call_count == 1
+        query, parameters = execute.call_args.args
+        assert "INSERT INTO publisher_work_delivery" in query
+        assert "ON CONFLICT (kind, work_id) DO NOTHING" in query
+        assert parameters == (kind, subject)
+    else:
+        with pytest.raises(PolicyCompilationError, match="Wrong bound target"):
+            function_app.process_publisher_work(message)
+        execute.assert_not_called()
+
+
 @pytest.mark.parametrize("mode", ["off", "no_store", "no_migration"])
 def test_availability_timer_skips_unsupported_configuration(
     monkeypatch: pytest.MonkeyPatch, mode: str,
@@ -126,26 +346,28 @@ def test_availability_timer_skips_unsupported_configuration(
     monkeypatch.setattr(function_app, "create_repository", repository_factory)
     monkeypatch.setattr(function_app, "ModelAvailabilityCoordinator", coordinator)
     function_app.synchronize_model_availability(None)
-    function_app.refresh_model_availability_coverage(None)
-    function_app.renew_model_availability_proofs(None)
     coordinator.assert_not_called()
     if mode == "no_migration":
-        assert repository.close.call_count == 3
+        repository.close.assert_not_called()
     else:
         repository_factory.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["synchronize", "audit", "renew"])
+@pytest.mark.parametrize("prepare", [False, True])
 @pytest.mark.parametrize("fails", [False, True])
-def test_availability_timers_bind_scoped_clients_and_always_close_repository(
-    monkeypatch: pytest.MonkeyPatch, mode: str, fails: bool,
+@pytest.mark.parametrize("parallel", [False, True])
+def test_availability_work_reuses_context_and_closes_invocation_clients(
+    monkeypatch: pytest.MonkeyPatch, prepare: bool, fails: bool, parallel: bool,
 ) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     settings = Settings.model_construct(
         control_plane_enabled=True, ledger_table_endpoint="https://unit.table.core.windows.net",
         ledger_table_name="Unit",
     )
     repository, coordinator, worker, clients, configs, store = (MagicMock() for _index in range(6))
     repository.model_availability_supported.return_value = True
+    repository_factory = MagicMock(return_value=repository)
     coordinator_factory = MagicMock(return_value=coordinator)
     worker_factory = MagicMock(return_value=worker)
     config_factory = MagicMock(return_value=configs)
@@ -153,45 +375,164 @@ def test_availability_timers_bind_scoped_clients_and_always_close_repository(
     fixed_factory = MagicMock(return_value=fixed_routes)
     store_factory = MagicMock(return_value=store)
     monkeypatch.setattr(function_app, "get_settings", lambda: settings)
-    monkeypatch.setattr(function_app, "create_repository", lambda _settings: repository)
+    monkeypatch.setattr(function_app, "create_repository", repository_factory)
     monkeypatch.setattr(function_app, "apim_target_client_config_resolver", config_factory)
     monkeypatch.setattr(function_app, "AzureApimPublisherClientResolver", lambda _configs: clients)
     monkeypatch.setattr(function_app, "FixedRoutePublisherFactory", fixed_factory)
     monkeypatch.setattr(function_app, "ModelAvailabilityCoordinator", coordinator_factory)
     monkeypatch.setattr(function_app, "ModelAvailabilityWorker", worker_factory)
     monkeypatch.setattr(function_app, "TableStorageLedger", store_factory)
-    action = coordinator.refresh if mode != "synchronize" else worker.run_once
-    if fails:
-        action.side_effect = RuntimeError("unit failure")
-        with pytest.raises(RuntimeError, match="unit failure"):
-            function_app._run_model_availability(audit=mode == "audit", renew=mode == "renew")
+    model_id = UUID(int=37)
+    action = coordinator.prepare_model if prepare else worker.run_once
+
+    def invoke() -> None:
+        if fails:
+            action.side_effect = RuntimeError("unit failure")
+            with pytest.raises(RuntimeError, match="unit failure"):
+                function_app._run_model_availability(model_id=model_id, prepare=prepare)
+        else:
+            assert function_app._run_model_availability(model_id=model_id, prepare=prepare)
+
+    if parallel:
+        with ThreadPoolExecutor(max_workers=2) as calls:
+            tuple(calls.map(lambda _index: invoke(), range(2)))
     else:
-        function_app._run_model_availability(audit=mode == "audit", renew=mode == "renew")
-    repository.close.assert_called_once()
-    clients.close.assert_called_once()
-    assert config_factory.call_count == 2
+        invoke()
+        invoke()
+    repository.close.assert_not_called()
+    repository_factory.assert_called_once_with(settings, autocommit=True)
+    assert clients.close.call_count == 2
+    assert config_factory.call_count == 1
     assert all(call.args == (repository, settings) for call in config_factory.call_args_list)
     assert coordinator_factory.call_args.args == (
         repository, clients, settings.ledger_table_endpoint, "Unit",
     )
     callbacks = coordinator_factory.call_args.kwargs
     assert callbacks["fixed_program_verifier"] == fixed_routes.verify_availability
-    renewer = callbacks["fixed_program_renewer"]
-    assert renewer.func == fixed_routes.verify_availability
-    assert renewer.keywords == {"renew": True}
     assert fixed_factory.call_args.args == (repository, configs)
-    action.assert_called_once()
-    if mode != "synchronize":
+    assert action.call_count == 2
+    coordinator.refresh.assert_not_called()
+    if prepare:
         worker_factory.assert_not_called()
-        if mode == "renew":
-            coordinator.refresh.assert_called_once_with(renew=True)
-        else:
-            coordinator.refresh.assert_called_once_with()
+        assert all(call.args == (model_id,) for call in action.call_args_list)
     else:
         assert worker_factory.call_args.args[0] is repository
         assert worker_factory.call_args.args[2] == coordinator.verify
+        assert action.call_args.kwargs == {"model_id": model_id}
         assert worker_factory.call_args.args[1]() is store
         store_factory.assert_called_once_with(settings.ledger_table_endpoint, "Unit", timeout=2)
+
+@pytest.mark.parametrize("fault", [None, "actor", "command"])
+def test_availability_http_submission_keeps_exact_authorized_intent(
+    monkeypatch: pytest.MonkeyPatch, fault: str | None,
+) -> None:
+    from datetime import UTC, datetime
+
+    import azure.functions as func
+
+    model_id = UUID(int=37)
+    command = ModelAvailabilityCommand(enabled=False, expected_revision=1,
+                                       idempotency_key=UUID(int=38))
+    now = datetime.now(UTC)
+    operation = ModelAvailabilityOperation(id=UUID(int=39), model_id=model_id,
+        idempotency_key=command.idempotency_key, expected_revision=1, desired_revision=2,
+        desired_enabled=False, created_by="unit-owner", created_at=now, updated_at=now)
+    runner = MagicMock(return_value=operation)
+    monkeypatch.setattr(function_app, "_run_model_availability", runner)
+    body = {"command": {} if fault == "command" else command.model_dump(mode="json"),
+            "actor": "" if fault == "actor" else "unit-owner"}
+    request = func.HttpRequest(method="POST", url="https://unit.azurewebsites.net/prepare",
+        params={"submit": "true"}, route_params={"model_id": str(model_id)},
+        body=json.dumps(body).encode())
+    response = function_app.prepare_model_availability(request)
+    if fault:
+        assert response.status_code == 400
+        runner.assert_not_called()
+    else:
+        assert response.status_code == 202
+        assert ModelAvailabilityOperation.model_validate_json(response.get_body()) == operation
+        runner.assert_called_once_with(model_id=model_id, command=command, actor="unit-owner")
+
+
+def test_availability_submission_leaves_projection_to_the_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings.model_construct(control_plane_enabled=True,
+        ledger_table_endpoint="https://unit.table.core.windows.net", ledger_table_name="Unit")
+    repository, configurations, clients, coordinator, worker, service, operation = (
+        MagicMock() for _index in range(7)
+    )
+    repository.model_availability_supported.return_value = True
+    service.change.return_value = operation
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    monkeypatch.setattr(function_app, "_model_availability_context",
+                        lambda: (repository, configurations))
+    monkeypatch.setattr(function_app, "AzureApimPublisherClientResolver", lambda _: clients)
+    monkeypatch.setattr(function_app, "FixedRoutePublisherFactory", MagicMock())
+    monkeypatch.setattr(function_app, "ModelAvailabilityCoordinator",
+                        lambda *args, **kwargs: coordinator)
+    monkeypatch.setattr(function_app, "ModelAvailabilityWorker", lambda *args, **kwargs: worker)
+    service_factory = MagicMock(return_value=service)
+    monkeypatch.setattr(function_app, "ModelAvailabilityService", service_factory)
+    model_id = UUID(int=37)
+    command = ModelAvailabilityCommand(enabled=False, expected_revision=1,
+                                       idempotency_key=UUID(int=38))
+    assert function_app._run_model_availability(model_id=model_id, command=command,
+                                              actor="unit-owner") is operation
+    service_factory.assert_called_once_with(repository, prepare=coordinator.prepare_model)
+    service.change.assert_called_once_with(model_id, command, "unit-owner")
+    worker.run_once.assert_not_called()
+    repository.get_model_availability_operation.assert_not_called()
+    clients.close.assert_called_once()
+    repository.close.assert_not_called()
+
+
+@pytest.mark.parametrize("reachable", [False, True])
+def test_target_recovery_uses_gateway_verification_and_never_claims_models(
+    monkeypatch: pytest.MonkeyPatch, reachable: bool,
+) -> None:
+    target_id, model_id = UUID(int=45), UUID(int=46)
+    settings = Settings.model_construct(
+        control_plane_enabled=True, ledger_table_endpoint="https://unit.table.core.windows.net",
+    )
+    repository, coordinator, projection, worker = (MagicMock() for _ in range(4))
+    repository.claim_model_availability_target_recovery.return_value = ("a" * 64, {model_id: 2})
+    evidence = object()
+
+    def verify(target: UUID, digest: str, *, repair_projections: Any) -> Any:
+        assert (target, digest) == (target_id, "a" * 64)
+        if not reachable:
+            raise ModelAvailabilityUnavailable("Gateway is unavailable")
+        repair_projections()
+        return evidence
+
+    coordinator.verify_target.side_effect = verify
+    store = MagicMock()
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    monkeypatch.setattr(function_app, "_model_availability_context",
+                        lambda: (repository, MagicMock()))
+    monkeypatch.setattr(function_app, "AzureApimPublisherClientResolver", MagicMock())
+    monkeypatch.setattr(function_app, "FixedRoutePublisherFactory", MagicMock())
+    monkeypatch.setattr(function_app, "ModelAvailabilityCoordinator",
+                        MagicMock(return_value=coordinator))
+    monkeypatch.setattr(function_app, "ModelAvailabilityWorker", worker)
+    monkeypatch.setattr(function_app, "TableStorageLedger", MagicMock(return_value=store))
+    monkeypatch.setattr(function_app, "project_model_availability", projection)
+    message = QueueMessage(body=json.dumps({
+        "kind": "availability_target", "work_id": str(target_id),
+    }))
+    function_app.process_publisher_work(message)
+    repository.claim_model_availability_target_recovery.assert_called_once_with(target_id)
+    repository.claim_model_availability_task.assert_not_called()
+    worker.assert_not_called()
+    if reachable:
+        projection.assert_called_once_with(
+            repository, store.__enter__.return_value, model_id, expected_revision=2,
+        )
+        repository.finish_model_availability_target_recovery.assert_called_once_with(evidence)
+    else:
+        projection.assert_not_called()
+        repository.finish_model_availability_target_recovery.assert_not_called()
 
 
 def test_availability_projection_callback_uses_configured_store_and_closes_it(
@@ -216,6 +557,58 @@ def test_availability_projection_callback_uses_configured_store_and_closes_it(
             repository, settings.model_copy(update={"ledger_table_endpoint": None}), state.model_id,
         )
     assert store_factory.call_count == 1
+
+
+def test_disabled_directory_timers_do_not_build_dependencies(monkeypatch: Any) -> None:
+    settings = Settings.model_construct(
+        directory_sync_enabled=False,
+        directory_identity_projection_enabled=False,
+    )
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    function_app.synchronize_directory(UUID(int=6190))
+    function_app.project_directory_identities(UUID(int=6191))
+    function_app.process_user_gateway_authorizations(UUID(int=6192))
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_user_gateway_timer_uses_scoped_clients_and_closes_its_resources(
+    monkeypatch: pytest.MonkeyPatch, fails: bool,
+) -> None:
+    settings = Settings.model_construct(
+        control_plane_enabled=True, client_gateway_enabled=True,
+        database_url="postgresql:///isolated", ledger_table_endpoint="https://ledger.example.com",
+    )
+    repository, store, clients, worker, cipher = Mock(), Mock(), Mock(), Mock(), Mock()
+    projection = MagicMock()
+    target_id = UUID(int=456)
+    clients.resolve.return_value.client = Mock()
+    worker.run_once.side_effect = [{"grant_id": UUID(int=457), "status": "active"}, None]
+    worker_factory = Mock(return_value=worker)
+    if fails:
+        worker.refresh_authorizations.side_effect = RuntimeError("Projection unavailable")
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    monkeypatch.setattr(function_app, "create_repository", Mock(return_value=repository))
+    monkeypatch.setattr(function_app, "ClientGatewayStore", Mock(return_value=store))
+    monkeypatch.setattr(
+        function_app, "AzureApimPublisherClientResolver", Mock(return_value=clients),
+    )
+    monkeypatch.setattr(function_app, "apim_target_client_config_resolver", Mock())
+    monkeypatch.setattr(function_app, "GatewayUserGrantProjection", Mock(return_value=projection))
+    monkeypatch.setattr(function_app, "GatewayUserAuthorizationWorker", worker_factory)
+    monkeypatch.setattr(CredentialCipher, "from_settings", lambda _: cipher)
+    if fails:
+        with pytest.raises(RuntimeError, match="Projection unavailable"):
+            function_app.process_user_gateway_authorizations(UUID(int=457))
+    else:
+        function_app.process_user_gateway_authorizations(UUID(int=457))
+        publish = worker_factory.call_args.args[-1]
+        assert publish(target_id) is clients.resolve.return_value.client
+        clients.resolve.assert_called_once_with(target_id, include_probe_credentials=False)
+        assert worker.run_once.call_count == 2
+    repository.close.assert_called_once()
+    clients.close.assert_called_once()
+    store.close.assert_called_once()
+    projection.__exit__.assert_called_once()
 
 
 def test_disabled_publication_timer_does_not_build_dependencies(monkeypatch: Any) -> None:
@@ -582,6 +975,64 @@ def test_installed_budget_target_keeps_admission_guards(
             request.gateway_profile_id, repository, settings, ledger=ledger,
         )
     ledger.upsert.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "stop", ["completed", "no_progress", "deadline", "error", "other", "rollback"],
+)
+def test_release_integrity_event_drains_only_progress_in_its_work_window(
+    monkeypatch: pytest.MonkeyPatch, stop: str,
+) -> None:
+    from types import SimpleNamespace
+
+    operation_id = UUID(int=6192)
+    settings = Settings.model_construct(
+        control_plane_enabled=True, gateway_release_worker_enabled=True,
+        apim_target_registry_enabled=False,
+    )
+    repository, worker = MagicMock(), MagicMock()
+    def operation(status: str, entities: int, error: str | None = None) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=operation_id,
+            operation_kind="rollback" if stop in {"rollback", "other"} else "integrity_check",
+            status=SimpleNamespace(value=status),
+            checkpoint={} if stop == "other" else {
+                "route_integrity": {"entities": entities}, "route_integrity_attempt": entities,
+            },
+            error_code=error,
+        )
+
+    results = [operation("validating_dependencies", 1), operation("validating_dependencies", 2),
+               operation("succeeded", 3)]
+    if stop == "rollback":
+        results = [operation("validating_dependencies", step) for step in range(1, 7)]
+        results.append(operation("verifying_readback", 7))
+    elif stop == "no_progress":
+        results[1] = operation("validating_dependencies", 1)
+    elif stop == "error":
+        results[0] = operation("validating_dependencies", 1, "read_failed")
+    worker.run_once.side_effect = results
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    monkeypatch.setattr(function_app, "create_repository", lambda _: repository)
+    monkeypatch.setattr(function_app, "apim_target_client_config_resolver", MagicMock())
+    monkeypatch.setattr(function_app, "AzureApimPublisherClientResolver", MagicMock())
+    monkeypatch.setattr(function_app, "FixedRoutePublisherFactory", MagicMock())
+    monkeypatch.setattr(
+        function_app, "GatewayReleaseOperationWorker", MagicMock(return_value=worker),
+    )
+    monkeypatch.setattr(CredentialCipher, "from_settings", lambda _: None)
+    monkeypatch.setattr(function_app, "_parent_policy_overrides", lambda *args: {})
+    monkeypatch.setenv("CONTROL_PLANE_PARENT_POLICY_PATH", "/missing-unit-policy.xml")
+    times = iter([0, 61]) if stop == "deadline" else iter([0] * 8)
+    monkeypatch.setattr(function_app, "monotonic", lambda: next(times))
+
+    assert function_app.process_gateway_release_operations(operation_id) is True
+
+    expected = {"rollback": 7, "completed": 3, "no_progress": 2}.get(stop, 1)
+    assert worker.run_once.call_count == expected
+    assert all(call.kwargs["operation_id"] == operation_id
+               for call in worker.run_once.call_args_list)
+    repository.close.assert_called_once()
 
 
 def test_release_timer_wires_lazy_initialization_handler(monkeypatch: pytest.MonkeyPatch) -> None:

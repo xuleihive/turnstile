@@ -140,11 +140,15 @@ class GatewayPublicationWorker:
             )
 
     def run_once(
-        self, worker_id: str, lease_seconds: int = 180, max_attempts: int = 30
+        self, worker_id: str, lease_seconds: int = 180, max_attempts: int = 30,
+        *, publication_id: UUID | None = None,
     ) -> GatewayPublication | None:
         verification_deadline = monotonic() + 270
         worker_id = f"{worker_id}:{uuid4().hex}"
-        claimed = self._repository.claim_gateway_publication(worker_id, lease_seconds)
+        claimed = self._repository.claim_gateway_publication(
+            worker_id, lease_seconds,
+            **({"publication_id": publication_id} if publication_id else {}),
+        )
         if claimed is None:
             return None
         try:
