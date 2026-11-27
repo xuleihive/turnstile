@@ -107,6 +107,51 @@ def test_publisher_listener_uses_the_api_postgres_connection_health(
     )
 
 
+@pytest.mark.parametrize("bootstrap_target,installed", [
+    (UUID(int=79), False), (UUID(int=79), True), (None, True),
+])
+def test_publisher_relay_requests_program_sync_once_per_api_start(
+    monkeypatch: pytest.MonkeyPatch, bootstrap_target: UUID | None, installed: bool,
+) -> None:
+    pending: dict[UUID, PublisherWork] = {}
+    sent: list[PublisherWork] = []
+    installed_state = installed
+    drains = 0
+
+    async def execute(statement: str, parameters: tuple[UUID, ...] = ()) -> Mock:
+        if statement.lstrip().startswith("INSERT INTO publisher_work_delivery"):
+            subject, = parameters
+            pending.setdefault(subject, PublisherWork(kind="bootstrap", work_id=subject))
+        return Mock(fetchone=AsyncMock(return_value=(1,) if installed_state else None))
+
+    async def drain(_: psycopg.AsyncConnection, __: PublisherQueue) -> None:
+        nonlocal installed_state, drains
+        sent.extend(pending.values())
+        pending.clear()
+        installed_state = True
+        drains += 1
+        if drains == 1:
+            raise psycopg.OperationalError("Unit reconnect after delivery")
+        raise asyncio.CancelledError
+
+    connections = [AsyncMock(spec=psycopg.AsyncConnection) for _ in range(2)]
+    for connection in connections:
+        connection.__aenter__.return_value = connection
+        connection.execute.side_effect = execute
+    connect = AsyncMock(side_effect=connections)
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", connect)
+    monkeypatch.setattr("backend.services.publisher_delivery._send_pending", drain)
+    monkeypatch.setattr("backend.services.publisher_delivery.asyncio.sleep", AsyncMock())
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_relay("postgresql://nobody@127.0.0.1:1/unit", Mock(), bootstrap_target))
+
+    assert connect.await_count == 2
+    assert sent == (
+        [PublisherWork(kind="bootstrap", work_id=bootstrap_target)]
+        if bootstrap_target is not None else []
+    )
+
+
 def test_publisher_relays_drain_work_with_a_stale_listener_lock(
     pricing_postgres: tuple[str, Event], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
