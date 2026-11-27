@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 from __future__ import annotations
 
+import json
 from xml.etree import ElementTree as ET
 
 from .apim_policy_components import parse_policy
@@ -77,6 +78,62 @@ _ROUTER_FALLBACK_PLAN_XML = r"""var fbEvents = st[&quot;fallback_events&quot;] a
                   }"""
 
 
+_ROUTER_CATALOG_PERSON_IDENTITY_XML = '''string callerEmail = &quot;&quot;;
+                  bool hasPersonAuth = false;
+                  var delegHdr = context.Request.Headers.GetValueOrDefault(&quot;x-turnstile-delegation-token&quot;, &quot;&quot;).Trim();
+                  var authHdr = context.Request.Headers.GetValueOrDefault(&quot;Authorization&quot;, &quot;&quot;).Trim();
+                  if (!string.IsNullOrEmpty(delegHdr)) {
+                    hasPersonAuth = true;
+                    string rawTok = delegHdr.StartsWith(&quot;Bearer &quot;, StringComparison.OrdinalIgnoreCase) ? delegHdr.Substring(7).Trim() : delegHdr;
+                    if (rawTok.AsJwt() != null) {
+                      var rawUid = context.Request.Headers.GetValueOrDefault(&quot;x-user-id&quot;, &quot;&quot;).Trim().ToLowerInvariant();
+                      if (!string.IsNullOrEmpty(rawUid) &amp;&amp; rawUid != &quot;unattributed&quot;) {
+                        callerEmail = rawUid;
+                      }
+                    }
+                  } else if (authHdr.StartsWith(&quot;Bearer &quot;, StringComparison.OrdinalIgnoreCase)) {
+                    var jwt = authHdr.Substring(7).Trim().AsJwt();
+                    if (jwt != null) {
+                      hasPersonAuth = true;
+                      callerEmail = (jwt.Claims.GetValueOrDefault(&quot;preferred_username&quot;,
+                        jwt.Claims.GetValueOrDefault(&quot;upn&quot;,
+                          jwt.Claims.GetValueOrDefault(&quot;email&quot;, &quot;&quot;))) ?? &quot;&quot;).Trim().ToLowerInvariant();
+                    }
+                  }'''
+
+_ROUTER_CATALOG_PAGE = r'''@{ try {
+    var page = JObject.Parse((string)context.Variables["routerCatalogPage"]);
+    var reply = context.Variables.GetValueOrDefault<IResponse>("routerCatalogTableResp", null);
+    if ((bool?)page["ok"] != true || (int)page["pages"] >= 10 || reply == null
+        || reply.StatusCode != 200) { return "{\"ok\":false}"; }
+    var body = reply.Body.As<string>(preserveContent: true);
+    if (Encoding.UTF8.GetByteCount(body) > 1048576) { return "{\"ok\":false}"; }
+    var entities = JObject.Parse(body)["value"] as JArray;
+    var values = page["value"] as JArray;
+    if (entities == null || entities.Count > 1000 || values == null
+        || values.Count + entities.Count > 10000) { return "{\"ok\":false}"; }
+    foreach (var entity in entities) {
+        if (!(entity is JObject)) { return "{\"ok\":false}"; }
+        values.Add(entity.DeepClone());
+    }
+    var nextPartition = reply.Headers.GetValueOrDefault("x-ms-continuation-NextPartitionKey", "").Trim();
+    var nextRow = reply.Headers.GetValueOrDefault("x-ms-continuation-NextRowKey", "").Trim();
+    if (nextPartition == "" && nextRow != "") { return "{\"ok\":false}"; }
+    return new JObject(new JProperty("ok", true), new JProperty("pages", (int)page["pages"] + 1),
+        new JProperty("value", values),
+        new JProperty("next_partition", nextPartition == "" ? null : nextPartition),
+        new JProperty("next_row", nextRow == "" ? null : nextRow)).ToString(Newtonsoft.Json.Formatting.None);
+} catch { return "{\"ok\":false}"; } }'''
+
+_ROUTER_CATALOG_COMPLETE = r'''@{ try {
+    var page = JObject.Parse((string)context.Variables["routerCatalogPage"]);
+    return (bool?)page["ok"] == true && (int)page["pages"] >= 1 && (int)page["pages"] <= 10
+        && page["next_partition"]?.Type == JTokenType.Null
+        && page["next_row"]?.Type == JTokenType.Null && page["value"] is JArray
+        && !string.IsNullOrEmpty(context.Variables.GetValueOrDefault<string>("routerMergedCatalogBody", ""));
+} catch { return false; } }'''
+
+
 def _router_engine_templates(*, gateway_profile_id: str | None = None) -> tuple[str, str]:
     native = gateway_profile_id is not None
     components = {
@@ -87,6 +144,33 @@ def _router_engine_templates(*, gateway_profile_id: str | None = None) -> tuple[
         "__ROUTER_CANDIDATE_TARGET__": (
             ' if ((string)candDoc[&quot;gateway_profile_id&quot;] != &quot;'
             + str(gateway_profile_id) + '&quot;) { continue; }' if native else ""
+        ),
+        "__ROUTER_CATALOG_PERSON_IDENTITY__": (
+            'string callerEmail = &quot;&quot;; bool hasPersonAuth = false;'
+            if native else _ROUTER_CATALOG_PERSON_IDENTITY_XML
+        ),
+        "__ROUTER_CATALOG_TARGET__": (
+            ' if ((string)rDoc[&quot;gateway_profile_id&quot;] != &quot;'
+            + str(gateway_profile_id) + '&quot;) { continue; }' if native else ""
+        ),
+        "__ROUTER_CATALOG_TABLE__": (
+            'var entities = JObject.Parse((string)context.Variables[&quot;routerCatalogPage&quot;])[&quot;value&quot;] as JArray;\n'
+            '                  if (entities != null) {' if native else
+            'var tableResp = context.Variables.GetValueOrDefault&lt;IResponse&gt;(&quot;routerCatalogTableResp&quot;, null);\n'
+            '                  if (tableResp != null &amp;&amp; tableResp.StatusCode == 200) {\n'
+            '                    var entities = JObject.Parse(tableResp.Body.As&lt;string&gt;(preserveContent: true))[&quot;value&quot;] as JArray ?? new JArray();'
+        ),
+        "__ROUTER_CATALOG_CANDIDATES__": (
+            'var candIdsArr = rDoc[&quot;candidate_model_ids&quot;] as JArray;\n'
+            '                          if (candIdsArr == null || candIdsArr.Count == 0) { continue; }\n'
+            '                          {' if native else
+            'if (allowedBaseIds.Count &gt; 0 &amp;&amp; rDoc[&quot;candidate_model_ids&quot;] is JArray candIdsArr &amp;&amp; candIdsArr.Count &gt; 0) {'
+        ),
+        "__ROUTER_CATALOG_REQUIRED_DOCUMENT__": (
+            ' if (string.IsNullOrEmpty(docStr)) { return &quot;&quot;; }' if native else ""
+        ),
+        "__ROUTER_CATALOG_PARSE_FAILURE__": (
+            ' return &quot;&quot;; ' if native else ""
         ),
         "__ROUTER_FALLBACK_PLAN__": (
             'st[&quot;needs_outbound_fallback&quot;] = false;'
@@ -100,14 +184,9 @@ def _router_engine_templates(*, gateway_profile_id: str | None = None) -> tuple[
     return inbound, outbound
 
 
-def fixed_router_operation_stages(
+def _bound_router_engine_templates(
   ledger_table_endpoint: str, ledger_table_name: str, api_id: str, gateway_profile_id: str,
-  *, logger_id: str = "__LOGGER_ID__", usage_identity: str = "__ROUTER_USAGE_IDENTITY__",
-) -> tuple[ET.Element, ET.Element]:
-  from copy import deepcopy
-
-  from .apim_budget_execution import pre_dispatch_denial_event
-
+) -> tuple[str, str]:
   replacements = {
     "__LEDGER_TABLE_ENDPOINT__": ledger_table_endpoint.rstrip("/"),
     "__LEDGER_TABLE_NAME__": ledger_table_name, "__API_ID__": api_id,
@@ -117,6 +196,112 @@ def fixed_router_operation_stages(
   for name, value in replacements.items():
     inbound_xml = inbound_xml.replace(name, value)
     outbound_xml = outbound_xml.replace(name, value)
+  return inbound_xml, outbound_xml
+
+
+def fixed_router_catalog_stage(
+  ledger_table_endpoint: str, ledger_table_name: str, api_id: str, gateway_profile_id: str,
+  models_path: str,
+) -> ET.Element:
+  from copy import deepcopy
+
+  inbound_xml, _ = _bound_router_engine_templates(
+    ledger_table_endpoint, ledger_table_name, api_id, gateway_profile_id,
+  )
+  root = ET.fromstring(inbound_xml)
+  branch = next(node for node in root.iter("when")
+    if node.find("send-request[@response-variable-name='routerInternalCatalogResp']") is not None)
+  stage = ET.Element("choose")
+  branch = deepcopy(branch)
+  branch.set("condition", '@(context.Operation.Id == "models" && context.Request.Method == "GET" '
+    '&& context.Subscription != null '
+    '&& !context.Subscription.Id.EndsWith("-publisher-probe", StringComparison.OrdinalIgnoreCase) '
+    '&& !string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault('
+    '"Ocp-Apim-Subscription-Key", "")) '
+    '&& string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("Authorization", "")) '
+    '&& string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault('
+    '"x-turnstile-delegation-token", "")) '
+    '&& !context.Request.Headers.ContainsKey("x-turnstile-availability-probe") '
+    '&& !context.Request.Headers.ContainsKey("x-turnstile-internal-catalog"))')
+  catalog_url = branch.find("send-request/set-url")
+  assert catalog_url is not None
+  catalog_url.text = ('@{ return "https://" + context.Request.OriginalUrl.Host + "/" '
+    '+ context.Api.Path.Trim(\'/\') + ' + json.dumps(models_path) + '; }')
+  table_read = branch.find(".//send-request[@response-variable-name='routerCatalogTableResp']")
+  assert table_read is not None
+  owner = next(node for node in branch.iter() if table_read in list(node))
+  owner.remove(table_read)
+  completed = list(owner)
+  for node in completed:
+    owner.remove(node)
+  ET.SubElement(owner, "set-variable", {
+    "name": "routerCatalogPage", "value": '{"ok":true,"pages":0,"value":[]}',
+  })
+  pages = ET.SubElement(owner, "retry", {
+    "count": "9", "interval": "0", "first-fast-retry": "true",
+    "condition": '@((bool?)JObject.Parse((string)context.Variables["routerCatalogPage"])["ok"] == true '
+      '&& JObject.Parse((string)context.Variables["routerCatalogPage"])["next_partition"]?.Type == JTokenType.String)',
+  })
+  url = table_read.find("set-url")
+  assert url is not None
+  url.text = r'''@{
+    var page = JObject.Parse((string)context.Variables["routerCatalogPage"]);
+    var url = "__LEDGER_TABLE_ENDPOINT__/__LEDGER_TABLE_NAME__()?$filter="
+        + Uri.EscapeDataString("PartitionKey eq 'model-router|v1'") + "&$top=1000";
+    if (page["next_partition"]?.Type == JTokenType.String) {
+        url += "&NextPartitionKey=" + Uri.EscapeDataString((string)page["next_partition"]);
+    }
+    if (page["next_row"]?.Type == JTokenType.String) {
+        url += "&NextRowKey=" + Uri.EscapeDataString((string)page["next_row"]);
+    }
+    return url;
+}'''.replace("__LEDGER_TABLE_ENDPOINT__", ledger_table_endpoint.rstrip("/")).replace(
+    "__LEDGER_TABLE_NAME__", ledger_table_name)
+  pages.append(table_read)
+  ET.SubElement(pages, "set-variable", {"name": "routerCatalogPage", "value": _ROUTER_CATALOG_PAGE})
+  merged_body = next(node for node in completed if node.get("name") == "routerMergedCatalogBody")
+  completed.remove(merged_body)
+  owner.append(merged_body)
+  ET.SubElement(owner, "set-variable", {
+    "name": "routerCatalogComplete", "value": _ROUTER_CATALOG_COMPLETE,
+  })
+  denied = ET.SubElement(ET.SubElement(owner, "choose"), "when", {
+    "condition": '@(!context.Variables.GetValueOrDefault<bool>("routerCatalogComplete", false))',
+  })
+  response = ET.SubElement(denied, "return-response")
+  ET.SubElement(response, "set-status", {"code": "502", "reason": "Bad Gateway"})
+  header = ET.SubElement(response, "set-header", {"name": "Content-Type", "exists-action": "override"})
+  ET.SubElement(header, "value").text = "application/json"
+  ET.SubElement(response, "set-body").text = '@(new JObject(new JProperty("error", new JObject(' \
+    'new JProperty("code", "router_catalog_unavailable"), ' \
+    'new JProperty("request_id", context.RequestId.ToString())))).ToString(Newtonsoft.Json.Formatting.None))'
+  for node in completed:
+    owner.append(node)
+  internal_catalog = branch.find("choose")
+  assert internal_catalog is not None
+  failed = ET.SubElement(ET.SubElement(internal_catalog, "otherwise"), "choose")
+  available = ET.SubElement(failed, "when", {
+    "condition": '@(context.Variables.GetValueOrDefault<IResponse>("routerInternalCatalogResp", null) != null)',
+  })
+  ET.SubElement(available, "return-response", {
+    "response-variable-name": "routerInternalCatalogResp",
+  })
+  ET.SubElement(failed, "otherwise").append(deepcopy(response))
+  stage.append(branch)
+  return stage
+
+
+def fixed_router_operation_stages(
+  ledger_table_endpoint: str, ledger_table_name: str, api_id: str, gateway_profile_id: str,
+  *, logger_id: str = "__LOGGER_ID__", usage_identity: str = "__ROUTER_USAGE_IDENTITY__",
+) -> tuple[ET.Element, ET.Element]:
+  from copy import deepcopy
+
+  from .apim_budget_execution import pre_dispatch_denial_event
+
+  inbound_xml, outbound_xml = _bound_router_engine_templates(
+    ledger_table_endpoint, ledger_table_name, api_id, gateway_profile_id,
+  )
   inbound_root = ET.fromstring(inbound_xml)
   branch = next(node for node in inbound_root.iter("when")
           if node.find("set-variable[@name='routerRequestedModel']") is not None)
@@ -546,44 +731,21 @@ _INBOUND_ROUTER_ENGINE_XML = r"""<inbound>
                     if (!string.IsNullOrEmpty((string)mObj[&quot;model_id&quot;])) { allowedBaseIds.Add((string)mObj[&quot;model_id&quot;]); }
                     if (!string.IsNullOrEmpty((string)mObj[&quot;id&quot;])) { allowedBaseIds.Add((string)mObj[&quot;id&quot;]); }
                   }
-                  string callerEmail = &quot;&quot;;
-                  bool hasPersonAuth = false;
-                  var delegHdr = context.Request.Headers.GetValueOrDefault(&quot;x-turnstile-delegation-token&quot;, &quot;&quot;).Trim();
-                  var authHdr = context.Request.Headers.GetValueOrDefault(&quot;Authorization&quot;, &quot;&quot;).Trim();
-                  if (!string.IsNullOrEmpty(delegHdr)) {
-                    hasPersonAuth = true;
-                    string rawTok = delegHdr.StartsWith(&quot;Bearer &quot;, StringComparison.OrdinalIgnoreCase) ? delegHdr.Substring(7).Trim() : delegHdr;
-                    if (rawTok.AsJwt() != null) {
-                      var rawUid = context.Request.Headers.GetValueOrDefault(&quot;x-user-id&quot;, &quot;&quot;).Trim().ToLowerInvariant();
-                      if (!string.IsNullOrEmpty(rawUid) &amp;&amp; rawUid != &quot;unattributed&quot;) {
-                        callerEmail = rawUid;
-                      }
-                    }
-                  } else if (authHdr.StartsWith(&quot;Bearer &quot;, StringComparison.OrdinalIgnoreCase)) {
-                    var jwt = authHdr.Substring(7).Trim().AsJwt();
-                    if (jwt != null) {
-                      hasPersonAuth = true;
-                      callerEmail = (jwt.Claims.GetValueOrDefault(&quot;preferred_username&quot;,
-                        jwt.Claims.GetValueOrDefault(&quot;upn&quot;,
-                          jwt.Claims.GetValueOrDefault(&quot;email&quot;, &quot;&quot;))) ?? &quot;&quot;).Trim().ToLowerInvariant();
-                    }
-                  }
+                  __ROUTER_CATALOG_PERSON_IDENTITY__
                   string rawSubId = context.Subscription != null ? (context.Subscription.Id ?? &quot;&quot;) : &quot;&quot;;
                   int subSlash = rawSubId.LastIndexOf('/');
                   string subKeyId = (subSlash &gt;= 0 ? rawSubId.Substring(subSlash + 1) : rawSubId).Trim().ToLowerInvariant();
                   var merged = new JArray();
-                  var tableResp = context.Variables.GetValueOrDefault&lt;IResponse&gt;(&quot;routerCatalogTableResp&quot;, null);
-                  if (tableResp != null &amp;&amp; tableResp.StatusCode == 200) {
-                    var entities = JObject.Parse(tableResp.Body.As&lt;string&gt;(preserveContent: true))[&quot;value&quot;] as JArray ?? new JArray();
+                  __ROUTER_CATALOG_TABLE__
                     var routerItems = new List&lt;JObject&gt;();
                     var seenRouterIds = new HashSet&lt;string&gt;(StringComparer.OrdinalIgnoreCase);
                     foreach (var token in entities) {
                       var ent = token as JObject;
                       if (ent == null || (bool?)ent[&quot;PrimaryEntry&quot;] != true || (string)ent[&quot;Status&quot;] != &quot;published&quot;) { continue; }
                       var candidateDocs = new List&lt;JObject&gt;();
-                      var docStr = (string)ent[&quot;Document&quot;];
+                      var docStr = (string)ent[&quot;Document&quot;];__ROUTER_CATALOG_REQUIRED_DOCUMENT__
                       if (!string.IsNullOrEmpty(docStr)) {
-                        try { candidateDocs.Add(JObject.Parse(docStr)); } catch {}
+                        try { candidateDocs.Add(JObject.Parse(docStr)); } catch {__ROUTER_CATALOG_PARSE_FAILURE__}
                       }
                       var altStr = (string)ent[&quot;AlternateDocuments&quot;];
                       if (!string.IsNullOrEmpty(altStr)) {
@@ -596,9 +758,9 @@ _INBOUND_ROUTER_ENGINE_XML = r"""<inbound>
                               candidateDocs.Add(JObject.Parse((string)altTok));
                             }
                           }
-                        } catch {}
+                        } catch {__ROUTER_CATALOG_PARSE_FAILURE__}
                       }
-                      foreach (var rDoc in candidateDocs) {
+                      foreach (var rDoc in candidateDocs) {__ROUTER_CATALOG_TARGET__
                         string rid = ((string)rDoc[&quot;router_id&quot;] ?? &quot;&quot;).Trim();
                         if (!string.IsNullOrEmpty(rid) &amp;&amp; !seenRouterIds.Add(rid)) { continue; }
                         if (hasPersonAuth) {
@@ -613,7 +775,7 @@ _INBOUND_ROUTER_ENGINE_XML = r"""<inbound>
                           if (allowedSubs == null || string.IsNullOrEmpty(subKeyId) || !allowedSubs.Values&lt;string&gt;().Any(s =&gt; string.Equals((s ?? &quot;&quot;).Trim(), subKeyId, StringComparison.OrdinalIgnoreCase))) {
                             continue;
                           }
-                          if (allowedBaseIds.Count &gt; 0 &amp;&amp; rDoc[&quot;candidate_model_ids&quot;] is JArray candIdsArr &amp;&amp; candIdsArr.Count &gt; 0) {
+                          __ROUTER_CATALOG_CANDIDATES__
                             var candsMap = rDoc[&quot;candidates_by_id&quot;] as JObject;
                             bool allCandsAllowed = true;
                             foreach (var cidTok in candIdsArr) {

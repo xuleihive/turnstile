@@ -280,6 +280,7 @@ def _validate_program_cutover(
         auxiliary_operation,
         fixed_operation,
         installed_route_binding,
+        models_operation,
         prepare_budget_delegation_upgrade,
         refresh_fixed_budget_execution_policy,
         retired_operation,
@@ -369,9 +370,9 @@ def _validate_program_cutover(
             elif pool_binding is not None:
                 original = parse_policy(
                     retired_operation() if name in installed.retired_operations else
+                    models_operation(pool_binding) if name == "models" else
                     auxiliary_operation() if name in {
-                        "models", "storage-route-program-probe",
-                        "storage-route-configuration-probe",
+                        "storage-route-program-probe", "storage-route-configuration-probe",
                     } else fixed_operation(
                         name, pool_binding, logger_id=eventhub_logger_id(parent),
                         usage_identity=usage_identity_expression(parent),

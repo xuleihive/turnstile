@@ -154,7 +154,7 @@ sealed class Context {
             new JProperty("body", (string)source["response"] ?? "{}")));
     Operation = new Operation { Id = (string)source["operation"] ?? "responses" };
     Subscription = (bool?)source["subscription"] == true
-      ? new Subscription { Id = "unit-subscription" } : null;
+      ? new Subscription { Id = (string)source["subscription_id"] ?? "unit-subscription" } : null;
     if (source["headers"] is JObject) {
       foreach (var item in ((JObject)source["headers"]).Properties()) {
         Request.Headers[item.Name] = (string)item.Value;
@@ -1199,6 +1199,323 @@ def test_native_router_keeps_other_owner_name_access_after_stale_backfill(
         assert planned["selected_candidate"]["model_id"]
 
 
+def native_router_catalog_policy(models_path: str = "/v1/models") -> ET.Element:
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_fixed_program
+
+    plan = onboarding_plan(service_tier="StandardV2")
+    program = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(),
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    assert program.binding.router_enabled
+    if models_path != program.binding.models_path:
+        return ET.fromstring(storage_routes.models_operation(
+            program.binding.model_copy(update={"models_path": models_path}),
+        ))
+    return ET.fromstring(dict(program.operation_policies)["models"])
+
+
+def test_router_enabled_models_operation_merges_routers_before_fixed_catalog_returns() -> None:
+    inbound = native_router_catalog_policy().find("inbound")
+    assert inbound is not None
+    stage = next(
+        (child for child in inbound
+         if child.find(".//set-variable[@name='routerMergedCatalogBody']") is not None),
+        None,
+    )
+    assert stage is not None, "Router-enabled models operation omits the published Router catalogue"
+    inherited = inbound.find("base")
+    assert inherited is not None
+    assert list(inbound).index(stage) < list(inbound).index(inherited)
+    merged = stage.find(".//set-variable[@name='routerMergedCatalogBody']")
+    complete = stage.find(".//set-variable[@name='routerCatalogComplete']")
+    assert merged is not None and complete is not None
+    owner = next(node for node in stage.iter() if merged in list(node))
+    failure = next(node for node in owner
+                   if node.find(".//set-status[@code='502']") is not None)
+    success = next(node for node in owner
+                   if node.find(".//set-status[@code='200']") is not None)
+    children = list(owner)
+    assert children.index(merged) < children.index(complete) < children.index(failure)
+    assert children.index(failure) < children.index(success)
+
+
+def native_router_catalog_expressions(models_path: str = "/v1/models") -> dict[str, str]:
+    policy = native_router_catalog_policy(models_path)
+    expressions = {
+        node.attrib["name"]: node.attrib["value"]
+        for node in policy.iter("set-variable")
+        if node.attrib["value"].startswith("@")
+    }
+    guard = policy.find("./inbound/choose/when")
+    assert guard is not None
+    expressions["catalogCondition"] = guard.attrib["condition"]
+    internal_catalog = guard.find("choose/when")
+    assert internal_catalog is not None
+    expressions["internalCatalogSuccess"] = internal_catalog.attrib["condition"]
+    forwarded = guard.find("choose/otherwise/choose/when")
+    if forwarded is not None:
+        expressions["internalCatalogResponsePresent"] = forwarded.attrib["condition"]
+    url = policy.find(
+        ".//send-request[@response-variable-name='routerInternalCatalogResp']/set-url",
+    )
+    assert url is not None and url.text is not None
+    expressions["catalogUrl"] = url.text
+    page_url = policy.find(
+        ".//send-request[@response-variable-name='routerCatalogTableResp']/set-url",
+    )
+    assert page_url is not None and page_url.text is not None
+    expressions["routerCatalogUrl"] = page_url.text
+    failure = next(node for node in policy.iter("when")
+                   if node.find("./return-response/set-status[@code='502']") is not None)
+    expressions["catalogFailureCondition"] = failure.attrib["condition"]
+    return expressions
+
+
+@pytest.mark.parametrize("status", [None, 401, 403, 503])
+def test_fixed_router_catalog_internal_failures_never_fall_through_to_physical_success(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, status: int | None,
+) -> None:
+    expressions = native_router_catalog_expressions()
+    variables = {} if status is None else {
+        "routerInternalCatalogResp": {
+            "__response": True, "status": status, "headers": {},
+            "body": '{"error":{"code":"unit-catalog-denied"}}',
+        },
+    }
+    assert run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["internalCatalogSuccess"]),
+        "body": "{}", "operation": "models", "variables": variables,
+    }])[0] is False
+    policy = native_router_catalog_policy()
+    fallback = policy.find("./inbound/choose/when/choose/otherwise/choose")
+    assert fallback is not None, "Internal catalogue failure falls through to a physical-only 200"
+    forwarded = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["internalCatalogResponsePresent"]),
+        "body": "{}", "operation": "models", "variables": variables,
+    }])[0]
+    assert forwarded is (status is not None)
+    response = fallback.find("when/return-response" if forwarded else "otherwise/return-response")
+    assert response is not None
+    if forwarded:
+        assert response.attrib == {"response-variable-name": "routerInternalCatalogResp"}
+        assert not list(response)
+    else:
+        code = response.find("set-status")
+        body = response.find("set-body")
+        assert code is not None and code.attrib["code"] == "502"
+        assert body is not None and "router_catalog_unavailable" in (body.text or "")
+
+
+@pytest.mark.parametrize("headers,subscription_id,allowed", [
+    ({"Ocp-Apim-Subscription-Key": "unit-only-key"}, "unit-subscription", True),
+    ({}, "unit-subscription", False),
+    ({"Ocp-Apim-Subscription-Key": "unit-only-key", "Authorization": "Bearer opaque"},
+     "unit-subscription", False),
+    ({"Ocp-Apim-Subscription-Key": "unit-only-key", "x-turnstile-delegation-token": "opaque"},
+     "unit-subscription", False),
+    ({"Ocp-Apim-Subscription-Key": "unit-only-key", "x-turnstile-internal-catalog": "1"},
+     "unit-subscription", False),
+    ({"Ocp-Apim-Subscription-Key": "unit-only-key", "x-turnstile-availability-probe": "1"},
+     "unit-subscription", False),
+    ({"Ocp-Apim-Subscription-Key": "unit-only-key"}, "unit-publisher-probe", False),
+])
+def test_fixed_router_catalog_preserves_probe_and_other_auth_modes(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    headers: dict[str, str], subscription_id: str, allowed: bool,
+) -> None:
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(native_router_catalog_expressions()["catalogCondition"]),
+        "body": "{}", "method": "GET", "operation": "models",
+        "subscription": True, "subscription_id": subscription_id,
+        "headers": headers, "variables": {},
+    }])[0]
+    assert result is allowed
+
+
+@pytest.mark.parametrize("fault", [
+    None, "subscription", "candidate", "gateway", "empty-base",
+    "bad-version", "bad-document", "empty-document",
+])
+def test_fixed_router_catalog_preserves_models_and_excludes_unauthorized_routers(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, fault: str | None,
+) -> None:
+    from tests.backend.model_platform.test_apim_onboarding import onboarding_plan
+
+    document = {
+        "router_id": str(UUID(int=931)),
+        "router_name": "Published Router",
+        "gateway_profile_id": "foreign" if fault == "gateway"
+        else str(onboarding_plan().gateway_profile_id),
+        "router_version": 1,
+        "allowed_subscription_ids": ["other" if fault == "subscription" else "unit-subscription"],
+        "candidate_model_ids": ["missing" if fault == "candidate" else _CODE_MODEL],
+        "candidates_by_id": {_CODE_MODEL: {"apim_alias": "published-model"}},
+        "definition": {"nodes": []},
+    }
+    if fault == "bad-version":
+        document["router_version"] = "bad"
+    encoded = (
+        "invalid-json" if fault == "bad-document"
+        else "" if fault == "empty-document" else json.dumps(document)
+    )
+    entity = {"PrimaryEntry": True, "Status": "published", "Document": encoded}
+    model = {
+        "id": "published-model", "model_id": _CODE_MODEL,
+        "object": "model", "owned_by": "turnstile",
+    }
+    expressions = native_router_catalog_expressions()
+    expression = expressions["routerMergedCatalogBody"]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expression),
+        "body": "{}",
+        "method": "GET",
+        "operation": "models",
+        "subscription": True,
+        "headers": {"Ocp-Apim-Subscription-Key": "unit-only-key"},
+        "variables": {
+            "routerCatalogPage": '{"ok":true,"pages":0,"value":[]}',
+            "routerInternalCatalogResp": {
+                "__response": True, "status": 200, "headers": {},
+                "body": json.dumps({"data": [] if fault == "empty-base" else [model]}),
+            },
+            "routerCatalogTableResp": {
+                "__response": True, "status": 200, "headers": {},
+                "body": json.dumps({"value": [entity]}),
+            },
+        },
+        "steps": [{
+            "variable": "routerCatalogPage",
+            "expression": expression_id(expressions["routerCatalogPage"]),
+        }],
+    }])[0]
+    if fault in {"bad-version", "bad-document", "empty-document"}:
+        assert result == ""
+        ready = run_cases(compiled_expressions, tmp_path, [{
+            "expression": expression_id(expressions["routerCatalogComplete"]),
+            "body": "{}", "operation": "models", "variables": {
+                "routerMergedCatalogBody": result,
+                "routerCatalogPage": json.dumps({
+                    "ok": True, "pages": 1, "value": [entity],
+                    "next_partition": None, "next_row": None,
+                }),
+            },
+        }])[0]
+        assert ready is False
+        assert run_cases(compiled_expressions, tmp_path, [{
+            "expression": expression_id(expressions["catalogFailureCondition"]),
+            "body": "{}", "operation": "models",
+            "variables": {"routerCatalogComplete": ready},
+        }])[0] is True
+        return
+    data = json.loads(result)["data"]
+    if fault == "empty-base":
+        assert data == []
+    else:
+        assert model in data
+    routers = [item for item in data if item.get("type") == "model_router"]
+    assert [item["id"] for item in routers] == (["Published Router"] if fault is None else [])
+
+
+@pytest.mark.parametrize("models_path", ["/models", "/v1/models"])
+def test_fixed_router_catalog_internal_request_uses_the_bound_models_path(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, models_path: str,
+) -> None:
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(native_router_catalog_expressions(models_path)["catalogUrl"]),
+        "body": "{}", "method": "GET", "operation": "models",
+        "subscription": True, "variables": {},
+    }])[0]
+    assert result == "https://unit.azure-api.net/turnstile" + models_path
+
+
+@pytest.mark.parametrize("status,continuation,complete", [
+    (200, {}, True),
+    (200, {"x-ms-continuation-NextPartitionKey": "model-router|v1",
+           "x-ms-continuation-NextRowKey": "router:next"}, False),
+    (503, {}, False),
+])
+def test_fixed_router_catalog_never_accepts_failed_or_incomplete_table_reads(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    status: int, continuation: dict[str, str], complete: bool,
+) -> None:
+    expressions = native_router_catalog_expressions()
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["routerCatalogComplete"]),
+        "body": "{}", "method": "GET", "operation": "models", "subscription": True,
+        "variables": {
+            "routerCatalogPage": '{"ok":true,"pages":0,"value":[]}',
+            "routerMergedCatalogBody": "{}",
+            "routerCatalogTableResp": {
+                "__response": True, "status": status, "headers": continuation,
+                "body": '{"value":[]}',
+            },
+        },
+        "steps": [{
+            "variable": "routerCatalogPage",
+            "expression": expression_id(expressions["routerCatalogPage"]),
+        }],
+    }])[0]
+    assert result is complete
+    policy = native_router_catalog_policy()
+    assert policy.find(".//set-status[@code='502']") is not None
+
+
+def test_fixed_router_catalog_combines_all_pages_before_returning(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    expressions = native_router_catalog_expressions()
+    state = '{"ok":true,"pages":0,"value":[]}'
+    for index in range(2):
+        state = run_cases(compiled_expressions, tmp_path, [{
+            "expression": expression_id(expressions["routerCatalogPage"]),
+            "body": "{}", "operation": "models", "variables": {
+                "routerCatalogPage": state,
+                "routerCatalogTableResp": {
+                    "__response": True, "status": 200,
+                    "headers": {
+                        "x-ms-continuation-NextPartitionKey": "model-router|v1",
+                        "x-ms-continuation-NextRowKey": "router:next",
+                    } if index == 0 else {},
+                    "body": json.dumps({"value": [{"RowKey": f"router:{index}"}]}),
+                },
+            },
+        }])[0]
+    result = json.loads(state)
+    assert result["value"] == [{"RowKey": "router:0"}, {"RowKey": "router:1"}]
+    assert run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["routerCatalogComplete"]),
+        "body": "{}", "operation": "models",
+        "variables": {"routerCatalogPage": state, "routerMergedCatalogBody": "{}"},
+    }])[0] is True
+
+
+def test_fixed_router_catalog_page_request_preserves_continuation_tokens(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(native_router_catalog_expressions()["routerCatalogUrl"]),
+        "body": "{}", "operation": "models", "variables": {
+            "routerCatalogPage": json.dumps({
+                "ok": True, "pages": 1, "value": [],
+                "next_partition": "model-router|v1", "next_row": "router:a+b/next",
+            }),
+        },
+    }])[0]
+    query = parse_qs(urlparse(result).query)
+    assert query["NextPartitionKey"] == ["model-router|v1"]
+    assert query["NextRowKey"] == ["router:a+b/next"]
+    assert query["$top"] == ["1000"]
+
+
 @pytest.mark.parametrize("mode,version,subscription,person,allowed", [
     ("active", 2, False, False, True), ("active", 1, False, False, False),
     ("paused", 2, False, True, False), ("paused", 2, True, False, False),
@@ -1245,6 +1562,8 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     expressions.update(application_tpm_expressions().values())
     expressions.update(application_attribution_expressions().values())
     expressions.update(native_router_expressions().values())
+    for models_path in ("/models", "/v1/models"):
+        expressions.update(native_router_catalog_expressions(models_path).values())
     expressions.update(business_denial_expressions().values())
     expressions.add(text_usage_expression())
     expressions.update(value for name, value in vars(availability).items()

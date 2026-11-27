@@ -3017,7 +3017,8 @@ def upgrade_fixed_pool_program(
             fixed_operation(name, enabled, logger_id=eventhub_logger_id(root),
                             usage_identity=usage_identity_expression(root))
             if name in FIXED_OPERATIONS else
-            retired_operation() if name in binding.retired_operations else auxiliary_operation()
+            retired_operation() if name in binding.retired_operations else
+            models_operation(enabled) if name == "models" else auxiliary_operation()
         ) for name, _, _ in contracts
     }
     digest = fixed_program_digest(
@@ -3164,6 +3165,20 @@ def auxiliary_operation() -> str:
     return serialize_policy(root)
 
 
+def models_operation(binding: FixedRouteBinding) -> str:
+    root = parse_policy(auxiliary_operation())
+    if binding.router_enabled:
+        from .apim_router_global_policy import fixed_router_catalog_stage
+
+        inbound = root.find("inbound")
+        assert inbound is not None
+        inbound.insert(0, fixed_router_catalog_stage(
+            binding.ledger_table_endpoint, binding.ledger_table_name,
+            binding.scope.api_id, binding.scope.target_id, binding.models_path,
+        ))
+    return serialize_policy(root)
+
+
 def retired_operation() -> str:
     from .apim_model_availability import retired_availability_denial
 
@@ -3299,7 +3314,9 @@ def compile_fixed_route_program(
         if name != "microsoft-decision" or binding.decision_enabled
     }
     operations.update(
-        {name: compact_fixed_policy(auxiliary_operation()) for name in AUXILIARY_OPERATIONS}
+        {name: compact_fixed_policy(
+            models_operation(binding) if name == "models" else auxiliary_operation(),
+        ) for name in AUXILIARY_OPERATIONS}
     )
     operations.update({
         name: compact_fixed_policy(retired_operation()) for name in sorted(binding.retired_operations)
@@ -3367,7 +3384,8 @@ def validate_fixed_route_program(
             fixed_operation(name, expected, logger_id=eventhub_logger_id(baseline_root),
                             usage_identity=usage_identity_expression(baseline_root))
             if name in FIXED_OPERATIONS
-            else retired_operation() if name in expected.retired_operations else auxiliary_operation()
+            else retired_operation() if name in expected.retired_operations
+            else models_operation(expected) if name == "models" else auxiliary_operation()
         )
         validate_executable_policy(policy)
         from .apim_policy_components import validate_native_stream_policy

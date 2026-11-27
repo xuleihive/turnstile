@@ -137,8 +137,9 @@ def test_self_hosted_capability_uses_shared_apim_tier_mapping(
 ])
 @pytest.mark.parametrize("logger_id", ["unit-business-events-a", "unit-business-events-b"])
 @pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("models_path", ["/models", "/v1/models"])
 def test_onboarding_fixed_program_scope_matches_apim_tier(
-    tier: str, expected: bool, logger_id: str, legacy: bool,
+    tier: str, expected: bool, logger_id: str, legacy: bool, models_path: str,
 ) -> None:
     plan = onboarding_plan(service_tier=tier)
     source = (Path(__file__).resolve().parents[3] / "infra/policies/foundry-finops-policy.xml")
@@ -147,8 +148,9 @@ def test_onboarding_fixed_program_scope_matches_apim_tier(
         plan.request, onboarding_configuration(), source.read_text(),
         self_hosted_gateway=capability,
     )
-    assert program.binding.native_gateway_scope is expected
-    assert program.binding.pool_enabled is True
+    binding = program.binding.model_copy(update={"models_path": models_path})
+    assert binding.native_gateway_scope is expected
+    assert binding.pool_enabled is True
     from turnstile_core.integrations.apim_model_availability import (
         _admission_locations,
         admission_guard,
@@ -184,9 +186,9 @@ def test_onboarding_fixed_program_scope_matches_apim_tier(
         for branch, anchor in _admission_locations(parent):
             guard = serialize_policy(admission_guard())
             for parameter, value in (
-                ("__GATEWAY_PROFILE_ID__", program.binding.scope.target_id),
-                ("__LEDGER_TABLE_ENDPOINT__", program.binding.ledger_table_endpoint),
-                ("__LEDGER_TABLE_NAME__", program.binding.ledger_table_name),
+                ("__GATEWAY_PROFILE_ID__", binding.scope.target_id),
+                ("__LEDGER_TABLE_ENDPOINT__", binding.ledger_table_endpoint),
+                ("__LEDGER_TABLE_NAME__", binding.ledger_table_name),
             ):
                 guard = guard.replace(parameter, value)
             branch[list(branch).index(anchor) + 1] = parse_policy(guard)
@@ -194,11 +196,11 @@ def test_onboarding_fixed_program_scope_matches_apim_tier(
     if legacy:
         _baseline_root(baseline)
         baseline = upgrade_fixed_program_parent(
-            baseline, program.binding, canonical, policy_document_digest(baseline),
+            baseline, binding, canonical, policy_document_digest(baseline),
         )
         assert len([event for event in parse_policy(baseline).iter("log-to-eventhub")
                     if "model_availability_pre_dispatch_denial" in (event.text or "")]) == 2
-    program = compile_fixed_route_program(baseline, program.binding, canonical_parent=canonical)
+    program = compile_fixed_route_program(baseline, binding, canonical_parent=canonical)
     events = [
         event for artifact in (program.parent_policy, *dict(program.operation_policies).values())
         for event in parse_policy(artifact).iter("log-to-eventhub")
