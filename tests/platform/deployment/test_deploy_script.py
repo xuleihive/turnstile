@@ -1271,7 +1271,8 @@ def test_existing_program_delegation_uses_guarded_cutover(
     "pool_upgrade", "pool_partial", "pool_written", "pool_operation_drift", "pool_registered",
     "router_upgrade", "router_registered",
     "trace_upgrade", "trace_current", "trace_candidate_operation", "trace_etag", "trace_partial",
-    "trace_written",
+    "trace_written", "catalog_upgrade", "catalog_expired_proof", "catalog_short_proof",
+    "catalog_proof_conflict", "catalog_future_proof",
 ])
 def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_state: str,
@@ -1336,6 +1337,40 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         )
         old_parent = parameters["parentPolicy"]["value"]
         trust = runtime.call_args.args[7]
+        if native_state.startswith("catalog_"):
+            from turnstile_core.integrations.apim_policy_components import (
+                parse_policy,
+                serialize_policy,
+            )
+            from turnstile_core.integrations.apim_storage_routes import auxiliary_operation
+
+            original = compiler._mock_wraps(*compiler.call_args.args, **compiler.call_args.kwargs)
+            parent = parse_policy(original.parent_policy)
+            policies = dict(original.operation_policies)
+            policies["models"] = auxiliary_operation()
+            digest = fixed_program_digest(
+                serialize_policy(parent), policies, original.operation_contracts,
+            )
+            program_marker = parent.find(".//set-variable[@name='routeProgram']")
+            assert program_marker is not None
+            program_marker.set("value", digest)
+            previous_program = replace(
+                original, binding=original.binding.model_copy(update={"program_sha256": digest}),
+                parent_policy=serialize_policy(parent), operation_policies=tuple(policies.items()),
+            )
+            old_parent = previous_program.parent_policy
+            assert previous_program.binding.pool_enabled and previous_program.binding.router_enabled
+            parameters = {**parameters, "fixedOperations": {"value": [
+                {"name": name, "method": method, "path": path, "policy": policies[name]}
+                for name, method, path in previous_program.operation_contracts
+            ]}}
+            descriptor = descriptor.model_copy(update={
+                "binding": previous_program.binding,
+                "parent_policy_sha256": fixed_policy_digest(old_parent),
+                "operation_policies_sha256": {
+                    name: fixed_policy_digest(policy) for name, policy in policies.items()
+                },
+            })
         if native_state.startswith("trace_") and native_state != "trace_current":
             from turnstile_core.integrations.apim_model_availability import admission_guard
             from turnstile_core.integrations.apim_policy_components import (
@@ -1443,8 +1478,10 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     )
     management.route_program_operations.return_value = operations
     settings = Settings.model_construct(
-        budget_delegation_trust={target: trust if native_state.startswith("trace_") else
-                                trust.model_copy(update={"client_ids": (UUID(int=94),)})},
+        budget_delegation_trust={target: (
+            trust if native_state.startswith(("trace_", "catalog_"))
+            else trust.model_copy(update={"client_ids": (UUID(int=94),)})
+        )},
         ledger_table_endpoint=descriptor.binding.ledger_table_endpoint,
         ledger_table_name=descriptor.binding.ledger_table_name,
         apim_usage_observer_key_named_value=descriptor.binding.observer_key_named_value,
@@ -1486,7 +1523,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         management.route_program_operations.assert_not_called()
         management._request.assert_not_called()
         return
-    if native_state.startswith("trace_"):
+    if native_state.startswith(("trace_", "catalog_")):
         registration.assert_called_once()
     upgrade = registration.call_args.args[2]
     candidate = registration.call_args.kwargs["parent_policy"]
@@ -1522,7 +1559,17 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     repository.model_availability_proof_guard.side_effect = lambda *_, **__: nullcontext()
     proof = ProgramCapabilityProof(
         proof_id=str(UUID(int=78)), identity=current_installation.program,
-        supported_profiles=previous.supported_profiles, issued_epoch=1050, expires_epoch=1170,
+        supported_profiles=previous.supported_profiles,
+        issued_epoch=(
+            1120 if native_state == "catalog_future_proof" else 950 if native_state in {
+                "catalog_expired_proof", "catalog_proof_conflict",
+            } else 1010 if native_state == "catalog_short_proof" else 1050
+        ),
+        expires_epoch=(
+            1150 if native_state == "catalog_future_proof" else 1070 if native_state in {
+                "catalog_expired_proof", "catalog_proof_conflict",
+            } else 1130 if native_state == "catalog_short_proof" else 1170
+        ),
     )
     already_written = native_state in {
         "candidate", "proof_written", "proof_expired", "deployment_candidate",
@@ -1634,6 +1681,10 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         proof=args[2],
     )
     projection.publish_program_proof.side_effect = lambda *args: current.update(proof=args[0])
+    if native_state == "catalog_proof_conflict":
+        projection.publish_program_proof.side_effect = RouteProjectionConflict(
+            "UNIT_PROGRAM_PROOF_ETAG_CHANGED",
+        )
     configurations = Mock()
     configurations.resolve.return_value = SimpleNamespace(
         gateway_profile_id=target, route_target_identity_sha256=previous.target_identity_sha256,
@@ -1691,13 +1742,27 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     monkeypatch.setattr(bootstrap, "register_verified_program_upgrade", entry_registration)
     monkeypatch.setattr(bootstrap, "apim_target_client_config_resolver", lambda *_: configurations)
     def cutover() -> None:
-        if entry or native_state.startswith(("pool_", "router_", "trace_")):
+        if entry or native_state.startswith(("pool_", "router_", "trace_", "catalog_")):
             bootstrap.configure_budget_delegation(repository, settings, target)
             return
         routes.register_verified_program_upgrade(
             repository, configurations, upgrade, document_digest({}), clock=lambda: 1100,
             parent_policy=candidate, expected_parent_etag=current["etag"],
         )
+    if native_state == "catalog_proof_conflict":
+        with pytest.raises(RouteProjectionConflict, match="UNIT_PROGRAM_PROOF_ETAG_CHANGED"):
+            cutover()
+        assert not writes and not recorded
+        assert current["proof"] == proof
+        assert current["parent"] == old_parent
+        return
+    if native_state == "catalog_future_proof":
+        with pytest.raises(PolicyCompilationError, match="previous proof window is too short"):
+            cutover()
+        projection.publish_program_proof.assert_not_called()
+        assert not writes and not recorded
+        assert current["proof"] == proof and current["parent"] == old_parent
+        return
     if native_state in {"trace_candidate_operation", "trace_etag"}:
         with pytest.raises(PolicyCompilationError):
             cutover()
@@ -1991,7 +2056,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     assert len(writes) == (
         len(operations) + 1 if native_state in {
             "pool_upgrade", "pool_registered", "router_upgrade", "router_registered",
-            "trace_upgrade",
+            "trace_upgrade", "catalog_upgrade", "catalog_expired_proof", "catalog_short_proof",
         } else
         len(operations) + 2 if native_state in {"pool_partial", "trace_partial"} else
         2 * len(operations) + 1 if native_state in {"pool_written", "trace_written"} else
@@ -2003,6 +2068,10 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     if native_state.startswith("router_"):
         assert upgrade.installation.router_enabled is True
         assert previous.router_enabled is False
+    if native_state in {"catalog_expired_proof", "catalog_short_proof"}:
+        renewed, identity, etag, instant = projection.publish_program_proof.call_args.args
+        assert identity == previous.program and etag == 'W/"proof"' and instant == 1100
+        assert renewed.identity == previous.program and renewed.expires_epoch > instant + 60
     if entry:
         assert entry_registration.call_count == 2
         first, second = entry_registration.call_args_list

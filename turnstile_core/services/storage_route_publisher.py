@@ -557,8 +557,9 @@ def register_verified_program_upgrade(
                         previous_installation, management, probe_key,
                         client, clock=clock,
                     )
+                    verified_previous = None
                     if not recovering:
-                        previous_verifier.verify()
+                        verified_previous = previous_verifier.verify()
                     candidate_proof = None
                     try:
                         old_proof = projection.read_program_proof(previous_installation.program)
@@ -568,6 +569,16 @@ def register_verified_program_upgrade(
                         candidate_proof = projection.read_program_proof(installed.program)
                         old_proof = candidate_proof
                     instant = clock()
+                    if (not recovering and old_proof is not None
+                            and old_proof[0].issued_epoch <= instant
+                            and old_proof[0].expires_epoch <= instant + 60
+                            and verified_previous is not None
+                            and verified_previous.expires_epoch > instant + 60):
+                        projection.publish_program_proof(
+                            verified_previous, previous_installation.program, old_proof[1], instant,
+                        )
+                        old_proof = projection.read_program_proof(previous_installation.program)
+                        instant = clock()
                     if (old_proof is None or not old_proof[0].issued_epoch <= instant
                             or not recovering and old_proof[0].expires_epoch <= instant + 60):
                         raise PolicyCompilationError(
