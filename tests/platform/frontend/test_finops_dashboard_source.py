@@ -198,7 +198,7 @@ def test_recorded_cost_is_not_hidden_by_incomplete_registry_pricing() -> None:
 
     assert "const estimatedCost = totals.estimated_cost" in overview
     assert "const costAvailable = configuredCostAvailable || estimatedCost > 0" in overview
-    assert "currency.format(estimatedCost)" in overview
+    assert "kpiCurrency.format(estimatedCost)" in overview
     assert "unpricedModels.length > 0" in source
 
 

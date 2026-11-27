@@ -143,6 +143,31 @@ def test_calculate_et() -> None:
     assert calculate_et(1000, 200, 100, 0.5) == 710
 
 
+@pytest.mark.parametrize("cached, writes, output, expected", [
+    (2565, 244, 101, "0.00043785"),
+    (2321, 2321, 81, "0.00016575"),
+    (2565, 0, 101, "0.00046225"),
+])
+def test_formal_usage_cost_keeps_cache_writes_out_of_cache_reads(
+    cached: int, writes: int, output: int, expected: str,
+) -> None:
+    price = ModelPrice(
+        input_price_per_million=1.25, cached_price_per_million=0.1,
+        cache_write_price_per_million=0, output_price_per_million=2,
+    )
+    processor = UsageProcessor(
+        RecordingRepository(prices={"gpt-4.1-mini": price}), CoefficientResolver({}),
+    )
+    record = processor.normalize(event(
+        input_tokens=3, cached_tokens=cached, cache_write_tokens=writes, output_tokens=output,
+        estimated_cost=float(expected),
+    ))
+    assert record is not None and record.estimated is False
+    assert record.usd_cost == Decimal(expected)
+    assert Decimal(str(record.estimated_cost)) == record.usd_cost
+    assert record.cached_price_per_million == 0.1
+
+
 def schema_two_event(**overrides: object) -> dict[str, object]:
     correlation_id = "unit-correlation"
     service_id = (

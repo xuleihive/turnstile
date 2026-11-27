@@ -73,7 +73,7 @@ function harness(initial = {}) {
     detailLoading: false, listLoading: false, fetchingNextPage: false,
     ...initial,
   }
-  let location = new URL(`https://unit.test/?source=apim&page=finops-requests${initial.requestId ? `&request=${encodeURIComponent(initial.requestId)}` : ""}`)
+  let location = new URL(`https://unit.test/?source=apim&page=${initial.page ?? "finops-requests"}${initial.requestId ? `&request=${encodeURIComponent(initial.requestId)}` : ""}`)
   const listeners = new Map()
   const storage = new Map()
   const window = {
@@ -86,7 +86,7 @@ function harness(initial = {}) {
   const document = { cookie: "", addEventListener() {}, removeEventListener() {} }
   const localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) }
   const primitives = new Proxy({}, { get: (_target, name) => name })
-  const locale = { getIntlLocale: () => "en-US", useLocale: () => ({ locale: "en" }) }
+  const locale = { getIntlLocale: () => state.intlLocale ?? "en-US", useLocale: () => ({ locale: "en" }) }
   const load = (name, imports = {}) => {
     const exports = {}
     runInNewContext(compiled[name], { exports, Error, Date: FixedDate, URL, URLSearchParams, Event,
@@ -102,7 +102,8 @@ function harness(initial = {}) {
     agents: [{ id: "agent", name: "Agent" }],
     users: [{ id: "person", name: "Person", parent_id: "dept" }],
   }
-  const overview = { totals: {
+  const overview = { changes_percent: { total_tokens: 649.7, total_requests: 316.6,
+    average_latency_ms: -70.1, error_rate: -89.3 }, totals: {
     total_requests: 20, success_requests: 17, client_error_requests: 2, server_error_requests: 1,
     p50_latency_ms: 120, p95_latency_ms: 7200, p99_latency_ms: 9200,
     latency_under_1s: 10, latency_1_to_2s: 4, latency_2_to_5s: 2, latency_over_5s: 4,
@@ -113,9 +114,10 @@ function harness(initial = {}) {
   const transport = {
     entities: () => entities,
     registry: () => ({ models: [] }),
+    distribution: () => ({ items: [] }),
     anomalies: (filters, limit) => {
       const days = filters.range ?? Math.round((Date.parse(filters.to) - Date.parse(filters.from)) / dayMs)
-      return call("anomalies", [filters, limit], Array.from({ length: ({ month: 1, 7: 2, 30: 3, 90: 4 })[days] + (filters.organization_id ? 1 : 0) }, (_, index) => ({ id: String(index) })))
+      return call("anomalies", [filters, limit], Array.from({ length: ({ month: 1, 7: 2, 30: 3, 90: 4 })[days] + (filters.organization_id ? 1 : 0) }, (_, index) => ({ id: String(index), actual_value: index })))
     },
     requestPage: (filters, cursor) => {
       call("requestPage", [filters, cursor])
@@ -265,6 +267,37 @@ function harness(initial = {}) {
     status(value) { control(node => node.type === "button" && node.key === value && typeof node.props.onClick === "function").props.onClick(); render() },
     clickRow(identity) { control(node => node.type === dashboard.TraceRow && node.key === identity).props.onClick(); render() },
   }
+}
+
+for (const [locale, tokenValue, requestValue] of [
+  ["zh-CN", "46.23亿", "2.70万"],
+  ["en-US", "4.62B", "27.00K"],
+]) {
+  test(`Overview KPI values retain two decimal places in ${locale}`, () => {
+    const view = harness({ page: "finops-overview", intlLocale: locale, overviewTotals: {
+      total_tokens: 4_623_456_789, total_requests: 27_000,
+      estimated_cost: 4145.3403, average_latency_ms: 9100, error_rate: 1,
+    } })
+    for (const [label, expected] of [
+      ["总 Token", tokenValue], ["总调用次数", requestValue], ["估算成本", "$4,145.34"],
+      ["平均延迟", "9.10 s"], ["错误率", "1.00%"],
+    ]) assert.equal(view.control(node => node.props?.label === label).props.value, expected)
+    assert.ok(text(view.control(node => node.props?.label === "总 Token")).includes("+649.70%"))
+    assert.ok(text(view.control(node => node.props?.label === "平均延迟")).includes("-70.10%"))
+  })
+}
+
+for (const [latency, expected] of [
+  [0, "0.00 ms"], [999.125, "999.13 ms"], [1000, "1.00 s"],
+]) {
+  test(`Overview KPI precision preserves the latency unit boundary at ${latency} ms`, () => {
+    const view = harness({ page: "finops-overview", overviewTotals: {
+      total_tokens: 0, total_requests: 0, estimated_cost: 0,
+      average_latency_ms: latency, error_rate: 0,
+    } })
+    assert.equal(view.control(node => node.props?.label === "平均延迟").props.value, expected)
+    assert.equal(view.control(node => node.props?.label === "估算成本").props.value, "$0.00")
+  })
 }
 
 test("AUD-01: real period and scope controls bind the badge to the dashboard queries", async () => {

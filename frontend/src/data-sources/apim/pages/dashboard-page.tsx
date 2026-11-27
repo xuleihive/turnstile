@@ -253,13 +253,24 @@ function ExecutiveOverview({ filters, costAvailable: configuredCostAvailable }: 
   const costAvailable = configuredCostAvailable || estimatedCost > 0
   const signals = (anomalies.data ?? []).slice(0, 5)
   const comparison = filters.range === "month" ? "较上月同期" : "较上期"
+  const kpiPrecision = { minimumFractionDigits: 2, maximumFractionDigits: 2 }
+  const kpiCompact = new Intl.NumberFormat(getIntlLocale(), {
+    ...kpiPrecision, notation: "compact",
+  })
+  const kpiCurrency = new Intl.NumberFormat("en-US", {
+    ...kpiPrecision, style: "currency", currency: "USD",
+  })
+  const kpiDecimal = new Intl.NumberFormat(getIntlLocale(), kpiPrecision)
+  const latencyInSeconds = totals.average_latency_ms >= 1_000
+  const latencyValue = kpiDecimal.format(latencyInSeconds
+    ? totals.average_latency_ms / 1_000 : totals.average_latency_ms)
   return <div className="finops-grid">
     <section className="finops-kpis span-3">
-      <Kpi label="总 Token" value={compact.format(totals.total_tokens)} change={overview.data.changes_percent.total_tokens} comparison={comparison} icon={Zap} />
-      <Kpi label="总调用次数" value={compact.format(totals.total_requests)} change={overview.data.changes_percent.total_requests} comparison={comparison} icon={Activity} />
-      <Kpi label="估算成本" value={!costAvailable ? "未计价" : currency.format(estimatedCost)} change={null} note={costAvailable ? "按入库时单价结算" : undefined} icon={CircleDollarSign} />
-      <Kpi label="平均延迟" value={formatLatency(totals.average_latency_ms)} change={overview.data.changes_percent.average_latency_ms} comparison={comparison} icon={Clock3} />
-      <Kpi label="错误率" value={`${totals.error_rate.toFixed(1)}%`} change={overview.data.changes_percent.error_rate} comparison={comparison} icon={ShieldAlert} />
+      <Kpi label="总 Token" value={kpiCompact.format(totals.total_tokens)} change={overview.data.changes_percent.total_tokens} comparison={comparison} icon={Zap} />
+      <Kpi label="总调用次数" value={kpiCompact.format(totals.total_requests)} change={overview.data.changes_percent.total_requests} comparison={comparison} icon={Activity} />
+      <Kpi label="估算成本" value={!costAvailable ? "未计价" : kpiCurrency.format(estimatedCost)} change={null} note={costAvailable ? "按入库时单价结算" : undefined} icon={CircleDollarSign} />
+      <Kpi label="平均延迟" value={`${latencyValue} ${latencyInSeconds ? "s" : "ms"}`} change={overview.data.changes_percent.average_latency_ms} comparison={comparison} icon={Clock3} />
+      <Kpi label="错误率" value={`${kpiDecimal.format(totals.error_rate)}%`} change={overview.data.changes_percent.error_rate} comparison={comparison} icon={ShieldAlert} />
     </section>
     <UsageActivityCard filters={filters} costAvailable={costAvailable} />
     <DistributionRankingPanel className="span-2" title="运行时用量结构" meta={`${runtimes.data?.items.length ?? 0} 个运行时`} items={runtimes.data?.items ?? []} costAvailable={costAvailable} metricMode="auto" emptyTitle="暂无运行时数据" emptyDetail="当前范围暂无用量数据。" />
@@ -276,7 +287,7 @@ function ExecutiveOverview({ filters, costAvailable: configuredCostAvailable }: 
 }
 
 function Kpi({ label, value, change, comparison = "较上期", note, icon: Icon }: { label: string; value: string; change: number | null; comparison?: string; note?: string; icon: typeof Activity }) {
-  return <div><span className="finops-kpi-icon"><Icon size={16} /></span><label>{label}</label><strong>{value}</strong><small className={change != null && change > 0 ? "up" : ""}>{note ?? (change == null ? "无上期数据" : `${change > 999 ? "> 999" : `${change > 0 ? "+" : ""}${change.toFixed(1)}`}% ${comparison}`)}</small></div>
+  return <div><span className="finops-kpi-icon"><Icon size={16} /></span><label>{label}</label><strong>{value}</strong><small className={change != null && change > 0 ? "up" : ""}>{note ?? (change == null ? "无上期数据" : `${change > 999 ? "> 999" : `${change > 0 ? "+" : ""}${change.toFixed(2)}`}% ${comparison}`)}</small></div>
 }
 
 function RankingLimitSelect({ value, onChange, label }: { value: RankingLimit; onChange: (value: RankingLimit) => void; label: string }) {
