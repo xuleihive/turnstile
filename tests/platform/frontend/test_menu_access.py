@@ -7,7 +7,10 @@ def test_all_page_ids_have_menu_definitions_and_personal_fallback_is_available()
     ids = source.split("const pageIds: Page[] = [", 1)[1].split("];", 1)[0]
     import re
 
-    assert set(re.findall(r'"([a-z-]+)"', ids)) == set(ALL_MENUS) | {"client-downloads"}
+    assert set(re.findall(r'"([a-z-]+)"', ids)) == set(ALL_MENUS) | {
+        "client-downloads",
+        "my-usage",
+    }
     navigation = (FRONTEND_SOURCE / "lib/menu-access.ts").read_text()
     assert 'canDownloadPlugin(user, "user-plugin")' in navigation
     assert 'canDownloadPlugin(user, "subscription-plugin")' in navigation

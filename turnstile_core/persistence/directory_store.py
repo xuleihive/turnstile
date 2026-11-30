@@ -246,6 +246,13 @@ class DirectoryStore:
         self, principal: DirectoryPrincipal, person: dict[str, Any] | None,
     ) -> DataAccessScope:
         if person is None:
+            with self.connection() as connection:
+                verified = connection.execute(
+                    "SELECT 1 FROM app_user_external_identity WHERE app_user_id=%s LIMIT 1",
+                    (principal.account_id,),
+                ).fetchone()
+            if verified is not None:
+                return DataAccessScope()
             return DataAccessScope(user_ids=(principal.email,))
         with self.connection() as connection:
             memberships = connection.execute(
@@ -536,6 +543,38 @@ class DirectoryStore:
                           u.name AS department_name,
                           COALESCE(u.organization_id,p.organization_id) AS organization_id,
                           l.app_user_id, a.email AS account_email, a.enabled AS account_enabled,
+                          CASE WHEN l.app_user_id IS NOT NULL THEN 'linked'
+                            WHEN p.status='active' AND NOT p.manual_disabled
+                              AND NOT EXISTS(SELECT 1 FROM directory_external_binding disabled
+                                WHERE disabled.person_id=p.id AND disabled.source_disabled)
+                              AND EXISTS(
+                                SELECT 1 FROM directory_external_binding identity
+                                JOIN directory_organization org ON org.id=p.organization_id
+                                  AND org.status='active'
+                                WHERE identity.person_id=p.id AND identity.object_type='user'
+                                  AND identity.cloud='public'
+                                  AND NOT EXISTS(
+                                    SELECT 1 FROM app_user_external_identity verified
+                                    JOIN app_user account ON account.id=verified.app_user_id
+                                    LEFT JOIN directory_account_link other
+                                      ON other.app_user_id=account.id
+                                    WHERE verified.cloud=identity.cloud
+                                      AND verified.tenant_id=identity.tenant_id
+                                      AND verified.object_id=identity.object_id
+                                      AND (NOT account.enabled OR account.role<>'member'
+                                        OR other.person_id IS NOT NULL))
+                                  AND NOT EXISTS(
+                                    SELECT 1 FROM app_user account
+                                    WHERE lower(account.email) IN (
+                                      lower(p.contact_email),lower(p.governance_user_id))
+                                      AND NOT EXISTS(
+                                        SELECT 1 FROM app_user_external_identity verified
+                                        WHERE verified.app_user_id=account.id
+                                          AND verified.cloud=identity.cloud
+                                          AND verified.tenant_id=identity.tenant_id
+                                          AND verified.object_id=identity.object_id))
+                              ) THEN 'awaiting_sign_in'
+                            ELSE 'unlinked' END AS account_link_state,
                           COALESCE(teams.ids, ARRAY[]::TEXT[]) AS team_ids,
                           COALESCE(teams.manual_ids, ARRAY[]::TEXT[]) AS manual_team_ids,
                           COALESCE(teams.source_ids, ARRAY[]::TEXT[]) AS source_team_ids,

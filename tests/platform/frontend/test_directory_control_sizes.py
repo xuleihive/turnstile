@@ -19,8 +19,8 @@ def test_directory_header_and_permission_tags_keep_compact_readable_dimensions()
     assert '<FolderTree size={17} aria-hidden="true" />' in directory
     assert 'className="directory-table directory-people-table"' in directory
     assert "minWidths={peopleColumnMinWidths}" in directory
-    assert "const peopleColumnMinWidths = [160, 160, 200, 160, 96, 100, 60] as const" in directory
-    assert ".directory-people-table th:nth-child(5) { width: 96px; }" in styles
+    assert "const peopleColumnMinWidths = [160, 160, 200, 160, 116, 100, 60] as const" in directory
+    assert ".directory-people-table th:nth-child(5) { width: 116px; }" in styles
     tags = styles.split('.directory-permission-tags [data-slot="badge"]', 1)[1].split("}", 1)[0]
     assert "white-space: nowrap" in tags and "flex: 0 0 auto" in tags
     assert "overflow-wrap: normal" in tags and "max-width: none" in tags
@@ -38,13 +38,16 @@ def test_directory_add_and_disclosure_controls_share_the_right_edge() -> None:
     assert "width: 28px" in disclosure and "flex: 0 0 28px" in disclosure
 
 
-def test_directory_heading_keeps_only_name_and_archived_status() -> None:
+def test_directory_heading_keeps_name_archive_and_organization_source_status() -> None:
     source = (FRONTEND_SOURCE / "pages/organization-management-page.tsx").read_text()
     heading = source.split('className="directory-context-heading"><div><h2', 1)[1].split(
         "</div><div>", 1,
     )[0]
     assert "{selectedUnit?.name ?? organization.name}" in heading
-    assert "<span>" not in heading
+    assert "!selectedUnit && capabilities.can_manage_connections && connections.data" in heading
+    assert 'className="directory-source-badge"' in heading
+    assert 'item.organization_id === organization.id' in heading
+    assert "<Badge variant=\"outline\">未接入外部目录</Badge>" in heading
     assert (
         'managedDirectoryStatus(selectedUnit?.status ?? organization.status) === "archived"'
         in heading
@@ -98,7 +101,8 @@ def test_person_action_dialog_controls_and_status_values_are_consistent() -> Non
     styles = (FRONTEND_SOURCE / "styles/organization-management.css").read_text()
     assert "DialogClose" not in action
     assert '<Button type="button" variant="outline" disabled={save.isPending}' in action
-    assert 'onClick={onClose}>取消</Button>' in action
+    assert 'onClick={close}>取消</Button>' in action
+    assert "confirmLeave(onClose)" in action
     assert '<dl className="directory-status-facts">' in action
     assert "<dt>人员状态</dt><dd><Badge>" in action
     assert 'className="directory-team-name" data-no-localize' in action

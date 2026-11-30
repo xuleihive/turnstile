@@ -13,6 +13,17 @@ DELEGATION_METADATA_HEADERS = (
     "x-hive-project", "x-hive-agent", "x-hive-user", "x-hive-workflow",
     "x-hive-run-id", "x-hive-model", "x-hive-runtime",
 )
+DELEGATION_METADATA_SNAPSHOTS = {
+    "x-user-name": "telemetryUser", "x-org-name": "telemetryOrganization",
+    "x-department-name": "telemetryDepartment", "x-project-name": "telemetryProject",
+    "x-agent-name": "telemetryAgent", "x-hive-workflow": "telemetryWorkflow",
+    "x-hive-run-id": "telemetryRunId", "x-hive-model": "telemetryModel",
+    "x-hive-runtime": "telemetryRuntime",
+}
+
+
+def delegation_metadata_variable(header: str) -> str:
+    return "delegation_" + header.replace("-", "_")
 
 
 def encode_delegation_metadata(headers: Mapping[str, str]) -> dict[str, str]:

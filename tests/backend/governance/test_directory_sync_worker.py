@@ -19,11 +19,13 @@ from tests.backend.persistence.test_directory_migration import (
     local_postgres as local_postgres,
 )
 from turnstile_core.domain.directory import (
+    AccountLinkWrite,
     ConnectionWrite,
     DirectoryError,
     DirectoryPrincipal,
     GroupMapping,
     GroupMappingsWrite,
+    OrganizationWrite,
     PersonCreate,
     PersonStatusWrite,
     SyncApplyWrite,
@@ -31,6 +33,7 @@ from turnstile_core.domain.directory import (
     UnitWrite,
 )
 from turnstile_core.integrations.entra_directory import GraphDirectoryClient
+from turnstile_core.persistence.auth_store import AuthStore
 from turnstile_core.security import CredentialCipher
 from turnstile_core.services.directory_connections import DirectoryConnectionService
 from turnstile_core.services.directory_service import DirectoryService
@@ -220,6 +223,158 @@ def test_sync_preview_apply_checkpoint_and_stable_identity(
     assert graph.checkpoints[-1] and "private" in graph.checkpoints[-1]
 
 
+def test_reviewed_sync_links_existing_verified_account_without_email_matching(
+    directory: tuple[DirectoryService, DirectoryPrincipal],
+    directory_database: str,
+) -> None:
+    service, owner = directory
+    connections, worker, _, saved, _ = setup_sync(service, owner)
+    auth = AuthStore(directory_database)
+    try:
+        user = auth.resolve_entra_identity(
+            cloud="public", tenant_id=TENANT, object_id=USER,
+            email="existing-login@example.com", display_name="Verified employee",
+        )
+        job = connections.create_job(owner, UUID(saved["id"]), SyncJobWrite(), "existing-account")
+        worker.run_once(worker_id="test")
+        assert service.store.linked_person(user["id"]) is None
+        approve(connections, owner, service, job)
+        worker.run_once(worker_id="test")
+        person = service.people(owner).items[0]
+        assert person["app_user_id"] == str(user["id"])
+        assert person["account_email"] == "existing-login@example.com"
+        assert person["governance_user_id"] == "example@example.com"
+        assert person["menu_permission_groups"] == ["user"]
+    finally:
+        auth.close()
+
+
+def test_account_link_conflict_rolls_back_the_whole_reviewed_sync(
+    directory: tuple[DirectoryService, DirectoryPrincipal],
+    directory_database: str,
+) -> None:
+    service, owner = directory
+    connections, worker, _, saved, department = setup_sync(service, owner)
+    auth = AuthStore(directory_database)
+    try:
+        account = auth.resolve_entra_identity(
+            cloud="public", tenant_id=TENANT, object_id=USER,
+            email="earlier-login@example.com", display_name="Verified",
+        )
+        manual = service.create_person(owner, PersonCreate(
+            governance_user_id="manual-person@example.com", display_name="Manual",
+            department_id=department,
+        ))
+        service.link_account(owner, UUID(manual["id"]), AccountLinkWrite(
+            app_user_id=account["id"], expected_revision=manual["revision"],
+        ))
+        job = connections.create_job(owner, UUID(saved["id"]), SyncJobWrite(), "account-conflict")
+        worker.run_once(worker_id="test")
+        approve(connections, owner, service, job)
+        version = service.store.state()["active_version"]
+        failed = worker.run_once(worker_id="test")
+        assert failed is not None and failed["status"] == "failed"
+        assert failed["error_code"] == "account_link_conflict"
+        assert service.store.state()["active_version"] == version
+        assert service.people(owner).total == 1
+        assert str(service.store.linked_person(account["id"])["id"]) == manual["id"]  # type: ignore[index]
+        with service.store.connection() as db:
+            assert not db.execute("SELECT 1 FROM directory_external_binding").fetchone()
+            assert not db.execute(
+                "SELECT 1 FROM directory_change_audit WHERE action='account_auto_linked'",
+            ).fetchone()
+    finally:
+        auth.close()
+
+
+def test_unchanged_reviewed_person_is_linked_to_a_preexisting_verified_account(
+    directory: tuple[DirectoryService, DirectoryPrincipal],
+    directory_database: str,
+) -> None:
+    service, owner = directory
+    connections, worker, _, saved, _ = setup_sync(service, owner)
+    first = connections.create_job(owner, UUID(saved["id"]), SyncJobWrite(), "initial")
+    worker.run_once(worker_id="test")
+    approve(connections, owner, service, first)
+    worker.run_once(worker_id="test")
+    person = service.people(owner).items[0]
+    auth = AuthStore(directory_database)
+    try:
+        account = auth.upsert_entra_user("existing-login@example.com", "Verified")
+        with service.store.connection() as db:
+            db.execute(
+                """INSERT INTO app_user_external_identity(cloud,tenant_id,object_id,app_user_id)
+                   VALUES ('public',%s,%s,%s)""",
+                (TENANT, USER, account["id"]),
+            )
+        job = connections.create_job(owner, UUID(saved["id"]), SyncJobWrite(), "existing-ignored")
+        preview = worker.run_once(worker_id="test")
+        assert preview is not None and preview["summary"]["ignored"] == 1
+        assert service.store.linked_person(account["id"]) is None
+        approve(connections, owner, service, job)
+        worker.run_once(worker_id="test")
+        linked = service.people(owner).items[0]
+        assert linked["id"] == person["id"]
+        assert linked["app_user_id"] == str(account["id"])
+        assert linked["governance_user_id"] == person["governance_user_id"]
+        assert linked["menu_permission_groups"] == person["menu_permission_groups"]
+    finally:
+        auth.close()
+
+
+def test_reviewed_sync_automatically_links_three_hundred_existing_employees(
+    directory: tuple[DirectoryService, DirectoryPrincipal],
+) -> None:
+    service, owner = directory
+    connections, worker, graph, saved, _ = setup_sync(service, owner)
+    identities = [uuid4() for _ in range(300)]
+    accounts = [uuid4() for _ in identities]
+    graph.users = [{
+        **graph.users[0], "id": str(identity), "displayName": f"Employee {index}",
+        "mail": f"employee-{index}@example.com",
+        "userPrincipalName": f"employee-{index}@example.com",
+    } for index, identity in enumerate(identities)]
+    with service.store.connection() as db, db.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO app_user(id,email) VALUES (%s,%s)",
+            [(account, f"login-{index}@example.com") for index, account in enumerate(accounts)],
+        )
+        cursor.executemany(
+            """INSERT INTO app_user_external_identity(cloud,tenant_id,object_id,app_user_id)
+               VALUES ('public',%s,%s,%s)""",
+            [(TENANT, identity, account)
+             for identity, account in zip(identities, accounts, strict=True)],
+        )
+    job = connections.create_job(owner, UUID(saved["id"]), SyncJobWrite(), "three-hundred")
+    for index in range(10):
+        preview = worker.run_once(worker_id=f"batch-{index}")
+        assert preview is not None
+        with service.store.connection() as db:
+            assert not db.execute("SELECT 1 FROM directory_account_link").fetchone()
+        if preview["status"] == "awaiting_review":
+            break
+    assert preview is not None and preview["status"] == "awaiting_review", preview
+    assert preview is not None and preview["summary"]["create"] == 300
+    with service.store.connection() as db:
+        assert not db.execute("SELECT 1 FROM directory_account_link").fetchone()
+    approve(connections, owner, service, job)
+    version = service.store.state()["active_version"]
+    assert worker.run_once(worker_id="test")["status"] == "succeeded"  # type: ignore[index]
+    assert service.store.state()["active_version"] == version + 1
+    with service.store.connection() as db:
+        assert db.execute(
+            "SELECT count(*) AS n FROM directory_account_link",
+        ).fetchone() == {"n": 300}
+        assert db.execute(
+            "SELECT count(*) AS n FROM directory_change_audit WHERE action='account_auto_linked'",
+        ).fetchone() == {"n": 300}
+        assert db.execute(
+            "SELECT count(*) AS n FROM app_user WHERE role='member' AND enabled",
+        ).fetchone() == {"n": 300}
+        assert not db.execute("SELECT 1 FROM token_budget").fetchone()
+        assert not db.execute("SELECT 1 FROM user_model_access").fetchone()
+
+
 @pytest.mark.parametrize("department_count", [1, 2])
 def test_explicit_department_mapping_keeps_cross_department_team_membership(
     directory: tuple[DirectoryService, DirectoryPrincipal], department_count: int,
@@ -295,24 +450,33 @@ def test_missing_requires_explicit_approval_and_does_not_delete_history(
 
 
 @pytest.mark.parametrize(
-    ("department_names", "local_department_change"),
+    ("department_names", "local_department_change", "empty_directory"),
     [
-        (("Finance",), None),
-        (("Finance", "Finance", "Engineering"), None),
-        (("Finance", None, ""), None),
-        (("One",), None),
-        (("Finance",), "duplicate"),
-        (("Finance",), "rename"),
+        (("Finance",), None, False),
+        (("Finance", "Finance", "Engineering"), None, False),
+        (("Finance", None, ""), None, False),
+        (("One",), None, False),
+        (("Finance",), "duplicate", False),
+        (("Finance",), "rename", False),
+        (("Finance", "Finance", "Engineering", None), None, True),
     ],
 )
 def test_all_users_sync_uses_entra_departments_without_a_manual_default(
     directory: tuple[DirectoryService, DirectoryPrincipal],
     department_names: tuple[str | None, ...],
     local_department_change: str | None,
+    empty_directory: bool,
 ) -> None:
     service, owner = directory
-    organization, _, _ = hierarchy(service, owner)
+    if empty_directory:
+        organization = service.create_organization(
+            owner, OrganizationWrite(code="first-sync", name="First Entra sync"),
+        )
+    else:
+        organization, _, _ = hierarchy(service, owner)
     original_units = service.units(owner, organization["id"])
+    if empty_directory:
+        assert original_units == []
     graph = Graph()
     profile = graph.users[0]
     graph.users = [

@@ -335,6 +335,8 @@ export const ENGLISH_CORE_PHRASES: Record<string, string> = {
   "模型状态已变化，请刷新后重试。": "Model availability changed. Refresh before retrying.",
   "请求结果未确认，请刷新状态。": "Request outcome is unconfirmed. Refresh the status.",
   "请求未确认": "Unconfirmed",
+  "状态读取失败": "Status unavailable",
+  "无法读取模型启停状态": "Unable to read model availability",
   "停用此模型": "Disable this model",
   "启用此模型": "Enable this model",
   "正在启用": "Enabling",

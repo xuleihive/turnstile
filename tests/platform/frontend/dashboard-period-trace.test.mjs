@@ -76,7 +76,7 @@ function harness(initial = {}) {
     detailLoading: false, listLoading: false, fetchingNextPage: false,
     ...initial,
   }
-  let location = new URL(`https://unit.test/?source=apim&page=finops-requests${initial.requestId ? `&request=${encodeURIComponent(initial.requestId)}` : ""}`)
+  let location = new URL(`https://unit.test/?source=${initial.source ?? "apim"}&page=${initial.page ?? "finops-requests"}${initial.requestId ? `&request=${encodeURIComponent(initial.requestId)}` : ""}`)
   const listeners = new Map()
   const storage = new Map()
   const window = {
@@ -215,7 +215,7 @@ function harness(initial = {}) {
     "../../lib/usage-filter-scope": usageScope,
     "../../api/cache-policies": { cachePolicies: { reference: {}, aggregate: {}, requestList: {}, requestDetail: {} } },
   })
-  const auth = { useAuth: () => ({ user: {
+  const auth = { useAuth: () => ({ user: initial.user ?? {
     email: "member@unit.test", role: "member",
     menu_permissions: ["finops-overview", "finops-requests", "finops-governance"],
   } }) }
@@ -238,7 +238,10 @@ function harness(initial = {}) {
     "./data-sources/apim/api": apiImports, "./data-sources/apim/queries": queries,
     "./data-sources/apim/source": source, "./hooks/use-mobile": { useIsMobile: () => false },
     "./lib/menu-access": menuAccess,
-    "./locales/index": locale, "./lib/navigation": { FINOPS_NAVIGATE_EVENT: "finops-navigate" },
+    "./locales/index": locale, "./lib/navigation": {
+      FINOPS_NAVIGATE_EVENT: "finops-navigate",
+      confirmDirectoryLeave: onConfirm => { onConfirm(); return true },
+    },
     "./components/assistant/queries": { pinnedChartsQuery: () => ({ queryKey: ["pinned"], queryFn: () => [] }) },
     "./data-sources/github-copilot/source": { githubCopilotPages: [], normalizeGithubCopilotPage: () => "finops-overview", githubCopilotOwnsPage: () => false },
   })
@@ -279,6 +282,7 @@ function harness(initial = {}) {
   render()
   return {
     state, render, find, control, filter, search,
+    page: () => location.searchParams.get("page"),
     period: value => filter(labels.period, String(value)),
     selected: () => observed.find(options => options.queryKey[1] === "request-detail")?.queryKey[2],
     badgeQuery: () => observed.find(options => options.queryKey[1] === "anomalies"),
@@ -290,6 +294,37 @@ function harness(initial = {}) {
     clickRow(identity) { control(node => node.type === dashboard.TraceRow && node.key === identity).props.onClick(); render() },
   }
 }
+
+test("MYU-01: every authenticated role can open personal usage without enabling management queries", () => {
+  const myUsage = "\u6211\u7684\u7528\u91cf"
+  for (const group of ["user", "team_admin", "department_admin", "organization_admin", "owner"]) {
+    const ui = harness({ page: "user-settings", user: {
+      id: "current-user", email: "me@unit.test", role: group === "owner" ? "owner" : "member",
+      menu_permission_groups: [group], menu_permissions: ["user-settings", "finops-invoke", "finops-governance"],
+    } })
+    const invoke = ui.control(node => node.type === "button" && text(node) === "\u65b0\u5efa\u8c03\u7528C")
+    const mine = ui.control(node => node.type === "button" && text(node) === myUsage)
+    const quickActions = nodes(ui.render()).filter(node => node.type === "button" && node.props.className?.includes("sidebar-quick-action"))
+    assert.deepEqual(quickActions.map(text), [text(invoke), myUsage])
+    assert.equal(invoke.props["aria-current"], undefined)
+    mine.props.onClick()
+    ui.render()
+    assert.equal(ui.page(), "my-usage", group)
+    assert.ok(ui.find(node => node.type === "MyUsagePage"), group)
+    assert.equal(ui.badgeQuery().enabled, false, group)
+    assert.equal(ui.control(node => node.type === "button" && text(node) === myUsage).props["aria-current"], "page")
+    assert.ok(ui.control(node => node.type === "SearchCommand").props.items.some(item => item.id === "my-usage"))
+  }
+})
+
+test("MYU-02: personal usage deep links survive both data sources", () => {
+  for (const source of ["apim", "github-copilot"]) {
+    const ui = harness({ page: "my-usage", source })
+    assert.equal(ui.page(), "my-usage")
+    assert.ok(ui.find(node => node.type === "MyUsagePage"))
+    assert.equal(ui.badgeQuery().enabled, false)
+  }
+})
 
 test("AUD-01: real period and scope controls bind the badge to the dashboard queries", async () => {
   const view = harness()

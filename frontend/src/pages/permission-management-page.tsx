@@ -37,7 +37,7 @@ function PermissionEditor({ initial, onReload }: {
   const [search, setSearch] = useState("")
   const dirty = JSON.stringify(groups) !== JSON.stringify(initial.groups)
     || JSON.stringify(downloads) !== JSON.stringify(initial.download_groups)
-  useDirectoryLeaveGuard(dirty)
+  const { leaveDialog } = useDirectoryLeaveGuard(dirty)
   const save = useMutation({
     mutationFn: () => permissionApi.save({ groups,
       ...(initial.download_policy_available === false ? {} : { download_groups: downloads }),
@@ -69,6 +69,7 @@ function PermissionEditor({ initial, onReload }: {
     save.reset()
   }
   return <>
+    {leaveDialog}
     <div className="permission-toolbar">
       <label className="people-search permission-search">
         <Search size={14} aria-hidden />
@@ -80,7 +81,7 @@ function PermissionEditor({ initial, onReload }: {
           setGroups(initial.groups); setDownloads(initial.download_groups); save.reset()
         }}><RotateCcw /></Button>
       <Button variant="ghost" size="icon-sm" aria-label="重新加载" title="重新加载"
-        disabled={save.isPending} onClick={() => { if (confirmDirectoryLeave()) onReload() }}>
+        disabled={save.isPending} onClick={() => confirmDirectoryLeave(onReload)}>
         <RefreshCw />
       </Button>
     </div>

@@ -333,23 +333,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       activeUser.current?.role !== next.role ||
       activeUser.current?.menu_permission_group !== next.menu_permission_group ||
       JSON.stringify(activeUser.current?.menu_permission_groups) !== JSON.stringify(next.menu_permission_groups) ||
+      JSON.stringify(activeUser.current?.menu_administrator_scopes) !== JSON.stringify(next.menu_administrator_scopes) ||
       JSON.stringify(activeUser.current?.menu_permissions) !== JSON.stringify(next.menu_permissions) ||
       JSON.stringify(activeUser.current?.download_permissions) !== JSON.stringify(next.download_permissions) ||
       (activeUser.current?.directory_scope_key ?? "global") !== (next.directory_scope_key ?? "global") ||
-      (activeUser.current?.directory_permission_revision ?? 0) !== (next.directory_permission_revision ?? 0) ||
       activeUser.current?.governance_user_id !== next.governance_user_id
     ) {
       queryClient.clear()
+      identityVersion.current += 1
       if (identityChanged) {
         setPhoto(null)
-        identityVersion.current += 1
       }
       activeUser.current = next
       identity = Promise.resolve(next)
       setUser(next)
       return
     }
+    const revisionChanged = activeUser.current?.directory_permission_revision !== next.directory_permission_revision
     updateProfile(next)
+    if (revisionChanged) await queryClient.invalidateQueries()
   }, [expireLocalSession, queryClient, updateProfile])
 
   useEffect(() => {

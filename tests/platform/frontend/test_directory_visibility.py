@@ -20,7 +20,7 @@ def test_directory_uses_two_managed_statuses_and_default_archive_filter() -> Non
     source = (FRONTEND_SOURCE / "pages/organization-management-page.tsx").read_text()
     assert "const [hideArchived, setHideArchived] = useState(true)" in source
     assert 'aria-label="隐藏已归档"' in source
-    assert "if (confirmDirectoryLeave()) setHideArchived" in source
+    assert "confirmDirectoryLeave(() => setHideArchived(Boolean(checked)))" in source
     assert "visibleOrganizations.map" in source
     assert "visibleUnits.filter" in source
     assert "sortDirectoryNodes(organizations.data ?? [], locale)" in source

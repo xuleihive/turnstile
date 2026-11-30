@@ -24,7 +24,8 @@ def test_all_usage_pages_share_accessible_multiselect_and_default_status() -> No
     assert "closeOnClick={false}" in component
     assert "aria-label={label}" in component and "DropdownMenuGroup" in component
     assert 'className="finops-filter-menu-options"' in component
-    assert "DropdownMenuRadioItem" not in component
+    multiselect = component.split("export function MultiSelectFilterField", 1)[1]
+    assert "DropdownMenuRadioItem" not in multiselect
     assert "directory_status: usageArchiveFilter(" in dashboard
     assert "usageArchiveSelection(scope.directory_status)" in dashboard
     status_options = dashboard.split('label="归档状态"', 1)[1].split("onChange=", 1)[0]

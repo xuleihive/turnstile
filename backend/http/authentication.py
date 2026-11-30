@@ -194,7 +194,7 @@ def login_with_entra(
         except ExternalIdentityConflict as error:
             raise HTTPException(
                 status_code=409,
-                detail="该邮箱已有账户，请由管理员明确关联 Entra 身份。",
+                detail="该身份与现有账号或目录人员冲突，请由管理员明确关联 Entra 身份。",
             ) from error
     else:
         user = store.upsert_entra_user(identity.email, identity.display_name)

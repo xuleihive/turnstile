@@ -16,7 +16,7 @@ const {
   readDepartmentBudgetPeople, readTeamBudgetMembers, selectedBudgetDepartment,
 } = await import("../../../frontend/src/lib/budget-directory.ts")
 const {
-  DIRECTORY_BEFORE_LEAVE_EVENT, FINOPS_NAVIGATE_EVENT, navigateOrganizationPage, organizationPageUrl,
+  confirmDirectoryLeave, DIRECTORY_BEFORE_LEAVE_EVENT, FINOPS_NAVIGATE_EVENT, navigateOrganizationPage, organizationPageUrl,
 } = await import("../../../frontend/src/lib/navigation.ts")
 
 const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
@@ -148,6 +148,128 @@ test("organization budget navigation honors unsaved directory changes before cha
   } finally {
     globalThis.window = prior
   }
+})
+
+const controlsEntry = fileURLToPath(new URL("../../../frontend/src/components/directory-controls.tsx", import.meta.url))
+const controlsBundle = await rolldown({ input: controlsEntry, external: id => id !== controlsEntry,
+  treeshake: false, transform: { jsx: { runtime: "automatic" } } })
+let controlsCode
+try { controlsCode = (await controlsBundle.generate({ format: "cjs" })).output[0].code }
+finally { await controlsBundle.close() }
+
+function leaveGuardView(dirty) {
+  const events = new EventTarget()
+  const slots = []
+  const cleanups = []
+  let cursor = 0
+  let effects = true
+  const module = { exports: {} }
+  vm.runInNewContext(controlsCode, {
+    module, exports: module.exports, CustomEvent,
+    window: {
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+      confirm: () => { throw new Error("Native confirm must not be used") },
+    },
+    require: name => {
+      if (name === "react") return {
+        useState: initial => {
+          const index = cursor++
+          if (!(index in slots)) slots[index] = initial
+          return [slots[index], value => { slots[index] = value }]
+        },
+        useEffect: callback => { if (effects) cleanups.push(callback()) },
+      }
+      if (name === "react/jsx-runtime") return frontendRequire(name)
+      if (name === "../lib/navigation") return { DIRECTORY_BEFORE_LEAVE_EVENT, confirmDirectoryLeave }
+      return new Proxy({}, { get: (_target, name) => `unit-${String(name)}` })
+    },
+  })
+  const render = () => {
+    cursor = 0
+    const view = module.exports.useDirectoryLeaveGuard(dirty)
+    effects = false
+    return view
+  }
+  const nodes = value => Array.isArray(value) ? value.flatMap(nodes)
+    : value && typeof value === "object" ? [value, ...nodes(value.props?.children)] : []
+  return { events, render, nodes, dispose: () => cleanups.forEach(cleanup => cleanup?.()) }
+}
+
+test("directory confirmation forwards the nested backdrop option without changing ordinary dialogs", async () => {
+  const entry = fileURLToPath(new URL("../../../frontend/src/components/ui/alert-dialog.tsx", import.meta.url))
+  const bundle = await rolldown({ input: entry, external: id => id !== entry,
+    treeshake: false, transform: { jsx: { runtime: "automatic" } } })
+  let code
+  try { code = (await bundle.generate({ format: "cjs" })).output[0].code }
+  finally { await bundle.close() }
+  const module = { exports: {} }
+  vm.runInNewContext(code, {
+    module, exports: module.exports,
+    require: name => {
+      if (name === "react" || name === "react/jsx-runtime") return frontendRequire(name)
+      if (name === "@base-ui/react/alert-dialog") return frontendRequire(name)
+      if (name === "../../lib/utils") return { cn: (...values) => values.filter(Boolean).join(" ") }
+      if (name === "./button") return { Button: "button" }
+      throw new Error(`Unexpected import ${name}`)
+    },
+  })
+  const view = leaveGuardView(true)
+  try {
+    const confirmation = view.nodes(view.render().leaveDialog)
+      .find(node => node.type === "unit-AlertDialogContent")
+    const nested = module.exports.AlertDialogContent(confirmation.props).props.children[0]
+    assert.equal(nested.type(nested.props).props.forceRender, true)
+    let prevented = false
+    nested.type(nested.props).props.onMouseDown({ preventDefault() { prevented = true } })
+    assert.equal(prevented, true)
+    const ordinary = module.exports.AlertDialogContent({}).props.children[0]
+    assert.equal(ordinary.type(ordinary.props).props.forceRender, false)
+    assert.equal(ordinary.type(ordinary.props).props.onMouseDown, undefined)
+  } finally { view.dispose() }
+})
+
+test("platform confirmation defers navigation, cancellation keeps the draft, and discard proceeds", () => {
+  const prior = globalThis.window
+  const view = leaveGuardView(true)
+  globalThis.window = { dispatchEvent: view.events.dispatchEvent.bind(view.events) }
+  let navigations = 0
+  try {
+    view.render()
+    assert.equal(confirmDirectoryLeave(() => { navigations++ }), false)
+    assert.equal(navigations, 0)
+    let dialog = view.render().leaveDialog
+    assert.equal(dialog.props.open, true)
+    dialog.props.onOpenChange(false)
+    assert.equal(view.render().leaveDialog.props.open, false)
+    assert.equal(navigations, 0)
+    confirmDirectoryLeave(() => { navigations++ })
+    dialog = view.render().leaveDialog
+    view.nodes(dialog).find(node => node.type === "unit-AlertDialogAction").props.onClick()
+    assert.equal(navigations, 1)
+    assert.equal(view.render().leaveDialog.props.open, false)
+  } finally {
+    view.dispose()
+    globalThis.window = prior
+  }
+})
+
+test("clean editors navigate directly and dirty dialog closes preserve their specific warning", () => {
+  const clean = leaveGuardView(false)
+  let closed = 0
+  const view = clean.render()
+  view.confirmLeave(() => { closed++ })
+  assert.equal(closed, 1)
+  clean.dispose()
+  const dirty = leaveGuardView(true)
+  try {
+    dirty.render().confirmLeave(() => { closed++ }, "组织已创建。退出不会删除组织，未完成的连接可稍后配置。")
+    const dialog = dirty.render().leaveDialog
+    assert.ok(dirty.nodes(dialog).some(node => String(node.props?.children).includes("退出不会删除组织")))
+    assert.equal(closed, 1)
+    dirty.nodes(dialog).find(node => node.type === "unit-AlertDialogAction").props.onClick()
+    assert.equal(closed, 2)
+  } finally { dirty.dispose() }
 })
 
 test("department editing recognizes Token and USD parent budgets, including zero limits", () => {

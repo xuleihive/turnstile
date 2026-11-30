@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..domain.directory import DirectoryError
+from ..persistence.directory_account_link import link_verified_entra_accounts
 from ..persistence.directory_store import DirectoryConnection
 
 
@@ -180,4 +181,12 @@ def apply_staged_directory(
             job["id"],
             saved["id"],
         ),
+    )
+    identities = connection.execute(
+        "SELECT object_id FROM sync_apply WHERE decision IN ('create','update','ignored')",
+    ).fetchall()
+    link_verified_entra_accounts(
+        connection, cloud=saved["cloud"], tenant_id=saved["tenant_id"],
+        object_ids=[row["object_id"] for row in identities],
+        actor_label="entra-directory-worker", job_id=job["id"],
     )

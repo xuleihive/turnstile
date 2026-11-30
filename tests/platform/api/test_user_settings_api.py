@@ -262,9 +262,11 @@ def test_personal_queries_reject_other_user_filters(store: PersonalStore, path: 
     assert response.status_code == 422
 
 
-def test_personal_usage_is_not_organization_wide(store: PersonalStore) -> None:
+@pytest.mark.parametrize("role", ["owner", "member"])
+def test_personal_usage_is_not_organization_wide(store: PersonalStore, role: str) -> None:
     from backend.http.dependencies import get_repository
 
+    store.role = role
     repository = app.dependency_overrides[get_repository]()
     now = datetime.now(UTC)
     mine = _usage_record("personal-mine", "Foundry", 200).model_copy(update={"ts": now})

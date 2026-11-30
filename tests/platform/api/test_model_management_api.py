@@ -175,7 +175,7 @@ def test_availability_api_returns_versioned_operation_without_claiming_effective
     ("POST", f"model-availability/operations/{UUID(int=21)}/retry"),
 ])
 @pytest.mark.parametrize("access", ["anonymous", "member"])
-def test_availability_endpoints_require_owner_before_any_command(
+def test_availability_endpoints_reject_unentitled_sessions_before_service_calls(
     publication_api: InMemoryRepository, method: str, path: str, access: str,
 ) -> None:
     owner = app.dependency_overrides[require_authenticated_session]()
@@ -192,6 +192,73 @@ def test_availability_endpoints_require_owner_before_any_command(
     }):
         response = client.request(method, "/api/v1/model-management/" + path, json={})
     assert response.status_code == (401 if access == "anonymous" else 403)
+    assert service.method_calls == []
+
+
+@pytest.mark.parametrize("listing", [True, False])
+def test_model_readers_receive_availability_without_management_details(
+    publication_api: InMemoryRepository, listing: bool,
+) -> None:
+    model_id, operation_id = UUID(int=20), UUID(int=21)
+    now = datetime.now(UTC)
+    operation = ModelAvailabilityOperation(
+        id=operation_id, model_id=model_id, idempotency_key=UUID(int=22),
+        expected_revision=1, desired_revision=2, desired_enabled=False,
+        created_by="owner@contoso.com", created_at=now, updated_at=now, status="pending",
+    )
+    state = ModelAvailabilityReadback(
+        model_id=model_id, desired_enabled=False, desired_revision=2, status="pending",
+        effective_enabled=True, effective_revision=1, verified_at=now,
+        command_ready=True, operation=operation,
+    )
+    owner = app.dependency_overrides[require_authenticated_session]()
+    reader = SessionIdentity(
+        id=owner.id, email=owner.email, name=owner.name, role="member",
+        method=owner.method, session_expires_at=owner.session_expires_at,
+        menu_permissions=("models",),
+    )
+    service = Mock(spec=ModelAvailabilityService)
+    service.inventory.return_value = [state]
+    service.read.return_value = state
+    with patch.dict(app.dependency_overrides, {
+        require_authenticated_session: lambda: reader,
+        model_availability_service: lambda: service,
+    }):
+        path = "/api/v1/model-management/model-availability" if listing else (
+            f"/api/v1/model-management/models/{model_id}/availability"
+        )
+        response = client.get(path)
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    payload = response.json()["items"][0] if listing else response.json()
+    assert payload["model_id"] == str(model_id)
+    assert payload["desired_enabled"] is False and payload["effective_enabled"] is True
+    assert payload["desired_revision"] == 2 and payload["effective_revision"] == 1
+    assert payload["command_ready"] is False and payload["operation"] is None
+    assert state.command_ready is True and state.operation == operation
+
+
+@pytest.mark.parametrize("method,path", [
+    ("PUT", f"models/{UUID(int=20)}/availability"),
+    ("GET", f"model-availability/operations/{UUID(int=21)}"),
+    ("POST", f"model-availability/operations/{UUID(int=21)}/retry"),
+])
+def test_model_read_entitlement_does_not_grant_availability_commands(
+    publication_api: InMemoryRepository, method: str, path: str,
+) -> None:
+    owner = app.dependency_overrides[require_authenticated_session]()
+    reader = SessionIdentity(
+        id=owner.id, email=owner.email, name=owner.name, role="member",
+        method=owner.method, session_expires_at=owner.session_expires_at,
+        menu_permissions=("models",),
+    )
+    service = Mock(spec=ModelAvailabilityService)
+    with patch.dict(app.dependency_overrides, {
+        require_authenticated_session: lambda: reader,
+        model_availability_service: lambda: service,
+    }):
+        response = client.request(method, "/api/v1/model-management/" + path, json={})
+    assert response.status_code == 403
     assert service.method_calls == []
 
 

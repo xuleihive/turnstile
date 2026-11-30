@@ -26,6 +26,14 @@ let settingsComponent
 try { settingsComponent = (await settingsBundle.generate({ format: "cjs" })).output[0].code }
 finally { await settingsBundle.close() }
 
+const menuEntry = fileURLToPath(new URL("../../../frontend/src/lib/menu-access.ts", import.meta.url))
+const menuBundle = await rolldown({ input: menuEntry, external: path => path !== menuEntry, treeshake: false })
+const menuAccess = {}
+try {
+  const code = (await menuBundle.generate({ format: "cjs" })).output[0].code
+  runInNewContext(code, { exports: menuAccess, require: () => ({ canDownloadPlugin: () => false }) })
+} finally { await menuBundle.close() }
+
 const queriesEntry = fileURLToPath(new URL("../../../frontend/src/data-sources/apim/queries.ts", import.meta.url))
 const queriesBundle = await rolldown({ input: queriesEntry, external: path => path !== queriesEntry, treeshake: false })
 let queriesComponent
@@ -118,6 +126,49 @@ function ready(enabled = true) {
   return readback({ status: "succeeded", desired_enabled: enabled, effective_enabled: enabled,
     effective_revision: 2, verified_at: "2026-01-01T00:00:00Z", command_ready: true })
 }
+
+test("availability read failures do not masquerade as unvalidated or cached enabled state", () => {
+  for (const state of [undefined, ready()]) {
+    const ui = componentHarness()
+    const tree = ui.render("ModelAvailabilityStatus", {
+      readback: state, readError: "HTTP 403", onOpen() {},
+    })
+    const rendered = ui.nodes(tree)
+    assert.equal(rendered.find(node => node.type === "span").props.children, "\u72b6\u6001\u8bfb\u53d6\u5931\u8d25")
+    const button = rendered.find(node => node.type === "button")
+    assert.equal(button.props.title, "HTTP 403")
+    assert.match(button.props.className, /failed/)
+    assert.doesNotMatch(button.props.className, /registry-health/)
+  }
+})
+
+test("availability detail read failures hide stale evidence and preserve genuine unvalidated state", () => {
+  for (const state of [undefined, { ...ready(), operation: { id: "cached-operation", targets: [] } }]) {
+    const ui = componentHarness()
+    const tree = ui.render("ModelAvailabilityDialog", {
+      model: { id: "unit-model", enabled: true, display_name: "Unit model" },
+      registry: { runtimes: [], gateways: [] },
+      readback: state, readError: true, onRefresh() {}, onClose() {},
+    })
+    const rendered = ui.nodes(tree)
+    const facts = rendered.filter(node => node.type === "dd")
+    assert.equal(facts[1].props.children, "--")
+    assert.equal(facts[2].props.children, "\u72b6\u6001\u8bfb\u53d6\u5931\u8d25")
+    assert.equal(facts[3].props.children, "--")
+    assert.equal(facts[4].props.children, "\u72b6\u6001\u8bfb\u53d6\u5931\u8d25")
+    assert.equal(rendered.some(node => node.type === "code" && node.props.children === "cached-operation"), false)
+    assert.equal(rendered.find(node => node.type === "Switch").props.disabled, true)
+  }
+  const ui = componentHarness()
+  const rendered = ui.nodes(ui.render("ModelAvailabilityDialog", {
+    model: { id: "unit-model", enabled: true, display_name: "Unit model" },
+    registry: { runtimes: [], gateways: [] },
+    readError: false, onRefresh() {}, onClose() {},
+  }))
+  const facts = rendered.filter(node => node.type === "dd")
+  assert.equal(facts[2].props.children, "\u672a\u9a8c\u8bc1")
+  assert.equal(facts[4].props.children, "\u672a\u9a8c\u8bc1")
+})
 
 function readback(patch = {}) {
   return {
@@ -393,4 +444,96 @@ test("assistant settings preserve an unavailable pin when changing auto-title", 
   assert.equal(writes.length, 0)
   componentHarness().nodes(render()).find(node => node.type === "form").props.onSubmit({ preventDefault() {} })
   assert.deepEqual(JSON.parse(JSON.stringify(writes)), [{ model_id: "disabled-model", auto_title: false }])
+})
+
+function settingsPageHarness(user) {
+  const states = []
+  const queries = []
+  let cursor = 0
+  const value = { model_id: "unit-model", auto_title: true, model_available: true,
+    available_models: [{ id: "unit-model", display_name: "Unit model", runtime_name: "unit" }] }
+  const harness = { user, queries }
+  const imports = {
+    react: {
+      useState(initial) {
+        const index = cursor++
+        if (!(index in states)) states[index] = typeof initial === "function" ? initial() : initial
+        return [states[index], next => { states[index] = next }]
+      },
+      useEffect() {},
+    },
+    "react/jsx-runtime": frontendRequire("react/jsx-runtime"),
+    "@base-ui/react/tabs": { Tabs: { Root: "TabsRoot", List: "TabsList", Tab: "TabsTab", Panel: "TabsPanel" } },
+    "@tanstack/react-query": {
+      useQueryClient: () => ({ setQueryData() {} }),
+      useQuery(options) { queries.push(options); return { data: value, isPending: false } },
+      useMutation: () => ({ isPending: false, reset() {}, mutate() { assert.fail("Unexpected settings write") } }),
+    },
+    "../components/assistant/queries": { assistantSettingsKey: ["assistant", "settings"], assistantSettingsQuery: () => ({}) },
+    "../components/assistant/settings-update": assistantSettings,
+    "../lib/menu-access": menuAccess,
+    "../providers/auth-provider": { useAuth: () => ({ user: harness.user }) },
+    "../providers/theme-provider": { useTheme: () => ({ preference: "system", resolvedTheme: "light" }) },
+    "../locales/index": { useLocale: () => ({ locale: "en" }) },
+    "../providers/timezone-provider": { useTimezone: () => ({ preference: "browser", browserTimezone: "UTC" }) },
+    "../providers/data-refresh-provider": { useDataRefresh: () => ({ minutes: 5, label: "5 minutes", persisted: true }) },
+    "../lib/data-refresh": { DATA_REFRESH_OPTIONS: [] },
+  }
+  const exports = {}
+  runInNewContext(settingsComponent, { exports, require: name => imports[name] ?? new Proxy({}, { get: (_target, key) => key }) })
+  harness.render = dataSource => {
+    cursor = 0
+    return exports.SettingsPage({ dataSource, onToggleSidebar() {} })
+  }
+  harness.nodes = componentHarness().nodes
+  return harness
+}
+
+test("settings preferences are reachable for every authenticated role without granting other menus", () => {
+  assert.equal(menuAccess.canAccessMenu(null, "settings"), false)
+  for (const group of ["user", "team_admin", "department_admin", "organization_admin"]) {
+    const user = { role: "member", menu_permission_groups: [group], menu_permissions: ["user-settings", "finops-invoke"] }
+    assert.equal(menuAccess.canAccessMenu(user, "settings"), true, group)
+    assert.equal(menuAccess.canAccessSettingsConfiguration(user), false, group)
+    assert.equal(menuAccess.hasMenuPermission(user, "models"), false, group)
+    assert.equal(menuAccess.canAccessMenu(user, "permission-management"), false, group)
+  }
+})
+
+test("ungranted settings users only mount preferences and never enable assistant configuration reads", () => {
+  for (const dataSource of ["apim", "github-copilot"]) {
+    const harness = settingsPageHarness({ role: "member", menu_permissions: [] })
+    const tree = harness.render(dataSource)
+    const nodes = harness.nodes(tree)
+    assert.equal(tree.props.value, "preferences")
+    assert.deepEqual(nodes.filter(node => node.type === "TabsTab").map(node => node.props.value), ["preferences"])
+    assert.deepEqual(nodes.filter(node => node.type === "TabsPanel").map(node => node.props.value), ["preferences"])
+    assert.equal(harness.queries.at(-1).enabled, false)
+  }
+})
+
+test("existing settings grants preserve read-only configuration while only Owner can edit", () => {
+  for (const role of ["owner", "member"]) {
+    const user = { role, menu_permissions: role === "owner" ? [] : ["settings"] }
+    const harness = settingsPageHarness(user)
+    harness.render("apim").props.onValueChange("assistant")
+    const nodes = harness.nodes(harness.render("apim"))
+    assert.equal(harness.queries.at(-1).enabled, true)
+    assert.deepEqual(nodes.filter(node => node.type === "TabsTab").map(node => node.props.value), ["preferences", "assistant"])
+    assert.equal(nodes.find(node => node.type === "Select").props.disabled, role !== "owner")
+    assert.equal(nodes.some(node => node.type === "Button" && node.props.title === "保存"), role === "owner")
+    const copilot = settingsPageHarness(user)
+    assert.equal(copilot.render("github-copilot").props.value, "copilot")
+  }
+})
+
+test("revoking settings configuration access immediately removes a previously active assistant pane", () => {
+  const harness = settingsPageHarness({ role: "member", menu_permissions: ["settings"] })
+  harness.render("apim").props.onValueChange("assistant")
+  assert.equal(harness.render("apim").props.value, "assistant")
+  harness.user = { role: "member", menu_permissions: [] }
+  const tree = harness.render("apim")
+  assert.equal(tree.props.value, "preferences")
+  assert.equal(harness.queries.at(-1).enabled, false)
+  assert.deepEqual(harness.nodes(tree).filter(node => node.type === "TabsPanel").map(node => node.props.value), ["preferences"])
 })

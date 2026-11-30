@@ -16,6 +16,7 @@ from tests.support.paths import REPOSITORY_ROOT
 from turnstile_core.integrations.apim_budget_execution import compose_budget_execution_parent
 from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
 from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+from turnstile_core.integrations.apim_policy_compiler import ApimPolicyCompiler
 from turnstile_core.integrations.apim_policy_components import (
     component_digest,
     parse_policy,
@@ -169,8 +170,13 @@ def test_direct_gateway_authentication_rejects_untrusted_key_configuration(mutat
         gateway_user_authentication("https://platform.example.com", uuid4(), keys)
 
 
-def test_direct_gateway_composition_preserves_old_guards_and_requires_user_key_and_token() -> None:
-    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+@pytest.mark.parametrize("legacy_names", [False, True])
+def test_direct_gateway_composition_preserves_old_guards_and_requires_user_key_and_token(
+    legacy_names: bool,
+) -> None:
+    template = ApimPolicyCompiler._patch_provider_header_hygiene(
+        (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+    )
     source = compose_availability_parent(
         compose_budget_execution_parent(template, template, enabled=True),
     )
@@ -183,6 +189,22 @@ def test_direct_gateway_composition_preserves_old_guards_and_requires_user_key_a
         ledger_endpoint="https://ledger.example.com", ledger_table="Ledger",
     )
     composed = parse_policy(result)
+    if legacy_names:
+        identity = composed.find("./inbound/choose/when/validate-jwt/..")
+        assert identity is not None
+        for header, claim, name in (
+            ("x-user-name", "user_name", "telemetryUser"),
+            ("x-org-name", "organization_name", "telemetryOrganization"),
+            ("x-department-name", "department_name", "telemetryDepartment"),
+        ):
+            value = identity.find(f"set-header[@name='{header}']/value")
+            snapshot = composed.find(f"./inbound/set-variable[@name='{name}']")
+            assert value is not None and snapshot is not None
+            value.text = ('@(((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
+                          f'GetValueOrDefault("{claim}", ""))')
+            snapshot.set("value", '@(context.Request.Headers.GetValueOrDefault('
+                         f'"{header}", "unattributed"))')
+        result = ET.tostring(composed, encoding="unicode")
     restored, configuration = split_verified_gateway_user_policy(result)
     assert component_digest(parse_policy(restored)) == component_digest(original)
     assert configuration is not None and configuration["gateway_profile_id"] == gateway_id

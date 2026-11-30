@@ -40,6 +40,7 @@ export type DirectoryPerson = {
   department_name: string | null; organization_id: string | null; team_ids: string[]
   manual_team_ids: string[]; source_team_ids: string[]
   app_user_id: string | null; account_email: string | null; account_enabled: boolean | null
+  account_link_state?: "linked" | "awaiting_sign_in" | "unlinked"
   externally_managed: boolean
   source_disabled: boolean
 }
@@ -73,6 +74,59 @@ export type DirectoryConnection = {
   include_guests: boolean; enabled: boolean; sync_interval_minutes: number
   revision: number; validated_revision: number | null; validated_at: string | null
   last_success_at: string | null; credential_configured: boolean
+}
+export type DirectoryConnectionDraft = {
+  name: string
+  cloud: DirectoryConnection["cloud"]
+  tenant_id: string
+  authentication_mode: DirectoryConnection["authentication_mode"]
+  client_id: string
+  credential_ref: string
+  scope: DirectoryConnection["scope"]
+  default_department_id: string
+  include_guests: boolean
+  sync_interval_minutes: number
+}
+export type DirectoryOrganizationDraft = Pick<
+  DirectoryOrganization, "code" | "name" | "description" | "contact_email" | "status"
+>
+
+export function directoryConnectionDraft(
+  capabilities: Pick<DirectoryCapabilities, "deployment_cloud" | "managed_identity_tenant_id">,
+  connection?: DirectoryConnection,
+): DirectoryConnectionDraft {
+  return {
+    name: connection?.name ?? "",
+    cloud: connection?.cloud ?? capabilities.deployment_cloud ?? "public",
+    tenant_id: connection?.tenant_id ?? capabilities.managed_identity_tenant_id ?? "",
+    authentication_mode: connection?.authentication_mode ?? "managed_identity",
+    client_id: connection?.client_id ?? "",
+    credential_ref: "",
+    scope: connection?.scope ?? "all_users",
+    default_department_id: connection?.default_department_id ?? "entra",
+    include_guests: connection?.include_guests ?? false,
+    sync_interval_minutes: connection?.sync_interval_minutes ?? 60,
+  }
+}
+
+export function directoryConnectionWrite(
+  organizationId: string, draft: DirectoryConnectionDraft, connection?: DirectoryConnection,
+) {
+  return {
+    organization_id: organizationId,
+    name: draft.name, cloud: draft.cloud, tenant_id: draft.tenant_id,
+    authentication_mode: draft.authentication_mode,
+    client_id: draft.authentication_mode === "key_vault_secret" ? draft.client_id : null,
+    ...(draft.authentication_mode === "managed_identity"
+      ? { credential_ref: null }
+      : draft.credential_ref ? { credential_ref: draft.credential_ref } : {}),
+    scope: draft.scope,
+    default_department_id: draft.scope === "all_users" && draft.default_department_id !== "entra"
+      ? draft.default_department_id : null,
+    include_guests: draft.include_guests, enabled: false,
+    sync_interval_minutes: draft.sync_interval_minutes,
+    expected_revision: connection?.revision,
+  }
 }
 export type DirectoryGroupMapping = {
   group_id: string; unit_id: string; membership_mode: "direct" | "transitive"; enabled: boolean
@@ -184,4 +238,25 @@ export const directoryApi = {
     directoryRequest<DirectorySyncJob>(`sync-jobs/${id}/cancel`, "POST"),
   bindExternalPerson: (connectionId: string, objectId: string, value: unknown) =>
     directoryRequest<Record<string, unknown>>(`connections/${connectionId}/users/${objectId}/binding`, "POST", value),
+}
+
+export async function createOrganizationWithConnection({
+  value, organizationKey, connectionKey, connection, createdOrganization, onCreated,
+}: {
+  value: Omit<DirectoryOrganizationDraft, "code">
+  organizationKey: string
+  connectionKey: string
+  connection: DirectoryConnectionDraft | null
+  createdOrganization?: DirectoryOrganization
+  onCreated: (organization: DirectoryOrganization) => void
+}): Promise<DirectoryOrganization> {
+  const organization = createdOrganization
+    ?? await directoryApi.createOrganization({ ...value, code: organizationKey }, organizationKey)
+  if (!createdOrganization) onCreated(organization)
+  if (connection) {
+    await directoryApi.createConnection(
+      directoryConnectionWrite(organization.id, connection), connectionKey,
+    )
+  }
+  return organization
 }

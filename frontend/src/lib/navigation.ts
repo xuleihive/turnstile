@@ -1,6 +1,17 @@
 export const FINOPS_NAVIGATE_EVENT = "finops:navigate"
 export const DIRECTORY_BEFORE_LEAVE_EVENT = "directory:before-leave"
 
+export type DirectoryLeaveRequest = { onConfirm: () => void }
+
+export function confirmDirectoryLeave(onConfirm: () => void) {
+	const event = new CustomEvent<DirectoryLeaveRequest>(DIRECTORY_BEFORE_LEAVE_EVENT, {
+		cancelable: true, detail: { onConfirm },
+	})
+	if (!window.dispatchEvent(event)) return false
+	onConfirm()
+	return true
+}
+
 export type OrganizationPageTarget = {
 	page: "organization-management" | "budgets"
 	organizationId: string
@@ -20,8 +31,8 @@ export function organizationPageUrl(current: string, target: OrganizationPageTar
 }
 
 export function navigateOrganizationPage(target: OrganizationPageTarget) {
-	if (!window.dispatchEvent(new CustomEvent(DIRECTORY_BEFORE_LEAVE_EVENT, { cancelable: true }))) return false
-	window.history.pushState(null, "", organizationPageUrl(window.location.href, target))
-	window.dispatchEvent(new Event(FINOPS_NAVIGATE_EVENT))
-	return true
+	return confirmDirectoryLeave(() => {
+		window.history.pushState(null, "", organizationPageUrl(window.location.href, target))
+		window.dispatchEvent(new Event(FINOPS_NAVIGATE_EVENT))
+	})
 }

@@ -12,7 +12,30 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
 
 from ..domain.client_gateway import gateway_token_audience
 from .apim_policy_components import component_digest, parse_policy, serialize_policy
-from .budget_delegation_headers import DELEGATION_ENCODING_HEADER
+from .budget_delegation_headers import DELEGATION_ENCODING_HEADER, delegation_metadata_variable
+
+_IDENTITY_HEADERS = {
+    "x-user-id": "person_id", "x-user-name": "user_name",
+    "x-org-id": "organization_id", "x-org-name": "organization_name",
+    "x-department-id": "department_id", "x-department-name": "department_name",
+}
+_NAME_SNAPSHOTS = {
+    "x-user-name": "telemetryUser",
+    "x-org-name": "telemetryOrganization",
+    "x-department-name": "telemetryDepartment",
+}
+
+
+def _name_snapshot(header: str, delegated_metadata: bool = False) -> str:
+    claim = _IDENTITY_HEADERS[header]
+    fallback = f'context.Request.Headers.GetValueOrDefault("{header}", "unattributed")'
+    if delegated_metadata:
+        fallback = ('context.Variables.GetValueOrDefault<string>("'
+                    + delegation_metadata_variable(header) + '", ' + fallback + ')')
+    return ('@(context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false) ? '
+            '((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
+            f'GetValueOrDefault("{claim}", "") : {fallback})')
+
 
 GATEWAY_USER_SUBSCRIPTION = (
     '@(context.Subscription != null && System.Text.RegularExpressions.Regex.IsMatch('
@@ -291,15 +314,18 @@ def compose_gateway_user_policy(
             '"x-turnstile-personal-budget-enforce", "") == "true")'
         ),
     })
-    identity_headers = {
-        "x-user-id": "person_id", "x-user-name": "user_name",
-        "x-org-id": "organization_id", "x-org-name": "organization_name",
-        "x-department-id": "department_id", "x-department-name": "department_name",
-    }
-    for header, claim in identity_headers.items():
-        _header(branch, header, '@(((Jwt)'
-                'context.Variables["budgetDelegationToken"]).Claims.'
-                f'GetValueOrDefault("{claim}", ""))')
+    for header, claim in _IDENTITY_HEADERS.items():
+        value = ('((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
+                 f'GetValueOrDefault("{claim}", "")')
+        _header(branch, header, f'@(Uri.EscapeDataString({value}))'
+                if header in _NAME_SNAPSHOTS else f'@({value})')
+        if header in _NAME_SNAPSHOTS:
+            snapshot = inbound.find(f"set-variable[@name='{_NAME_SNAPSHOTS[header]}']")
+            if snapshot is not None:
+                decoded = inbound.find(
+                    f".//set-variable[@name='{delegation_metadata_variable(header)}']",
+                ) is not None
+                snapshot.set("value", _name_snapshot(header, decoded))
     _header(branch, "x-request-source", "aigateway-user")
     for header in (
         "Authorization", "x-turnstile-client-context", "x-turnstile-delegation-token",
@@ -375,8 +401,33 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
     parents[grant_guard].remove(grant_guard)
     for node in nodes:
         inbound.remove(node)
+    original_snapshots = {}
+    for header, name in _NAME_SNAPSHOTS.items():
+        snapshot = inbound.find(f"set-variable[@name='{name}']")
+        if snapshot is not None:
+            original_snapshots[name] = snapshot.attrib["value"]
+            if snapshot.attrib["value"] == _name_snapshot(header):
+                snapshot.set("value", '@(context.Request.Headers.GetValueOrDefault('
+                             f'"{header}", "unattributed"))')
+            elif snapshot.attrib["value"] == _name_snapshot(header, True):
+                snapshot.set("value", '@(context.Variables.GetValueOrDefault<string>("'
+                             + delegation_metadata_variable(header)
+                             + '", context.Request.Headers.GetValueOrDefault('
+                             f'"{header}", "unattributed")))')
     base = serialize_policy(root)
     rebuilt = compose_gateway_user_policy(base, **configuration)
     if component_digest(parse_policy(rebuilt)) != digest:
-        raise ValueError("User gateway authentication integrity changed")
+        legacy = parse_policy(rebuilt)
+        branch = legacy.find("./inbound/choose/when/validate-jwt/..")
+        assert branch is not None
+        for header, name in _NAME_SNAPSHOTS.items():
+            value = branch.find(f"set-header[@name='{header}']/value")
+            assert value is not None
+            value.text = ('@(((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
+                          f'GetValueOrDefault("{_IDENTITY_HEADERS[header]}", ""))')
+            snapshot = legacy.find(f"./inbound/set-variable[@name='{name}']")
+            if snapshot is not None:
+                snapshot.set("value", original_snapshots[name])
+        if component_digest(legacy) != digest:
+            raise ValueError("User gateway authentication integrity changed")
     return base, configuration

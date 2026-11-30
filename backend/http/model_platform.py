@@ -161,6 +161,7 @@ from .session import (
     Config,
     CurrentSession,
     OwnerSession,
+    SessionIdentity,
     require_allowed_write_origin,
     require_authenticated_session,
 )
@@ -479,6 +480,15 @@ def _availability_for_reader(
     )
 
 
+def model_availability_reader(identity: CurrentSession) -> SessionIdentity:
+    if identity.role != "owner" and "models" not in identity.menu_permissions:
+        raise HTTPException(status_code=403, detail="Model management read access is not granted")
+    return identity
+
+
+ModelAvailabilityReader = Annotated[SessionIdentity, Depends(model_availability_reader)]
+
+
 @protected_router.post(
     "/api/v1/model-management/self-hosted-gateways/{deployment_id}/node-enrollments",
     response_model=ModelAvailabilityNodeEnrollment,
@@ -503,7 +513,9 @@ def enroll_controlled_gateway_fleet(
     "/api/v1/model-management/model-availability", response_model=ModelAvailabilityList,
 )
 def list_model_availability(
-    service: ModelAvailabilityServiceDependency, identity: OwnerSession, response: Response,
+    service: ModelAvailabilityServiceDependency,
+    identity: ModelAvailabilityReader,
+    response: Response,
 ) -> ModelAvailabilityList:
     response.headers["Cache-Control"] = "no-store"
     return ModelAvailabilityList(items=[
@@ -518,7 +530,7 @@ def list_model_availability(
 )
 def get_model_availability(
     item_id: UUID, service: ModelAvailabilityServiceDependency,
-    identity: OwnerSession, response: Response,
+    identity: ModelAvailabilityReader, response: Response,
 ) -> ModelAvailabilityReadback:
     response.headers["Cache-Control"] = "no-store"
     try:

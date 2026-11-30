@@ -13,12 +13,12 @@ export function ClientDownloadsPage({ onToggleSidebar }: { onToggleSidebar: () =
   const canDownloadUser = canDownloadPlugin(user, "user-plugin")
   const canDownloadSubscription = canDownloadPlugin(user, "subscription-plugin")
   const query = useQuery({
-    queryKey: ["client-downloads", user?.id, user?.directory_permission_revision],
+    queryKey: ["client-downloads", user?.id, user?.directory_scope_key],
     queryFn: ({ signal }) => clientDownloadsApi.options(signal), enabled: canDownloadSubscription, staleTime: 60_000,
     refetchOnMount: "always",
   })
   const personal = useQuery({
-    queryKey: ["client-user-options", user?.id, user?.directory_permission_revision],
+    queryKey: ["client-user-options", user?.id, user?.directory_scope_key],
     queryFn: ({ signal }) => clientDownloadsApi.userOptions(signal),
     enabled: canDownloadUser, staleTime: 60_000, refetchOnMount: "always",
   })

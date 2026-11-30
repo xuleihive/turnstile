@@ -460,17 +460,8 @@ section.simple-pricing { padding-top: 16px; }
 .finops-filter-menu-options [data-slot="dropdown-menu-checkbox-item-indicator"] { position: absolute; right: 8px; width: 16px; height: 16px; display: flex; align-items: center; justify-content: center; pointer-events: none; }
 .finops-filter-menu-options [data-slot="dropdown-menu-checkbox-item-indicator"] svg { width: 16px; height: 16px; }
 .finops-filter-menu-options [data-slot="dropdown-menu-checkbox-item"] > svg { width: 14px; height: 14px; flex: 0 0 14px; }
-.finops-filter-select[data-slot="select-trigger"] { width: auto; min-width: 120px; max-width: 240px; height: 32px; gap: 6px; font-size: 12px; }
-.finops-filter-select [data-slot="select-value"] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.finops-filter-select > svg { flex: 0 0 14px; width: 14px; height: 14px; }
-.finops-filter-label { flex: 0 0 auto; color: var(--muted-foreground); }
-.finops-filter-select[data-active="true"] { border-color: var(--ring); }
-.finops-filter-select-options { min-width: 200px; max-width: min(360px, calc(100vw - 24px)); }
-.finops-filter-select-options [data-slot="select-item"] { min-height: 32px; font-size: 12px; }
-.finops-filter-select-options [data-slot="select-item-text"] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 640px) {
   .finops-filterbar { flex-wrap: wrap; overflow-x: visible; }
-  .finops-filter-select[data-slot="select-trigger"] { flex: 1 1 160px; min-width: 160px; max-width: 100%; }
 }
 @keyframes smh-menu-in { from { opacity: 0; transform: scale(.95); } to { opacity: 1; transform: scale(1); } }
 @keyframes smh-menu-out { from { opacity: 1; transform: scale(1); } to { opacity: 0; transform: scale(.95); } }
@@ -479,7 +470,7 @@ section.simple-pricing { padding-top: 16px; }
 .finops-filter { min-width: 132px; display: grid; gap: 3px; flex: 0 0 auto; }
 .finops-filter > span, .invoke-prompt > span { color: var(--muted-foreground); font-size: 10px; line-height: 14px; font-weight: 500; }
 .select-positioner { z-index: 70; isolation: isolate; outline: none; }
-[data-slot="select-trigger"], .model-filter-trigger, .finops-filter-menu-trigger, .people-model-select-trigger { appearance: none; height: 28px; min-width: 0; max-width: 100%; width: fit-content; display: inline-flex; align-items: center; justify-content: space-between; gap: 6px; border: 1px solid var(--border); border-radius: 7px; padding: 0 10px; outline: none; background: var(--background); background-clip: padding-box; color: var(--foreground); font: inherit; font-size: 12px; line-height: 20px; font-weight: 500; white-space: nowrap; cursor: pointer; user-select: none; transition: color 100ms ease, background-color 100ms ease, border-color 100ms ease, box-shadow 100ms ease; }
+[data-slot="select-trigger"], .model-filter-trigger, .finops-filter-menu-trigger, .people-model-select-trigger { appearance: none; height: 28px; min-width: 0; max-width: 100%; width: fit-content; display: inline-flex; align-items: center; justify-content: space-between; gap: 6px; border: 1px solid var(--border); border-radius: 7px; padding: 0 10px; outline: none; background: var(--background); background-clip: padding-box; color: var(--foreground); font: inherit; font-size: 12px; line-height: 20px; font-weight: 400; white-space: nowrap; cursor: pointer; user-select: none; transition: color 100ms ease, background-color 100ms ease, border-color 100ms ease, box-shadow 100ms ease; }
 :is([data-slot="select-trigger"], .model-filter-trigger, .finops-filter-menu-trigger, .people-model-select-trigger):is(:hover, [aria-expanded="true"]):where(:not(:disabled):not([data-disabled])) { background: var(--muted); color: var(--foreground); }
 :is([data-slot="select-trigger"], .model-filter-trigger, .finops-filter-menu-trigger, .people-model-select-trigger):focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 :is([data-slot="select-trigger"], .model-filter-trigger, .finops-filter-menu-trigger, .people-model-select-trigger):is(:disabled, [data-disabled]) { cursor: not-allowed; opacity: .5; }

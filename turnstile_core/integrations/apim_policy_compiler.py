@@ -47,6 +47,8 @@ from .apim_model_availability import (
 from .apim_policy_components import (
     IMAGE_POLICY_VERSION,
     NATIVE_STREAM_REQUEST,
+    OBSERVER_DISPLAY_ENCODING_HEADER,
+    observer_display_header_value,
     validate_native_stream_policy,
 )
 from .apim_storage_routes import (
@@ -1149,6 +1151,10 @@ class ApimPolicyCompiler:
             '<value>@(context.RequestId.ToString())</value></set-header>'
         ]
         lines.append(
+            f'        <set-header name="{OBSERVER_DISPLAY_ENCODING_HEADER}" exists-action="override">'
+            '<value>percent-v1</value></set-header>'
+        )
+        lines.append(
             '        <choose><when condition="@(context.Variables.ContainsKey('
             '&quot;executionReceiptHeader&quot;))">'
         )
@@ -1177,18 +1183,20 @@ class ApimPolicyCompiler:
         lines.append('        </otherwise></choose>')
         lines.extend(
             f'        <set-header name="{name}" exists-action="override">'
-            f'<value>{escape(value)}</value></set-header>'
+            f'<value>{escape(observer_display_header_value(name, value))}</value></set-header>'
             for name, value in literal_headers.items()
         )
-        lines.extend(
-            f'        <set-header name="{name}" exists-action="override">'
-            + (f'<value>@(context.Variables.GetValueOrDefault&lt;string&gt;('
-               f'&quot;executionModelId&quot;, (string)context.Variables[&quot;{variable}&quot;]))'
-               if variable == "telemetryModelId" else
-               f'<value>@((string)context.Variables[&quot;{variable}&quot;])')
-            + '</value></set-header>'
-            for name, variable in variable_headers.items()
-        )
+        for name, variable in variable_headers.items():
+            value = (
+                '@(context.Variables.GetValueOrDefault<string>('
+                f'"executionModelId", (string)context.Variables["{variable}"]))'
+                if variable == "telemetryModelId" else
+                f'@((string)context.Variables["{variable}"])'
+            )
+            lines.append(
+                f'        <set-header name="{name}" exists-action="override">'
+                f'<value>{escape(observer_display_header_value(name, value))}</value></set-header>'
+            )
         lines.append(
             '        <choose><when condition="@(context.Variables.ContainsKey('
             '&quot;telemetryUsageId&quot;))">'

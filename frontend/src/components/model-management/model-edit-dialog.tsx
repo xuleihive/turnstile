@@ -57,11 +57,12 @@ function EditNumberField({ id, label, unit, value, onChange, busy, integer, help
   </div>
 }
 
-export function ModelEditDialog({ registry, model, availability, availabilityLoading, busy, error, onClose, onSave }: {
+export function ModelEditDialog({ registry, model, availability, availabilityLoading, availabilityReadError, busy, error, onClose, onSave }: {
   registry: ModelRegistry
   model: ManagedModel
   availability?: ModelAvailabilityReadback
   availabilityLoading?: boolean
+  availabilityReadError?: string | null
   busy: boolean
   error: string | null
   onClose: () => void
@@ -152,7 +153,7 @@ export function ModelEditDialog({ registry, model, availability, availabilityLoa
           <section className="simple-model-section simple-connection-section" aria-labelledby={`${id}-access`}>
             <div className="simple-section-title"><b id={`${id}-access`}>状态与访问</b></div>
             <div className="model-editor-state">
-              <div className="model-availability-summary"><ModelAvailabilityStatus readback={availability} loading={availabilityLoading} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} error={availabilityAction.error} /><ModelAvailabilitySwitch readback={availability} loading={availabilityLoading} registryEnabled={model.enabled} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} disabled={busy} onChange={availabilityAction.change} /></div>
+              <div className="model-availability-summary"><ModelAvailabilityStatus readback={availability} loading={availabilityLoading} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} error={availabilityAction.error} readError={availabilityReadError} /><ModelAvailabilitySwitch readback={availability} loading={availabilityLoading} registryEnabled={model.enabled} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} disabled={busy} onChange={availabilityAction.change} /></div>
               <div className="registry-field-label-row"><label className="model-editor-checkbox"><Checkbox checked={draft.isDefault} disabled={busy || imageGeneration || decision} onCheckedChange={(checked) => update("isDefault", checked)} /><span>设为默认</span></label><FieldHelp>{decision ? "Decision 模型不能设为聊天默认" : imageGeneration ? "图片模型不能设为聊天默认" : "设为整个模型目录的默认模型，并将其连接设为默认；不改变网关路由优先级。"}</FieldHelp></div>
               {!imageGeneration && !decision && <div className="registry-field-label-row"><label className="model-editor-checkbox"><Checkbox checked={draft.toolCalling} disabled={busy} onCheckedChange={(checked) => update("toolCalling", checked)} /><span>支持工具调用</span></label><FieldHelp>智能助手只会选用支持工具调用的模型；仅在模型确实支持函数调用时勾选。</FieldHelp></div>}
               {inPool && draft.toolCalling !== initial.toolCalling && <div className="application-governance-unavailable" role="status"><span>此模型属于 APIM 后端池：池成员需具备主部署的全部能力，否则后端池发布会被拒绝。</span></div>}

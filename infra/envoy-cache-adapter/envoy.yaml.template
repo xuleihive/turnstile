@@ -23,6 +23,7 @@ static_resources:
                           timestamp: "%START_TIME%"
                           request_id: "%DYNAMIC_METADATA(turnstile.request:request_id)%"
                           correlation_id: "%DYNAMIC_METADATA(turnstile.request:correlation_id)%"
+                          display_metadata_encoding: "%DYNAMIC_METADATA(turnstile.request:display_metadata_encoding)%"
                           organization: "%DYNAMIC_METADATA(turnstile.request:organization)%"
                           organization_id: "%DYNAMIC_METADATA(turnstile.request:organization_id)%"
                           department: "%DYNAMIC_METADATA(turnstile.request:department)%"
@@ -134,6 +135,7 @@ static_resources:
                       request_rules:
                         - { header: x-request-id, on_header_present: { metadata_namespace: turnstile.request, key: request_id, type: STRING }, remove: true }
                         - { header: x-turnstile-correlation-id, on_header_present: { metadata_namespace: turnstile.request, key: correlation_id, type: STRING }, remove: true }
+                        - { header: x-turnstile-display-metadata-encoding, on_header_present: { metadata_namespace: turnstile.request, key: display_metadata_encoding, type: STRING }, remove: true }
                         - { header: x-turnstile-budget-execution, on_header_present: { metadata_namespace: turnstile.request, key: budget_execution, type: STRING }, remove: true }
                         - { header: x-turnstile-gateway-profile-id, on_header_present: { metadata_namespace: turnstile.request, key: gateway_profile_id, type: STRING }, remove: true }
                         - { header: x-turnstile-native-gateway-id, on_header_present: { metadata_namespace: turnstile.request, key: native_gateway_id, type: STRING }, remove: true }

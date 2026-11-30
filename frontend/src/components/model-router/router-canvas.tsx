@@ -344,6 +344,7 @@ function numberOrNull(value: string): number | null {
 }
 
 function RouterCanvasSurface({
+  readOnly = false,
   definition,
   models,
   selectedNodeId,
@@ -355,6 +356,7 @@ function RouterCanvasSurface({
   onRedo,
   onOpenProperties,
 }: {
+  readOnly?: boolean
   definition: ModelRouterDefinition
   models: ModelRouterModelReference[]
   selectedNodeId: string | null
@@ -378,7 +380,8 @@ function RouterCanvasSurface({
   )
   const [canvasNodes, setCanvasNodesState] = useState<RouterFlowNode[]>(projectedNodes)
   const [isDragging, setIsDragging] = useState(false)
-  const [isLocked, setIsLocked] = useState(false)
+  const [locked, setIsLocked] = useState(false)
+  const isLocked = readOnly || locked
   const [showGrid, setShowGrid] = useState(true)
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
   const canvasNodesRef = useRef<RouterFlowNode[]>(projectedNodes)
@@ -528,7 +531,7 @@ function RouterCanvasSurface({
   }
 
   return <div className="router-canvas-stage">
-    <div className="router-node-palette" role="toolbar" aria-label="路由节点工具栏">
+    {!readOnly && <div className="router-node-palette" role="toolbar" aria-label="路由节点工具栏">
       {PALETTE_TYPES.map((type) => {
         const Icon = NODE_ICONS[type]
         return <button
@@ -545,7 +548,7 @@ function RouterCanvasSurface({
         ><Icon size={14} /><span>{ROUTER_NODE_LABELS[type]}</span></button>
       })}
       {onOpenProperties && <Button className="router-settings-trigger" type="button" variant="ghost" size="icon-sm" aria-label="路由设置" title="路由设置" onClick={onOpenProperties}><Settings2 size={14} /></Button>}
-    </div>
+    </div>}
     <ReactFlow<RouterFlowNode, RouterFlowEdge>
       nodes={canvasNodes}
       edges={edges}
@@ -562,7 +565,7 @@ function RouterCanvasSurface({
       elementsSelectable={!isLocked && !isDragging}
       nodesFocusable={!isLocked && !isDragging}
       edgesFocusable={!isLocked && !isDragging}
-      deleteKeyCode={["Backspace", "Delete"]}
+      deleteKeyCode={readOnly ? null : ["Backspace", "Delete"]}
       onNodesChange={handleNodesChange}
       onNodeDragStart={handleNodeDragStart}
       onNodeDragStop={handleNodeDragStop}
@@ -602,7 +605,7 @@ function RouterCanvasSurface({
         <span className="router-toolbar-group">
           <button type="button" onClick={() => void fitView({ ...ROUTER_CANVAS_FIT_OPTIONS, duration: 220 })} aria-label="适应画布" title="适应画布"><Maximize2 size={14} /></button>
           <button type="button" className={showGrid ? "active" : ""} aria-label="显示画布网格" aria-pressed={showGrid} onClick={() => setShowGrid((current) => !current)} title="显示画布网格"><Grid3X3 size={14} /></button>
-          <button type="button" className={isLocked ? "warning" : ""} aria-label={isLocked ? "解锁画布" : "锁定画布"} aria-pressed={isLocked} onClick={() => setIsLocked((current) => !current)} title={isLocked ? "解锁画布" : "锁定画布"}>{isLocked ? <Lock size={14} /> : <Unlock size={14} />}</button>
+          {!readOnly && <button type="button" className={isLocked ? "warning" : ""} aria-label={isLocked ? "解锁画布" : "锁定画布"} aria-pressed={isLocked} onClick={() => setIsLocked((current) => !current)} title={isLocked ? "解锁画布" : "锁定画布"}>{isLocked ? <Lock size={14} /> : <Unlock size={14} />}</button>}
         </span>
       </Panel>
       <Controls showInteractive={false} fitViewOptions={ROUTER_CANVAS_FIT_OPTIONS} />
@@ -828,6 +831,7 @@ function RouterProperties({
 }
 
 export function RouterCanvas({
+  readOnly = false,
   definition,
   models,
   displayModels,
@@ -838,6 +842,7 @@ export function RouterCanvas({
   onChange,
   onMetadataChange,
 }: {
+  readOnly?: boolean
   definition: ModelRouterDefinition
   models: ManagedModel[]
   displayModels: ModelRouterModelReference[]
@@ -945,6 +950,9 @@ export function RouterCanvas({
       savePropertiesWidth(PROPERTIES_WIDTH_MAX)
     }
   }
+  if (readOnly) return <div className="router-canvas-layout" style={{ gridTemplateColumns: "minmax(0, 1fr)" }}><ReactFlowProvider>
+    <RouterCanvasSurface readOnly definition={definition} models={displayModels} selectedNodeId={selectedNodeId} onSelectedNodeChange={onSelectedNodeChange} onChange={onChange} canUndo={false} canRedo={false} onUndo={undo} onRedo={redo} />
+  </ReactFlowProvider></div>
   const properties = <RouterProperties
     definition={definition}
     models={models}

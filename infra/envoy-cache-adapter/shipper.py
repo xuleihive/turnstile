@@ -8,7 +8,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, unquote, urlencode
 from urllib.request import Request, urlopen
 from uuid import UUID
 
@@ -19,6 +19,13 @@ EVENT_HUB_RESOURCE = "https://eventhubs.azure.net/"
 def _text(row: dict[str, Any], key: str, default: str = "unattributed") -> str:
     value = row.get(key)
     return str(value) if value not in (None, "", "-") else default
+
+
+def _display_text(row: dict[str, Any], key: str) -> str:
+    value = _text(row, key)
+    if _text(row, "display_metadata_encoding", "") == "percent-v1":
+        return unquote(value, encoding="utf-8", errors="strict")
+    return value
 
 
 def _number(row: dict[str, Any], key: str) -> int:
@@ -187,6 +194,8 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_access_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    if _text(row, "display_metadata_encoding", "") not in ("", "percent-v1"):
+        raise ValueError("Unsupported Observer display metadata encoding")
     request_id = _text(row, "request_id", "")
     execution = (_execution_usage(row)
                  if row.get("budget_execution") not in (None, "", "-") else None)
@@ -217,7 +226,7 @@ def normalize_access_row(row: dict[str, Any]) -> dict[str, Any] | None:
     pool_deployment = _text(row, "pool_deployment", "")
     if pool_deployment == "unattributed":
         pool_deployment = ""
-    effective_runtime = pool_runtime or _text(row, "runtime")
+    effective_runtime = pool_runtime or _display_text(row, "runtime")
     status_code = _number(row, "response_code")
     disconnect_reason = "; ".join(
         _text(row, field, "") for field in ("response_flags", "response_code_details")
@@ -228,26 +237,26 @@ def normalize_access_row(row: dict[str, Any]) -> dict[str, Any] | None:
         "request_id": request_id,
         "correlation_id": _text(row, "correlation_id", request_id),
         "ts": _text(row, "timestamp"),
-        "team": _text(row, "department"),
-        "organization": _text(row, "organization"),
+        "team": _display_text(row, "department"),
+        "organization": _display_text(row, "organization"),
         "organization_id": _text(row, "organization_id"),
-        "department": _text(row, "department"),
+        "department": _display_text(row, "department"),
         "department_id": _text(row, "department_id"),
-        "project": _text(row, "project"),
+        "project": _display_text(row, "project"),
         "project_id": _text(row, "project_id"),
-        "user": _text(row, "user"),
+        "user": _display_text(row, "user"),
         "user_id": _text(row, "user_id"),
-        "agent": _text(row, "agent"),
+        "agent": _display_text(row, "agent"),
         "agent_id": _text(row, "agent_id"),
-        "workflow": _text(row, "workflow"),
+        "workflow": _display_text(row, "workflow"),
         "run_id": _text(row, "run_id", request_id),
         "turn_index": max(_number(row, "turn_index"), 1),
         "provider": _text(row, "provider", "microsoft_foundry"),
-        "model": _text(row, "model"),
+        "model": _display_text(row, "model"),
         "model_id": _text(row, "model_id"),
         "runtime": effective_runtime,
         "runtime_authoritative": bool(pool_runtime or pool_deployment),
-        "request_source": _text(row, "request_source"),
+        "request_source": _display_text(row, "request_source"),
         "input_tokens": input_tokens,
         "cached_tokens": cached_tokens,
         "cache_write_tokens": cache_write_tokens,

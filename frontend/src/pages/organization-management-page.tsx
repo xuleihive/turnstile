@@ -5,9 +5,11 @@ import {
   Building2, ChevronLeft, ChevronRight, Ellipsis, FolderTree, Link2, PanelLeft,
   Pencil, Plus, RefreshCw, Save, Search, Shield, UserRound, Users, WalletCards,
 } from "lucide-react"
+import entraIdIcon from "../assets/providers/microsoft-entra-id.svg"
 import {
   directoryApi, type DirectoryCapabilities, type DirectoryOrganization,
   type AdministratorScopeKind, type DirectoryPerson, type DirectoryUnit,
+  createOrganizationWithConnection, directoryConnectionDraft,
 } from "../data-sources/apim/api/organization-management"
 import { Button } from "../components/ui/button"
 import { ButtonGroup } from "../components/ui/button-group"
@@ -27,7 +29,7 @@ import {
   confirmDirectoryLeave, DirectoryListSkeleton, DirectorySelect as MenuSelect,
   DirectorySkeletonRows, useDirectoryLeaveGuard,
 } from "../components/directory-controls"
-import { DirectorySyncPanel } from "./directory-sync-panel"
+import { DirectoryConnectionFields, DirectorySyncPanel } from "./directory-sync-panel"
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger,
 } from "../components/ui/dropdown-menu"
@@ -45,9 +47,10 @@ import {
 } from "../lib/directory-visibility"
 
 const statusNames: Record<ManagedDirectoryStatus, string> = { active: "已启用", archived: "已归档" }
-const peopleColumnMinWidths = [160, 160, 200, 160, 96, 100, 60] as const
+const peopleColumnMinWidths = [160, 160, 200, 160, 116, 100, 60] as const
 const actionNames: Record<string, string> = {
-  created: "新增", updated: "编辑", account_linked: "关联账号", status_changed: "状态变更",
+  created: "新增", updated: "编辑", account_linked: "关联账号",
+  account_auto_linked: "自动关联账号", status_changed: "状态变更",
   member_added: "添加成员",
   teams_updated: "团队成员变更", administrators_updated: "管理员变更", scheduled: "计划调岗",
   menu_administrators_updated: "菜单管理员变更",
@@ -107,9 +110,10 @@ function MenuGroupTags({ groups, scopes = [] }: {
   </div>
 }
 
-function DirectoryEditor({ editor, organizationId, departmentId, units, onClose, onSaved }: {
+function DirectoryEditor({ editor, organizationId, departmentId, units, capabilities, onClose, onSaved }: {
   editor: Editor; organizationId: string; departmentId: string; units: DirectoryUnit[]
-  onClose: () => void; onSaved: (id: string) => void
+  capabilities: DirectoryCapabilities | undefined
+  onClose: () => void; onSaved: (id: string, openSources?: boolean) => void
 }) {
   const row = editor.row
   const person = editor.kind === "person" ? row as DirectoryPerson | undefined : undefined
@@ -125,9 +129,14 @@ function DirectoryEditor({ editor, organizationId, departmentId, units, onClose,
   const menuGroups = person?.scope_menu_permission_groups ?? ["user"]
   const [description, setDescription] = useState(entity?.description ?? "")
   const [status, setStatus] = useState<ManagedDirectoryStatus>(managedDirectoryStatus(entity?.status ?? "active"))
+  const creatingOrganization = editor.kind === "organization" && !entity
+  const [source, setSource] = useState("manual")
+  const [connection, setConnection] = useState(() => directoryConnectionDraft(capabilities ?? {}))
+  const [createdOrganization, setCreatedOrganization] = useState<DirectoryOrganization>()
   const [dirty, setDirty] = useState(false)
-  useDirectoryLeaveGuard(dirty)
+  const { confirmLeave, leaveDialog } = useDirectoryLeaveGuard(dirty)
   const key = useMemo(() => crypto.randomUUID(), [])
+  const connectionKey = useMemo(() => crypto.randomUUID(), [])
   const label = { organization: "组织", department: "部门", team: "团队", person: "人员" }[editor.kind]
   const mutation = useMutation({
     mutationFn: async () => {
@@ -145,7 +154,12 @@ function DirectoryEditor({ editor, organizationId, departmentId, units, onClose,
       const value = { code, name, description, status, expected_revision: entity?.revision }
       if (editor.kind === "organization") {
         return entity ? directoryApi.updateOrganization(entity.id, { ...value, contact_email: email || null })
-          : directoryApi.createOrganization({ ...value, contact_email: email || null }, key)
+          : createOrganizationWithConnection({
+            value: { name, description, status, contact_email: email || null },
+            organizationKey: key, connectionKey,
+            connection: source === "entra" ? connection : null,
+            createdOrganization, onCreated: setCreatedOrganization,
+          })
       }
       const unitValue = {
         ...value, kind: editor.kind,
@@ -155,39 +169,71 @@ function DirectoryEditor({ editor, organizationId, departmentId, units, onClose,
       return entity ? directoryApi.updateUnit(entity.id, unitValue)
         : directoryApi.createUnit(organizationId, unitValue, key)
     },
-    onSuccess: (saved) => onSaved(saved.id),
+    onSuccess: (saved) => onSaved(saved.id, creatingOrganization && source === "entra"),
   })
   const change = (setter: (value: string) => void) => (value: string) => {
     setter(value); setDirty(true)
   }
+  const changeSource = (value: string) => {
+    if (value !== source) {
+      setSource(value); setDirty(true)
+    }
+  }
   const close = () => {
-    if (!mutation.isPending && (!dirty || window.confirm("放弃未保存的更改？"))) onClose()
+    if (mutation.isPending) return
+    const message = createdOrganization
+      ? "组织已创建。退出不会删除组织，未完成的连接可稍后配置。"
+      : "当前更改尚未保存。离开后将丢失这些更改。"
+    confirmLeave(() => {
+      if (createdOrganization) onSaved(createdOrganization.id, true)
+      else onClose()
+    }, message)
   }
   const submit = (event: FormEvent) => { event.preventDefault(); mutation.mutate() }
+  const contactEmailField = <FormInput id="directory-email" label={editor.kind === "person" && !person ? "邮箱" : "联系邮箱"}>
+    <Input id="directory-email" type="email" value={email} required={editor.kind === "person" && !person} maxLength={255}
+      disabled={person?.externally_managed || Boolean(createdOrganization)} onChange={(event) => change(setEmail)(event.target.value)} />
+  </FormInput>
+  const descriptionField = <FormInput id="directory-description" label="描述"><Textarea id="directory-description"
+    value={description} maxLength={2000} disabled={Boolean(createdOrganization)}
+    onChange={(event) => change(setDescription)(event.target.value)} /></FormInput>
   return <Dialog open onOpenChange={(open) => { if (!open) close() }}>
-    <DialogContent className="directory-dialog">
+    <DialogContent className={cn("directory-dialog", creatingOrganization && "directory-organization-dialog")}>
       <DialogHeader><DialogTitle>{`${entity || person ? "编辑" : "新增"}${label}`}</DialogTitle>
-        <DialogDescription>{person?.externally_managed ? "Entra ID" : label}</DialogDescription>
+        {!creatingOrganization && <DialogDescription>{person?.externally_managed ? "Entra ID" : label}</DialogDescription>}
       </DialogHeader>
       <form onSubmit={submit}>
         <FieldGroup>
+          {creatingOrganization && <FieldSet className="directory-source-selection" disabled={Boolean(createdOrganization) || mutation.isPending}>
+            <FieldLegend>数据来源</FieldLegend>
+            <ButtonGroup className="foundry-auth-mode directory-source-choice" aria-label="数据来源">
+              <button type="button" aria-pressed={source === "manual"} onClick={() => changeSource("manual")}>
+                <Building2 size={15} aria-hidden="true" />
+                <span><b>手动维护</b><small>在平台中添加人员和部门</small></span>
+              </button>
+              <button type="button" aria-pressed={source === "entra"}
+                disabled={capabilities?.can_manage_connections !== true} onClick={() => changeSource("entra")}>
+                <img src={entraIdIcon} width={15} height={15} alt="" aria-hidden="true" />
+                <span><b>Microsoft Entra ID</b><small>
+                  {capabilities?.can_manage_connections === true ? "从身份目录同步人员" : "当前角色无法配置目录连接"}
+                </small></span>
+              </button>
+            </ButtonGroup>
+          </FieldSet>}
           <div className={entity ? "directory-name-status-row" : undefined}>
             <FormInput id="directory-name" label="名称">
               <Input id="directory-name" autoFocus value={name} required maxLength={160}
-                disabled={person?.externally_managed} onChange={(event) => change(setName)(event.target.value)} />
+                disabled={person?.externally_managed || Boolean(createdOrganization)} onChange={(event) => change(setName)(event.target.value)} />
             </FormInput>
             {entity && <Field><FieldLabel>状态</FieldLabel><MenuSelect label="状态" value={status}
               items={Object.entries(statusNames).map(([value, label]) => ({ value, label }))}
               onChange={(value) => { setStatus(value as ManagedDirectoryStatus); setDirty(true) }} /></Field>}
           </div>
-          {editor.kind !== "person" && <FormInput id="directory-code" label="编码">
-            <Input id="directory-code" value={code} required maxLength={64} pattern={"[a-zA-Z0-9][a-zA-Z0-9_\\-]*"}
+          {editor.kind !== "person" && !creatingOrganization && <FormInput id="directory-code" label="编码">
+            <Input id="directory-code" value={code} required maxLength={64} disabled={Boolean(createdOrganization)} pattern={"[a-zA-Z0-9][a-zA-Z0-9_\\-]*"}
               onChange={(event) => change(setCode)(event.target.value)} />
           </FormInput>}
-          {(editor.kind === "person" || editor.kind === "organization") && <FormInput id="directory-email" label={editor.kind === "person" && !person ? "邮箱" : "联系邮箱"}>
-            <Input id="directory-email" type="email" value={email} required={editor.kind === "person" && !person} maxLength={255}
-              disabled={person?.externally_managed} onChange={(event) => change(setEmail)(event.target.value)} />
-          </FormInput>}
+          {!creatingOrganization && (editor.kind === "person" || editor.kind === "organization") && contactEmailField}
           {editor.kind === "person" && !person && <FormInput id="directory-password" label="登录密码">
             <Input id="directory-password" type="password" autoComplete="new-password" value={password}
               required minLength={12} maxLength={256} onChange={(event) => change(setPassword)(event.target.value)} />
@@ -204,20 +250,37 @@ function DirectoryEditor({ editor, organizationId, departmentId, units, onClose,
             <Field><FieldLabel>菜单权限组</FieldLabel>
               <MenuGroupTags groups={menuGroups} scopes={person?.scope_menu_administrator_scopes} />
             </Field>
-          </> : <>
-            <FormInput id="directory-description" label="描述"><Textarea id="directory-description"
-              value={description} maxLength={2000} onChange={(event) => change(setDescription)(event.target.value)} /></FormInput>
-          </>}
+          </> : !creatingOrganization && descriptionField}
+          {creatingOrganization && <details className="directory-source-options">
+            <summary>更多信息</summary>
+            <FieldGroup>{contactEmailField}{descriptionField}</FieldGroup>
+          </details>}
+          {creatingOrganization && source === "entra" && <FieldSet className="directory-organization-connection">
+            <FieldLegend>Microsoft Entra ID 连接</FieldLegend>
+            <DirectoryConnectionFields value={connection}
+              onChange={(value) => { setConnection(value); setDirty(true) }}
+              units={[]} nameLabel="连接名称" collapseSyncOptions disabled={mutation.isPending} />
+            <p className="directory-source-help">保存连接不会自动同步。完成身份授权后，在数据来源中验证、启用，审核预览后应用。</p>
+          </FieldSet>}
         </FieldGroup>
-        {mutation.error && <Alert><AlertDescription>{mutation.error.message}</AlertDescription></Alert>}
-        <DialogFooter><Button type="button" variant="outline" onClick={close} disabled={mutation.isPending}>取消</Button>
+        {mutation.error && <Alert><AlertDescription>
+          {createdOrganization && <p>组织已创建，Entra ID 连接未完成。</p>}
+          {mutation.error.message}
+        </AlertDescription></Alert>}
+        <DialogFooter><Button type="button" variant="outline" onClick={close} disabled={mutation.isPending}>
+          {createdOrganization ? "稍后配置" : "取消"}
+        </Button>
           <Button type="submit" disabled={mutation.isPending || (Boolean(row) && !dirty)
             || (editor.kind === "person" && !person && !primaryDepartmentId)}>
-            {mutation.isPending ? <RefreshCw className="spin" data-icon="inline-start" /> : <Save data-icon="inline-start" />}保存
+            {mutation.isPending ? <RefreshCw className="spin" data-icon="inline-start" /> : <Save data-icon="inline-start" />}
+            {creatingOrganization && source === "entra"
+              ? createdOrganization ? "重试保存连接" : "创建组织并保存连接"
+              : "保存"}
           </Button>
         </DialogFooter>
       </form>
     </DialogContent>
+    {leaveDialog}
   </Dialog>
 }
 
@@ -232,7 +295,7 @@ function PersonActionDialog({ person, action, units, onClose, onSaved }: {
   const [teamIds, setTeamIds] = useState(manualTeams)
   const [disableAccount, setDisableAccount] = useState(false)
   const [reason, setReason] = useState("")
-  useDirectoryLeaveGuard(Boolean(reason || disableAccount || accountId !== (person.app_user_id ?? "")
+  const { confirmLeave, leaveDialog } = useDirectoryLeaveGuard(Boolean(reason || disableAccount || accountId !== (person.app_user_id ?? "")
     || [...teamIds].sort().join() !== [...manualTeams].sort().join()))
   const accounts = useQuery({
     queryKey: ["directory", "accounts", accountQuery],
@@ -257,7 +320,8 @@ function PersonActionDialog({ person, action, units, onClose, onSaved }: {
   const teams = units.filter((unit) => unit.kind === "team" && unit.organization_id === person.organization_id && unit.status === "active")
   const allowed = action === "link" ? Boolean(accountId)
     : action === "status" ? Boolean(statusPreview.data) : true
-  return <Dialog open onOpenChange={(open) => { if (!open && !save.isPending) onClose() }}>
+  const close = () => { if (!save.isPending) confirmLeave(onClose) }
+  return <Dialog open onOpenChange={(open) => { if (!open) close() }}>
     <DialogContent className="directory-dialog">
       <DialogHeader><DialogTitle>{label}</DialogTitle><DialogDescription data-no-localize>{person.display_name}</DialogDescription></DialogHeader>
       <FieldGroup>
@@ -294,10 +358,11 @@ function PersonActionDialog({ person, action, units, onClose, onSaved }: {
       {(save.error || accounts.error || statusPreview.error) && <Alert><AlertDescription>
         {(save.error || accounts.error || statusPreview.error)?.message}
       </AlertDescription></Alert>}
-      <DialogFooter><Button type="button" variant="outline" disabled={save.isPending} onClick={onClose}>取消</Button>
+      <DialogFooter><Button type="button" variant="outline" disabled={save.isPending} onClick={close}>取消</Button>
         <Button type="button" disabled={!allowed || save.isPending} onClick={() => save.mutate()}><Save data-icon="inline-start" />确认</Button>
       </DialogFooter>
     </DialogContent>
+    {leaveDialog}
   </Dialog>
 }
 
@@ -308,7 +373,7 @@ function AddMembersDialog({ unit, scopeKey, onClose, onSaved }: {
   const [cursor, setCursor] = useState("")
   const [previous, setPrevious] = useState<string[]>([])
   const [selection, setSelection] = useState<string[]>([])
-  useDirectoryLeaveGuard(selection.length > 0)
+  const { confirmLeave, leaveDialog } = useDirectoryLeaveGuard(selection.length > 0)
   const people = useQuery({
     queryKey: ["directory", "member-candidates", unit.id, query, cursor, scopeKey],
     queryFn: () => directoryApi.people({ available_unit_id: unit.id, query, cursor }),
@@ -319,7 +384,8 @@ function AddMembersDialog({ unit, scopeKey, onClose, onSaved }: {
     }),
     onSuccess: onSaved,
   })
-  return <Dialog open onOpenChange={(open) => { if (!open && !save.isPending) onClose() }}>
+  const close = () => { if (!save.isPending) confirmLeave(onClose) }
+  return <Dialog open onOpenChange={(open) => { if (!open) close() }}>
     <DialogContent className="directory-dialog">
       <DialogHeader><DialogTitle>添加成员</DialogTitle><DialogDescription data-no-localize>{unit.name}</DialogDescription></DialogHeader>
       <Input aria-label="搜索可添加人员" placeholder="搜索人员" value={query}
@@ -341,10 +407,11 @@ function AddMembersDialog({ unit, scopeKey, onClose, onSaved }: {
         <Button variant="outline" size="icon-sm" aria-label="下一页" title="下一页" disabled={!people.data?.next_cursor}
           onClick={() => { setPrevious((values) => [...values, cursor]); setCursor(people.data?.next_cursor ?? "") }}><ChevronRight /></Button>
       </div>
-      <DialogFooter><Button variant="outline" disabled={save.isPending} onClick={onClose}>取消</Button>
+      <DialogFooter><Button variant="outline" disabled={save.isPending} onClick={close}>取消</Button>
         <Button disabled={!selection.length || save.isPending} onClick={() => save.mutate()}><Plus data-icon="inline-start" />添加</Button>
       </DialogFooter>
     </DialogContent>
+    {leaveDialog}
   </Dialog>
 }
 
@@ -370,7 +437,7 @@ function ScopeAdministrators({ scope, kind, owner, scopeKey, onSaved }: {
       ...(kind === "team" ? { team_id: scope.id } : {}), status: "active", query, cursor,
     }),
   })
-  useDirectoryLeaveGuard(selection !== null)
+  const { leaveDialog } = useDirectoryLeaveGuard(selection !== null)
   const selected = selection ?? existing.data?.map((row) => row.app_user_id) ?? []
   const save = useMutation({
     mutationFn: () => {
@@ -383,6 +450,7 @@ function ScopeAdministrators({ scope, kind, owner, scopeKey, onSaved }: {
     && !person.manual_disabled && !person.source_disabled)
   const administratorsPending = existing.isPending || people.isPending
   return <div className="directory-admins">
+    {leaveDialog}
     <div className="directory-toolbar"><label className="people-search directory-search"><Search size={14} aria-hidden />
       <Input aria-label="搜索管理员候选人" placeholder="搜索人员" value={query}
         onChange={(event) => { setQuery(event.target.value); setCursor(""); setPrevious([]) }} />
@@ -448,10 +516,15 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
   const [tab, setTab] = useState("people")
   const canRead = capabilities?.can_read === true
   const owner = capabilities?.can_manage_organizations === true
-  const scope = [user?.id, capabilities?.permission_revision]
+  const scope = [user?.id, user?.directory_scope_key ?? "global"]
   const organizations = useQuery({
     queryKey: ["directory", "organizations", ...scope], queryFn: directoryApi.organizations,
     enabled: canRead,
+  })
+  const connections = useQuery({
+    queryKey: ["directory", "connections", ...scope],
+    queryFn: directoryApi.connections,
+    enabled: canRead && capabilities?.can_manage_connections === true,
   })
   const sortedOrganizations = useMemo(() => sortDirectoryNodes(organizations.data ?? [], locale),
     [organizations.data, locale])
@@ -531,17 +604,17 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
   const editPeople = owner || localCapabilities.includes("directory.edit_people")
   const editTeams = owner || localCapabilities.includes("directory.edit_teams")
   const selectOrganization = (id: string) => {
-    if (confirmDirectoryLeave()) {
+    confirmDirectoryLeave(() => {
       setExpandedOrganizations(current => ({
         ...current, [id]: !(current[id] ?? id === effectiveOrgId),
       }))
       setOrganizationId(id); setUnitId(""); setTab("people")
-    }
+    })
   }
   const selectUnit = (orgId: string, id: string) => {
-    if (confirmDirectoryLeave()) { setOrganizationId(orgId); setUnitId(id); setTab("people") }
+    confirmDirectoryLeave(() => { setOrganizationId(orgId); setUnitId(id); setTab("people") })
   }
-  const error = organizations.error || units.error || people.error || audit.error
+  const error = organizations.error || units.error || people.error || audit.error || connections.error
   const missing = organizations.data && organizationId && !organization
     || units.data && effectiveUnitId && !selectedUnit
   return <div className="finops-workspace directory-workspace">
@@ -549,7 +622,12 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
       <Button variant="ghost" size="icon-sm" className="finops-sidebar-trigger" aria-label="切换导航栏" title="切换导航栏" onClick={onToggleSidebar}><PanelLeft /></Button>
       <span className="finops-header-icon"><FolderTree size={17} aria-hidden="true" /></span><h1>组织管理</h1>
     </div><Button variant="ghost" size="icon-sm" aria-label="刷新组织信息" title="刷新组织信息" onClick={() => void refresh()}><RefreshCw /></Button></header>
-    {capabilities && !canRead ? <Empty><EmptyTitle>无组织管理权限</EmptyTitle></Empty>
+    {capabilities && !canRead ? <Empty>
+      <EmptyTitle>{capabilities.available === false ? "组织目录尚未启用" : "无组织管理权限"}</EmptyTitle>
+      {capabilities.available === false && <EmptyContent>
+        <p>请部署管理员按安装或升级流程完成数据库目录初始化并启用 <code className="directory-inline-code" data-no-localize>ORGANIZATION_MANAGEMENT_ENABLED</code>，之后使用平台管理员账号接入 Entra ID；不要仅修改开关绕过初始化。</p>
+      </EmptyContent>}
+    </Empty>
       : <div className="directory-layout">
         <aside className="directory-tree" aria-label="组织目录">
           <div className="directory-tree-heading"><strong>组织目录</strong>{owner && <Button variant="ghost" size="icon-sm"
@@ -589,7 +667,7 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
           <label className="directory-tree-filter"><span id="directory-hide-archived-label">隐藏已归档</span><Switch
             aria-label="隐藏已归档" aria-labelledby="directory-hide-archived-label"
             checked={hideArchived} onCheckedChange={(checked) => {
-              if (confirmDirectoryLeave()) setHideArchived(Boolean(checked))
+              confirmDirectoryLeave(() => setHideArchived(Boolean(checked)))
             }} /></label>
         </aside>
         <section className="directory-main">
@@ -600,6 +678,16 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
             {owner && <EmptyContent><Button onClick={() => setEditor({ kind: "organization" })}><Plus data-icon="inline-start" />创建组织</Button></EmptyContent>}
           </Empty> : <>
             <div className="directory-context-heading"><div><h2 data-no-localize>{selectedUnit?.name ?? organization.name}</h2>
+              {!selectedUnit && capabilities.can_manage_connections && connections.data && (
+                connections.data.some((item) => item.organization_id === organization.id)
+                  ? connections.data.filter((item) => item.organization_id === organization.id).map((item) =>
+                    <Badge key={item.id} className="directory-source-badge" variant="outline" title={item.name}>
+                      <img src={entraIdIcon} width={14} height={14} alt="" aria-hidden="true" /><span>Microsoft Entra ID</span>
+                      <span>{!item.enabled ? "未启用" : item.validated_revision !== item.revision
+                        ? "未验证" : item.last_success_at ? "已同步" : "尚未同步"}</span>
+                    </Badge>)
+                  : <Badge variant="outline">未接入外部目录</Badge>
+              )}
               {managedDirectoryStatus(selectedUnit?.status ?? organization.status) === "archived" &&
                 <Badge variant="outline">已归档</Badge>}
             </div><div>
@@ -613,13 +701,13 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
               {selectedUnit?.kind === "department" && editTeams &&
                 <Button variant="outline" size="sm" onClick={() => setEditor({ kind: "team" })}><Plus data-icon="inline-start" />新增团队</Button>}
             </div></div>
-            <Tabs value={tab} onValueChange={(value) => { if (confirmDirectoryLeave()) setTab(String(value)) }}>
+            <Tabs value={tab} onValueChange={(value) => confirmDirectoryLeave(() => setTab(String(value)))}>
               <TabsPrimitive.List aria-label="组织管理"
                 render={<ButtonGroup className="model-tabs usage-metric-segment directory-tabs" />}>
                 <TabsPrimitive.Tab value="people" className={tab === "people" ? "active" : ""}>人员</TabsPrimitive.Tab>
                 {owner && <TabsPrimitive.Tab value="administrators" className={tab === "administrators" ? "active" : ""}>管理员</TabsPrimitive.Tab>}
                 <TabsPrimitive.Tab value="audit" className={tab === "audit" ? "active" : ""}>变更记录</TabsPrimitive.Tab>
-                {owner && <TabsPrimitive.Tab value="sync" className={tab === "sync" ? "active" : ""}>Entra ID</TabsPrimitive.Tab>}
+                {owner && <TabsPrimitive.Tab value="sync" className={tab === "sync" ? "active" : ""}>数据来源</TabsPrimitive.Tab>}
               </TabsPrimitive.List>
               <TabsContent value="people">
                 <div className="directory-toolbar"><label className="people-search directory-search"><Search size={14} aria-hidden />
@@ -647,8 +735,12 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
                     <td><span data-no-localize title={person.department_name ?? undefined}>{person.department_name ?? "--"}</span><small data-no-localize>{person.team_ids.map((id) => units.data?.find((unit) => unit.id === id)?.name).filter(Boolean).join("、") || "--"}</small></td>
                     <td><MenuGroupTags groups={person.scope_menu_permission_groups ?? ["user"]}
                       scopes={person.scope_menu_administrator_scopes} /></td>
-                    <td><span data-no-localize title={person.account_email ?? undefined}>{person.account_email ?? "--"}</span><small>{person.app_user_id ? person.account_enabled ? "已启用" : "已停用" : "未关联"}</small></td>
-                    <td><Badge variant="outline">{person.externally_managed ? "Entra ID" : "本地"}</Badge></td>
+                    <td><span data-no-localize title={person.account_email ?? undefined}>{person.account_email ?? "--"}</span>
+                      <small title={person.account_link_state === "awaiting_sign_in" ? "首次使用 Microsoft 登录后自动关联，无需管理员逐个操作。" : undefined}>
+                        {person.app_user_id ? person.account_enabled ? "已启用" : "已停用"
+                          : person.account_link_state === "awaiting_sign_in" ? "等待 Microsoft 登录" : "未关联"}
+                      </small></td>
+                    <td><Badge className={person.externally_managed ? "directory-source-badge" : undefined} variant="outline">{person.externally_managed ? <><img src={entraIdIcon} width={14} height={14} alt="" aria-hidden="true" />Entra ID</> : "本地"}</Badge></td>
                     <td><Badge className="directory-person-status" variant={person.status === "active" && !person.source_disabled ? "secondary" : "outline"}>
                       {person.source_disabled ? "来源已停用" : statusNames[managedDirectoryStatus(person.status)]}</Badge></td>
                     <td>{(owner || (person.department_id && capabilities?.department_capabilities?.[person.department_id]?.includes("directory.edit_people"))) && <DropdownMenu><DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" className="directory-person-trigger"
@@ -699,8 +791,11 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
       </div>}
     {editor && <DirectoryEditor key={`${editor.kind}-${editor.row?.id ?? "new"}`} editor={editor}
       organizationId={effectiveOrgId} departmentId={departmentId} units={units.data ?? []}
-      onClose={() => setEditor(null)} onSaved={(id) => {
-        if (editor.kind === "organization" && !editor.row) { setOrganizationId(id); setUnitId("") }
+      capabilities={capabilities} onClose={() => setEditor(null)} onSaved={(id, openSources) => {
+        if (editor.kind === "organization" && !editor.row) {
+          setOrganizationId(id); setUnitId("")
+          if (openSources) setTab("sync")
+        }
         if (editor.kind === "department" && !editor.row) setUnitId(id)
         void changed()
       }} />}

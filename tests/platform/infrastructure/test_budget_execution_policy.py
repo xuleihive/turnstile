@@ -1268,9 +1268,12 @@ def direct_identity_policy() -> ET.Element:
     from cryptography.hazmat.primitives.asymmetric import rsa
 
     from backend.services.client_user_gateway import gateway_verification_key
+    from turnstile_core.integrations.apim_policy_compiler import ApimPolicyCompiler
     from turnstile_core.integrations.client_gateway_policy import compose_gateway_user_policy
 
-    template = (ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    template = ApimPolicyCompiler._patch_provider_header_hygiene(
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+    )
     source = availability.compose_availability_parent(
         compiler.compose_budget_execution_parent(template, template, enabled=True),
     )
@@ -1281,6 +1284,26 @@ def direct_identity_policy() -> ET.Element:
         source, issuer="https://platform.example.com", gateway_profile_id=EPOCH,
         public_keys=[public], ledger_endpoint="https://ledger.example.com", ledger_table="Ledger",
     ))
+
+
+def delegated_identity_policy() -> ET.Element:
+    from turnstile_core.integrations.apim_policy_compiler import ApimPolicyCompiler
+
+    template = ApimPolicyCompiler._patch_provider_header_hygiene(
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+    )
+    return parse_policy(compiler.compose_budget_execution_parent(
+        template, template, enabled=True,
+        delegation=BudgetDelegationTrust(
+            tenant_id=EPOCH, audience="api://unit", client_ids=(EPOCH,), object_ids=(EPOCH,),
+        ),
+    ))
+
+
+def observer_identity_policy() -> ET.Element:
+    root = ET.Element("inbound")
+    storage_routes.observer_headers(root)
+    return root
 
 
 @pytest.fixture(scope="module")
@@ -1305,29 +1328,30 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     expressions.update(value for name, value in vars(availability).items()
                        if name.isupper() and isinstance(value, str) and value.startswith("@"))
     expressions.add(storage_routes.READ_FIXED_CONTENT)
+    for node in observer_identity_policy().findall("set-header"):
+        value = node.findtext("value", "")
+        if "GetValueOrDefault<string>" in value or "Uri.EscapeDataString" in value:
+            expressions.add(value)
     assembled = ET.Element("inbound")
     compiler._native_count(assembled)
     compiler._deny(assembled, "@(true)", "budget_request_invalid", cancel_preparing=True)
     assembled.append(compiler._admission())
     assembled.append(compiler._completion())
     assembled.append(compiler.budget_execution_fence(["unit-turnstile"]))
-    delegated = parse_policy(compiler.compose_budget_execution_parent(
-        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
-        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(), enabled=True,
-        delegation=BudgetDelegationTrust(
-            tenant_id=EPOCH, audience="api://unit", client_ids=(EPOCH,), object_ids=(EPOCH,),
-        ),
-    ))
-    for node in delegated.findall(".//set-header"):
-        value = node.findtext("value", "")
-        if "Uri.UnescapeDataString" in value:
+    delegated = delegated_identity_policy()
+    for node in delegated.findall(".//set-variable"):
+        value = node.get("value", "")
+        if "Uri.UnescapeDataString" in value or "delegation_x_" in value:
             expressions.add(value)
     direct = direct_identity_policy()
     branch = direct.find("./inbound/choose/when/validate-jwt/..")
     assert branch is not None
     expressions.update(node.findtext("value", "") for node in branch.findall("set-header")
                        if node.findtext("value", "").startswith("@"))
-    for name in ("employeeName", "ledgerPartition", "ledgerUrl"):
+    for name in (
+        "employeeName", "ledgerPartition", "ledgerUrl",
+        "telemetryUser", "telemetryOrganization", "telemetryDepartment",
+    ):
         identity_node = direct.find(f".//set-variable[@name='{name}']")
         assert identity_node is not None
         expressions.add(identity_node.attrib["value"])
@@ -1397,6 +1421,53 @@ def run_cases(
     return [result["value"] for result in results]
 
 
+def test_observer_unicode_headers_keep_raw_metadata_and_canonical_ids(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    from urllib.parse import unquote
+
+    variables = {
+        "telemetryUser": "演示 · 使用者 %2F",
+        "telemetryOrganization": "组织 %25",
+        "telemetryDepartment": "部门",
+        "telemetryProject": "项目",
+        "telemetryAgent": "代理",
+        "telemetryWorkflow": "交互调用",
+        "telemetryModel": "模型 · Mini",
+        "selectedRuntimeName": "运行时",
+        "telemetryRequestSource": "调用页面",
+        "telemetryUserId": "person%2F@example.test",
+        "telemetryOrganizationId": "org%2F",
+        "telemetryDepartmentId": "department%2F",
+        "telemetryRunId": "run%2F",
+        "executionModelId": "model%2F",
+    }
+    expected = {
+        "x-user-name": "telemetryUser", "x-org-name": "telemetryOrganization",
+        "x-department-name": "telemetryDepartment", "x-project-name": "telemetryProject",
+        "x-agent-name": "telemetryAgent", "x-hive-workflow": "telemetryWorkflow",
+        "x-hive-model": "telemetryModel", "x-hive-runtime": "selectedRuntimeName",
+        "x-request-source": "telemetryRequestSource",
+    }
+    identifiers = {
+        "x-user-id": "telemetryUserId", "x-org-id": "telemetryOrganizationId",
+        "x-department-id": "telemetryDepartmentId", "x-hive-run-id": "telemetryRunId",
+        "x-model-id": "executionModelId",
+    }
+    headers = {node.attrib["name"]: node.findtext("value", "")
+               for node in observer_identity_policy().findall("set-header")}
+    names = [*expected, *identifiers]
+    results = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(headers[name]), "variables": variables,
+    } for name in names])
+    for name, result in zip(names, results, strict=True):
+        if name in expected:
+            assert result.isascii(), (name, result)
+            assert unquote(result) == variables[expected[name]]
+        else:
+            assert result == variables[identifiers[name]]
+
+
 @pytest.mark.parametrize("person_id", ["person@example.test", "person%40example.test"])
 def test_direct_gateway_identity_headers_keep_original_person_model_and_budget_partition(
     compiled_expressions: tuple[Path, str], tmp_path: Path, person_id: str,
@@ -1430,9 +1501,11 @@ def test_direct_gateway_identity_headers_keep_original_person_model_and_budget_p
     ("x-user-name", "user_name"), ("x-org-name", "organization_name"),
     ("x-department-name", "department_name"),
 ])
-def test_direct_gateway_verified_unicode_identity_names_are_not_transport_encoded(
+def test_direct_gateway_verified_unicode_identity_names_are_header_safe(
     compiled_expressions: tuple[Path, str], tmp_path: Path, header: str, claim: str,
 ) -> None:
+    from urllib.parse import unquote
+
     root = direct_identity_policy()
     node = root.find(f"./inbound/choose/when/validate-jwt/../set-header[@name='{header}']/value")
     assert node is not None
@@ -1441,7 +1514,22 @@ def test_direct_gateway_verified_unicode_identity_names_are_not_transport_encode
         "expression": expression_id(node.text or ""), "body": "{}",
         "variables": {"budgetDelegationToken": {claim: name}},
     }])[0]
-    assert result == name
+    assert result.isascii()
+    assert unquote(result) == name
+    variable = {
+        "x-user-name": "telemetryUser", "x-org-name": "telemetryOrganization",
+        "x-department-name": "telemetryDepartment",
+    }[header]
+    snapshot = root.find(f"./inbound/set-variable[@name='{variable}']")
+    assert snapshot is not None
+    assert run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(snapshot.attrib["value"]), "body": "{}",
+        "variables": {"budgetDelegationToken": {claim: name}, "gatewayUserGrantAllowed": True},
+        "headers": {header: result},
+    }, {
+        "expression": expression_id(snapshot.attrib["value"]), "body": "{}",
+        "variables": {}, "headers": {header: "Original %2F Name"},
+    }]) == [name, "Original %2F Name"]
 
 
 @pytest.mark.parametrize("operation", [
@@ -2275,14 +2363,27 @@ def test_usd_reservation_refuses_unverified_legacy_estimates(
     assert "reserved_usd" not in result
 
 
+@pytest.mark.parametrize("header,snapshot_name", [
+    ("x-user-name", "telemetryUser"), ("x-org-name", "telemetryOrganization"),
+    ("x-department-name", "telemetryDepartment"),
+])
 def test_delegated_unicode_metadata_decodes_exactly_once(
     compiled_expressions: tuple[Path, str], tmp_path: Path,
+    header: str, snapshot_name: str,
 ) -> None:
-    expression = ('@(Uri.UnescapeDataString(context.Request.Headers.GetValueOrDefault('
-                  '"x-user-name", "")))')
+    from turnstile_core.integrations.budget_delegation_headers import delegation_metadata_variable
+
+    root = delegated_identity_policy()
+    variable = delegation_metadata_variable(header)
+    decoded = root.find(f".//set-variable[@name='{variable}']")
+    snapshot = root.find(f"./inbound/set-variable[@name='{snapshot_name}']")
+    assert decoded is not None and snapshot is not None
+    parents = {child: node for node in root.iter() for child in node}
+    assert parents[decoded].find(f"set-header[@name='{header}']") is None
     assert run_cases(compiled_expressions, tmp_path, [{
-        "body": "{}", "expression": expression_id(expression), "variables": {},
-        "headers": {"x-user-name": "%E7%A0%94%E5%8F%91%20%2520"},
+        "body": "{}", "expression": expression_id(snapshot.attrib["value"]), "variables": {},
+        "headers": {header: "%E7%A0%94%E5%8F%91%20%2520"},
+        "steps": [{"variable": variable, "expression": expression_id(decoded.attrib["value"])}],
     }]) == ["研发 %20"]
 
 

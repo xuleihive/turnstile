@@ -103,6 +103,32 @@ def test_permission_failure_and_incomplete_users_are_not_empty_success() -> None
         incomplete.user(USER)
 
 
+def test_missing_managed_identity_reports_setup_without_requesting_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("IDENTITY_ENDPOINT", raising=False)
+    monkeypatch.delenv("IDENTITY_HEADER", raising=False)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"value": []})
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler),
+    ) as transport:
+        graph = GraphDirectoryClient(
+            {"cloud": "public", "tenant_id": TENANT, "authentication_mode": "managed_identity"},
+            managed_identity_tenant_id=TENANT,
+            client=transport,
+        )
+        with pytest.raises(DirectoryError) as error:
+            list(graph.collection("users"))
+    assert error.value.code == "managed_identity_unavailable"
+    assert "API and Publisher" in str(error.value)
+    assert requests == []
+
+
 def test_throttle_and_expired_token_retries_are_bounded() -> None:
     tokens = Tokens()
     responses = iter(

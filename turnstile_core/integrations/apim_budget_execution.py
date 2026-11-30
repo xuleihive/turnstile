@@ -18,7 +18,12 @@ from .apim_policy_components import (
   serialize_policy,
   validate_parent_policy,
 )
-from .budget_delegation_headers import DELEGATION_ENCODING_HEADER, DELEGATION_METADATA_HEADERS
+from .budget_delegation_headers import (
+    DELEGATION_ENCODING_HEADER,
+    DELEGATION_METADATA_HEADERS,
+    DELEGATION_METADATA_SNAPSHOTS,
+    delegation_metadata_variable,
+)
 
 VERSION = 2
 
@@ -2203,17 +2208,32 @@ def _delegation_validation(branch: ET.Element, trust: BudgetDelegationTrust | No
     + DELEGATION_ENCODING_HEADER + '", "") == "percent-v1")',
   })
   for header in DELEGATION_METADATA_HEADERS:
-    _header(
-      encoding, header,
+    variable = delegation_metadata_variable(header)
+    _variable(
+      encoding, variable,
       '@(Uri.UnescapeDataString(context.Request.Headers.GetValueOrDefault("'
       + header + '", "")))',
     )
+    if header.endswith("-id"):
+      _header(encoding, header, '@((string)context.Variables["' + variable + '"])')
   _deny(branch, """@{
     var person = context.Request.Headers.GetValueOrDefault("x-user-id", "");
     return string.IsNullOrWhiteSpace(person) || person == "unattributed" || person.Length > 255
     || person.Any(character => char.IsControl(character));
   }""", "budget_delegation_invalid")
   _variable(branch, "budgetDelegatedPerson", "@(true)")
+
+
+def _delegation_metadata_snapshots(inbound: ET.Element) -> None:
+    for header, name in DELEGATION_METADATA_SNAPSHOTS.items():
+        snapshot = inbound.find(f"set-variable[@name='{name}']")
+        decoded = inbound.find(
+            f".//set-variable[@name='{delegation_metadata_variable(header)}']",
+        )
+        if snapshot is not None and decoded is not None:
+            original = snapshot.attrib["value"][2:-1]
+            snapshot.set("value", '@(context.Variables.GetValueOrDefault<string>("'
+                         + delegation_metadata_variable(header) + '", ' + original + '))')
 
 
 def bind_budget_delegation(
@@ -2347,6 +2367,7 @@ def _delegation(inbound: ET.Element, trust: BudgetDelegationTrust | None) -> Non
     inbound.append(ET.Element(
         "set-header", {"name": DELEGATION_ENCODING_HEADER, "exists-action": "delete"},
     ))
+    _delegation_metadata_snapshots(inbound)
 
 
 def compose_budget_execution_parent(

@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
+from urllib.parse import quote
 from uuid import UUID
 
 import pytest
@@ -155,6 +156,49 @@ def execution_row(**overrides: object) -> dict[str, object]:
     )
     row.update(overrides)
     return row
+
+
+@pytest.mark.parametrize("budgeted", [False, True])
+def test_observer_decodes_display_metadata_once_without_changing_identity(
+    budgeted: bool,
+) -> None:
+    display = {
+        "user": "演示 · 使用者 %2F", "organization": "组织 %25",
+        "department": "部门", "project": "项目", "agent": "代理",
+        "workflow": "交互调用", "model": "模型 · Mini", "runtime": "运行时",
+        "request_source": "调用页面",
+    }
+    row = (execution_row if budgeted else access_row)(
+        display_metadata_encoding="percent-v1",
+        **{key: quote(value, safe="") for key, value in display.items()},
+    )
+    event = load_shipper().normalize_access_row(row)
+    assert event is not None
+    for key, value in display.items():
+        assert event[key] == value
+    assert event["team"] == display["department"]
+    for key in ("user_id", "organization_id", "department_id", "model_id", "run_id"):
+        assert event[key] == row[key]
+
+
+def test_observer_keeps_unmarked_legacy_percent_sequences_literal() -> None:
+    event = load_shipper().normalize_access_row(access_row(
+        user="legacy%2Fname", model="legacy%2525", user_id="person%2F@example.test",
+    ))
+    assert event is not None
+    assert event["user"] == "legacy%2Fname"
+    assert event["model"] == "legacy%2525"
+    assert event["user_id"] == "person%2F@example.test"
+
+
+@pytest.mark.parametrize("encoding,user", [("unknown", "name"), ("percent-v1", "%FF")])
+def test_observer_rejects_unsupported_or_invalid_display_encoding(
+    encoding: str, user: str,
+) -> None:
+    with pytest.raises(ValueError):
+        load_shipper().normalize_access_row(access_row(
+            display_metadata_encoding=encoding, user=user,
+        ))
 
 
 @pytest.mark.parametrize("protocol", ["openai_chat", "openai_responses", "anthropic_messages"])
@@ -386,10 +430,14 @@ def test_observer_budget_headers_are_removed_before_upstream_and_only_fixed_usag
     for name in ("budget-execution", "gateway-profile-id", "native-gateway-id",
                  "usage-id", "native-gateway-instance-id", "gateway-is-managed",
                  "apim-service-id", "apim-region", "api-revision",
-                 "apim-subscription-id", "application-actor-type", "application-actor-id"):
+                 "apim-subscription-id", "application-actor-type", "application-actor-id",
+                 "display-metadata-encoding"):
         rule = next(rule for rule in rules if rule["header"] == "x-turnstile-" + name)
         assert rule["remove"] is True
     logged = config["access_log"][0]["typed_config"]["log_format"]["json_format"]
+    assert logged["display_metadata_encoding"] == (
+        "%DYNAMIC_METADATA(turnstile.request:display_metadata_encoding)%"
+    )
     assert logged["response_flags"] == "%RESPONSE_FLAGS%"
     assert "last_event_type" in logged and "budget_execution" in logged
     assert not {"body", "messages", "prompt", "tools", "authorization"}.intersection(logged)

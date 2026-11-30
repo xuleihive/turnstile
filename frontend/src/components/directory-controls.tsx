@@ -1,18 +1,33 @@
-import { useEffect } from "react"
+import { useEffect, useState } from "react"
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "./ui/alert-dialog"
 import {
   Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue,
 } from "./ui/select"
-import { DIRECTORY_BEFORE_LEAVE_EVENT } from "../lib/navigation"
+import { DIRECTORY_BEFORE_LEAVE_EVENT, type DirectoryLeaveRequest } from "../lib/navigation"
 
-export function confirmDirectoryLeave() {
-  return window.dispatchEvent(new Event(DIRECTORY_BEFORE_LEAVE_EVENT, { cancelable: true }))
-}
+export { confirmDirectoryLeave } from "../lib/navigation"
 
 export function useDirectoryLeaveGuard(dirty: boolean) {
+  const [pending, setPending] = useState<{
+    onConfirm: () => void; message: string
+  } | null>(null)
+  const confirmLeave = (onConfirm: () => void,
+    message = "当前更改尚未保存。离开后将丢失这些更改。") => {
+    if (dirty) setPending({ onConfirm, message })
+    else onConfirm()
+  }
   useEffect(() => {
     if (!dirty) return
     const guard = (event: Event) => {
-      if (!window.confirm("放弃未保存的更改？")) event.preventDefault()
+      if (event.defaultPrevented) return
+      event.preventDefault()
+      setPending({
+        onConfirm: (event as CustomEvent<DirectoryLeaveRequest>).detail.onConfirm,
+        message: "当前更改尚未保存。离开后将丢失这些更改。",
+      })
     }
     const unload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = "" }
     window.addEventListener(DIRECTORY_BEFORE_LEAVE_EVENT, guard)
@@ -22,6 +37,25 @@ export function useDirectoryLeaveGuard(dirty: boolean) {
       window.removeEventListener("beforeunload", unload)
     }
   }, [dirty])
+  return {
+    confirmLeave,
+    leaveDialog: <AlertDialog open={pending !== null} onOpenChange={(open) => { if (!open) setPending(null) }}>
+      <AlertDialogContent className="model-delete-dialog directory-leave-dialog" forceRenderBackdrop>
+        <div className="model-delete-body"><AlertDialogHeader>
+          <AlertDialogTitle>放弃未保存的更改？</AlertDialogTitle>
+          <AlertDialogDescription>{pending?.message}</AlertDialogDescription>
+        </AlertDialogHeader></div>
+        <AlertDialogFooter className="model-delete-footer">
+          <AlertDialogCancel>继续编辑</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={() => {
+            const action = pending?.onConfirm
+            setPending(null)
+            action?.()
+          }}>放弃更改</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>,
+  }
 }
 
 export function DirectorySelect({ label, value, items, onChange, disabled = false, required = false }: {

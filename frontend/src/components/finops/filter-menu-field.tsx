@@ -3,11 +3,8 @@ import { ChevronDown, type LucideIcon } from "lucide-react"
 import { Button } from "../ui/button"
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuGroup,
-  DropdownMenuLabel, DropdownMenuTrigger,
+  DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger,
 } from "../ui/dropdown-menu"
-import {
-  Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue,
-} from "../ui/select"
 import { usageSelection } from "../../lib/usage-filter-scope"
 
 const ALL_OPTION = "__all__"
@@ -33,22 +30,33 @@ export function FilterMenuField({
   showLabel?: boolean
   showChevron?: boolean
 }) {
-  const items = allowAll ? [{ value: ALL_OPTION, label: "全部" }, ...options] : options
-  return <Select items={items} value={value ?? ALL_OPTION}
-    onValueChange={next => onChange(next === ALL_OPTION || next === null ? undefined : next)}>
-    <SelectTrigger size="sm" aria-label={label}
-      className={showChevron || showLabel ? "finops-filter-select finops-scope-filter-trigger" : "finops-filter-select"}
-      data-active={(active ?? Boolean(value)) || undefined}>
-      <Icon aria-hidden="true" />
-      {showLabel && <span className="finops-filter-label">{label}</span>}
-      <SelectValue data-no-localize={showLabel && Boolean(value) || undefined} />
-    </SelectTrigger>
-    <SelectContent align="start" alignItemWithTrigger={false} className="finops-filter-select-options">
-      <SelectGroup><SelectLabel>{label}</SelectLabel>
-        {items.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}
-      </SelectGroup>
-    </SelectContent>
-  </Select>
+  const selected = options.find(option => option.value === value)
+  const isActive = active ?? Boolean(value)
+  return <div className="finops-filter-setting">
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<Button variant="outline" size="sm" aria-label={label}
+        className={showLabel || showChevron ? "finops-filter-menu-trigger finops-scope-filter-trigger" : "finops-filter-menu-trigger"}
+        data-active={isActive || undefined}>
+        <Icon size={14} aria-hidden="true" />
+        {showLabel ? <>
+          <span className="finops-scope-filter-label">{label}</span>
+          {selected ? <span className="finops-scope-filter-value" data-no-localize>{selected.label}</span>
+            : <span className="finops-scope-filter-value">全部</span>}
+        </> : <span>{selected?.label ?? label}</span>}
+        {(showLabel || showChevron) && <ChevronDown size={14} aria-hidden="true" />}
+      </Button>} />
+      <DropdownMenuContent align="start" className="finops-filter-menu-options">
+        <DropdownMenuGroup><DropdownMenuLabel>{label}</DropdownMenuLabel></DropdownMenuGroup>
+        <DropdownMenuRadioGroup value={value ?? ALL_OPTION}
+          onValueChange={next => onChange(next === ALL_OPTION ? undefined : next)}>
+          {allowAll && <DropdownMenuRadioItem value={ALL_OPTION}><Icon size={16} aria-hidden="true" />全部</DropdownMenuRadioItem>}
+          {options.map(option => <DropdownMenuRadioItem key={option.value} value={option.value}>
+            <Icon size={16} aria-hidden="true" />{option.label}
+          </DropdownMenuRadioItem>)}
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  </div>
 }
 
 export function MultiSelectFilterField({

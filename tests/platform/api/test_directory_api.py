@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -8,11 +8,19 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.api import app
+from backend.api import app, get_entra_verifier
 from backend.http.dependencies import get_repository
 from backend.http.model_platform import _bind_invocation_identity
 from backend.http.session import get_auth_store
-from backend.services.auth_service import SessionIdentity, hash_password, hash_session_token
+from backend.services.auth_service import (
+    AuthError,
+    EntraIdentity,
+    SessionIdentity,
+    hash_password,
+    hash_session_token,
+)
+from tests.backend.governance.test_directory_service import directory as directory
+from tests.backend.governance.test_directory_sync_worker import TENANT, USER, approve, setup_sync
 from tests.backend.persistence.test_directory_migration import (
     directory_database as directory_database,
 )
@@ -27,6 +35,8 @@ from turnstile_core.domain.directory import (
     DirectoryPrincipal,
     OrganizationWrite,
     PersonCreate,
+    SyncJobWrite,
+    TeamsWrite,
     UnitWrite,
 )
 from turnstile_core.domain.runtime_models import (
@@ -39,6 +49,281 @@ from turnstile_core.persistence.repository import PostgreSqlOpsDbProxy, UsageFil
 from turnstile_core.services import directory_catalog
 from turnstile_core.services.directory_catalog import directory_store
 from turnstile_core.services.directory_service import DirectoryService
+
+pytest_plugins = ("tests.platform.api.api_fixtures",)
+
+
+@pytest.fixture
+def entra_http(
+    directory: tuple[DirectoryService, DirectoryPrincipal],
+    directory_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[tuple[TestClient, dict[str, Any]]]:
+    service, owner = directory
+    connections, worker, _, saved, department_id = setup_sync(service, owner)
+    job = connections.create_job(owner, UUID(saved["id"]), SyncJobWrite(), "http-sign-in")
+    worker.run_once(worker_id="test")
+    approve(connections, owner, service, job)
+    worker.run_once(worker_id="test")
+    person = service.people(owner).items[0]
+    team = service.create_unit(owner, saved["organization_id"], UnitWrite(
+        code="sign-in-team", name="Sign-in team", kind="team", parent_unit_id=department_id,
+    ))
+    service.set_teams(owner, UUID(person["id"]), TeamsWrite(
+        expected_revision=person["revision"], team_ids=[team["id"]],
+    ))
+    peers = {}
+    second = next(
+        unit for unit in service.units(owner, saved["organization_id"])
+        if unit["kind"] == "department" and unit["id"] != department_id
+    )
+    for label, department, teams in [
+        ("department", department_id, []), ("team", department_id, [team["id"]]),
+        ("other_department", second["id"], []),
+    ]:
+        peers[label] = service.create_person(owner, PersonCreate(
+            governance_user_id=f"{label}@example.com", display_name=label,
+            department_id=department, team_ids=teams,
+        ))
+    other_org = service.create_organization(owner, OrganizationWrite(code="other", name="Other"))
+    other_dept = service.create_unit(owner, other_org["id"], UnitWrite(
+        code="outside", name="Outside", kind="department",
+    ))
+    peers["other_organization"] = service.create_person(owner, PersonCreate(
+        governance_user_id="outsider@example.com", display_name="Outside",
+        department_id=other_dept["id"],
+    ))
+    settings = Settings(
+        database_url=directory_database, directory_source="database",
+        organization_management_enabled=True,
+    )
+    monkeypatch.setattr(directory_catalog, "get_settings", lambda: settings)
+    auth = AuthStore(directory_database)
+    repository = PostgreSqlOpsDbProxy(directory_database)
+    now = datetime.now(UTC)
+    assert owner.account_id is not None
+    assert auth.create_session(
+        owner.account_id, hash_session_token("entra-owner"), "entra",
+        now, now + timedelta(hours=1),
+    )
+
+    class VerifiedEmployee:
+        def verify(self, token: str) -> EntraIdentity:
+            if token != "verified-employee":
+                raise AuthError("Invalid identity token")
+            return EntraIdentity(
+                email="different-login@example.com", display_name="Verified employee",
+                tenant_id=str(TENANT), object_id=str(USER),
+            )
+
+    client = TestClient(app)
+    overrides: dict[Callable[..., Any], Callable[..., Any]] = {
+        get_settings: lambda: settings, get_auth_store: lambda: auth,
+        get_repository: lambda: repository, get_entra_verifier: VerifiedEmployee,
+    }
+    previous = app.dependency_overrides.copy()
+    app.dependency_overrides.update(overrides)
+    client.cookies.set(settings.session_cookie_name, "entra-owner")
+    try:
+        yield client, {
+            "service": service, "owner": owner, "person": person, "peers": peers,
+            "organization": saved["organization_id"], "department": department_id,
+            "team": team["id"], "settings": settings,
+        }
+    finally:
+        client.close()
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous)
+        auth.close()
+        repository.close()
+        directory_store(directory_database).close()
+        directory_store.cache_clear()
+
+
+@pytest.mark.parametrize("role", ["user", "team", "department", "organization", "owner"])
+def test_microsoft_auto_link_uses_existing_role_menus_and_exact_data_scope(
+    entra_http: tuple[TestClient, dict[str, Any]], role: str,
+) -> None:
+    client, data = entra_http
+    initial = client.get("/api/v1/organization-management/people").json()
+    imported = next(person for person in initial["items"] if person["id"] == data["person"]["id"])
+    assert imported["account_link_state"] == "awaiting_sign_in"
+    login = client.post("/api/v1/auth/entra", json={"id_token": "verified-employee"})
+    assert login.status_code == 200, login.text
+    profile = login.json()
+    assert profile["role"] == "member"
+    assert profile["governance_user_id"] == "example@example.com"
+    assert profile["menu_permissions"] == ["user-settings", "finops-invoke"]
+    service, owner = data["service"], data["owner"]
+    if role in {"team", "department", "organization"}:
+        identity = data[role]
+        scope = service.organizations(owner) if role == "organization" else service.units(
+            owner, data["organization"],
+        )
+        row = next(item for item in scope if item["id"] == identity)
+        service.set_menu_administrators(owner, role, identity, AdministratorsWrite(
+            expected_revision=row["revision"], account_ids=[UUID(profile["id"])],
+        ))
+    elif role == "owner":
+        client.cookies.clear()
+        client.cookies.set(data["settings"].session_cookie_name, "entra-owner")
+    current = client.get("/api/v1/auth/me")
+    assert current.status_code == 200
+    menus = current.json()["menu_permissions"]
+    people = client.get("/api/v1/organization-management/people")
+    if role == "user":
+        assert menus == ["user-settings", "finops-invoke"]
+        assert people.status_code == 403
+    else:
+        assert "organization-management" in menus
+        assert people.status_code == 200, people.text
+        expected = {data["person"]["id"], data["peers"]["team"]["id"]}
+        if role in {"department", "organization", "owner"}:
+            expected.add(data["peers"]["department"]["id"])
+        if role in {"organization", "owner"}:
+            expected.add(data["peers"]["other_department"]["id"])
+        if role == "owner":
+            expected.add(data["peers"]["other_organization"]["id"])
+        assert {person["id"] for person in people.json()["items"]} == expected
+        assert current.json()["role"] == ("owner" if role == "owner" else "member")
+    if role != "owner":
+        assert "permission-management" not in menus and "settings" not in menus
+        assert client.get("/api/v1/permission-management").status_code == 403
+        assert client.get("/api/v1/organization-management/accounts").status_code == 403
+        assert client.get(
+            f"/api/v1/organization-management/people/{data['peers']['other_organization']['id']}",
+        ).status_code in {403, 404}
+
+
+def test_invalid_token_does_not_create_an_account_or_association(
+    entra_http: tuple[TestClient, dict[str, Any]],
+) -> None:
+    client, data = entra_http
+    denied = client.post("/api/v1/auth/entra", json={"id_token": "invalid"})
+    assert denied.status_code == 401
+    with data["service"].store.connection() as db:
+        assert not db.execute("SELECT 1 FROM directory_account_link").fetchone()
+        assert not db.execute("SELECT 1 FROM app_user_external_identity").fetchone()
+    page = client.get("/api/v1/organization-management/people")
+    assert page.status_code == 200
+    assert next(
+        person for person in page.json()["items"] if person["id"] == data["person"]["id"]
+    )["account_link_state"] == "awaiting_sign_in"
+
+
+def test_revoked_scoped_role_immediately_removes_its_session_visibility(
+    entra_http: tuple[TestClient, dict[str, Any]],
+) -> None:
+    client, data = entra_http
+    login = client.post("/api/v1/auth/entra", json={"id_token": "verified-employee"})
+    assert login.status_code == 200
+    service, owner = data["service"], data["owner"]
+    team = next(
+        unit for unit in service.units(owner, data["organization"]) if unit["id"] == data["team"]
+    )
+    appointed = service.set_menu_administrators(owner, "team", team["id"], AdministratorsWrite(
+        expected_revision=team["revision"], account_ids=[UUID(login.json()["id"])],
+    ))
+    authorized = client.get("/api/v1/auth/me").json()
+    assert authorized["menu_permission_groups"] == ["team_admin"]
+    assert client.get("/api/v1/organization-management/people").json()["total"] == 2
+    service.set_menu_administrators(owner, "team", team["id"], AdministratorsWrite(
+        expected_revision=appointed["revision"], account_ids=[],
+    ))
+    revoked = client.get("/api/v1/auth/me").json()
+    assert revoked["menu_permissions"] == ["user-settings", "finops-invoke"]
+    assert revoked["directory_scope_key"] != authorized["directory_scope_key"]
+    assert revoked["directory_permission_revision"] > authorized["directory_permission_revision"]
+    assert client.get("/api/v1/organization-management/people").status_code == 403
+
+
+@pytest.mark.parametrize("mismatch", ["object", "tenant"])
+def test_existing_verified_session_cannot_read_a_different_directory_identity_by_email(
+    directory: tuple[DirectoryService, DirectoryPrincipal],
+    directory_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    mismatch: str,
+) -> None:
+    service, owner = directory
+    settings = Settings(
+        database_url=directory_database, directory_source="database",
+        organization_management_enabled=True,
+    )
+    monkeypatch.setattr(directory_catalog, "get_settings", lambda: settings)
+    auth = AuthStore(directory_database)
+    repository = PostgreSqlOpsDbProxy(directory_database)
+    tenant = uuid4() if mismatch == "tenant" else TENANT
+    email = "same-email@example.com"
+
+    class VerifiedAccount:
+        def verify(self, token: str) -> EntraIdentity:
+            assert token == "verified-existing-account"
+            return EntraIdentity(
+                email=email, display_name="Existing account",
+                tenant_id=str(tenant), object_id=str(USER),
+            )
+
+    now = datetime.now(UTC)
+    assert owner.account_id is not None
+    assert auth.create_session(
+        owner.account_id, hash_session_token("collision-owner"), "entra",
+        now, now + timedelta(hours=1),
+    )
+    previous = app.dependency_overrides.copy()
+    app.dependency_overrides.update({
+        get_settings: lambda: settings, get_auth_store: lambda: auth,
+        get_repository: lambda: repository, get_entra_verifier: VerifiedAccount,
+    })
+    client = TestClient(app)
+    try:
+        client.cookies.set(settings.session_cookie_name, "collision-owner")
+        policy = client.get("/api/v1/permission-management").json()
+        policy["groups"]["user"] += [
+            "finops-overview", "finops-analytics", "finops-trends", "finops-requests",
+        ]
+        allowed = client.put("/api/v1/permission-management", json={
+            "groups": policy["groups"], "expected_revision": policy["revision"],
+        })
+        assert allowed.status_code == 200, allowed.text
+        first = client.post("/api/v1/auth/entra", json={"id_token": "verified-existing-account"})
+        assert first.status_code == 200, first.text
+        account_id = UUID(first.json()["id"])
+        assert first.json()["governance_user_id"] is None
+        connections, worker, graph, saved, _ = setup_sync(service, owner)
+        graph.users[0].update({
+            "id": str(uuid4()) if mismatch == "object" else str(USER),
+            "mail": email, "userPrincipalName": email,
+            "displayName": "Different directory employee",
+        })
+        job = connections.create_job(owner, UUID(saved["id"]), SyncJobWrite(), "different-user")
+        worker.run_once(worker_id="test")
+        approve(connections, owner, service, job)
+        worker.run_once(worker_id="test")
+        assert service.store.linked_person(account_id) is None
+        for repeat in (False, True):
+            if repeat:
+                signed_in = client.post("/api/v1/auth/entra", json={
+                    "id_token": "verified-existing-account",
+                })
+                assert signed_in.status_code == 200, signed_in.text
+            assert client.get("/api/v1/auth/me").json()["governance_user_id"] is None
+            catalog = client.get("/api/v1/enterprise/entities")
+            queried = client.get("/api/v1/enterprise/query-entities", params={
+                "from": (now - timedelta(days=1)).isoformat(),
+                "to": (now + timedelta(days=1)).isoformat(),
+            })
+            assert catalog.status_code == queried.status_code == 200
+            assert catalog.json()["users"] == queried.json()["users"] == []
+            principal = service.store.principal(account_id, email, "member")
+            assert principal.data_scope is not None and principal.data_scope.user_ids == ()
+    finally:
+        client.close()
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous)
+        auth.close()
+        repository.close()
+        directory_store(directory_database).close()
+        directory_store.cache_clear()
 
 
 @pytest.fixture

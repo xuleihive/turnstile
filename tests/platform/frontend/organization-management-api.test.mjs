@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import test from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -6,11 +7,78 @@ import { runInNewContext } from "node:vm"
 
 const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
 const { rolldown } = await import(pathToFileURL(frontendRequire.resolve("rolldown")).href)
+
+test("account caption uses the server's automatic-link state and keeps old-backend fallback honest", async () => {
+  const source = readFileSync(new URL("../../../frontend/src/pages/organization-management-page.tsx", import.meta.url), "utf8")
+  const { parse } = await import(pathToFileURL(frontendRequire.resolve("rolldown/utils")).href)
+  const { program } = await parse("organization-management-page.tsx", source)
+  let accountCell
+  const visit = node => {
+    if (!node || typeof node !== "object") return
+    if (node.type === "JSXElement" && node.openingElement.name.name === "td"
+      && source.slice(node.start, node.end).includes("person.account_email")) accountCell = node
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(visit)
+      else if (value && typeof value === "object") visit(value)
+    }
+  }
+  visit(program)
+  assert.ok(accountCell)
+  const input = "\0account-cell.tsx"
+  const bundle = await rolldown({
+    input, external: name => name === "react/jsx-runtime",
+    transform: { jsx: { runtime: "automatic" } },
+    plugins: [{
+      name: "actual-account-cell",
+      resolveId: name => name === input ? input : null,
+      load: name => name === input
+        ? `export function AccountCell({person}) { return ${source.slice(accountCell.start, accountCell.end)} }`
+        : null,
+    }],
+  })
+  let code
+  try { code = (await bundle.generate({ format: "cjs" })).output[0].code }
+  finally { await bundle.close() }
+  const module = { exports: {} }
+  runInNewContext(code, {
+    module, exports: module.exports,
+    require: name => { assert.equal(name, "react/jsx-runtime"); return frontendRequire(name) },
+  })
+  const { renderToStaticMarkup } = frontendRequire("react-dom/server")
+  for (const [person, label] of [
+    [{ app_user_id: null, account_link_state: "awaiting_sign_in" }, "等待 Microsoft 登录"],
+    [{ app_user_id: null, account_link_state: "unlinked" }, "未关联"],
+    [{ app_user_id: null }, "未关联"],
+    [{ app_user_id: "account", account_email: "employee@example.com", account_enabled: true }, "已启用"],
+    [{ app_user_id: "account", account_email: "employee@example.com", account_enabled: false }, "已停用"],
+  ]) {
+    const html = renderToStaticMarkup(module.exports.AccountCell({ person }))
+    assert.ok(html.includes(`>${label}</small>`))
+    assert.equal(html.includes("无需管理员逐个操作"), person.account_link_state === "awaiting_sign_in")
+  }
+})
 const entry = fileURLToPath(new URL("../../../frontend/src/data-sources/apim/api/organization-management.ts", import.meta.url))
 const bundle = await rolldown({ input: entry, external: id => id !== entry, treeshake: false })
 let compiled
 try { compiled = (await bundle.generate({ format: "cjs" })).output[0].code }
 finally { await bundle.close() }
+
+function directoryModule(fetch) {
+  const module = { exports: {} }
+  runInNewContext(compiled, {
+    module, exports: module.exports, fetch,
+    require: name => {
+      assert.equal(name, "../../../api/client")
+      return {
+        apiUrl: path => path,
+        ApiError: class extends Error {
+          constructor(status, message) { super(message); this.status = status }
+        },
+      }
+    },
+  })
+  return module.exports
+}
 
 async function mappingRequest(items) {
   const calls = []
@@ -64,4 +132,156 @@ test("updating readback mappings excludes server fields without changing the sou
 test("removing all mappings keeps the empty replacement and revision guard", async () => {
   const request = await mappingRequest([])
   assert.deepEqual(request.body, { items: [], expected_revision: 8 })
+})
+
+const creationKeys = {
+  organizationKey: "7f13495b-c379-4cc3-8d0c-1b54ec5328c4", connectionKey: "create-connection-1",
+}
+const organization = {
+  id: "organization-new", name: "UI Organization", code: creationKeys.organizationKey,
+  description: "", contact_email: null, status: "active", revision: 1,
+}
+const organizationDraft = {
+  name: organization.name,
+  description: "", contact_email: null, status: "active",
+}
+const capabilities = { deployment_cloud: "public", managed_identity_tenant_id: "tenant-1" }
+function response(value, status = 200) {
+  return { ok: status < 400, status, json: async () => value }
+}
+
+test("manual creation generates a code without user input and saves only the organization", async () => {
+  const calls = []
+  const api = directoryModule(async (url, init) => {
+    calls.push({ url, ...init })
+    return response(organization)
+  })
+  let created
+  await api.createOrganizationWithConnection({
+    value: organizationDraft, ...creationKeys, connection: null,
+    onCreated: value => { created = value },
+  })
+  assert.equal(created.id, organization.id)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, "/api/v1/organization-management/organizations")
+  assert.equal(calls[0].headers["Idempotency-Key"], creationKeys.organizationKey)
+  assert.deepEqual(JSON.parse(calls[0].body), { ...organizationDraft, code: creationKeys.organizationKey })
+})
+
+test("first-time Entra creation uses source departments without predefined units or group mappings", async () => {
+  const calls = []
+  let created
+  const api = directoryModule(async (url, init) => {
+    calls.push({ url, ...init })
+    if (calls.length === 2) assert.equal(created.id, organization.id)
+    return response(calls.length === 1 ? organization : { id: "connection-new" })
+  })
+  const draft = { ...api.directoryConnectionDraft(capabilities), name: "Organization Directory" }
+  await api.createOrganizationWithConnection({
+    value: organizationDraft, ...creationKeys, connection: draft,
+    onCreated: value => { created = value },
+  })
+  assert.equal(calls.length, 2)
+  assert.deepEqual(JSON.parse(calls[0].body), { ...organizationDraft, code: creationKeys.organizationKey })
+  assert.equal(calls[1].url, "/api/v1/organization-management/connections")
+  assert.equal(calls[1].headers["Idempotency-Key"], creationKeys.connectionKey)
+  assert.deepEqual(JSON.parse(calls[1].body), {
+    organization_id: organization.id, name: draft.name, cloud: "public",
+    tenant_id: "tenant-1", authentication_mode: "managed_identity", client_id: null,
+    credential_ref: null, scope: "all_users", default_department_id: null,
+    include_guests: false, enabled: false, sync_interval_minutes: 60,
+  })
+})
+
+test("editing an existing selected-group connection preserves its scope and target settings", () => {
+  const api = directoryModule(() => { throw new Error("No request expected") })
+  const existing = {
+    id: "connection-existing", name: "Scoped directory",
+    cloud: "public", tenant_id: "tenant-1", authentication_mode: "managed_identity",
+    scope: "selected_groups", default_department_id: null,
+    include_guests: true, sync_interval_minutes: 120, revision: 4,
+  }
+  const draft = api.directoryConnectionDraft(capabilities, existing)
+  const value = api.directoryConnectionWrite(organization.id, draft, existing)
+  assert.equal(value.scope, "selected_groups")
+  assert.equal(value.default_department_id, null)
+  assert.equal(value.include_guests, true)
+  assert.equal(value.sync_interval_minutes, 120)
+  assert.equal(value.expected_revision, 4)
+})
+
+test("a failed connection retries only that connection with the retained organization and key", async () => {
+  const calls = []
+  const api = directoryModule(async (url, init) => {
+    calls.push({ url, ...init })
+    if (calls.length === 2) return response({ detail: "Connection unavailable" }, 503)
+    return response(calls.length === 1 ? organization : { id: "connection-new" })
+  })
+  const draft = { ...api.directoryConnectionDraft(capabilities), name: "Directory" }
+  let created
+  const args = {
+    value: organizationDraft, ...creationKeys, connection: draft,
+    onCreated: value => { created = value },
+  }
+  await assert.rejects(api.createOrganizationWithConnection(args), /Connection unavailable/)
+  assert.equal(created.id, organization.id)
+  await api.createOrganizationWithConnection({ ...args, createdOrganization: created })
+  assert.equal(calls.length, 3)
+  assert.equal(calls.filter(call => call.url.endsWith("/organizations")).length, 1)
+  assert.equal(calls[2].headers["Idempotency-Key"], calls[1].headers["Idempotency-Key"])
+  assert.deepEqual(JSON.parse(calls[2].body), JSON.parse(calls[1].body))
+})
+
+test("a failed organization does not create a connection or report a saved organization", async () => {
+  const calls = []
+  const api = directoryModule(async (url, init) => {
+    calls.push({ url, ...init })
+    return response({ detail: "Organization unavailable" }, 503)
+  })
+  let created
+  await assert.rejects(api.createOrganizationWithConnection({
+    value: organizationDraft, ...creationKeys,
+    connection: api.directoryConnectionDraft(capabilities),
+    onCreated: value => { created = value },
+  }), /Organization unavailable/)
+  assert.equal(created, undefined)
+  assert.equal(calls.length, 1)
+})
+
+test("a failed organization retries with the same generated code and idempotency key", async () => {
+  const calls = []
+  const api = directoryModule(async (url, init) => {
+    calls.push({ url, ...init })
+    return calls.length === 1
+      ? response({ detail: "Organization unavailable" }, 503)
+      : response(organization)
+  })
+  let created
+  const args = {
+    value: organizationDraft, ...creationKeys, connection: null,
+    onCreated: value => { created = value },
+  }
+  await assert.rejects(api.createOrganizationWithConnection(args), /Organization unavailable/)
+  assert.equal(created, undefined)
+  await api.createOrganizationWithConnection(args)
+  assert.equal(created.id, organization.id)
+  assert.equal(calls.length, 2)
+  assert.equal(JSON.parse(calls[0].body).code, creationKeys.organizationKey)
+  assert.deepEqual(JSON.parse(calls[1].body), JSON.parse(calls[0].body))
+  assert.equal(calls[1].headers["Idempotency-Key"], calls[0].headers["Idempotency-Key"])
+})
+
+test("editing a Key Vault connection without a new URI preserves its credential reference", () => {
+  const api = directoryModule(() => { throw new Error("No request expected") })
+  const existing = {
+    ...api.directoryConnectionDraft(capabilities), id: "connection-1",
+    organization_id: organization.id, authentication_mode: "key_vault_secret",
+    client_id: "client-1", credential_configured: true, revision: 7,
+  }
+  const draft = api.directoryConnectionDraft(capabilities, existing)
+  const value = api.directoryConnectionWrite(organization.id, draft, existing)
+  assert.equal(Object.hasOwn(value, "credential_ref"), false)
+  assert.equal(value.client_id, "client-1")
+  assert.equal(value.expected_revision, 7)
+  assert.equal(value.enabled, false)
 })

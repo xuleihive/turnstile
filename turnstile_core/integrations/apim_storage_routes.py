@@ -40,10 +40,12 @@ from ..domain.storage_routes import (
 from .apim_control_plane_contract import PolicyCompilationError
 from .apim_policy_components import (
     NATIVE_STREAM_REQUEST,
+    OBSERVER_DISPLAY_ENCODING_HEADER,
     component_digest,
     encode_policy_xml,
     expression_token_spans,
     expression_tokens,
+    observer_display_header_value,
     parse_policy,
     policy_document_digest,
     serialize_policy,
@@ -1785,6 +1787,7 @@ POOL_RATE_LIMITED_BODY = canonical_document({"type": "error", "error": {
 
 
 def observer_headers(parent: ET.Element) -> None:
+    header_value(parent, OBSERVER_DISPLAY_ENCODING_HEADER, "percent-v1")
     for name, value in (
         ("x-turnstile-correlation-id", "@(context.RequestId.ToString())"),
         ("x-turnstile-event-schema-version", "2"),
@@ -1803,7 +1806,7 @@ def observer_headers(parent: ET.Element) -> None:
             '@(new Uri((string)JObject.Parse((string)context.Variables["routeContent"])["connection"]["origin"]).Host)',
         ),
     ):
-        header_value(parent, name, value)
+        header_value(parent, name, observer_display_header_value(name, value))
     for name, variable_name in {
         "x-request-id": "callerRequestId",
         "x-org-name": "telemetryOrganization",
@@ -1835,7 +1838,9 @@ def observer_headers(parent: ET.Element) -> None:
         "x-turnstile-application-actor-id": "telemetryApplicationActorId",
     }.items():
         header_value(
-            parent, name, f'@(context.Variables.GetValueOrDefault<string>("{variable_name}", ""))'
+            parent, name, observer_display_header_value(
+                name, f'@(context.Variables.GetValueOrDefault<string>("{variable_name}", ""))',
+            ),
         )
 
 

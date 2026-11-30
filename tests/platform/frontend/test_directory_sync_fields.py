@@ -5,12 +5,13 @@ from pathlib import Path
 from tests.support.paths import FRONTEND_SOURCE, REPOSITORY_ROOT
 
 
-def test_directory_mapping_api_submits_only_writable_fields() -> None:
+def test_directory_management_api_and_setup_scripts() -> None:
     node = shutil.which("node")
     assert node is not None
     result = subprocess.run(
         [node, "--experimental-strip-types", "--test",
-         str(Path(__file__).with_name("organization-management-api.test.mjs"))],
+         str(Path(__file__).with_name("organization-management-api.test.mjs")),
+         str(Path(__file__).with_name("directory-setup-scripts.test.mjs"))],
         cwd=REPOSITORY_ROOT, capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

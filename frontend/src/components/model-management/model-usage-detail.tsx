@@ -4,11 +4,14 @@ import { Activity, Bot, Building2, ChevronRight, Cpu, Folder, Network, PanelLeft
 import { Bar, BarChart, CartesianGrid, LabelList, Rectangle, ResponsiveContainer, Tooltip, XAxis, YAxis, type BarShapeProps } from "recharts"
 
 import { usageWindow } from "../../data-sources/apim/api"
+import { userSettingsApi } from "../../api/user-settings"
 import { finopsQueries } from "../../data-sources/apim/queries"
 import type { DistributionDimension, DistributionItem, ManagedModel, ModelRegistry, UsageFilters } from "../../data-sources/apim/types"
 import { FINOPS_NAVIGATE_EVENT } from "../../lib/navigation"
 import { hasModelPrices } from "../../lib/pricing"
 import { getIntlLocale } from "../../locales/index"
+import { hasMenuPermission } from "../../lib/menu-access"
+import { useAuth } from "../../providers/auth-provider"
 import { useTimezone } from "../../providers/timezone-provider"
 import { FoundryLogo } from "../brand-logos"
 import { CategoryAxisTick, categoryAxisWidth, categoryTickGutter, useChartWidthKey } from "../finops/category-axis"
@@ -16,6 +19,7 @@ import { FinOpsChartTooltip } from "../finops/chart-tooltip"
 import { aggregateActivity, UsageActivityCard } from "../finops/usage-activity-card"
 import { Button } from "../ui/button"
 import { ButtonGroup } from "../ui/button-group"
+import { MonthPicker } from "../finops/month-picker"
 import { ResizableTable } from "../ui/resizable-table"
 import { ModelVendorLogo, modelVendorFromMetadata } from "./model-vendor-select"
 import "../../styles/model-usage-detail.css"
@@ -46,7 +50,7 @@ export function openModelDetailLink(event: MouseEvent<HTMLAnchorElement>) {
 
 const fullCount = (value: number) => value.toLocaleString(getIntlLocale())
 const compactCount = (value: number) => new Intl.NumberFormat(getIntlLocale(), { notation: "compact", maximumFractionDigits: 1 }).format(value)
-const cost = (value: number) => new Intl.NumberFormat(getIntlLocale(), { style: "currency", currency: "USD", maximumFractionDigits: 4 }).format(value)
+const cost = (value: number, maximumFractionDigits = 4) => new Intl.NumberFormat(getIntlLocale(), { style: "currency", currency: "USD", maximumFractionDigits }).format(value)
 
 function ReadState({ failed, onRetry }: { failed?: boolean; onRetry?: () => void }) {
   return <div className={`application-card-empty model-usage-state${failed ? " error" : ""}`} role={failed ? "alert" : "status"}>
@@ -134,6 +138,7 @@ export function ModelUsageDetail({ modelId, registry, onToggleSidebar }: {
   registry: ModelRegistry
   onToggleSidebar: () => void
 }) {
+  const { user } = useAuth()
   const model = registry.models.find(item => item.id === modelId)
   return <div className="application-detail-workspace model-detail-workspace" data-model-id={modelId}>
     <header className="smh-page-header application-detail-breadcrumb">
@@ -147,8 +152,91 @@ export function ModelUsageDetail({ modelId, registry, onToggleSidebar }: {
         </nav>
       </div>
     </header>
-    {model ? <ModelUsageContent key={model.id} model={model} registry={registry} />
+    {model ? hasMenuPermission(user, "models")
+      ? <ModelUsageContent key={model.id} model={model} registry={registry} />
+      : <PersonalModelUsageContent key={model.id} model={model} registry={registry} />
       : <div className="smh-empty application-detail-error"><Cpu size={28} /><b>模型不存在</b><a className="ghost-button" href={modelDetailHref(null)} onClick={openModelDetailLink}>返回模型列表</a></div>}
+  </div>
+}
+
+function ModelIdentityCard({ model, registry }: { model: ManagedModel; registry: ModelRegistry }) {
+  const runtime = registry.runtimes.find(item => item.id === model.runtime_id)
+  const vendor = modelVendorFromMetadata(runtime?.config ?? {}, `${model.model_key} ${model.display_name}`)
+  const foundryRouter = runtime?.runtime_kind === "foundry" && model.upstream_model_id === "model-router"
+  return <section className="application-summary-card">
+    <header className="application-detail-head">
+      <span className="application-detail-icon">{foundryRouter ? <FoundryLogo size={22} /> : <ModelVendorLogo value={vendor} size={24} />}</span>
+      <div className="application-identity">
+        <div><h2 title={model.display_name} data-no-localize>{model.display_name}</h2></div>
+        <p><code data-no-localize title={model.model_key}>{model.model_key}</code></p>
+      </div>
+    </header>
+    <dl className="application-facts">
+      <div><dt>提供方</dt><dd data-no-localize title={model.provider_name}>{model.provider_name}</dd></div>
+      <div><dt>连接</dt><dd data-no-localize title={model.runtime_name}>{model.runtime_name}</dd></div>
+      <div><dt>上下文窗口</dt><dd data-no-localize>{model.context_window == null ? "—" : fullCount(model.context_window)}</dd></div>
+      <div><dt>启用状态</dt><dd>{model.enabled ? "已启用" : "已停用"}</dd></div>
+    </dl>
+  </section>
+}
+
+function ModelConfigurationCard({ model, registry }: { model: ManagedModel; registry: ModelRegistry }) {
+  const runtime = registry.runtimes.find(item => item.id === model.runtime_id)
+  return <section className="application-card application-governance-card model-configuration-card">
+    <header className="application-card-head"><div><Server size={14} /><h2>模型配置</h2></div></header>
+    <dl>
+      <div><dt>提供方</dt><dd data-no-localize>{model.provider_name}</dd></div>
+      <div><dt>连接</dt><dd data-no-localize>{model.runtime_name}</dd></div>
+      <div><dt>网关</dt><dd data-no-localize>{runtime?.gateway_name ?? "—"}</dd></div>
+      <div><dt>默认模型</dt><dd>{model.is_default ? "是默认模型" : "非默认模型"}</dd></div>
+      <div><dt>模型 ID</dt><dd><code data-no-localize>{model.id}</code></dd></div>
+    </dl>
+  </section>
+}
+
+function PersonalModelUsageContent({ model, registry }: { model: ManagedModel; registry: ModelRegistry }) {
+  const { user } = useAuth()
+  const { timezone } = useTimezone()
+  const [period, setPeriod] = useState(() => new Date().toISOString().slice(0, 7))
+  const usage = useQuery({
+    queryKey: ["user-settings", user?.id, "usage", period, "day", timezone],
+    queryFn: () => userSettingsApi.usage(period, "day", timezone),
+    staleTime: 30_000,
+  })
+  const totals = usage.data?.models.find(item => item.model_id === model.id)?.totals
+  const max = new Date().toISOString().slice(0, 7)
+  const oldest = new Date(`${max}-01T00:00:00Z`)
+  oldest.setUTCMonth(oldest.getUTCMonth() - 11)
+  return <div className="application-detail-scroll">
+    <div className="application-detail-grid">
+      <div className="application-detail-main">
+        <ModelIdentityCard model={model} registry={registry} />
+        <div className="application-usage-controls model-usage-controls">
+          <MonthPicker value={period} min={oldest.toISOString().slice(0, 7)} max={max} onChange={setPeriod} label="时间范围" ariaLabel="时间范围" />
+        </div>
+        <section className="application-card application-usage-card" aria-busy={usage.isLoading}>
+          <header className="application-card-head"><div><Activity size={14} /><h2>用量</h2></div></header>
+          {usage.isLoading ? <ReadState /> : usage.error || !usage.data ? <ReadState failed onRetry={() => { void usage.refetch() }} />
+            : !totals ? <div className="application-card-empty">所选范围暂无调用</div>
+            : <>
+              <div className="application-metric-grid">
+                <Metric name="total_tokens" label="总 Tokens" value={fullCount(totals.total_tokens)} />
+                <Metric name="input_tokens" label="输入" value={fullCount(totals.input_tokens)} />
+                <Metric name="cache_read_tokens" label="缓存读取" value={fullCount(totals.cache_read_tokens)} />
+                <Metric name="cache_write_tokens" label="缓存写入" value={fullCount(totals.cache_write_tokens)} />
+                <Metric name="output_tokens" label="输出" value={fullCount(totals.output_tokens)} />
+                <Metric name="total_requests" label="请求数" value={fullCount(totals.requests)} />
+                <Metric name="estimated_cost" label="估算费用" value={totals.estimated_cost_usd == null ? "—" : cost(totals.estimated_cost_usd, 8)} />
+                <Metric name="error_rate" label="错误率" value={totals.error_rate == null ? "—" : `${totals.error_rate.toLocaleString(getIntlLocale(), { maximumFractionDigits: 1 })}%`} />
+                <Metric name="average_latency_ms" label="平均时延" value={totals.average_latency_ms == null ? "—" : `${Math.round(totals.average_latency_ms).toLocaleString(getIntlLocale())} ms`} />
+              </div>
+              {totals.cost_state === "partial" && <p className="user-settings-meta">部分用量尚未计价</p>}
+              {totals.cost_state === "unpriced" && <p className="user-settings-meta">成本尚未计价</p>}
+            </>}
+        </section>
+      </div>
+      <aside className="application-detail-rail"><ModelConfigurationCard model={model} registry={registry} /></aside>
+    </div>
   </div>
 }
 
@@ -159,14 +247,11 @@ function ModelUsageContent({ model, registry }: { model: ManagedModel; registry:
   const overview = useQuery(finopsQueries.executiveOverview(filters, "fixed"))
   const activity = useQuery(finopsQueries.usageActivity(filters, "hour", timezone, "fixed"))
   const requests = useQuery(finopsQueries.requests(filters, "fixed", 10))
-  const runtime = registry.runtimes.find(item => item.id === model.runtime_id)
   const totals = overview.error ? undefined : overview.data?.totals
   const bucketTotals = activity.error || !activity.data ? undefined : aggregateActivity(activity.data.points, "day", timezone)
     .reduce((total, row) => ({ input: total.input + row.input, output: total.output + row.output,
       cached: total.cached + row.cached, cacheWrite: total.cacheWrite + row.cacheWrite }), { input: 0, output: 0, cached: 0, cacheWrite: 0 })
   const recent = requests.error ? [] : (requests.data ?? []).slice(0, 10)
-  const vendor = modelVendorFromMetadata(runtime?.config ?? {}, `${model.model_key} ${model.display_name}`)
-  const foundryRouter = runtime?.runtime_kind === "foundry" && model.upstream_model_id === "model-router"
   const timestamp = (value: string) => new Date(value).toLocaleString(getIntlLocale(), {
     month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: timezone,
   })
@@ -175,21 +260,7 @@ function ModelUsageContent({ model, registry }: { model: ManagedModel; registry:
   return <div className="application-detail-scroll">
     <div className="application-detail-grid">
       <div className="application-detail-main">
-        <section className="application-summary-card">
-          <header className="application-detail-head">
-            <span className="application-detail-icon">{foundryRouter ? <FoundryLogo size={22} /> : <ModelVendorLogo value={vendor} size={24} />}</span>
-            <div className="application-identity">
-              <div><h2 title={model.display_name} data-no-localize>{model.display_name}</h2></div>
-              <p><code data-no-localize title={model.model_key}>{model.model_key}</code></p>
-            </div>
-          </header>
-          <dl className="application-facts">
-            <div><dt>提供方</dt><dd data-no-localize title={model.provider_name}>{model.provider_name}</dd></div>
-            <div><dt>连接</dt><dd data-no-localize title={model.runtime_name}>{model.runtime_name}</dd></div>
-            <div><dt>上下文窗口</dt><dd data-no-localize>{model.context_window == null ? "—" : fullCount(model.context_window)}</dd></div>
-            <div><dt>启用状态</dt><dd>{model.enabled ? "已启用" : "已停用"}</dd></div>
-          </dl>
-        </section>
+        <ModelIdentityCard model={model} registry={registry} />
 
         <div className="application-usage-controls model-usage-controls">
           <div><span>时间范围</span><div role="group" aria-label="时间范围">{[7, 30, 90].map(days =>
@@ -244,16 +315,7 @@ function ModelUsageContent({ model, registry }: { model: ManagedModel; registry:
       <aside className="application-detail-rail">
         <ModelUsageRanking filters={filters} days={range.days} dimension="user" title="使用者 Token 排行" icon={UserRound} color="var(--chart-1)" />
 
-        <section className="application-card application-governance-card model-configuration-card">
-          <header className="application-card-head"><div><Server size={14} /><h2>模型配置</h2></div></header>
-          <dl>
-            <div><dt>提供方</dt><dd data-no-localize>{model.provider_name}</dd></div>
-            <div><dt>连接</dt><dd data-no-localize>{model.runtime_name}</dd></div>
-            <div><dt>网关</dt><dd data-no-localize>{runtime?.gateway_name ?? "—"}</dd></div>
-            <div><dt>默认模型</dt><dd>{model.is_default ? "是默认模型" : "非默认模型"}</dd></div>
-            <div><dt>模型 ID</dt><dd><code data-no-localize>{model.id}</code></dd></div>
-          </dl>
-        </section>
+        <ModelConfigurationCard model={model} registry={registry} />
       </aside>
     </div>
   </div>

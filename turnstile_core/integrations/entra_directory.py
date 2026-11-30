@@ -92,7 +92,15 @@ class GraphDirectoryClient:
 
     def _load_credential_token(self) -> str:
         if self.connection["authentication_mode"] == "managed_identity":
-            return self.provider.token(self.graph)
+            try:
+                return self.provider.token(self.graph)
+            except RuntimeError as error:
+                raise DirectoryError(
+                    "managed_identity_unavailable",
+                    "Managed identity is unavailable. Enable the system-assigned identities "
+                    "on the Turnstile API and Publisher in Azure, then validate again.",
+                    503,
+                ) from error
         reference = str(self.connection.get("credential_ref") or "")
         parsed = urlparse(reference)
         if (

@@ -20,6 +20,7 @@ import {
   ArrowUpRight,
   Bot,
   Building2,
+  ChartColumnIncreasing,
   ChartPie,
   CalendarDays,
   CheckCircle2,
@@ -53,13 +54,15 @@ import {
   Zap, LogOut,} from "lucide-react";
 import { TurnstileMark } from "./components/turnstile-logo";
 import { ApimLogo, CopilotLogo } from "./components/brand-logos";
-import { DIRECTORY_BEFORE_LEAVE_EVENT, FINOPS_NAVIGATE_EVENT } from "./lib/navigation";
+import { confirmDirectoryLeave, FINOPS_NAVIGATE_EVENT } from "./lib/navigation";
 import { useAuth } from "./providers/auth-provider";
 import { dataSource, type UsageWindowRange } from "./data-sources/apim/api";
 import type { AuthUser } from "./api/auth";
-import { canAccessMenu } from "./lib/menu-access";
+import { canAccessMenu, hasMenuPermission } from "./lib/menu-access";
+import { userSettingsApi } from "./api/user-settings";
 import {
   finopsQueries,
+  finopsKeys,
 } from "./data-sources/apim/queries";
 import { AssistantPanel } from "./components/assistant/assistant-panel";
 import { AssistantPage } from "./pages/assistant-page";
@@ -104,6 +107,7 @@ import { ApplicationsPage } from "./pages/applications-page";
 import { nativeRouteManagedModels } from "./components/model-management/apim-native-route-eligibility";
 import { SettingsPage } from "./pages/settings-page";
 import { UserSettingsPage } from "./pages/user-settings-page";
+import { MyUsagePage } from "./pages/my-usage-page";
 import { ClientDownloadsPage } from "./pages/client-downloads-page";
 import { OrganizationManagementPage } from "./pages/organization-management-page";
 import { PermissionManagementPage } from "./pages/permission-management-page";
@@ -122,6 +126,7 @@ type Page =
   | "organization-management"
   | "permission-management"
   | "user-settings"
+  | "my-usage"
   | "client-downloads"
   | "models"
   | "model-router"
@@ -145,6 +150,7 @@ type DataSource = "apim" | "github-copilot";
 
 function normalizePageForSource(source: DataSource, page: Page): Page {
   if (page === "user-settings") return page;
+  if (page === "my-usage") return page;
   if (page === "client-downloads") return page;
   if (page === "permission-management") return page;
   return (source === "github-copilot"
@@ -173,6 +179,7 @@ const pageIds: Page[] = [
   "organization-management",
   "permission-management",
   "user-settings",
+  "my-usage",
   "client-downloads",
   "models",
   "model-router",
@@ -882,7 +889,7 @@ export function App() {
   useEffect(() => {
     if (
       directoryCapabilities.data &&
-      directoryCapabilities.data.permission_revision !== (user?.directory_permission_revision ?? 0)
+      directoryCapabilities.data.permission_revision > (user?.directory_permission_revision ?? 0)
     ) void refreshProfile();
   }, [directoryCapabilities.data?.permission_revision, user?.directory_permission_revision, refreshProfile]);
   const [requestedPage, setPage] = useState<Page>(() =>
@@ -892,24 +899,23 @@ export function App() {
 
   useEffect(() => {
     const syncPageFromUrl = (event: Event) => {
-      if (
-        event.type === "popstate" &&
-        !window.dispatchEvent(new CustomEvent(DIRECTORY_BEFORE_LEAVE_EVENT, { cancelable: true }))
-      ) {
-        window.history.pushState(null, "", acceptedUrl.current);
-        return;
-      }
-      const nextSource = dataSourceFromStorage();
-      const requestedPage = pageFromUrl();
-      const nextPage = normalizePageForAccess(nextSource, requestedPage, user);
-      setSelectedDataSource(nextSource);
-      setPage(nextPage);
-      if (nextPage !== requestedPage) {
-        const url = new URL(window.location.href);
-        url.searchParams.set("page", nextPage);
-        window.history.replaceState(null, "", url);
-      }
-      acceptedUrl.current = window.location.href;
+      const nextUrl = window.location.href;
+      const sync = () => {
+        if (window.location.href !== nextUrl) window.history.replaceState(null, "", nextUrl);
+        const nextSource = dataSourceFromStorage();
+        const requestedPage = pageFromUrl();
+        const nextPage = normalizePageForAccess(nextSource, requestedPage, user);
+        setSelectedDataSource(nextSource);
+        setPage(nextPage);
+        if (nextPage !== requestedPage) {
+          const url = new URL(window.location.href);
+          url.searchParams.set("page", nextPage);
+          window.history.replaceState(null, "", url);
+        }
+        acceptedUrl.current = window.location.href;
+      };
+      if (event.type !== "popstate") sync();
+      else if (!confirmDirectoryLeave(sync)) window.history.pushState(null, "", acceptedUrl.current);
     };
     window.addEventListener("popstate", syncPageFromUrl);
     window.addEventListener(FINOPS_NAVIGATE_EVENT, syncPageFromUrl);
@@ -951,7 +957,7 @@ export function App() {
   );
   const anomalyQuery = useQuery({
     ...finopsQueries.anomalies(currentFinopsFilters),
-    enabled: selectedDataSource === "apim" && canAccessMenu(user, "finops-governance") && page !== "user-settings",
+    enabled: selectedDataSource === "apim" && canAccessMenu(user, "finops-governance") && page !== "user-settings" && page !== "my-usage",
     refetchInterval: 5 * 60_000,
   });
   const anomalyCount = anomalyQuery.data?.length ?? 0;
@@ -964,15 +970,25 @@ export function App() {
     retry: false as const,
   };
   const menuRegistry = useQuery({ ...finopsQueries.registry(), ...menuQueryOptions });
+  const menuPersonalModels = useQuery({
+    queryKey: ["user-settings", user?.id, "models"], queryFn: userSettingsApi.models,
+    enabled: menuQueryOptions.enabled && !hasMenuPermission(user, "models"),
+  });
   const menuPools = useQuery({ ...finopsQueries.modelBackendPools(), ...menuQueryOptions });
-  const menuRouters = useQuery({ ...finopsQueries.modelRouters(), ...menuQueryOptions });
+  const menuRouters = useQuery({
+    ...menuQueryOptions,
+    queryKey: hasMenuPermission(user, "model-router") ? finopsKeys.modelRouters : finopsKeys.assignedModelRouters(user?.id ?? ""),
+    queryFn: async () => hasMenuPermission(user, "model-router") ? await dataSource.modelRouters() : await dataSource.assignedModelRouters(),
+  });
   const menuReleases = useQuery({
     ...finopsQueries.gatewayReleases(), ...menuQueryOptions,
     enabled: menuQueryOptions.enabled && page === "gateway-releases",
   });
   const menuApplications = useQuery({ ...finopsQueries.gatewayApplications(), ...menuQueryOptions });
   const menuCounts: Partial<Record<Page, { count: number | undefined; failed: boolean }>> = {
-    models: { count: menuRegistry.data?.models.length, failed: menuRegistry.isError },
+    models: hasMenuPermission(user, "models")
+      ? { count: menuRegistry.data?.models.length, failed: menuRegistry.isError }
+      : { count: menuPersonalModels.data?.items.length, failed: menuPersonalModels.isError },
     "apim-native-routes": {
       count: menuRegistry.data && menuPools.data
         ? nativeRouteManagedModels(menuRegistry.data).filter(model =>
@@ -1001,7 +1017,8 @@ export function App() {
   }, [page]);
   const prefetchNavigation = (nextPage: Page) => {
     if (!canAccessMenu(user, nextPage)) return;
-    if (nextPage === "user-settings") return;
+    if ((nextPage === "models" || nextPage === "model-router") && !hasMenuPermission(user, nextPage)) return;
+    if (nextPage === "user-settings" || nextPage === "my-usage") return;
     if (nextPage === "client-downloads") return;
     if (selectedDataSource === "github-copilot") {
       prefetchGithubCopilotPage(queryClient, nextPage);
@@ -1029,25 +1046,26 @@ export function App() {
   };
 
   const selectDataSource = (next: DataSource) => {
-    if (next !== selectedDataSource && !window.dispatchEvent(
-      new CustomEvent(DIRECTORY_BEFORE_LEAVE_EVENT, { cancelable: true })
-    )) return;
-    setSelectedDataSource(next);
-    setAssistantConversationId(null);
-    localStorage.setItem(DATA_SOURCE_STORAGE_KEY, next);
-    setFinopsScope({});
-    const nextPage = normalizePageForAccess(next, page, user);
-    if (nextPage !== page) setPage(nextPage);
-    const url = new URL(window.location.href);
-    url.searchParams.set("source", next);
-    url.searchParams.set("page", nextPage);
-    url.searchParams.delete("runtime");
-    url.searchParams.delete("request");
-    url.searchParams.delete("chart");
-    url.searchParams.delete("conversation");
-    url.searchParams.delete("application");
-    window.history.replaceState(null, "", url);
-    window.dispatchEvent(new Event(FINOPS_NAVIGATE_EVENT));
+    const select = () => {
+      setSelectedDataSource(next);
+      setAssistantConversationId(null);
+      localStorage.setItem(DATA_SOURCE_STORAGE_KEY, next);
+      setFinopsScope({});
+      const nextPage = normalizePageForAccess(next, page, user);
+      if (nextPage !== page) setPage(nextPage);
+      const url = new URL(window.location.href);
+      url.searchParams.set("source", next);
+      url.searchParams.set("page", nextPage);
+      url.searchParams.delete("runtime");
+      url.searchParams.delete("request");
+      url.searchParams.delete("chart");
+      url.searchParams.delete("conversation");
+      url.searchParams.delete("application");
+      window.history.replaceState(null, "", url);
+      window.dispatchEvent(new Event(FINOPS_NAVIGATE_EVENT));
+    };
+    if (next !== selectedDataSource) confirmDirectoryLeave(select);
+    else select();
   };
 
   const toggleSidebar = () => {
@@ -1140,25 +1158,26 @@ export function App() {
   };
   const navigatePage = (next: Page, requestId?: string) => {
     next = normalizePageForAccess(selectedDataSource, next, user);
-    if (next !== page && !window.dispatchEvent(
-      new CustomEvent(DIRECTORY_BEFORE_LEAVE_EVENT, { cancelable: true })
-    )) return;
-    setPage(next);
-    const url = new URL(window.location.href);
-    url.searchParams.set("page", next);
-    url.searchParams.delete("runtime");
-    url.searchParams.delete("tab");
-    if (next !== "model-router") url.searchParams.delete("router");
-    url.searchParams.delete("application");
-    if (next !== "pinned-report") url.searchParams.delete("chart");
-    // The open thread belongs to the assistant page alone. Leaving it in the URL would
-    // put a stale conversation back on screen the next time that page is opened from
-    // the nav, which reads as the nav entry having its own memory.
-    if (next !== "assistant") url.searchParams.delete("conversation");
-    if (requestId) url.searchParams.set("request", requestId);
-    else url.searchParams.delete("request");
-    window.history.replaceState(null, "", url);
-    window.dispatchEvent(new Event(FINOPS_NAVIGATE_EVENT));
+    const navigate = () => {
+      setPage(next);
+      const url = new URL(window.location.href);
+      url.searchParams.set("page", next);
+      url.searchParams.delete("runtime");
+      url.searchParams.delete("tab");
+      if (next !== "model-router") url.searchParams.delete("router");
+      url.searchParams.delete("application");
+      if (next !== "pinned-report") url.searchParams.delete("chart");
+      // The open thread belongs to the assistant page alone. Leaving it in the URL would
+      // put a stale conversation back on screen the next time that page is opened from
+      // the nav, which reads as the nav entry having its own memory.
+      if (next !== "assistant") url.searchParams.delete("conversation");
+      if (requestId) url.searchParams.set("request", requestId);
+      else url.searchParams.delete("request");
+      window.history.replaceState(null, "", url);
+      window.dispatchEvent(new Event(FINOPS_NAVIGATE_EVENT));
+    };
+    if (next !== page) confirmDirectoryLeave(navigate);
+    else navigate();
   };
   /** Keeps `?conversation=` in step with the thread the assistant page has open, so a
    *  thread survives a refresh and can be linked to. */
@@ -1225,7 +1244,7 @@ export function App() {
   // must not add the 24px page padding the card-based routes need. Leaving the assistant
   // out of this put a 24px inset around its whole two-pane surface, which pushed the
   // thread rail's border away from the card wall it is supposed to sit against.
-  const workspacePage = page === "client-downloads" || finopsPage || page === "models" || page === "budgets" || page.startsWith("copilot-") || page === "pinned-report" || page === "assistant" || page === "user-settings" || page === "organization-management" || page === "permission-management";  type NavGroup = {
+  const workspacePage = page === "client-downloads" || finopsPage || page === "models" || page === "budgets" || page.startsWith("copilot-") || page === "pinned-report" || page === "assistant" || page === "user-settings" || page === "my-usage" || page === "organization-management" || page === "permission-management";  type NavGroup = {
     label: string;
     items: Array<{
       label: string;
@@ -1289,6 +1308,7 @@ export function App() {
   // that still exists unsearchable -- a silent loss the de-duplication never asked for.
   const searchablePages = [
     { id: "user-settings" as Page, label: "用户设置", icon: Settings },
+    { id: "my-usage" as Page, label: "我的用量", icon: ChartColumnIncreasing },
     { id: "client-downloads" as Page, label: "下载客户端", icon: Download },
     ...visibleNavGroups.flatMap((group) => group.items.map((item) => ({ id: item.page, label: item.label, icon: item.icon }))),
     ...(selectedDataSource === "apim"
@@ -1380,6 +1400,35 @@ export function App() {
                 <SquarePen size={16} />
                 <span>新建调用</span>
                 <kbd>C</kbd>
+              </button>
+            </li>}
+            {canAccessMenu(user, "my-usage") && <li className="sidebar-menu-item">
+              <button
+                className={`sidebar-menu-button sidebar-quick-action ${page === "my-usage" ? "active" : ""}`}
+                aria-current={page === "my-usage" ? "page" : undefined}
+                type="button"
+                onClick={() => {
+                  navigatePage("my-usage");
+                  setSidebarOpenMobile(false);
+                }}
+              >
+                <ChartColumnIncreasing size={16} />
+                <span>我的用量</span>
+              </button>
+            </li>}
+            {canAccessMenu(user, "client-downloads") && <li className="sidebar-menu-item">
+              <button
+                className={`sidebar-menu-button sidebar-quick-action ${page === "client-downloads" ? "active" : ""}`}
+                aria-current={page === "client-downloads" ? "page" : undefined}
+                data-page="client-downloads"
+                type="button"
+                onClick={() => {
+                  navigatePage("client-downloads");
+                  setSidebarOpenMobile(false);
+                }}
+              >
+                <Download size={16} />
+                <span>下载客户端</span>
               </button>
             </li>}
           </ul>
@@ -1536,6 +1585,7 @@ export function App() {
         >
           {page === "settings" && <SettingsPage key={selectedDataSource} dataSource={selectedDataSource} onToggleSidebar={toggleSidebar} />}
           {page === "user-settings" && <UserSettingsPage onToggleSidebar={toggleSidebar} />}
+          {page === "my-usage" && <MyUsagePage onToggleSidebar={toggleSidebar} />}
           {page === "client-downloads" && <ClientDownloadsPage key={user?.id} onToggleSidebar={toggleSidebar} />}
           {page === "permission-management" && <PermissionManagementPage onToggleSidebar={toggleSidebar} />}
           {selectedDataSource === "apim" && page === "organization-management" && <OrganizationManagementPage

@@ -25,6 +25,7 @@ import { useTimezone } from "../providers/timezone-provider"
 import { useAuth } from "../providers/auth-provider"
 import { useDataRefresh } from "../providers/data-refresh-provider"
 import { DATA_REFRESH_OPTIONS, normalizeDataRefreshMinutes } from "../lib/data-refresh"
+import { canAccessSettingsConfiguration } from "../lib/menu-access"
 
 const themes: Array<{
   value: ThemePreference
@@ -261,13 +262,14 @@ export function SettingsPage({ dataSource, onToggleSidebar }: {
   dataSource: "apim" | "github-copilot"
   onToggleSidebar: () => void
 }) {
-  const [pane, setPane] = useState<Pane>(() => dataSource === "apim" ? "preferences" : "copilot")
-  useEffect(() => {
-    setPane(dataSource === "apim" ? "preferences" : "copilot")
-  }, [dataSource])
-  const activePane = pane
-  const editor = useAssistantEditor(dataSource === "apim" && activePane === "assistant")
   const { user } = useAuth()
+  const canViewConfiguration = canAccessSettingsConfiguration(user)
+  const [pane, setPane] = useState<Pane>(() => dataSource === "github-copilot" && canViewConfiguration ? "copilot" : "preferences")
+  useEffect(() => {
+    setPane(dataSource === "github-copilot" && canViewConfiguration ? "copilot" : "preferences")
+  }, [dataSource, canViewConfiguration])
+  const activePane = canViewConfiguration ? pane : "preferences"
+  const editor = useAssistantEditor(dataSource === "apim" && activePane === "assistant")
   const canEdit = user?.role === "owner"
   const { preference, resolvedTheme, setPreference } = useTheme()
   const { locale, setLocale } = useLocale()
@@ -299,14 +301,14 @@ export function SettingsPage({ dataSource, onToggleSidebar }: {
     </header>
     <div className="settings-toolbar">
       <Tabs.List className="settings-tabs usage-metric-segment" aria-label="系统配置">
-        {dataSource === "github-copilot" && <Tabs.Tab value="copilot"><CopilotLogo size={14} />GitHub Copilot</Tabs.Tab>}
+        {canViewConfiguration && dataSource === "github-copilot" && <Tabs.Tab value="copilot"><CopilotLogo size={14} />GitHub Copilot</Tabs.Tab>}
         <Tabs.Tab value="preferences"><Settings size={14} />偏好设置</Tabs.Tab>
-        {dataSource === "apim" && <Tabs.Tab value="assistant"><Sparkles size={14} /><span data-no-localize>FinOps Assistant</span></Tabs.Tab>}
+        {canViewConfiguration && dataSource === "apim" && <Tabs.Tab value="assistant"><Sparkles size={14} /><span data-no-localize>FinOps Assistant</span></Tabs.Tab>}
       </Tabs.List>
     </div>
     <div className="settings-workspace-scroll">
-      {dataSource === "github-copilot" && <Tabs.Panel value="copilot" className="settings-content"><CopilotSettingsSection /></Tabs.Panel>}
-      {dataSource === "apim" && <Tabs.Panel value="assistant" className="settings-content">
+      {canViewConfiguration && dataSource === "github-copilot" && <Tabs.Panel value="copilot" className="settings-content"><CopilotSettingsSection /></Tabs.Panel>}
+      {canViewConfiguration && dataSource === "apim" && <Tabs.Panel value="assistant" className="settings-content">
         <AssistantSection editor={editor} canEdit={canEdit} />
       </Tabs.Panel>}
       <Tabs.Panel value="preferences" className="settings-content">

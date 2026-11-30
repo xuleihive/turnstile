@@ -1297,7 +1297,7 @@ export function BudgetManagementPage({ onToggleSidebar }: { onToggleSidebar: () 
   })
   const directory = useQuery({
     queryKey: ["directory", "budget-navigation", user?.id, user?.directory_scope_key,
-      capabilities.data?.can_read, capabilities.data?.permission_revision],
+      capabilities.data?.can_read],
     enabled: Boolean(capabilities.data),
     queryFn: async (): Promise<BudgetDirectory> => {
       if (!capabilities.data?.can_read) {

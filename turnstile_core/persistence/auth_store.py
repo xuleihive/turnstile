@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+from .directory_account_link import link_verified_entra_accounts
 from .pool_health import CONNECTION_HEALTH
 
 
@@ -129,6 +130,9 @@ class AuthStore:
         display_name: str | None,
     ) -> dict[str, Any]:
         with self._connection() as connection, connection.transaction():
+            state = connection.execute(
+                "SELECT * FROM directory_control_state FOR UPDATE",
+            ).fetchone()
             connection.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
                 (f"entra-login:{cloud}:{tenant_id}:{object_id}",),
@@ -147,6 +151,22 @@ class AuthStore:
                     ((display_name or "").strip() or None, existing["id"]),
                 ).fetchone()
             else:
+                collision = connection.execute(
+                    """SELECT 1 FROM directory_person p
+                       JOIN directory_external_binding b ON b.person_id=p.id
+                         AND b.object_type='user'
+                       WHERE (lower(p.governance_user_id)=%s OR lower(p.contact_email)=%s)
+                         AND NOT EXISTS(
+                           SELECT 1 FROM directory_external_binding verified
+                           WHERE verified.cloud=%s AND verified.tenant_id=%s
+                             AND verified.object_type='user' AND verified.object_id=%s)
+                       LIMIT 1""",
+                    (email.strip().lower(), email.strip().lower(), cloud, tenant_id, object_id),
+                ).fetchone()
+                if collision is not None:
+                    raise ExternalIdentityConflict(
+                        "An administrator must explicitly bind this identity",
+                    )
                 # Email alone cannot adopt a password account or an existing Owner.
                 row = connection.execute(
                     """INSERT INTO app_user(email,display_name) VALUES (%s,%s)
@@ -163,6 +183,28 @@ class AuthStore:
                        VALUES (%s,%s,%s,%s)""",
                     (cloud, tenant_id, object_id, row["id"]),
                 )
+            if (
+                row is not None and row["enabled"] and state is not None
+                and state["source"] == "database"
+                and state["phase"] in {"active", "fresh_empty_ready"}
+            ):
+                linked = link_verified_entra_accounts(
+                    connection, cloud=cloud, tenant_id=tenant_id, object_ids=[object_id],
+                    actor_label=row["email"], actor_account_id=row["id"],
+                )
+                if linked:
+                    version = connection.execute(
+                        """UPDATE directory_control_state
+                           SET active_version=active_version+1,
+                             permission_revision=permission_revision+1,updated_at=now()
+                           RETURNING active_version""",
+                    ).fetchone()
+                    assert version is not None
+                    connection.execute(
+                        """INSERT INTO directory_outbox(entity_id,directory_version)
+                           VALUES (%s,%s)""",
+                        (str(linked[0]), version["active_version"]),
+                    )
         return dict(row) if row else {}
 
     def create_password_user(

@@ -120,30 +120,33 @@ export function ModelAvailabilitySwitch({ readback, registryEnabled, disabled, l
   />
 }
 
-export function ModelAvailabilityStatus({ readback, loading, pending, requestedEnabled, error, onOpen }: {
+export function ModelAvailabilityStatus({ readback, loading, pending, requestedEnabled, error, readError, onOpen }: {
   readback?: ModelAvailabilityReadback
   loading?: boolean
   pending?: boolean
   requestedEnabled?: boolean
   error?: string | null
+  readError?: string | null
   onOpen?: () => void
 }) {
   const state = availabilityPresentation(readback, pending, false, requestedEnabled)
-  const reading = loading === true && !readback && !error
-  const label = error ? "请求未确认"
+  const failure = readError ?? error
+  const reading = loading === true && !readback && !failure
+  const label = readError ? "状态读取失败"
+    : error ? "请求未确认"
     : reading ? "正在读取状态"
     : state.state === "succeeded" ? readback?.effective_enabled ? "已启用" : "已停用"
     : state.state === "partial" ? "部分生效"
     : state.state === "failed" ? "同步失败"
     : state.inFlight ? state.direction === "enabling" ? "正在启用" : "正在停用"
     : "未验证"
-  const content = <>{error || state.state === "failed" || state.state === "partial" ? <TriangleAlert size={12} />
+  const content = <>{failure || state.state === "failed" || state.state === "partial" ? <TriangleAlert size={12} />
     : reading || state.inFlight ? <RefreshCw className="spin" size={12} />
     : state.verified ? <i aria-hidden="true" /> : <CircleHelp size={12} />}<span>{label}</span></>
-  const className = `model-availability-status ${error ? "failed" : reading ? "pending" : state.state}${!error && state.verified
+  const className = `model-availability-status ${failure ? "failed" : reading ? "pending" : state.state}${!failure && state.verified
     ? ` registry-health ${readback?.effective_enabled ? "available" : "unavailable"}` : ""}`
   return onOpen
-    ? <button type="button" className={className} title={error ?? label} onClick={onOpen}>{content}</button>
+    ? <button type="button" className={className} title={failure ?? label} onClick={onOpen}>{content}</button>
     : <span className={className}>{content}</span>
 }
 
@@ -164,12 +167,14 @@ export function ModelAvailabilityDialog({ model, registry, readback, loading, re
   onRefresh: () => void
   onClose: () => void
 }) {
-  const action = useModelAvailabilityCommand(model.id, readback)
+  const state = readError ? undefined : readback
+  const action = useModelAvailabilityCommand(model.id, state)
   const { timezone } = useTimezone()
   const runtime = registry.runtimes.find((item) => item.id === model.runtime_id)
-  const reading = loading === true && !readback && !readError
+  const reading = loading === true && !state && !readError
+  const missingState = readError ? "状态读取失败" : reading ? "正在读取状态" : "未验证"
   const timestamp = (value: string | null | undefined) => value
-    ? new Date(value).toLocaleString(getIntlLocale(), { timeZone: timezone }) : reading ? "正在读取状态" : "未验证"
+    ? new Date(value).toLocaleString(getIntlLocale(), { timeZone: timezone }) : missingState
   return <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
     <DialogContent className="registry-editor-dialog model-availability-dialog" finalFocus={false}>
       <DialogHeader className="registry-editor-header">
@@ -178,27 +183,27 @@ export function ModelAvailabilityDialog({ model, registry, readback, loading, re
       </DialogHeader>
       <DialogClose render={<Button type="button" variant="ghost" size="icon-sm" className="registry-editor-close" />}><X size={16} /><span className="sr-only">关闭</span></DialogClose>
       <div className="registry-editor-body model-availability-body">
-        <div className="model-availability-summary"><ModelAvailabilityStatus readback={readback} loading={loading} pending={action.submitting} requestedEnabled={action.requestedEnabled} error={action.error} />
-          <ModelAvailabilitySwitch readback={readback} loading={loading} registryEnabled={model.enabled} pending={action.submitting} requestedEnabled={action.requestedEnabled} onChange={action.change} />
+        <div className="model-availability-summary"><ModelAvailabilityStatus readback={state} loading={loading} pending={action.submitting} requestedEnabled={action.requestedEnabled} error={action.error} readError={readError ? "无法读取模型启停状态" : null} />
+          <ModelAvailabilitySwitch readback={state} loading={loading} registryEnabled={model.enabled} pending={action.submitting} requestedEnabled={action.requestedEnabled} onChange={action.change} />
         </div>
         <dl className="model-availability-facts">
-          <div><dt>期望状态</dt><dd>{(readback?.desired_enabled ?? model.enabled) ? "已启用" : "已停用"}</dd></div>
-          <div><dt>期望版本</dt><dd data-no-localize>{readback?.desired_revision ?? "--"}</dd></div>
-          <div><dt>最后验证状态</dt><dd>{readback?.effective_enabled == null ? reading ? "正在读取状态" : "未验证" : readback.effective_enabled ? "已启用" : "已停用"}</dd></div>
-          <div><dt>最后验证版本</dt><dd data-no-localize>{readback?.effective_revision ?? "--"}</dd></div>
-          <div><dt>验证时间</dt><dd>{timestamp(readback?.verified_at)}</dd></div>
+          <div><dt>期望状态</dt><dd>{(state?.desired_enabled ?? model.enabled) ? "已启用" : "已停用"}</dd></div>
+          <div><dt>期望版本</dt><dd data-no-localize>{state?.desired_revision ?? "--"}</dd></div>
+          <div><dt>最后验证状态</dt><dd>{state?.effective_enabled == null ? missingState : state.effective_enabled ? "已启用" : "已停用"}</dd></div>
+          <div><dt>最后验证版本</dt><dd data-no-localize>{state?.effective_revision ?? "--"}</dd></div>
+          <div><dt>验证时间</dt><dd>{timestamp(state?.verified_at)}</dd></div>
           <div><dt>连接健康</dt><dd title={runtime ? runtimeHealthDescription(runtime) : undefined}>{runtime ? runtimeHealthLabels[runtimeHealthState(runtime)] : "未验证"}</dd></div>
         </dl>
-        {(readError || !readback || readback.reason) && <RegistryNoticeBanner notice={{
-          text: reading ? "正在读取状态" : reasonLabels[readback?.reason ?? ""] ?? "网关覆盖尚未验证",
+        {(readError || !state || state.reason) && <RegistryNoticeBanner notice={{
+          text: readError ? "无法读取模型启停状态" : reading ? "正在读取状态" : reasonLabels[state?.reason ?? ""] ?? "网关覆盖尚未验证",
           ok: false,
           pending: reading,
           actionLabel: "刷新状态",
         }} onAction={onRefresh} />}
-        {readback?.operation && <>
-          <div className="model-availability-operation"><span>操作 ID</span><code data-no-localize>{readback.operation.id}</code></div>
+        {state?.operation && <>
+          <div className="model-availability-operation"><span>操作 ID</span><code data-no-localize>{state.operation.id}</code></div>
           <ul className="model-availability-targets">
-            {readback.operation.targets.map((target) => <li key={target.target_id}>
+            {state.operation.targets.map((target) => <li key={target.target_id}>
               <div><b data-no-localize>{registry.gateways.find((item) => item.id === target.target_id)?.name ?? target.target_id}</b><span>{targetStatus[target.status]}</span></div>
               <small>{timestamp(target.verified_at)}</small>
               {target.reason && <p>{reasonLabels[target.reason] ?? target.reason}</p>}

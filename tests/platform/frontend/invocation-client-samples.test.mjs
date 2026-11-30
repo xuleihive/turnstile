@@ -203,7 +203,12 @@ test("copy success expires after two seconds and repeated copies restart the fee
       return {}
     },
   })
-  const render = () => { cursor = 0; return exports.ClientSampleCode({ endpoint, sampleForLanguage: () => "unit sample" }) }
+  const render = () => {
+    cursor = 0
+    const client = exports.ClientSampleCode({ endpoint, sampleForLanguage: () => "unit sample" })
+    const shared = find(client, node => node.type === exports.SampleCodeBlock)
+    return exports.SampleCodeBlock(shared.props)
+  }
   const find = (node, predicate) => {
     if (!node || typeof node !== "object") return undefined
     if (predicate(node)) return node
@@ -249,6 +254,65 @@ test("copy success expires after two seconds and repeated copies restart the fee
   assert.equal(timers.size, 1)
   cleanup()
   assert.equal(timers.size, 0)
+})
+
+test("shared code rendering highlights setup languages, escapes placeholders and copies raw scripts", async () => {
+  const require = createRequire(new URL("../../../frontend/package.json", import.meta.url))
+  const { rolldown } = await import(require.resolve("rolldown"))
+  const entry = fileURLToPath(new URL("../../../frontend/src/components/finops/application-client-quickstart.tsx", import.meta.url))
+  const bundle = await rolldown({ input: entry, external: name => name !== entry, transform: { jsx: { runtime: "automatic" } } })
+  let code
+  try { code = (await bundle.generate({ format: "cjs" })).output[0].code }
+  finally { await bundle.close() }
+
+  const states = [], exports = {}, copied = []
+  let cursor = 0, language = "powershell"
+  const scripts = {
+    powershell: '$tenant = "<TENANT_ID>"\nWrite-Output "ready"',
+    bash: "printf '<API_OBJECT_ID>'",
+    python: 'identity = "<PUBLISHER_OBJECT_ID>"',
+  }
+  runInNewContext(code, { exports,
+    navigator: { clipboard: { async writeText(value) { copied.push(value) } } },
+    require(name) {
+      if (name === "react") return { useEffect() {}, useState(initial) {
+        const index = cursor++
+        if (!(index in states)) states[index] = initial
+        return [states[index], value => { states[index] = value }]
+      } }
+      if (name === "react/jsx-runtime" || name.startsWith("highlight.js/")) return require(name)
+      if (name === "lucide-react") return { Check: "Check", Copy: "Copy", Code2: "Code2", WrapText: "WrapText" }
+      if (name === "../ui/button") return { Button: "button" }
+      return {}
+    },
+  })
+  const find = (node, predicate) => {
+    if (!node || typeof node !== "object") return undefined
+    if (predicate(node)) return node
+    return [node.props?.children].flat(Infinity).map(child => find(child, predicate)).find(Boolean)
+  }
+  const render = () => {
+    cursor = 0
+    return exports.SampleCodeBlock({
+      language, sample: scripts[language], onLanguageChange: value => { language = value },
+      languageOptions: Object.keys(scripts).map(id => ({ id, label: id })),
+    })
+  }
+  for (const next of Object.keys(scripts)) {
+    find(render(), node => node.type === "button" && node.props.children === next).props.onClick()
+    const tree = render()
+    const highlighted = find(tree, node => node.type === "code").props.dangerouslySetInnerHTML.__html
+    assert.match(highlighted, /hljs-string/)
+    assert.match(highlighted, /&lt;/)
+    assert.doesNotMatch(highlighted, /<(TENANT_ID|API_OBJECT_ID|PUBLISHER_OBJECT_ID)>/)
+    find(tree, node => node.props?.className === "application-quickstart-copy").props.onClick()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(copied.at(-1), scripts[next])
+  }
+  const wrap = tree => find(tree, node => node.props?.className === "application-quickstart-wrap")
+  assert.equal(wrap(render()).props["aria-pressed"], false)
+  wrap(render()).props.onClick()
+  assert.equal(find(render(), node => node.type === "pre").props["data-wrap"], true)
 })
 
 test("subscription samples offer only operations the model's API format serves", async () => {

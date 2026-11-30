@@ -174,7 +174,8 @@ for (const header of [undefined, 'attachment; filename="../../danger.zip"',
 
 for (const permissions of [[], ["user-plugin"], ["subscription-plugin"], ["user-plugin", "subscription-plugin"]]) {
   test(`download cards and queries follow independent permissions: ${permissions.join(",") || "none"}`, () => {
-    const user = { id: "member", role: "member", download_permissions: permissions }
+    const user = { id: "member", role: "member", download_permissions: permissions,
+      directory_scope_key: "personal", directory_permission_revision: 1 }
     const queries = [], jsx = (type, props) => ({ type, props })
     const page = load(pageCode, name => {
       if (name === "react") return { useEffect: () => {}, useRef: value => ({ current: value }),
@@ -199,6 +200,13 @@ for (const permissions of [[], ["user-plugin"], ["subscription-plugin"], ["user-
       nodes.push(node); visit(node.props?.children)
     }
     visit(page.ClientDownloadsPage({ onToggleSidebar: () => {} }))
+    const keys = JSON.stringify(queries.map(query => query.queryKey))
+    user.directory_permission_revision = 2
+    page.ClientDownloadsPage({ onToggleSidebar: () => {} })
+    assert.equal(JSON.stringify(queries.slice(2).map(query => query.queryKey)), keys)
+    user.directory_scope_key = "changed-personal-scope"
+    page.ClientDownloadsPage({ onToggleSidebar: () => {} })
+    assert.notEqual(JSON.stringify(queries.slice(4).map(query => query.queryKey)), keys)
     const titles = nodes.filter(n => n.type === "h2").map(n => n.props.children)
     assert.equal(titles.includes("AIGateway-Proxy 用户版"), permissions.includes("user-plugin"))
     assert.equal(titles.includes("AIGateway-Proxy 订阅版"), permissions.includes("subscription-plugin"))

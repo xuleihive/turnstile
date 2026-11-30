@@ -459,7 +459,8 @@ test("settings navigation keeps two pixels between adjacent items", () => {
 test("scope filters keep muted labels beside selected values and disclosure icons across all dashboard pages", async () => {
   const code = await bundleModule("../../../frontend/src/components/finops/filter-menu-field.tsx")
   const exports = {}
-  const parts = ["Select", "SelectContent", "SelectGroup", "SelectItem", "SelectLabel", "SelectTrigger", "SelectValue"]
+  const parts = ["Button", "ChevronDown", "DropdownMenu", "DropdownMenuContent", "DropdownMenuGroup",
+    "DropdownMenuLabel", "DropdownMenuRadioGroup", "DropdownMenuRadioItem", "DropdownMenuTrigger"]
   runInNewContext(code, { exports, require: name => name === "react/jsx-runtime" ? frontendRequire(name)
     : Object.fromEntries(parts.map(part => [part, part])) })
   const nodes = node => [node, ...frontendRequire("react").Children.toArray(node?.props?.children).flatMap(nodes)]
@@ -467,35 +468,44 @@ test("scope filters keep muted labels beside selected values and disclosure icon
   const props = { label: "组织", icon: "UnitIcon", options: [{ value: "unit-org", label: "Unit organization" }], onChange: value => changes.push(value) }
   for (const [value, expected] of [[undefined, "全部"], ["unit-org", "Unit organization"]]) {
     const tree = exports.FilterMenuField({ ...props, value, showLabel: true })
-    const button = nodes(tree).find(node => node?.type === "SelectTrigger")
+    const elements = nodes(tree)
+    const button = elements.find(node => node?.type === "DropdownMenuTrigger").props.render
     const children = nodes(button)
-    assert.equal(children.find(node => node?.props?.className === "finops-filter-label").props.children, "组织")
-    const selected = children.find(node => node?.type === "SelectValue")
-    assert.equal(tree.props.items.find(option => option.value === tree.props.value).label, expected)
+    assert.equal(button.props["aria-label"], "组织")
+    assert.equal(children.find(node => node?.props?.className === "finops-scope-filter-label").props.children, "组织")
+    const selected = children.find(node => node?.props?.className === "finops-scope-filter-value")
+    assert.equal(selected.props.children, expected)
     assert.equal(selected.props["data-no-localize"], value ? true : undefined)
-    tree.props.onValueChange("unit-org")
-    tree.props.onValueChange("__all__")
+    const choice = elements.find(node => node?.type === "DropdownMenuRadioGroup")
+    assert.equal(choice.props.value, value ?? "__all__")
+    choice.props.onValueChange("unit-org")
+    choice.props.onValueChange("__all__")
   }
   assert.deepEqual(changes, ["unit-org", undefined, "unit-org", undefined])
   const regular = exports.FilterMenuField(props)
-  const regularButton = nodes(regular).find(node => node?.type === "SelectTrigger")
-  assert.equal(regularButton.props.className, "finops-filter-select")
-  const period = exports.FilterMenuField({ ...props, label: "时间范围", value: "month", allowAll: false,
+  const regularButton = nodes(regular).find(node => node?.type === "DropdownMenuTrigger").props.render
+  assert.equal(regularButton.props.className, "finops-filter-menu-trigger")
+  const period = exports.FilterMenuField({ ...props, label: "时间范围", value: "month", active: false, allowAll: false,
     options: [{ value: "month", label: "本月" }], showChevron: true })
-  const periodButton = nodes(period).find(node => node?.type === "SelectTrigger")
+  const periodNodes = nodes(period)
+  const periodButton = periodNodes.find(node => node?.type === "DropdownMenuTrigger").props.render
   assert.match(periodButton.props.className, /finops-scope-filter-trigger/)
-  assert.equal(nodes(periodButton).filter(node => node?.props?.className === "finops-filter-label").length, 0)
-  assert.equal(period.props.items.find(option => option.value === period.props.value).label, "本月")
-  const select = readFileSync(new URL("../../../frontend/src/components/ui/select.tsx", import.meta.url), "utf8")
-  assert.match(select, /<SelectPrimitive.Icon\s+render=\{<ChevronDownIcon aria-hidden="true"/)
+  assert.equal(periodButton.props["data-active"], undefined)
+  assert.equal(nodes(periodButton).filter(node => node?.props?.className === "finops-scope-filter-label").length, 0)
+  assert.ok(nodes(periodButton).some(node => node?.props?.children === "本月"))
+  assert.ok(nodes(periodButton).some(node => node?.type === "ChevronDown"))
+  const periodItems = periodNodes.filter(node => node?.type === "DropdownMenuRadioItem")
+  assert.equal(periodItems.length, 1)
+  assert.equal(periodItems[0].props.value, "month")
+  assert.ok(nodes(periodItems[0]).some(node => node?.type === "UnitIcon"))
   const page = readFileSync(new URL("../../../frontend/src/data-sources/apim/pages/dashboard-page.tsx", import.meta.url), "utf8")
   assert.equal((page.match(/<MultiSelectFilterField label="(?:组织|部门|智能体|人员)" icon=/g) ?? []).length, 4)
   assert.match(page, /label="时间范围" showChevron icon=/)
   const styles = postcss.parse(readFileSync(new URL("../../../frontend/src/styles/finops.css", import.meta.url), "utf8"))
   const rules = selector => styles.nodes.find(rule => rule.selector === selector).nodes
-  assert.equal(rules('.finops-filter-select[data-slot="select-trigger"]').find(node => node.prop === "height").value, "32px")
-  assert.equal(rules(".finops-filter-label").find(node => node.prop === "color").value, "var(--muted-foreground)")
-  assert.ok(rules('.finops-filter-select[data-active="true"]').every(node => node.prop !== "background-color"))
+  assert.equal(rules(".finops-filter-menu-trigger.finops-scope-filter-trigger").find(node => node.prop === "height").value, "32px")
+  const labelRule = styles.nodes.find(rule => rule.selectors?.includes(".finops-scope-filter-trigger .finops-scope-filter-label"))
+  assert.equal(labelRule.nodes.find(node => node.prop === "color").value, "var(--muted-foreground)")
 })
 
 test("multiselect scope filters reuse the main menu surface and preserve all and checkbox semantics", async () => {
