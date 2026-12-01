@@ -259,7 +259,7 @@ test("personal query failures are passed to the shared error view rather than re
   }
 })
 
-test("first budget card shows actual usage and quota without inventing unallocated progress", () => {
+test("budget summary keeps three cards and the first card's usage, quota and progress", () => {
   for (const allocated of [false, true]) {
     const ui = harness()
     const budget = {
@@ -272,7 +272,8 @@ test("first budget card shows actual usage and quota without inventing unallocat
     const tree = nodes(ui.account.BudgetSummary({ budget }))
     const kpis = tree.find(node => node.props?.className === "user-settings-kpis budget-kpis")
     const cards = Array.from(kpis.props.children)
-    assert.equal(cards.length, 5)
+    assert.deepEqual(cards.map(card => nodes(card).find(node => node.props?.className === "user-settings-kpi-label").props.children[0]),
+      ["已使用", "剩余额度", "月底预测"])
     assert.equal(cards[0].props.className, "budget-usage-overview")
     const amount = nodes(cards[0]).find(node => node.props?.className === "budget-usage-value")
     assert.equal(nodes(amount).find(node => node.type === "strong").props.children, "18")
@@ -328,8 +329,9 @@ test("budget overview preserves unknown USD amounts and caps only the visual ove
     assert.equal(nodes(amount).find(node => node.type === "strong").props.children, available ? "$150.25" : "--")
     assert.equal(nodes(amount).find(node => node.type === "span").props.children.join(""), "/ $100.00 USD")
     if (available) {
-      assert.equal(tree.find(node => node.props?.role === "progressbar").props["aria-valuenow"], 100)
-      assert.ok(tree.some(node => node.type === "strong" && node.props.children === "150.25%"))
+      const progress = tree.find(node => node.props?.role === "progressbar")
+      assert.equal(progress.props["aria-valuenow"], 100)
+      assert.equal(nodes(progress).find(node => node.type === "i").props.style.width, "100%")
     } else {
       assert.equal(tree.some(node => node.props?.role === "progressbar"), false)
       assert.ok(tree.some(node => node.type === "p" && node.props.children === "部分用量尚未计价"))

@@ -191,6 +191,10 @@ function harness(initial = {}) {
     useQuery(options) {
       observed.push(options)
       if (options.enabled === false) return { isLoading: false }
+      if (options.queryKey[0] === "model-platform"
+        && ["model-routers", "assigned-model-routers"].includes(options.queryKey[1])) {
+        return { data: { items: [] }, isLoading: false }
+      }
       if (options.queryKey[1] === "request-detail" && state.detailLoading) return { isLoading: true }
       try { return { data: options.queryFn(), isLoading: false } }
       catch (error) { return { error, isLoading: false } }
@@ -238,6 +242,7 @@ function harness(initial = {}) {
     "./data-sources/apim/api": apiImports, "./data-sources/apim/queries": queries,
     "./data-sources/apim/source": source, "./hooks/use-mobile": { useIsMobile: () => false },
     "./lib/menu-access": menuAccess,
+    "./api/user-settings": { userSettingsApi: { models: () => ({ items: [] }) } },
     "./locales/index": locale, "./lib/navigation": {
       FINOPS_NAVIGATE_EVENT: "finops-navigate",
       confirmDirectoryLeave: onConfirm => { onConfirm(); return true },

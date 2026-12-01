@@ -251,6 +251,10 @@ const frontendRequire = createRequire(new URL("../../../frontend/package.json", 
 const { rolldown } = await import(frontendRequire.resolve("rolldown"))
 const queryLibrary = frontendRequire("@tanstack/react-query")
 const postcss = frontendRequire("postcss")
+const menuAccess = {}
+runInNewContext(await bundleModule("../../../frontend/src/lib/menu-access.ts"), {
+  exports: menuAccess, require: () => ({ canDownloadPlugin: () => false }),
+})
 
 test("sidebar sections collapse independently with right-aligned disclosure arrows", () => {
   const source = readFileSync(new URL("../../../frontend/src/app.tsx", import.meta.url), "utf8")
@@ -295,8 +299,30 @@ test("model-platform menu counts share page caches without polling or blocking l
   assert.equal(evaluate("github-copilot").enabled, false)
   assert.equal(options.staleTime, Infinity)
   for (const key of ["refetchOnMount", "refetchOnWindowFocus", "refetchInterval", "retry"]) assert.equal(options[key], false)
-  for (const query of ["registry", "modelBackendPools", "modelRouters", "gatewayReleases", "gatewayApplications"]) {
+  for (const query of ["registry", "modelBackendPools", "gatewayReleases", "gatewayApplications"]) {
     assert.ok(source.includes(`...finopsQueries.${query}(), ...menuQueryOptions`))
+  }
+  const routers = source.match(/const menuRouters = useQuery\(([\s\S]+?)\);/)
+  assert.ok(routers)
+  const routerKeys = { modelRouters: ["all-routers"], assignedModelRouters: id => ["assigned-routers", id] }
+  for (const [user, management] of [
+    [{ id: "owner", role: "owner" }, true],
+    [{ id: "manager", role: "member", menu_permissions: ["model-router"] }, true],
+    [{ id: "reader", role: "member", menu_permissions: [] }, false],
+  ]) {
+    const calls = []
+    const routerOptions = runInNewContext(stripTypeScriptTypes(`(${routers[1]})`), {
+      user, menuQueryOptions: options, finopsKeys: routerKeys,
+      hasMenuPermission: menuAccess.hasMenuPermission,
+      dataSource: {
+        modelRouters: () => { calls.push("all"); return { items: [] } },
+        assignedModelRouters: () => { calls.push("assigned"); return { items: [] } },
+      },
+    })
+    assert.deepEqual(routerOptions.queryKey, management ? routerKeys.modelRouters : routerKeys.assignedModelRouters(user.id))
+    for (const key of Object.keys(options)) assert.equal(routerOptions[key], options[key])
+    await routerOptions.queryFn()
+    assert.deepEqual(calls, [management ? "all" : "assigned"])
   }
   const releases = source.match(/const menuReleases = useQuery\(([\s\S]+?)\);/)
   assert.ok(releases)
@@ -397,7 +423,7 @@ test("selects and filter dropdowns share one compact theme contract", () => {
   }
   const declarations = Object.fromEntries(rule.nodes.filter(node => node.type === "decl").map(node => [node.prop, node.value]))
   const expected = {
-    height: "28px", "font-size": "12px", "font-weight": "500", border: "1px solid var(--border)",
+    height: "28px", "font-size": "12px", "font-weight": "400", border: "1px solid var(--border)",
     "border-radius": "7px", padding: "0 10px", background: "var(--background)", color: "var(--foreground)",
   }
   assert.deepEqual(Object.fromEntries(Object.keys(expected).map(name => [name, declarations[name]])), expected)
@@ -747,6 +773,7 @@ runInNewContext(modelDetailModule, {
   },
   require: name => ["react", "react/jsx-runtime", "lucide-react"].includes(name) ? frontendRequire(name)
     : name === "../../lib/navigation" ? { FINOPS_NAVIGATE_EVENT: "finops:navigate" }
+      : name === "../../providers/auth-provider" ? { useAuth: () => ({ user: { role: "owner" } }) }
       : new Proxy({}, { get: (_target, key) => key }),
 })
 const modelPageComponents = {}
@@ -2183,9 +2210,9 @@ function availabilityCommandHarness(enabled, role = "owner") {
   return { client, cache, calls, tasks, initial, read, update, mount, prepare, ApiError }
 }
 
-for (const role of ["owner", "member", null]) {
+for (const [role, permissions] of [["owner", []], ["member", ["models"]], ["member", []], [null, []]]) {
   for (const publicationId of [null, "publication-a"]) {
-  test(`model queries respect ${role ?? "anonymous"} permissions with publication ${publicationId}`, () => {
+  test(`model queries respect ${role ?? "anonymous"} permissions [${permissions}] with publication ${publicationId}`, () => {
     const components = {}, seen = [], stop = new Error("query inspected")
     runInNewContext(modelPageModule, {
       exports: components,
@@ -2201,7 +2228,9 @@ for (const role of ["owner", "member", null]) {
       } : name === "react" ? {
         useState: value => [typeof value === "function" ? value() : value, () => {}],
         useEffect() {},
-      } : name === "../providers/auth-provider" ? { useAuth: () => ({ user: role ? { role } : null }) }
+      } : name === "../providers/auth-provider" ? { useAuth: () => ({ user: role ? { id: "current-user", role, menu_permissions: permissions } : null }) }
+        : name === "../lib/menu-access" ? menuAccess
+        : name === "../api/user-settings" ? { userSettingsApi: { models: () => ({ items: [] }) } }
         : name === "../data-sources/apim/queries" ? { finopsQueries: {
           registry: () => ({ queryKey: ["registry"] }),
           modelAvailability: () => ({ queryKey: ["availability"] }),
@@ -2215,7 +2244,9 @@ for (const role of ["owner", "member", null]) {
           : new Proxy({}, { get: (_target, key) => key }),
     })
     assert.throws(() => components.ModelManagementPage({ onToggleSidebar() {} }), error => error === stop)
-    assert.equal(seen.find(options => options.queryKey[0] === "availability").enabled, role !== null)
+    const management = role === "owner" || permissions.includes("models")
+    assert.equal(seen.find(options => options.queryKey[0] === "availability").enabled, management)
+    assert.equal(seen.find(options => options.queryKey[0] === "topology").enabled, management)
     assert.equal(seen.find(options => options.queryKey[0] === "publications").enabled, role === "owner")
     assert.equal(seen.find(options => options.queryKey[0] === "publication").enabled,
       role === "owner" && Boolean(publicationId))

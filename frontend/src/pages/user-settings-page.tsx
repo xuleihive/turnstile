@@ -57,10 +57,8 @@ export function BudgetSummary({ budget }: { budget: PersonalBudget }) {
     : budget.enforcement_mode === "audit" ? "超过预算只记录用量，不会拦截调用。" : "尚未关联预算执行规则。"
   const kpis = [
     ["已使用", used],
-    ["月度预算", limit == null ? "未分配" : usd ? money(budget.usd_limit) : compact(budget.token_limit)],
     ["剩余额度", usd ? money(budget.remaining_usd) : compact(budget.remaining_tokens)],
     ["月底预测", usd ? money(budget.forecast_usd) : compact(budget.forecast_tokens)],
-    ["预算使用率", budget.usage_percent == null ? "--" : `${budget.usage_percent}%`],
   ]
   return <>
     <div className="user-settings-kpis budget-kpis">{kpis.map(([label, value]) => <div key={label} className={label === "已使用" ? "budget-usage-overview" : undefined}>
@@ -77,7 +75,7 @@ export function BudgetSummary({ budget }: { budget: PersonalBudget }) {
           {resetDays > 0 && <span data-no-localize>{new Intl.RelativeTimeFormat(getIntlLocale()).format(resetDays, "day")}</span>}
           <time data-no-localize dateTime={budget.period_end}>{new Intl.DateTimeFormat(getIntlLocale(), { dateStyle: "medium", timeZone: timezone }).format(resetAt)}</time>
         </small>
-      </> : <><strong>{value}</strong>{label !== "预算使用率" && <small>{unit}</small>}</>}
+      </> : <><strong>{value}</strong><small>{unit}</small></>}
     </div>)}</div>
     {usd && !budget.usd_cost_available && <p className="user-settings-meta">部分用量尚未计价</p>}
   </>
