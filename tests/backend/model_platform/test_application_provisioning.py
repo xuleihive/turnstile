@@ -609,6 +609,92 @@ def test_application_auth_readiness_lost_lease_preserves_recovery_keys() -> None
     assert len(keyed_probes) == 2
 
 
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("problem", [
+    None, "auth_condition", "key_override", "target", "binding", "ledger", "anonymous",
+])
+def test_application_authentication_accepts_only_bound_router_catalog(
+    compact: bool, problem: str | None,
+) -> None:
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from tests.support.paths import REPOSITORY_ROOT
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_fixed_program
+    from turnstile_core.integrations.apim_policy_components import parse_policy, serialize_policy
+    from turnstile_core.integrations.apim_storage_routes import (
+        compact_fixed_policy,
+        models_operation,
+    )
+
+    _, _, _, _, spec = provision_fixture()
+    plan = onboarding_plan(service_tier="StandardV2")
+    program = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(),
+        (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    binding = program.binding.model_copy(update={
+        "scope": program.binding.scope.model_copy(update={
+            "target_id": (
+                str(UUID(int=999)) if problem == "target" else str(spec.gateway_profile_id)
+            ),
+        }),
+        **({"ledger_table_endpoint": "https://foreignledger.table.core.windows.net"}
+           if problem == "ledger" else {}),
+    })
+    policy = parse_policy(models_operation(binding))
+    if problem == "auth_condition":
+        authenticated = policy.find("./inbound/choose/when/choose/when")
+        assert authenticated is not None
+        authenticated.set("condition", "@(true)")
+    elif problem == "key_override":
+        forwarded = policy.find(
+            ".//send-request[@response-variable-name='routerInternalCatalogResp']"
+            "/set-header[@name='Ocp-Apim-Subscription-Key']/value",
+        )
+        assert forwarded is not None
+        forwarded.text = "forged-unit-key"
+    source = serialize_policy(policy)
+    transport = ApplicationSubscriptionTransport(spec, "primary-unit-key", "secondary-unit-key")
+    transport.catalog_policy = compact_fixed_policy(source) if compact else source
+    if problem == "anonymous":
+        transport.anonymous_status = 200
+    settings = publisher_settings().model_copy(update={
+        "ledger_table_endpoint": (
+            None if problem == "binding" else program.binding.ledger_table_endpoint
+        ),
+        "ledger_table_name": program.binding.ledger_table_name,
+    })
+    client = AzureApimPublisherClient(
+        settings, StubTokenProvider(), httpx.Client(transport=transport),
+    )
+    if problem == "anonymous":
+        with pytest.raises(PolicyCompilationError, match="anonymous_catalog_access"):
+            client.activate_application_subscription(spec, "primary-unit-key", "secondary-unit-key")
+        probes = [
+            request for request in transport.requests
+            if request.url.host == "apim-finops.azure-api.net"
+        ]
+        assert len(probes) == 2
+    elif problem is not None:
+        with pytest.raises(PolicyCompilationError):
+            client.activate_application_subscription(spec, "primary-unit-key", "secondary-unit-key")
+        assert all(request.method == "GET" and request.url.host == "management.azure.com"
+                   for request in transport.requests)
+    else:
+        client.activate_application_subscription(spec, "primary-unit-key", "secondary-unit-key")
+        probes = [
+            request for request in transport.requests
+            if request.url.host == "apim-finops.azure-api.net"
+        ]
+        assert [request.headers.get("Ocp-Apim-Subscription-Key") for request in probes] == [
+            "primary-unit-key", None,
+        ]
+
+
 @pytest.mark.parametrize("problem", [
     "api_path", "http", "query", "fragment", "userinfo", "post_operation", "inference_path",
     "missing_base", "late_base", "authentication_variable", "invalid_xml",

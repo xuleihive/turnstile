@@ -4355,6 +4355,41 @@ def test_fixed_pool_retries_budgeted_requests_and_hides_member_rate_limits() -> 
     assert "StatusCode == 429" not in unpooled
 
 
+@pytest.mark.parametrize("operation", ["responses", "responses-compact"])
+def test_fixed_responses_return_the_logical_caller_id_for_trace_lookup(operation: str) -> None:
+    from turnstile_core.integrations.apim_storage_routes import (
+        FixedRouteBinding,
+        fixed_operation,
+    )
+
+    binding = FixedRouteBinding(
+        scope=RouteScope(
+            target_id=str(APIM_ID), api_id="finops-foundry-llm", gateway_id="managed",
+        ),
+        api_revision="fixed-abi2-60e4f760",
+        table_endpoint="https://unitstore.table.core.windows.net",
+        table_name="Routes",
+        ledger_table_endpoint="https://unitstore.table.core.windows.net",
+        ledger_table_name="TurnstileLedger",
+        trust_binding_sha256="a" * 64,
+        supported_profiles=("openai-v1",),
+    )
+    policy = fixed_operation(operation, binding)
+    root = parse_policy(policy)
+    outbound = root.find("outbound")
+    assert outbound is not None
+    identity = outbound.find("./set-header[@name='x-request-id']")
+    assert identity is not None, "Upstream request IDs cannot identify the platform Trace"
+    assert identity.get("exists-action") == "override"
+    assert identity.findtext("value") == '@((string)context.Variables["callerRequestId"])'
+    inherited = outbound.find("base")
+    forward = root.find("./backend/forward-request")
+    assert inherited is not None and forward is not None
+    assert list(outbound).index(identity) > list(outbound).index(inherited)
+    assert forward.get("buffer-response") == "false"
+    assert validate_native_stream_policy(policy, operation) == policy
+
+
 def test_native_stream_pool_retry_only_deletes_headers_before_forwarding() -> None:
     def policy(step: str) -> str:
         return (

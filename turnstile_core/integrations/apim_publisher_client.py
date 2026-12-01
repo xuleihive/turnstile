@@ -3793,17 +3793,31 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
         operation_path = f"{api_path}/operations/{quote(catalogs[0]['name'], safe='')}"
         policy = self._policy_value(f"{operation_path}/policies/policy?format=rawxml")
         try:
-            inbound = ElementTree.fromstring(policy or "").find("inbound")
+            inbound = parse_policy(policy or "").find("inbound")
         except ElementTree.ParseError as error:
             raise PolicyCompilationError("Application model catalog policy is not valid XML") from error
         bases = inbound.findall("base") if inbound is not None else []
+        router_catalog_digest = None
+        if (self._settings.apim_gateway_profile_id is not None
+                and self._settings.ledger_table_endpoint is not None
+                and self._settings.ledger_table_name is not None):
+            from .apim_router_global_policy import fixed_router_catalog_stage
+
+            router_catalog_digest = component_digest(fixed_router_catalog_stage(
+                self._settings.ledger_table_endpoint, self._settings.ledger_table_name,
+                self._settings.apim_api_id, str(self._settings.apim_gateway_profile_id),
+                "/v1/models",
+            ), normalize_text_defaults=False)
         identity_variables = {
             "availabilitySurfaceDigest", "availabilityTargetId", "availabilityApiId",
             "availabilityApiRevision", "availabilitySurfaceKind", "availabilityCapabilityDigest",
         }
         if inbound is None or len(bases) != 1 or any(
-            node.tag != "set-variable" or node.get("name") not in identity_variables
+            not (node.tag == "set-variable" and node.get("name") in identity_variables
+                 or node.tag == "choose" and router_catalog_digest is not None
+                 and component_digest(node, normalize_text_defaults=False) == router_catalog_digest)
             for node in list(inbound)[:list(inbound).index(bases[0])]
+            if isinstance(node.tag, str)
         ):
             raise PolicyCompilationError("Application model catalog must inherit authentication before returning")
         return f"{base}/v1/models"

@@ -2002,6 +2002,8 @@ def fixed_operation(
     )
     outbound = ET.SubElement(root, "outbound")
     ET.SubElement(outbound, "base")
+    if operation in {"responses", "responses-compact"}:
+        header_value(outbound, "x-request-id", '@((string)context.Variables["callerRequestId"])')
     if router_outbound is not None:
         outbound.extend(list(router_outbound))
     if binding.pool_enabled and operation != "images-generations":
