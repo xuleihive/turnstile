@@ -78,7 +78,7 @@ class InMemoryRegistryRepositoryMixin:
                     ),
                     "image_profile": self._published_image_profile(model),
                     "effective_discount_percent": None
-                    if str(model.get("price_source") or "manual") == "manual"
+                    if str(model.get("price_source") or "models_dev") == "manual"
                     else self._effective_discount(model),
                 }
                 for model in self.models
@@ -131,18 +131,29 @@ class InMemoryRegistryRepositoryMixin:
                 )
                 if current != planned or configured != update.get("expected_configured", True) \
                         or version_changed or price_version_changed:
-                    if current == planned:
-                        model["price_sync_status"] = "superseded"
+                    model["price_sync_status"] = "superseded"
+                    model["price_sync_message"] = (
+                        "同步期间该模型的计价配置被改动，本次结果已作废，未写入"
+                    )
+                    model["price_synced_at"] = now
                     continue
             if (update.get("expected_context_price_tiers") is not None
                 and (model.get("context_price_tiers") or [])
                 != update["expected_context_price_tiers"]):
                 model["price_sync_status"] = "superseded"
+                model["price_sync_message"] = (
+                    "同步期间该模型的计价配置被改动，本次结果已作废，未写入"
+                )
+                model["price_synced_at"] = now
                 continue
             if update.get("expected_list_prices") is not None and any(
                 model.get(field) != update["expected_list_prices"].get(field) for field in listed
             ):
                 model["price_sync_status"] = "superseded"
+                model["price_sync_message"] = (
+                    "同步期间该模型的计价配置被改动，本次结果已作废，未写入"
+                )
+                model["price_synced_at"] = now
                 continue
             if not update.get("writes") and not model.get(
                 "price_source_configured", "price_source" in model,
@@ -296,7 +307,8 @@ class InMemoryRegistryRepositoryMixin:
         self, kind: str, item_id: UUID, values: Mapping[str, Any]
     ) -> dict[str, Any] | None:
         if kind == "model" and values.get("price_source") == "manual":
-            values = {**values, "price_reference": None, "context_price_tiers": []}
+            values = {**values, "price_reference": None, "context_price_tiers": [],
+                      "price_source_snapshot": None}
         target = self._registry_target(kind)
         row = self._find(target, item_id)
         if row is None:

@@ -280,6 +280,7 @@ def _validate_program_cutover(
         auxiliary_operation,
         fixed_operation,
         installed_route_binding,
+        models_operation,
         prepare_budget_delegation_upgrade,
         refresh_fixed_budget_execution_policy,
         retired_operation,
@@ -374,9 +375,9 @@ def _validate_program_cutover(
             elif pool_binding is not None:
                 original = parse_policy(
                     retired_operation() if name in installed.retired_operations else
+                    models_operation(pool_binding) if name == "models" else
                     auxiliary_operation() if name in {
-                        "models", "storage-route-program-probe",
-                        "storage-route-configuration-probe",
+                        "storage-route-program-probe", "storage-route-configuration-probe",
                     } else fixed_operation(
                         name, pool_binding, logger_id=eventhub_logger_id(parent),
                         usage_identity=usage_identity_expression(parent),
@@ -561,8 +562,9 @@ def register_verified_program_upgrade(
                         previous_installation, management, probe_key,
                         client, clock=clock,
                     )
+                    verified_previous = None
                     if not recovering:
-                        previous_verifier.verify()
+                        verified_previous = previous_verifier.verify()
                     candidate_proof = None
                     try:
                         old_proof = projection.read_program_proof(previous_installation.program)
@@ -572,6 +574,16 @@ def register_verified_program_upgrade(
                         candidate_proof = projection.read_program_proof(installed.program)
                         old_proof = candidate_proof
                     instant = clock()
+                    if (not recovering and old_proof is not None
+                            and old_proof[0].issued_epoch <= instant
+                            and old_proof[0].expires_epoch <= instant + 60
+                            and verified_previous is not None
+                            and verified_previous.expires_epoch > instant + 60):
+                        projection.publish_program_proof(
+                            verified_previous, previous_installation.program, old_proof[1], instant,
+                        )
+                        old_proof = projection.read_program_proof(previous_installation.program)
+                        instant = clock()
                     if (old_proof is None or not old_proof[0].issued_epoch <= instant
                             or not recovering and old_proof[0].expires_epoch <= instant + 60):
                         raise PolicyCompilationError(

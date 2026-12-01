@@ -3740,8 +3740,8 @@ class GatewayControlPlaneService:
             model = publication["model"]
             if model["price_source"] is None:
                 model["price_source"] = PriceSource.MANUAL.value
-            if model["price_entry_digest"] is None:
-                del model["price_entry_digest"]
+            if model.get("price_entry_digest") is None:
+                model.pop("price_entry_digest", None)
             if not model["allow_unpriced"]:
                 del model["allow_unpriced"]
             request_items.append(item)
@@ -5477,6 +5477,8 @@ class GatewayControlPlaneService:
             for digest in (expected_digest, model.price_entry_digest)
         ):
             raise ControlPlaneConflictError("Catalog quote changed; synchronize and confirm again")
+        if entry.text_to_image != (model.image_profile is not None):
+            raise ControlPlaneConflictError("Catalog quote operation does not match the model")
         charged = entry.discounted(percent)
         publication_snapshot = _publication_price_snapshot(entry.provenance)
         values: dict[str, Any] = {

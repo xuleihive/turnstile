@@ -4729,6 +4729,97 @@ def test_program_upgrade_registration_verifies_native_state_before_conditional_w
     assert all(call[0] in {"read_active", "read_program_proof"} for call in projection.method_calls)
 
 
+@pytest.mark.parametrize("pool_enabled,router_enabled", [
+    (True, False), (False, False), (False, True),
+])
+@pytest.mark.parametrize("fault", [None, "models", "storage-route-program-probe"])
+def test_router_pool_upgrade_cutover_validates_bound_models_operation(
+    pool_enabled: bool, router_enabled: bool, fault: str | None,
+) -> None:
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from tests.support.paths import REPOSITORY_ROOT
+    from turnstile_core.config import Settings
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_onboarding_policy import (
+        _render_onboarding_parent,
+        onboarding_canonical_parent,
+        render_onboarding_fixed_program,
+    )
+    from turnstile_core.integrations.apim_publisher_client import AzureApimPublisherClient
+    from turnstile_core.integrations.apim_storage_routes import (
+        auxiliary_operation,
+        compile_fixed_route_program,
+        models_operation,
+        prepare_budget_delegation_upgrade,
+        upgrade_fixed_pool_program,
+    )
+    from turnstile_core.integrations.apim_target_client_factory import ApimTargetClientConfig
+    from turnstile_core.services.storage_route_publisher import _validate_program_cutover
+
+    plan = onboarding_plan(service_tier="StandardV2")
+    configuration = onboarding_configuration()
+    source = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    rendered = render_onboarding_fixed_program(
+        plan.request, configuration, source,
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    binding = rendered.binding.model_copy(update={
+        "pool_enabled": pool_enabled, "router_enabled": router_enabled,
+    })
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(source, binding.scope.api_id),
+    )
+    previous_program = compile_fixed_route_program(
+        _render_onboarding_parent(plan.request, configuration, canonical),
+        binding, canonical_parent=canonical,
+    )
+    previous = previous_program.installation(
+        "b" * 64, str(plan.managed_gateway_origin).rstrip("/") + "/" + plan.api_path,
+    )
+    candidate = upgrade_fixed_pool_program(
+        previous_program.parent_policy, previous_program.binding, enable_router=not router_enabled,
+    )
+    operation_policies = dict(candidate.operation_policies)
+    upgrade, parent = prepare_budget_delegation_upgrade(
+        previous, str(UUID(int=75)), candidate.parent_policy,
+        {name: (method, path, operation_policies[name])
+         for name, method, path in candidate.operation_contracts},
+        enable_pool=not pool_enabled, enable_router=not router_enabled,
+    )
+    config = ApimTargetClientConfig(
+        gateway_profile_id=UUID(binding.scope.target_id), target_identity_sha256="b" * 64,
+        enforce_identity_snapshot=False,
+        settings=Settings(
+            ledger_table_endpoint=binding.ledger_table_endpoint,
+            ledger_table_name=binding.ledger_table_name,
+            apim_usage_observer_key_named_value=binding.observer_key_named_value,
+        ),
+    )
+    management = Mock(spec=AzureApimPublisherClient)
+    management.route_program_operations.return_value = {
+        name: (method, path, dict(previous_program.operation_policies)[name])
+        for name, method, path in previous_program.operation_contracts
+    }
+    if fault is not None:
+        operation_policies[fault] = (
+            auxiliary_operation() if fault == "models" else models_operation(candidate.binding)
+        )
+        with pytest.raises(PolicyCompilationError, match="protected operation behavior"):
+            _validate_program_cutover(
+                parent, previous, upgrade.installation, config, management, operation_policies,
+            )
+    else:
+        _validate_program_cutover(
+            parent, previous, upgrade.installation, config, management, operation_policies,
+        )
+        assert upgrade.installation.pool_enabled and upgrade.installation.router_enabled
+
+
 @pytest.mark.parametrize("complete_operations,decision,fault", [
     (complete, decision, fault)
     for complete, decision in ((False, False), (True, False), (True, True))

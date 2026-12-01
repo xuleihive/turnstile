@@ -1454,18 +1454,22 @@ paths:
       summary: Search public catalog model names
       operationId: searchPriceCatalogModels
       parameters:
-      - in: query
-        name: q
+      - name: source
+        in: query
+        required: false
+        description: Read only this source; omission searches all sources for compatibility.
+        schema:
+          anyOf:
+          - $ref: ../../openapi.yaml#/components/schemas/PriceSource
+          - type: 'null'
+      - name: q
+        in: query
+        required: false
         schema:
           type: string
           maxLength: 120
           default: ''
           title: Q
-      - in: query
-        name: source
-        description: Read only this source; omission searches all sources for compatibility.
-        schema:
-          $ref: ../../openapi.yaml#/components/schemas/PriceSource
       responses:
         '200':
           description: Catalog model names and unavailable sources

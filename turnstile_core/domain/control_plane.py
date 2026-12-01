@@ -58,12 +58,6 @@ GATEWAY_PROVISION_ACTIONS: tuple[str, ...] = tuple(_PUBLICATION_PERMISSIONS["gat
 GATEWAY_BOOTSTRAP_ACTIONS: tuple[str, ...] = tuple(_PUBLICATION_PERMISSIONS["gateway_bootstrap"])
 
 
-class MultiTargetPublicationRequestAccepted(StrictModel):
-    rollout: MultiTargetRollout
-    publications: list[GatewayPublicationView]
-    status_url: str
-
-
 class ApiFormat(StrEnum):
     OPENAI_CHAT = "openai_chat"
     ANTHROPIC_MESSAGES = "anthropic_messages"
@@ -442,6 +436,10 @@ class ModelCreateTarget(StrictModel):
 
     price_source: PriceSource | None = None
 
+    price_entry_digest: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None,
+    )
+
     price_reference: str | None = Field(default=None, max_length=1500)
 
     price_discount_percent: float | None = Field(default=None, gt=0, le=100)
@@ -451,8 +449,6 @@ class ModelCreateTarget(StrictModel):
     context_price_rule: ContextPriceRule | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
-
-    price_entry_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     allow_unpriced: bool = False
 
@@ -1820,4 +1816,10 @@ class GatewayReleaseDetail(GatewayReleaseSummary):
 
 class GatewayPublicationRequestAccepted(StrictModel):
     publication: GatewayPublicationView
+    status_url: str
+
+
+class MultiTargetPublicationRequestAccepted(StrictModel):
+    rollout: MultiTargetRollout
+    publications: list[GatewayPublicationView]
     status_url: str

@@ -1984,7 +1984,7 @@ export type ImageInvocationResponse = Pick<ModelInvocationResponse,
   data: Array<{ b64_json: string; media_type: "image/png" | "image/jpeg" | "image/webp" }>
 }
 
-export type PriceSource = "models_dev" | "manual" | "azure_retail" | "anthropic"
+export type PriceSource = "manual" | "azure_retail" | "anthropic" | "models_dev"
 
 export type PriceSyncStatus = "ok" | "unmapped" | "stale" | "review_needed" | "superseded" | "ambiguous" | "unsupported" | "deferred"
 

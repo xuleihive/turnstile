@@ -2506,7 +2506,17 @@ def test_connection_discount_retry_converges_after_partial_save_or_projection(
         assert [project_call.args[0] for project_call in projection.call_args_list] == inherited_ids
         for model in result.models:
             if model.id not in inherited_ids:
-                assert model == before[model.id]
+                expected = before[model.id]
+                if (
+                    not expected.price_source_configured
+                    and expected.runtime_id == runtime.id
+                    and expected.price_source is not PriceSource.MANUAL
+                    and expected.price_discount_percent is None
+                ):
+                    expected = expected.model_copy(update={
+                        "effective_discount_percent": connection.price_discount_percent,
+                    })
+                assert model == expected
                 continue
             moved_fields = charged_fields | {
                 "context_price_tiers", "effective_discount_percent", "updated_at",

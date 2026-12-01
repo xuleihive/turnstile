@@ -42,6 +42,7 @@ class StubCatalog(CompositeCatalog):
 
     def for_sync(
         self, references: Sequence[str], *, sources: Iterable[PriceSource] = (),
+        refresh: bool = True,
     ) -> StubCatalog:
         return self
 
@@ -523,9 +524,7 @@ def test_a_result_planned_before_an_edit_does_not_land_after_it(
     assert stored["input_cost_per_million"] == pytest.approx(
         edit.get("input_cost_per_million", 7.0)
     ), "the rate the person is looking at has to survive"
-    assert stored.get("price_sync_status") is None, (
-        "do not stamp an old result on new configuration"
-    )
+    assert stored["price_sync_status"] == "superseded"
 
 
 def test_an_unchanged_configuration_still_lets_the_write_through() -> None:

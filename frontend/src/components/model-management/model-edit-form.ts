@@ -64,8 +64,6 @@ export function priceSyncContextRows(detail: PriceSyncDetail) {
     return leftMinimum - rightMinimum || left.key.localeCompare(right.key)
   })
 }
-
-
 export function pricingSyncSummary(result: PriceSyncResponse): string {
   return `全部 ${result.total} 个模型 · 已更新 ${result.updated} · 无变化 ${result.unchanged} · 手动跳过 ${result.skipped_manual}`
 }
@@ -277,7 +275,6 @@ export function pairContextPriceOptions(
 export type ModelPriceDraft = {
   contextWindow?: string
   contextOrigin?: "user" | "catalog"
-  priceEntryDigest: string
   allowUnpriced: boolean
   inputPrice: string
   outputPrice: string
@@ -286,6 +283,7 @@ export type ModelPriceDraft = {
   // "manual" keeps the four fields above exactly as they have always behaved. The other sources
   // derive them from a published list price, so the fields become read-out rather than input.
   priceSource: PriceSource
+  priceEntryDigest?: string
   priceReference: string
   // Blank inherits the connection's discount. Kept as a string so an empty box stays empty
   // instead of becoming a zero.
@@ -328,6 +326,7 @@ export function createModelPriceDraft(contextPricingSupported = false, contextPr
     inputPrice: "", outputPrice: "", cacheReadPrice: "", cacheWritePrice: "",
     priceSource: "azure_retail", priceReference: "", discountPercent: "",
     priceEntryDigest: "", allowUnpriced: false,
+    contextWindow: "", contextWindowEdited: false,
     contextPricingPreview: false,
     contextPricingSupported, contextPriceReferences: [], contextPriceTiers: [], contextPriceRefresh: false,
     contextPriceRulesSupported, contextRuleMode: "catalog", contextThreshold: "", contextRuleNote: "", contextRuleUrl: "",
@@ -468,6 +467,7 @@ export function applyCatalogOption<Draft extends ModelPriceDraft>(
     ...(fillContext ? {
       contextWindow: typeof context === "number" && Number.isSafeInteger(context) && context > 0
         ? String(context) : "",
+      contextOrigin: "catalog",
     } : {}),
   }
 }

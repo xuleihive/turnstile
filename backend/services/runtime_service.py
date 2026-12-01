@@ -422,18 +422,19 @@ class ModelRuntimeService:
             model.price_source for model in selected if model.price_source is not PriceSource.MANUAL
         }
         confirmed_flow = dry_run or confirmation_digest is not None
-        catalog = self._price_catalog
-        if confirmed_flow:
-            references = [
-                reference
-                for model in selected if model.price_source is not PriceSource.MANUAL
-                for reference in (
-                    [tier.reference for tier in model.context_price_tiers]
-                    if model.context_price_tiers else [model.price_reference]
-                ) if reference
-            ]
-            catalog = catalog.for_sync(references, sources=sources)
-        failures = catalog.refresh(sources) if refresh and not confirmed_flow else {}
+        references = [
+            reference
+            for model in selected if model.price_source is not PriceSource.MANUAL
+            for reference in (
+                [tier.reference for tier in model.context_price_tiers]
+                if model.context_price_tiers else [model.price_reference]
+            ) if reference
+        ]
+        # Freeze operation-local quotes; previews and confirmations always refresh them.
+        refresh_quotes = refresh or confirmed_flow
+        catalog = self._price_catalog.for_sync(
+            references, sources=sources, refresh=refresh_quotes,
+        )
         pricing = ModelPricingService(
             registry,
             catalog,
@@ -457,7 +458,7 @@ class ModelRuntimeService:
                     )
                 )
                 continue
-            error = failures.get(model.price_source)
+            error: str | None = None
             status = PriceSyncStatus.STALE
             candidate = model
             preview = None
@@ -495,6 +496,14 @@ class ModelRuntimeService:
                     expected_configured=model.price_source_configured,
                     expected_updated_at=model.updated_at,
                     expected_price_updated_at=model.price_config_updated_at,
+                    expected_context_price_tiers=[
+                        tier.model_dump(mode="json") for tier in model.context_price_tiers
+                    ],
+                    expected_list_prices={
+                        f"list_{bucket}_cost_per_million":
+                        getattr(model, f"list_{bucket}_cost_per_million")
+                        for bucket in ("input", "output", "cached", "cache_write")
+                    },
                 )
             else:
                 resolved_entries = None
@@ -508,6 +517,7 @@ class ModelRuntimeService:
                             output_per_million=preview.list_prices.output,
                             cached_per_million=preview.list_prices.cached,
                             cache_write_per_million=preview.list_prices.cache_write,
+                            text_to_image="image_generation" in model.capabilities,
                             operation="image_generation"
                             if "image_generation" in model.capabilities
                             else "chat",
@@ -556,6 +566,7 @@ class ModelRuntimeService:
         refreshed = self.registry() if not dry_run else registry
         by_id = {model.id: model for model in refreshed.models}
         counts: dict[str, int] = {}
+        updated_sources: list[PriceSource] = []
         price_columns = {
             bucket: f"{bucket}_cost_per_million"
             for bucket in ("input", "output", "cached", "cache_write")
@@ -605,6 +616,7 @@ class ModelRuntimeService:
                     outcome = "superseded"
                 else:
                     if not dry_run:
+                        updated_sources.append(before.price_source)
                         self._project_accepted_model_price(update.model_id)
                     changed = bool(reasons) or any(
                         getattr(before, field) != getattr(update, field)
@@ -615,9 +627,7 @@ class ModelRuntimeService:
                             "cache_write_cost_per_million",
                         )
                     ) or (
-                        update.context_price_tiers is not None
-                        and [tier.model_dump(mode="json") for tier in before.context_price_tiers]
-                        != update.context_price_tiers
+                        proposed_tiers is not None and catalog_changed is not False
                     )
                     outcome = "updated" if changed else "unchanged"
             elif not dry_run and (
@@ -626,6 +636,7 @@ class ModelRuntimeService:
                 or after.price_reference != before.price_reference
                 or after.effective_discount_percent != before.effective_discount_percent
                 or after.updated_at != before.updated_at
+                or after.price_sync_status is PriceSyncStatus.SUPERSEDED
             ):
                 outcome = "superseded"
             counts[outcome] = counts.get(outcome, 0) + 1
@@ -646,6 +657,8 @@ class ModelRuntimeService:
                     proposed_context_price_tiers=proposed_tiers,
                 )
             )
+        if not dry_run and refresh_quotes:
+            self._price_catalog.invalidate(updated_sources)
         return PriceSyncResponse(
             total=len(selected),
             considered=len(updates),
@@ -1413,9 +1426,9 @@ class ModelRuntimeService:
         current_model = ManagedModel.model_validate(current) if current is not None else None
         source_explicit = "price_source" in write.model_fields_set
         values = write.model_dump(mode="python")
+        values.pop("price_entry_digest", None)
         if item_id is not None and "enabled" not in write.model_fields_set:
             values.pop("enabled", None)
-        values.pop("price_entry_digest", None)
         values.pop("allow_unpriced", None)
         values.pop("context_price_references", None)
         values.pop("context_price_refresh", None)
@@ -1434,6 +1447,11 @@ class ModelRuntimeService:
                     )
                 }
             )
+        pricing_changed = (
+            current_model is None or write.context_price_refresh
+            or any(getattr(current_model, field) != getattr(write, field)
+                   for field in (*price_fields, "context_price_references", "context_price_rule"))
+        )
         if write.context_price_references:
             runtime = next(
                 (row for row in registry["runtimes"] if row["id"] == write.runtime_id), None,
@@ -1471,6 +1489,12 @@ class ModelRuntimeService:
             )
             if current_model is not None and pricing_changed:
                 values["pricing_expected_updated_at"] = current_model.updated_at
+            if pricing_changed:
+                values.update(
+                    pending_list_price=None, pending_context_price_tiers=None,
+                    price_sync_status="ok", price_sync_message=None,
+                    price_synced_at=datetime.now(UTC),
+                )
             values["price_source_snapshot"] = None
             saved = self._save("model", values, item_id)
             self._project_accepted_model_price(UUID(str(saved["id"])))
@@ -1547,6 +1571,16 @@ class ModelRuntimeService:
         if not source_explicit and current_model and not current_model.price_source_configured:
             for field in ("price_source", "price_reference", "price_discount_percent"):
                 values.pop(field, None)
+        if pricing_changed:
+            values.update(
+                pending_list_price=None, pending_context_price_tiers=None,
+                price_sync_status="ok" if write.price_source is not PriceSource.MANUAL else None,
+                price_sync_message=None,
+                price_synced_at=datetime.now(UTC)
+                if write.price_source is not PriceSource.MANUAL else None,
+            )
+        if write.price_source is PriceSource.MANUAL:
+            values["price_source_snapshot"] = None
         saved = self._save("model", values, item_id)
         self._project_accepted_model_price(UUID(str(saved["id"])))
         return self.registry()
@@ -2947,7 +2981,6 @@ class ModelRuntimeService:
             result.pop("gateway_credential_ciphertext", None)
         )
         return result
-
 
     def runtime_check_plan(self, runtime_id: UUID) -> RuntimeCheckPlan:
         return RuntimeDiagnostics(self._repository, self._settings).plan(runtime_id)

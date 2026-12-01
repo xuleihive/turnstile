@@ -186,6 +186,8 @@ class ModelsDevCatalog:
                         ).encode()
                     ).hexdigest()
                     reference = reference_for(str(provider_id), str(model_id))
+                    if len(reference) > 255:
+                        continue
                     entries[reference] = CatalogEntry(
                         reference=reference,
                         label=label[:255],
@@ -274,5 +276,6 @@ class ModelsDevCatalog:
             )
             if entry
             else (),
-            note=entry.unsupported if entry else None,
+            note=(entry.unsupported if entry else None)
+            or "Third-party reference price; verify the provider and deployment contract.",
         )

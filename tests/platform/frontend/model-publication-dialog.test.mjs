@@ -333,7 +333,7 @@ test("publication validation errors show fields and messages instead of raw resp
 
 test("manual chat prices remain optional and do not send unused catalog fields", async () => {
   const view = harness()
-  view.manual()
+  view.priceSource("manual")
   view.input("foundry-deployment", "gpt-5.6-sol")
   for (const id of ["publication-input-price", "publication-output-price", "publication-cache-read-price", "publication-cache-write-price"]) {
     assert.equal(view.find(node => node.props?.id === id).props.required === true, false)
@@ -438,7 +438,7 @@ test("image price states accept explicit zero and submit all three rates without
     image_limits: { max_request_bytes: 24576, max_response_bytes: 16777216, output_reservation_tokens: 8192, timeout_seconds: 180 },
   })
   view.select("chat", "image_generation")
-  view.manual()
+  view.priceSource("manual")
   view.input("foundry-deployment", " image-deployment ")
   await view.submit()
   assert.equal(view.writes.length, 0)
@@ -492,7 +492,7 @@ test("connection changes clear credentials, model operation, prices and deployme
   data.runtimes.push({ ...data.runtimes[0], id: "second", name: "Second connection" })
   const view = harness(data)
   view.select("chat", "image_generation")
-  view.manual()
+  view.priceSource("manual")
   view.input("existing-connection-api-key", "unit-key")
   view.input("foundry-deployment", "unit-model")
   view.input("publication-input-price", "5")

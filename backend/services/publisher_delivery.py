@@ -5,7 +5,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager, suppress
-from uuid import UUID, uuid5
+from uuid import UUID
 
 import httpx
 import psycopg
@@ -85,8 +85,8 @@ async def _send_pending(
                           GREATEST(0, ceil(EXTRACT(EPOCH FROM
                               available_at - clock_timestamp())))::int
                    FROM publisher_work_delivery
-                         WHERE kind NOT IN ('native_gateway', 'bootstrap', 'directory_sync',
-                                                  'directory_projection', 'user_gateway')
+                   WHERE kind NOT IN ('native_gateway', 'bootstrap', 'directory_sync',
+                                      'directory_projection', 'user_gateway')
                       OR available_at <= clock_timestamp()
                    ORDER BY available_at, kind, work_id LIMIT 1 FOR UPDATE""",
             )
@@ -131,6 +131,7 @@ async def _relay(
     database_url: str, queue: PublisherQueue, bootstrap_target: UUID | None,
     directory_workers: tuple[bool, bool, bool] = (False, False, False),
 ) -> None:
+    program_sync_requested = False
     while True:
         try:
             async with await psycopg.AsyncConnection.connect(
@@ -141,18 +142,15 @@ async def _relay(
                 await connection.execute(
                     "SELECT configure_directory_publisher_work(%s,%s,%s)", directory_workers,
                 )
-                if bootstrap_target is not None:
-                    installed = await connection.execute(
-                        "SELECT 1 FROM gateway_publication WHERE id = %s",
-                        (uuid5(bootstrap_target, "fixed-program-installation"),),
+                # Bootstrap also synchronizes an installed program with the running code.
+                if bootstrap_target is not None and not program_sync_requested:
+                    await connection.execute(
+                        """INSERT INTO publisher_work_delivery (kind, work_id, available_at)
+                           VALUES ('bootstrap', %s, now())
+                           ON CONFLICT (kind, work_id) DO NOTHING""",
+                        (bootstrap_target,),
                     )
-                    if await installed.fetchone() is None:
-                        await connection.execute(
-                            """INSERT INTO publisher_work_delivery (kind, work_id, available_at)
-                               VALUES ('bootstrap', %s, now())
-                               ON CONFLICT (kind, work_id) DO NOTHING""",
-                            (bootstrap_target,),
-                        )
+                    program_sync_requested = True
                 while True:
                     await _send_pending(connection, queue)
                     await _send_due_availability_rechecks(connection, queue)

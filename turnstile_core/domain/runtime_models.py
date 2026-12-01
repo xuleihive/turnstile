@@ -430,7 +430,6 @@ class PriceCatalogOption(StrictModel):
     cache_write_per_million: float | None = None
     entry_digest: str | None = None
     source_metadata: dict[str, Any] = Field(default_factory=dict)
-
     context_window: int | None = None
 
 
@@ -853,6 +852,7 @@ class PriceSyncRequest(StrictModel):
     dry_run: bool = False
     confirmation_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
+
 class PricePreviewRequest(StrictModel):
     model_id: UUID | None = None
     runtime_id: UUID | None = None
@@ -896,7 +896,6 @@ class PricePreviewResponse(StrictModel):
     warnings: list[str] = Field(default_factory=list)
     candidates: list[PriceMatch] = Field(default_factory=list)
     requires_ai: bool = False
-
 
 PriceSyncChangeReason = Literal["catalog_price_changed", "discount_pending", "pricing_rule_changed"]
 

@@ -502,6 +502,7 @@ test("scope filters keep muted labels beside selected values and disclosure icon
     const selected = children.find(node => node?.props?.className === "finops-scope-filter-value")
     assert.equal(selected.props.children, expected)
     assert.equal(selected.props["data-no-localize"], value ? true : undefined)
+    assert.equal(children.filter(node => node?.type === "ChevronDown").length, 1)
     const choice = elements.find(node => node?.type === "DropdownMenuRadioGroup")
     assert.equal(choice.props.value, value ?? "__all__")
     choice.props.onValueChange("unit-org")
@@ -511,6 +512,7 @@ test("scope filters keep muted labels beside selected values and disclosure icon
   const regular = exports.FilterMenuField(props)
   const regularButton = nodes(regular).find(node => node?.type === "DropdownMenuTrigger").props.render
   assert.equal(regularButton.props.className, "finops-filter-menu-trigger")
+  assert.equal(nodes(regularButton).filter(node => node?.type === "ChevronDown").length, 0)
   const period = exports.FilterMenuField({ ...props, label: "时间范围", value: "month", active: false, allowAll: false,
     options: [{ value: "month", label: "本月" }], showChevron: true })
   const periodNodes = nodes(period)
@@ -519,7 +521,7 @@ test("scope filters keep muted labels beside selected values and disclosure icon
   assert.equal(periodButton.props["data-active"], undefined)
   assert.equal(nodes(periodButton).filter(node => node?.props?.className === "finops-scope-filter-label").length, 0)
   assert.ok(nodes(periodButton).some(node => node?.props?.children === "本月"))
-  assert.ok(nodes(periodButton).some(node => node?.type === "ChevronDown"))
+  assert.equal(nodes(periodButton).filter(node => node?.type === "ChevronDown").length, 1)
   const periodItems = periodNodes.filter(node => node?.type === "DropdownMenuRadioItem")
   assert.equal(periodItems.length, 1)
   assert.equal(periodItems[0].props.value, "month")
@@ -532,6 +534,12 @@ test("scope filters keep muted labels beside selected values and disclosure icon
   assert.equal(rules(".finops-filter-menu-trigger.finops-scope-filter-trigger").find(node => node.prop === "height").value, "32px")
   const labelRule = styles.nodes.find(rule => rule.selectors?.includes(".finops-scope-filter-trigger .finops-scope-filter-label"))
   assert.equal(labelRule.nodes.find(node => node.prop === "color").value, "var(--muted-foreground)")
+  const activeColors = styles.nodes.filter(rule => rule.selectors?.some(selector => selector.includes(".finops-filter-menu-trigger")
+    && selector.includes('[data-active="true"]')))
+  assert.ok(activeColors.length > 0)
+  assert.ok(activeColors.every(rule => rule.selectors.every(selector => selector.includes(":not(.finops-scope-filter-trigger)"))))
+  assert.ok(!styles.nodes.some(rule => rule.selectors?.some(selector => selector.includes('.finops-scope-filter-trigger[data-active="true"]'))))
+  assert.equal(Object.fromEntries(rules(".finops-filter-menu-trigger.finops-scope-filter-trigger").map(node => [node.prop, node.value])).padding, "2px 10px")
 })
 
 test("multiselect scope filters reuse the main menu surface and preserve all and checkbox semantics", async () => {

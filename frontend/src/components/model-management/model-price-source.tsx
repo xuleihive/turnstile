@@ -171,7 +171,7 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
       lastDiscount.current = { own: draft.discountPercent, connection: connectionDiscount }
       return
     }
-    if (!following || !selectedOption || !chosenModel || !details?.complete
+    if (!selectedOption || !chosenModel || !details?.complete
       || chosenModel.source !== draft.priceSource) return
     lastDiscount.current = { own: draft.discountPercent, connection: connectionDiscount }
     if (selectedOption.contextPricing) {

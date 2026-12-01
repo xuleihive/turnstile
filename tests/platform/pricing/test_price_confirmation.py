@@ -202,6 +202,41 @@ def test_sync_refreshes_once_and_http_failure_recovers_without_changing_prices()
         thread.join()
 
 
+@pytest.mark.parametrize("warm", [False, True])
+def test_sync_without_refresh_reuses_cache_but_review_quotes_remain_fresh(warm: bool) -> None:
+    import httpx
+
+    runtime, _, model, _ = service()
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=document())
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client, patch(
+        "turnstile_core.pricing.models_dev.httpx.stream", client.stream,
+    ):
+        catalog = ModelsDevCatalog()
+        if warm:
+            catalog.entries()
+        runtime._price_catalog = CompositeCatalog([catalog])
+        assert len(requests) == int(warm)
+
+        runtime.sync_prices([model["id"]], refresh=False)
+        runtime.sync_prices([model["id"]], refresh=False)
+        assert len(requests) == 1
+
+        preview = runtime.sync_prices([model["id"]], refresh=False, dry_run=True)
+        assert len(requests) == 2 and preview.confirmation_digest
+        runtime.sync_prices(
+            [model["id"]], refresh=False, confirmation_digest=preview.confirmation_digest,
+        )
+        assert len(requests) == 3
+
+        runtime.sync_prices([model["id"]], refresh=True)
+        assert len(requests) == 4
+
+
 def test_context_sync_does_not_retry_a_failed_batch_quote() -> None:
     import httpx
 

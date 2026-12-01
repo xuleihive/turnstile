@@ -204,6 +204,7 @@ class CatalogEntry:
     # entry can ignore this; anything that writes a charged rate must not.
     complete: bool = True
     text_to_image: bool = False
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def digest(self) -> str:
@@ -267,8 +268,6 @@ class CatalogEntry:
     unsupported: str | None = None
 
     operation: Literal["chat", "image_generation"] = "chat"
-
-    metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.text_to_image:
@@ -977,13 +976,18 @@ class CompositeCatalog:
 
     def for_sync(
         self, references: Sequence[str], *, sources: Iterable[PriceSource] = (),
+        refresh: bool = True,
     ) -> CompositeCatalog:
         from copy import copy
 
         selected = {reference.partition(":")[0] for reference in references} | set(sources)
-        catalogs = [copy(catalog) for catalog in self._catalogs if str(catalog.source) in selected]
-        for catalog in catalogs:
-            catalog.invalidate()
+        catalogs = [
+            copy(catalog) if refresh else catalog
+            for catalog in self._catalogs if str(catalog.source) in selected
+        ]
+        if refresh:
+            for catalog in catalogs:
+                catalog.invalidate()
         snapshot = CompositeCatalog(catalogs)
         for reference in dict.fromkeys(references):
             key = snapshot._sync_key(reference)

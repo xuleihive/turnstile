@@ -46,7 +46,9 @@ def _identity(entry: CatalogEntry, key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
-def reference_price_basis(entry: CatalogEntry, brand: str, kind: str) -> str:
+def reference_price_basis(
+    entry: CatalogEntry, brand: str, kind: str
+) -> Literal["deployment", "origin_reference"]:
     serving = _PROVIDERS.get(brand, _PROVIDERS.get(kind, ()))
     return "deployment" if _identity(entry, "provider_id") in serving else "origin_reference"
 
@@ -69,10 +71,10 @@ def entry_names(entry: CatalogEntry) -> tuple[tuple[str, ...], ...]:
 @dataclass(frozen=True)
 class MatchResult:
     entry: CatalogEntry | None
-    status: str
+    status: Literal["matched", "ambiguous", "unmapped"]
     candidates: tuple[CatalogEntry, ...] = ()
-    method: str = "exact"
-    price_basis: str = "deployment"
+    method: Literal["exact", "ai"] = "exact"
+    price_basis: Literal["deployment", "origin_reference"] = "deployment"
     reason: str | None = None
     requires_ai: bool = False
 
@@ -81,7 +83,7 @@ def _choose_provider(
     entries: Sequence[CatalogEntry],
     brand: str,
     kind: str,
-) -> tuple[CatalogEntry | None, str]:
+) -> tuple[CatalogEntry | None, Literal["deployment", "origin_reference"]]:
     for provider in _PROVIDERS.get(brand, _PROVIDERS.get(kind, ())):
         found = [entry for entry in entries if _identity(entry, "provider_id") == provider]
         if len(found) == 1:
@@ -134,7 +136,9 @@ def match_model(
     eligible = [
         entry
         for entry in entries
-        if not entry.unsupported and entry.priced and entry.complete
+        if not entry.unsupported
+        and entry.priced
+        and entry.complete
         and entry.operation == operation
     ]
     # Higher-priority identity names win; a generic display name must not broaden an exact ID.
@@ -178,15 +182,17 @@ def match_model(
                 {
                     "candidate_id": entry.reference,
                     "name": entry.label,
-                    "model_id": entry.model_id,
-                    "canonical_model_id": entry.canonical_model_id,
-                    "provider_id": entry.provider_id,
+                    "model_id": _identity(entry, "model_id"),
+                    "canonical_model_id": _identity(entry, "canonical_model_id"),
+                    "provider_id": _identity(entry, "provider_id"),
                 }
                 for entry in candidates
             ],
         },
         ensure_ascii=True,
     )
+    if len(prompt) > 16000:
+        return MatchResult(None, "ambiguous", candidates, reason="模型候选内容过长，请人工确认")
     try:
         answer = judge(prompt).strip()
         if len(answer) > 8000:
@@ -202,14 +208,14 @@ def match_model(
         )
         if selected is None or not _evidence(normalized, selected):
             raise ValueError("Match lacks independently verifiable model evidence")
+        canonical = _identity(selected, "canonical_model_id")
         equivalents = [
             entry
             for entry in eligible
-            if selected.canonical_model_id
-            and entry.canonical_model_id == selected.canonical_model_id
-        ] or [selected]
-        preferred, basis = _choose_provider(equivalents, brand, kind)
-        if preferred is None:
+            if canonical and _identity(entry, "canonical_model_id") == canonical
+        ]
+        preferred, basis = _choose_provider(equivalents or [selected], brand, kind)
+        if preferred is None or preferred not in candidates or not _evidence(normalized, preferred):
             raise ValueError("Provider ambiguity remains")
         return MatchResult(
             preferred,

@@ -270,6 +270,12 @@ def _plan_one(
             message="价目包含上下文档位，需选择并确认完整分档规则，未按单档覆盖现有价格。",
         )
 
+    if entry.text_to_image != ("image_generation" in model.capabilities):
+        return _planned_against(
+            model, status=PriceSyncStatus.STALE,
+            message="目录报价用途与模型不一致。",
+        )
+
     moved = _largest_drift(model, entry)
     if moved is not None and moved[1] > review_threshold:
         bucket, drift = moved

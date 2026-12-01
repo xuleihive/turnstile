@@ -23,7 +23,7 @@ from backend.data_sources.github_copilot.router import (
 )
 from backend.http.assistant import title_router as assistant_title_router
 from backend.http.dependencies import get_repository
-from backend.http.model_platform import publication_router
+from backend.http.model_platform import model_availability_reader, publication_router
 from backend.http.publication_auth import require_publication_owner
 from backend.http.session import (
     require_allowed_write_origin,
@@ -117,8 +117,17 @@ def test_every_business_api_route_requires_the_shared_session_dependency() -> No
                for dependency in candidates.dependant.dependencies)
     availability_routes = [route for route in apim_routes if "availability" in route.path]
     assert len(availability_routes) == 5
+    availability_read_paths = {
+        "/api/v1/model-management/model-availability",
+        "/api/v1/model-management/models/{item_id}/availability",
+    }
     for route in availability_routes:
-        assert any(dependency.call is require_owner_session
+        expected_dependency = (
+            model_availability_reader
+            if route.methods == {"GET"} and route.path in availability_read_paths
+            else require_owner_session
+        )
+        assert any(dependency.call is expected_dependency
                    for dependency in route.dependant.dependencies)
     budget_diagnostic_routes = [
         route for route in apim_routes

@@ -323,6 +323,7 @@ def test_registry_reports_no_discount_for_manually_priced_models(
         }
         manual = repository.create_registry_item("model", ManagedModelWrite(
             **common, model_key=str(uuid4()), display_name="Manual price",
+            price_source=PriceSource.MANUAL,
         ).model_dump(mode="python"))
         retail = repository.create_registry_item("model", ManagedModelWrite(
             **common, model_key=str(uuid4()), display_name="Retail price",

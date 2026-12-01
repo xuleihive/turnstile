@@ -244,6 +244,8 @@ def cutover_gateway_program(request: func.HttpRequest) -> func.HttpResponse:
         )
     finally:
         _close_repository(repository)
+
+
 def _project_model_availability(
     repository: QueryRepository, settings: Settings, model_id: UUID,
 ) -> ModelAvailabilityState:

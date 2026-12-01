@@ -103,7 +103,7 @@ class PostgreSqlRegistryRepositoryMixin:
                                     -- Resolved here rather than in the caller so every reader
                                     -- sees the same answer to "which discount actually applied".
                                     -- A hand-entered price is charged as entered.
-                                    CASE WHEN COALESCE(price.price_source, 'manual') = 'manual'
+                                    CASE WHEN COALESCE(price.price_source, 'models_dev') = 'manual'
                                         THEN NULL
                                         ELSE COALESCE(
                                             price.price_discount_percent,
@@ -250,6 +250,14 @@ class PostgreSqlRegistryRepositoryMixin:
                         superseded = True
                     else:
                         written += 1
+                else:
+                    current = connection.execute(
+                        f"""SELECT model.id FROM managed_model model
+                            WHERE model.id = %(model_id)s
+                              AND {self._PRICE_CONFIG_STILL_MATCHES}""",
+                        parameters,
+                    ).fetchone()
+                    superseded = current is None
 
                 if superseded:
                     # Nothing about the rates changed, so nothing about the baseline should
