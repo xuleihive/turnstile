@@ -136,14 +136,16 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
   });
   const invocationPerson = modelPolicies.data?.items.find((item) => item.scope_type === "user" && item.scope_id === userId);
   const assignedModelIds = invocationPerson?.model_policy_configured ? new Set(invocationPerson.allowed_model_ids) : null;
-  const invocableModels = (registry.data?.models ?? []).filter((model) => personMayInvoke(model, assignedModelIds));
+  const modelPolicyStatus = modelPolicies.isPending ? "正在读取人员模型权限" : modelPolicies.isError ? "人员模型权限读取失败" : null;
+  const invocableModels = modelPolicies.isSuccess
+    ? (registry.data?.models ?? []).filter((model) => personMayInvoke(model, assignedModelIds)) : [];
   const invocationModel = resolveInvocationModel(
     invocableModels,
     invocationTarget === DEFAULT_MODEL_OPTION ? null : selectedDirectModelId,
     imageMode,
     decisionMode,
   );
-  const selectedModelUnavailable = invocationTarget.startsWith(MODEL_TARGET_PREFIX) && !invocationModel;
+  const selectedModelUnavailable = modelPolicies.isSuccess && invocationTarget.startsWith(MODEL_TARGET_PREFIX) && !invocationModel;
   const imageProfile = imageMode && invocationTarget.startsWith(MODEL_TARGET_PREFIX)
     ? registry.data?.models.find(model => model.id === invocationTarget.slice(MODEL_TARGET_PREFIX.length))?.image_profile
     : null;
@@ -198,7 +200,7 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
     );
   };
   const invoke = async () => {
-    if (!registry.data || !gatewayReady || isInvoking || (mode === "chat" && !validOutputLimit)) return;
+    if (!registry.data || !modelPolicies.isSuccess || !gatewayReady || isInvoking || (mode === "chat" && !validOutputLimit)) return;
     const routerId = mode === "chat" && invocationTarget.startsWith(ROUTER_TARGET_PREFIX)
       ? invocationTarget.slice(ROUTER_TARGET_PREFIX.length)
       : null;
@@ -316,7 +318,7 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
     ? Math.max(result.usage.cached_tokens - cacheWriteTokens, 0)
     : null;
   const exhaustedOutputBudget = mode === "chat" && !!result?.usage && result.usage.output_tokens >= (result.requested_max_output_tokens ?? 64);
-  const canInvoke = !isInvoking && gatewayReady && Boolean(invocationModel || selectedRouter) && (mode !== "chat" || validOutputLimit) && Boolean(prompt.trim() && userId && projectId && agentId)
+  const canInvoke = modelPolicies.isSuccess && !isInvoking && gatewayReady && Boolean(invocationModel || selectedRouter) && (mode !== "chat" || validOutputLimit) && Boolean(prompt.trim() && userId && projectId && agentId)
     && (!decisionMode || (registry.data?.decision_supported === true && Boolean(questions.trim())))
     && (!imageMode || (registry.data?.image_generation_supported === true && registry.data.image_configuration_schema_version === 4 && Boolean(selectedModel) && Boolean(imageProfile && effectiveImageOptions)));
   const sampleRuntime = registry.data?.runtimes.find(runtime => runtime.id === invocationModel?.runtime_id);
@@ -408,15 +410,15 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
             <span>调用目标</span>
             <Select
               value={invocationTarget}
-              disabled={isInvoking}
+              disabled={isInvoking || !modelPolicies.isSuccess}
               onValueChange={(next) => { setInvocationTarget(next ?? DEFAULT_MODEL_OPTION); setImageOptions(null); setGatewaySelection({ targetId: null, deploymentId: null }); if (mode === "chat" && !prompt.trim()) setPrompt(CHAT_PROMPT_SAMPLE); }}
             >
-              <SelectTrigger aria-label="调用目标" title={selectedModelUnavailable ? "所选模型不可用" : selectedRouter?.name ?? selectedModel?.display_name ?? "默认可用模型"}>
+              <SelectTrigger aria-label="调用目标" title={modelPolicyStatus ?? (selectedModelUnavailable ? "所选模型不可用" : selectedRouter?.name ?? selectedModel?.display_name ?? "默认可用模型")}>
                 <SelectValue>
-                  {selectedModel && !selectedModelUnavailable ? <span className="invoke-model-option">
+                  {modelPolicyStatus ?? (selectedModel && !selectedModelUnavailable ? <span className="invoke-model-option">
                     <InvocationModelLogo model={selectedModel} runtime={registry.data?.runtimes.find(runtime => runtime.id === selectedModel.runtime_id)} />
                     <span>{selectedModel.display_name}</span>
-                  </span> : selectedModelUnavailable ? "所选模型不可用" : selectedRouter ? `${selectedRouter.name} · Router v${selectedRouter.version}` : (decisionMode ? "选择 Decision 模型" : imageMode ? "选择图片模型" : "默认可用模型")}
+                  </span> : selectedModelUnavailable ? "所选模型不可用" : selectedRouter ? `${selectedRouter.name} · Router v${selectedRouter.version}` : (decisionMode ? "选择 Decision 模型" : imageMode ? "选择图片模型" : "默认可用模型"))}
                 </SelectValue>
               </SelectTrigger>
               <SelectContent className="invoke-target-menu" align="start" alignItemWithTrigger={false}>
@@ -440,6 +442,8 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
                 ))}</SelectGroup></>}
               </SelectContent>
             </Select>
+            {modelPolicies.isPending && <small className="invoke-target-loading" role="status"><RefreshCw className="spin" size={11} />正在读取人员模型权限</small>}
+            {modelPolicies.error && <div className="invoke-error" role="alert"><span>人员模型权限读取失败</span>：{queryError(modelPolicies.error)}</div>}
             {selectedModelUnavailable && <div className="invoke-error" role="alert">所选模型不可用</div>}
             {mode === "chat" && assignedRouters.isFetching && <small className="invoke-target-loading"><RefreshCw className="spin" size={11} />正在读取人员路由器</small>}
           </div>
@@ -520,7 +524,8 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
         </div>
         <details className="invoke-code-sample">
           <summary><Code2 size={14} aria-hidden="true" /><span>示例代码</span><ChevronRight size={14} aria-hidden="true" /></summary>
-          {sampleError ? <div className="application-card-empty" role="alert">{sampleError}</div>
+          {modelPolicyStatus ? <div className="application-card-empty">{modelPolicyStatus}</div>
+            : sampleError ? <div className="application-card-empty" role="alert">{sampleError}</div>
             : !sampleModelKey ? <div className="application-card-empty">{decisionMode ? "选择 Decision 模型" : imageMode ? "选择图片模型" : "所选模型不可用"}</div>
               : !sampleEndpoint ? <div className="application-card-empty">该 APIM 尚未提供可用的 API Base URL。</div>
                 : !gatewayReady ? <div className="application-card-empty">请选择可用的 Gateway API。</div>

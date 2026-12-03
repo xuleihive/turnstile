@@ -1093,6 +1093,8 @@ export const ENGLISH_CORE_PHRASES: Record<string, string> = {
   "候选模型访问由保存时一并校验": "Candidate model access is validated when saved",
   "正在加载人员访问": "Loading people access",
   "正在读取人员路由器": "Loading the user's model routers",
+  "正在读取人员模型权限": "Loading the user's model permissions",
+  "人员模型权限读取失败": "Failed to load the user's model permissions",
   "模型路由器尝试链": "Model router attempt chain",
   "未发起模型请求": "No model request was sent",
   "没有匹配的人员": "No matching people",

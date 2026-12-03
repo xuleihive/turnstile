@@ -1054,7 +1054,10 @@ def test_fixed_policy_compaction_preserves_xml_strings_and_executable_tokens() -
         compact_fixed_policy('<policies xmlns="urn:unit"><inbound/></policies>')
 
 
-def test_fixed_program_verifier_requires_current_management_and_exact_authenticated_head() -> None:
+@pytest.mark.parametrize("model_not_found", [False, True])
+def test_fixed_program_verifier_requires_current_management_and_exact_authenticated_head(
+    model_not_found: bool,
+) -> None:
     scope = RouteScope(target_id=str(UUID(int=1)), api_id="unit-api", gateway_id="managed")
     contracts = fixed_operation_contracts()
     operation = ("<policies><inbound><base/></inbound><backend><base/></backend>"
@@ -1062,6 +1065,11 @@ def test_fixed_program_verifier_requires_current_management_and_exact_authentica
     parent = operation.replace("<inbound><base/>", '<inbound><base/><set-variable '
                                 'name="routeProgram" value="' + "0" * 64 + '"/>'
                                 '<set-variable name="routeVaultOrigins" value="[]"/>')
+    if model_not_found:
+        parent = parent.replace("</inbound>", '<choose><when condition="@(true)">'
+                                '<return-response><set-status code="404" reason="Not Found"/>'
+                                '<set-body>{"error":{"code":"model_not_found"}}</set-body>'
+                                '</return-response></when></choose></inbound>')
     policies = {name: operation for name in contracts}
     digest = fixed_program_digest(parent, policies, tuple((name, *route)
                                                           for name, route in contracts.items()))
@@ -1100,12 +1108,17 @@ def test_fixed_program_verifier_requires_current_management_and_exact_authentica
     with httpx.Client(transport=httpx.MockTransport(probe)) as client:
         verifier = FixedProgramVerifier(installed, management, SecretStr("unit-only"), client,
                                          clock=lambda: 101)
+        with pytest.raises(PolicyCompilationError, match="verification is required"):
+            _ = verifier.model_not_found_supported
         proof = verifier.verify()
+        assert verifier.model_not_found_supported is model_not_found
         assert proof.identity == identity
         assert proof.issued_epoch == 101 and proof.expires_epoch == 221
         management.current_revision.return_value = "2"
         with pytest.raises(ValueError, match="revision changed"):
             verifier.verify()
+        with pytest.raises(PolicyCompilationError, match="verification is required"):
+            _ = verifier.model_not_found_supported
         assert requests == ["HEAD"]
         management.current_revision.return_value = "1"
         wrong_head = True
@@ -1253,6 +1266,90 @@ def test_fixed_program_operations_and_digest_preserve_exact_source_native_contra
                                             {"models": operation}, (("models", "GET", "/models"),))
     assert identity != fixed_program_digest(parent, {"models": operation},
                                             (("models", "GET", "/v1/models"),))
+
+
+def test_model_not_found_refresh_preserves_program_upgrade_contracts() -> None:
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_onboarding_policy import (
+        onboarding_canonical_parent,
+        render_onboarding_fixed_program,
+    )
+    from turnstile_core.integrations.apim_policy_components import serialize_policy
+    from turnstile_core.integrations.apim_storage_routes import (
+        prepare_budget_delegation_upgrade,
+        refresh_fixed_budget_execution_policy,
+        upgrade_fixed_pool_program,
+    )
+
+    plan = onboarding_plan(service_tier="StandardV2")
+    source = (
+        Path(__file__).resolve().parents[3] / "infra/policies/foundry-finops-policy.xml"
+    ).read_text()
+    rendered = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), source,
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    root = parse_policy(rendered.parent_policy)
+    removed = 0
+    for parent in root.iter():
+        for node in list(parent):
+            branch = node.find("when")
+            if node.find("./when/return-response/set-status[@code='404']") is not None:
+                parent.remove(node)
+                removed += 1
+            elif branch is not None and "ResourceNotFound" in branch.get("condition", ""):
+                if "routeModelHeadRead" in branch.attrib["condition"]:
+                    branch.set(
+                        "condition", '@(context.Variables.GetValueOrDefault<IResponse>('
+                        '"routeModelHeadRead", null) == null || (((IResponse)context.Variables['
+                        '"routeModelHeadRead"]).StatusCode != 200 && ((IResponse)'
+                        'context.Variables["routeModelHeadRead"]).StatusCode != 404))',
+                    )
+                else:
+                    parent.remove(node)
+    assert removed == 2
+    operations = dict(rendered.operation_policies)
+    old_digest = fixed_program_digest(
+        serialize_policy(root), operations, rendered.operation_contracts,
+    )
+    marker = root.find(".//set-variable[@name='routeProgram']")
+    assert marker is not None
+    marker.set("value", old_digest)
+    previous_parent = serialize_policy(root)
+    previous = rendered.installation(
+        "b" * 64, str(plan.managed_gateway_origin).rstrip("/") + "/" + plan.api_path,
+    )
+    previous = previous.model_copy(update={
+        "program": previous.program.model_copy(update={"program_sha256": old_digest}),
+        "parent_policy_sha256": fixed_policy_digest(previous_parent),
+    })
+    binding = rendered.binding.model_copy(update={"program_sha256": old_digest})
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(source, binding.scope.api_id),
+    )
+    refreshed = upgrade_fixed_pool_program(
+        refresh_fixed_budget_execution_policy(previous_parent, binding, canonical), binding,
+    )
+    assert dict(refreshed.operation_policies) == operations
+    upgrade, candidate_parent = prepare_budget_delegation_upgrade(
+        previous, str(UUID(int=999)), refreshed.parent_policy,
+        {name: (method, path, operations[name])
+         for name, method, path in refreshed.operation_contracts},
+    )
+    upgrade.require_previous(str(UUID(int=999)), previous)
+    assert upgrade.installation.program.program_sha256 != old_digest
+    assert upgrade.installation.parent_policy_sha256 == fixed_policy_digest(candidate_parent)
+    assert upgrade.installation.operation_contracts == previous.operation_contracts
+    assert upgrade.installation.operation_policies_sha256 == previous.operation_policies_sha256
+    assert old_digest in {
+        upgrade.installation.legacy_program_sha256,
+        *upgrade.installation.predecessor_program_sha256,
+    }
 
 
 def test_route_preparation_checkpoints_keep_encrypted_intents_strict_and_bounded() -> None:
@@ -1492,6 +1589,7 @@ def test_native_decision_budget_contract_never_injects_chat_output_parameters() 
     projection = MagicMock(spec=TableRouteProjection)
     verifier = MagicMock(spec=FixedProgramVerifier)
     verifier.installation = installation
+    verifier.model_not_found_supported = False
     projection.read_program_proof.return_value = (proof, 'W/"unit"')
     fence = {"protocol_version": 2, "mode": "active", "gateway_profile_id": scope.target_id,
              "epoch": task.plan.snapshot.approval.budget_epoch}

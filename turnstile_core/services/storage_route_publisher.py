@@ -4706,8 +4706,12 @@ class FixedRoutePublisherPort:
         )
         value = response.json()
         error = value.get("error") if isinstance(value, dict) else None
-        if (response.status_code != 503 or not isinstance(error, dict)
-                or error.get("code") != "route_configuration_unavailable"):
+        expected_status, expected_code = (
+            (404, "model_not_found") if self._verifier.model_not_found_supported
+            else (503, "route_configuration_unavailable")
+        )
+        if (response.status_code != expected_status or not isinstance(error, dict)
+                or error.get("code") != expected_code):
             raise PolicyCompilationError("Model removal native rejection is unconfirmed")
 
     @staticmethod

@@ -90,6 +90,18 @@ class FixedProgramVerifier:
                 "Installed API parent policy requires a deployment Pool reader upgrade"
             )
 
+    @property
+    def model_not_found_supported(self) -> bool:
+        if self._verified_parent is None:
+            raise PolicyCompilationError("Fixed route program verification is required")
+        return any(
+            response.find("set-status[@code='404']") is not None
+            and response.findtext("set-body") == canonical_document(
+                {"error": {"code": "model_not_found"}},
+            )
+            for response in parse_policy(self._verified_parent).iter("return-response")
+        )
+
     @classmethod
     def native_installation(
         cls, installation: FixedProgramInstallation, native_gateway_id: str, endpoint: str,
@@ -1114,14 +1126,31 @@ def variable(parent: ET.Element, name: str, value: str) -> ET.Element:
     return ET.SubElement(parent, "set-variable", {"name": name, "value": value})
 
 
-def deny(parent: ET.Element, condition: str, code: str = "route_configuration_unavailable") -> None:
+def deny(
+    parent: ET.Element, condition: str, code: str = "route_configuration_unavailable",
+    *, status_code: Literal[404, 503] = 503,
+) -> None:
     branch = ET.SubElement(ET.SubElement(parent, "choose"), "when", {"condition": condition})
     response = ET.SubElement(branch, "return-response")
-    ET.SubElement(response, "set-status", {"code": "503", "reason": "Service Unavailable"})
+    ET.SubElement(response, "set-status", {
+        "code": str(status_code),
+        "reason": "Not Found" if status_code == 404 else "Service Unavailable",
+    })
     for name, value in (("Content-Type", "application/json"), ("Cache-Control", "no-store")):
         header = ET.SubElement(response, "set-header", {"name": name, "exists-action": "override"})
         ET.SubElement(header, "value").text = value
     ET.SubElement(response, "set-body").text = canonical_document({"error": {"code": code}})
+
+
+def deny_table_lookup_failure(parent: ET.Element, response_name: str) -> None:
+    deny(parent, r'''@{ try {
+        var response = context.Variables.GetValueOrDefault<IResponse>("__ROUTE_LOOKUP__", null);
+        if (response == null) { return true; }
+        if (response.StatusCode == 200) { return false; }
+        if (response.StatusCode != 404) { return true; }
+        var code = (string)response.Body.As<JObject>(preserveContent: true)["odata.error"]?["code"];
+        return code != "ResourceNotFound" && code != "EntityNotFound";
+    } catch { return true; } }'''.replace("__ROUTE_LOOKUP__", response_name))
 
 
 def table_read(parent: ET.Element, name: str, partition: str, row: str) -> None:
@@ -1266,7 +1295,7 @@ def fixed_reader(binding: FixedRouteBinding) -> ET.Element:
         }''')
         table_read(model_lookup, "routeModelHeadRead", '(string)context.Variables["routePartition"]',
                    '"model:" + (string)context.Variables["routeAliasHash"]')
-        deny(model_lookup, '@(context.Variables.GetValueOrDefault<IResponse>("routeModelHeadRead", null) == null || (((IResponse)context.Variables["routeModelHeadRead"]).StatusCode != 200 && ((IResponse)context.Variables["routeModelHeadRead"]).StatusCode != 404))')
+        deny_table_lookup_failure(model_lookup, "routeModelHeadRead")
         variable(model_lookup, "routeModelHeadSelected", '@(((IResponse)context.Variables["routeModelHeadRead"]).StatusCode == 200)')
         deny(model_lookup, '@((bool)context.Variables["routeModelProbe"] && !(bool)context.Variables["routeModelHeadSelected"])')
     for response, partition, row, name, expression in (
@@ -1291,6 +1320,9 @@ def fixed_reader(binding: FixedRouteBinding) -> ET.Element:
                 "condition": '@(string.IsNullOrEmpty((string)context.Variables["routeCandidateId"]) && !context.Variables.GetValueOrDefault<bool>("routeModelHeadSelected", false))',
             })
         table_read(read_parent, response, partition, row)
+        if response == "routeHeadRead" and binding.model_additions_enabled:
+            deny_table_lookup_failure(read_parent, response)
+            deny(read_parent, '@(!string.IsNullOrEmpty(context.Variables.GetValueOrDefault<string>("routeAlias", "")) && context.Variables.GetValueOrDefault<IResponse>("routeHeadRead", null) != null && ((IResponse)context.Variables["routeHeadRead"]).StatusCode == 404)', "model_not_found", status_code=404)
         variable(branch, name, expression)
         deny(branch, '@(string.IsNullOrEmpty((string)context.Variables["' + name + '"]))')
     variable(branch, "routeCandidateExpires", r'''@{
@@ -1363,6 +1395,9 @@ def fixed_reader(binding: FixedRouteBinding) -> ET.Element:
         '(string)context.Variables["routePartition"] + ":" + (string)JObject.Parse((string)context.Variables["routeHead"])["approval"]["route_version"]',
         '(string)context.Variables["routeAliasHash"]',
     )
+    deny_table_lookup_failure(branch, "routeMemberRead")
+    # Legacy aliases use the global head; a selected per-model head must have its member.
+    deny(branch, '@(!context.Variables.GetValueOrDefault<bool>("routeModelHeadSelected", false) && string.IsNullOrEmpty(context.Variables.GetValueOrDefault<string>("routeCandidateId", "")) && context.Variables.GetValueOrDefault<IResponse>("routeMemberRead", null) != null && ((IResponse)context.Variables["routeMemberRead"]).StatusCode == 404)', "model_not_found", status_code=404)
     variable(branch, "routeMember", (
         READ_FIXED_MEMBER_METADATA if binding.model_additions_enabled else READ_FIXED_MEMBER
     ))

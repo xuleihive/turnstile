@@ -54,6 +54,7 @@ const diagnosticCode = await compile("../../../frontend/src/components/model-man
 const connectionCode = await compile("../../../frontend/src/components/model-management/connection-dialog.tsx")
 const applicationCode = await compile("../../../frontend/src/pages/applications-page.tsx", ["ApplicationOrganizationDialog", "ApplicationBudgetDialog"])
 const traceCode = await compile("../../../frontend/src/data-sources/apim/pages/dashboard-page.tsx")
+const invocationCode = await compile("../../../frontend/src/data-sources/apim/pages/dashboard-invocation.tsx")
 const mobileCode = await compile("../../../frontend/src/hooks/use-mobile.ts")
 const bootstrapCode = await compile("../../../frontend/src/lib/gateway-bootstrap.ts")
 const vendorCode = await compile("../../../frontend/src/components/model-management/model-vendor-select.tsx")
@@ -430,6 +431,58 @@ test("invocation options require model membership and never replace a missing ex
   assert.equal(gatewayTopology.gatewayInvocationChoices(profiles, { items: [target] }, model.id).length, 0)
 })
 
+test("invocation waits for person permissions in every mode and surfaces permission failures", async () => {
+  const entities = { organizations: [{ id: "org" }], departments: [{ id: "dept" }],
+    projects: [{ id: "project", parent_id: "dept" }], agents: [{ id: "agent", parent_id: "project" }],
+    users: [{ id: "owner@example.test" }] }
+  const models = ["chat", "image_generation", "decision"].flatMap(capability =>
+    [true, false].map(assigned => ({ id: `${capability}-${assigned}`, display_name: capability,
+      model_key: capability, runtime_id: "runtime", enabled: true, is_default: capability === "chat",
+      capabilities: [capability], assignment_required: true,
+      ...(capability === "image_generation" ? { image_profile: {} } : {}) })))
+  for (const mode of ["chat", "image", "decision"]) {
+    const calls = []
+    const queryStates = { budgets: { data: undefined, isPending: true, isSuccess: false } }
+    const view = componentHarness("AgentInvocation", { entities }, { code: invocationCode, queryStates,
+      queryData: { registry: { models, runtimes: [], gateways: [], decision_supported: true,
+        image_generation_supported: true, image_configuration_schema_version: 4 } },
+      api: { invokeModel: value => calls.push(value), invokeImage: value => calls.push(value),
+        invokeDecision: value => calls.push(value) } })
+    if (mode !== "chat") view.find(node => node.type === "button" && node.props.children?.[1] === (mode === "image" ? "文生图" : "Decision")).props.onClick()
+    view.find(node => node.type === "textarea" && node.props["aria-label"] === (mode === "decision" ? "State" : "Prompt")).props.onChange({ target: { value: "unit prompt" } })
+    const target = () => view.find(node => node.type === "Select")
+    const submit = () => view.find(node => node.type === "button" && node.props.className === "primary-button")
+    assert.equal(target().props.disabled, true)
+    assert.equal(view.find(node => node.type === "SelectValue").props.children, "正在读取人员模型权限")
+    assert.ok(view.find(node => node.props?.role === "status"))
+    assert.ok(!view.find(node => node.props?.role === "alert"))
+    assert.equal(submit().props.disabled, true)
+    await submit().props.onClick()
+    assert.equal(calls.length, 0)
+
+    queryStates.budgets = { data: { items: [{ scope_type: "user", scope_id: entities.users[0].id,
+      model_policy_configured: true, allowed_model_ids: models.filter(model => model.id.endsWith("-true")).map(model => model.id) }] },
+      isPending: false, isSuccess: true }
+    assert.equal(target().props.disabled, false)
+    const options = view.all().filter(node => node.type === "SelectItem" && node.props.value.startsWith("model:"))
+    assert.equal(options.length, 1)
+    const selected = `model:${mode === "image" ? "image_generation" : mode}-true`
+    assert.equal(options[0].props.value, selected)
+    target().props.onValueChange(selected)
+    assert.equal(submit().props.disabled, false)
+
+    queryStates.budgets = { ...queryStates.budgets, isSuccess: false, isError: true,
+      error: new Error("Permission lookup unavailable") }
+    assert.equal(target().props.disabled, true)
+    assert.equal(view.find(node => node.type === "SelectValue").props.children, "人员模型权限读取失败")
+    assert.ok(view.find(node => node.type === "div" && node.props.role === "alert"
+      && node.props.children.includes("Permission lookup unavailable")))
+    assert.equal(submit().props.disabled, true)
+    await submit().props.onClick()
+    assert.equal(calls.length, 0)
+  }
+})
+
 test("Gateway inventory uses Chinese UI labels while preserving resource identities", () => {
   const target = topology({ kind: "self_hosted", native_gateway_id: "unit-edge", display_name: "Customer Gateway", hosting_mode: "docker" })
   const entry = { ...target.deployments[0], target, configuration_endpoint: "https://unit-service.configuration.azure-api.net" }
@@ -503,7 +556,7 @@ test("Gateway creation uses an idempotency header and bootstrap is never cacheab
   assert.deepEqual(JSON.parse(requests[1][1].body), { expires_in_hours: 24, endpoint_control_confirmed: true })
 })
 
-function componentHarness(exportName, props, { operation = null, queryData = {}, mutationPending = false, code = workspaceCode, api = {}, role = "owner", locale = "en-US", globals = {}, client = null } = {}) {
+function componentHarness(exportName, props, { operation = null, queryData = {}, queryStates = {}, mutationPending = false, code = workspaceCode, api = {}, role = "owner", locale = "en-US", globals = {}, client = null } = {}) {
   if (exportName === "ModelWorkspace") props = { checkingRuntimeIds: new Set(), availabilityByModel: new Map(), ...props }
   const slots = []
   let cursor = 0
@@ -538,7 +591,7 @@ function componentHarness(exportName, props, { operation = null, queryData = {},
         queries.push(options)
         const key = options.queryKey.includes("apim-onboarding") ? "onboarding"
           : options.queryKey.includes("self-hosted-gateway-provisions") ? "provisions" : options.queryKey[0]
-        return { data: Object.hasOwn(queryData, key) ? queryData[key] : operation, error: null, isPending: false, refetch() {} }
+        return { data: Object.hasOwn(queryData, key) ? queryData[key] : operation, error: null, isPending: false, isSuccess: true, refetch() {}, ...queryStates[key] }
       },
       useMutation: options => {
         const index = cursor++
@@ -583,6 +636,14 @@ function componentHarness(exportName, props, { operation = null, queryData = {},
       storeApimTarget: async () => {},
     },
     "../../lib/gateway-topology": gatewayTopology,
+    "../api": { dataSource: api },
+    "../queries": {
+      finopsKeys: { budgets: period => ["budgets", period] },
+      finopsQueries: { registry: () => ({ queryKey: ["registry"] }),
+        assignedModelRouters: id => ({ queryKey: ["routers", id] }),
+        apimTargetTopologies: () => ({ queryKey: ["topology"] }) },
+    },
+    "../../../providers/auth-provider": { useAuth: () => ({ user: { role, email: "owner@example.test" } }) },
     "./model-publication-connections": publicationConnections,
     "./openai-compatible": compatible,
     "./model-vendor-select": vendorExports,
@@ -594,6 +655,7 @@ function componentHarness(exportName, props, { operation = null, queryData = {},
     "../locales/index": { useLocale: () => ({ locale }), getIntlLocale: () => locale },
     "../locales": { getIntlLocale: () => locale },
     "./dashboard-shared": {
+      queryError: error => error.message,
       compact: new Intl.NumberFormat("en-US"),
       currency: new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }),
       requestCost: new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 }),

@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import Mock
 from urllib.parse import unquote
@@ -13,6 +14,14 @@ import httpx
 import pytest
 
 from tests.backend.model_platform.test_storage_route_contracts import route_fixture
+from tests.platform.infrastructure.test_budget_execution_policy import (
+    compiled_expressions as compiled_expressions,
+)
+from tests.platform.infrastructure.test_budget_execution_policy import (
+    expression_id,
+    run_cases,
+    storage_route_reader,
+)
 from turnstile_core.domain.storage_routes import (
     ActiveRouteHead,
     ConfigurationApproval,
@@ -1055,9 +1064,12 @@ def test_independent_removal_executor_keeps_program_and_never_replays_unknown(
     assert repository.effective_gateway_publication.return_value == base.model_dump(mode="python")
 
 
-@pytest.mark.parametrize("fault", [None, "head", "success", "wrong-code", "wrong-status", "shape"])
+@pytest.mark.parametrize("modern", [False, True])
+@pytest.mark.parametrize(
+    "fault", [None, "head", "success", "wrong-code", "wrong-status", "shape", "other-program"],
+)
 def test_model_absence_requires_current_program_and_exact_native_rejection(
-    fault: str | None,
+    fault: str | None, modern: bool,
 ) -> None:
     from types import SimpleNamespace
 
@@ -1074,16 +1086,21 @@ def test_model_absence_requires_current_program_and_exact_native_rejection(
     verifier = Mock(installation=SimpleNamespace(
         gateway_endpoint="https://native.example.test/models",
         program=SimpleNamespace(api_revision="1"),
-    ))
+    ), model_not_found_supported=modern)
 
     def respond(request: httpx.Request) -> httpx.Response:
         verifier.verify.assert_called_once()
         assert request.url.path == "/models;rev=1/responses"
         assert request.headers["Ocp-Apim-Subscription-Key"] == "unit-probe-key"
         assert json.loads(request.content) == {"model": "removed-alias", "input": False}
-        code = "different_failure" if fault == "wrong-code" else "route_configuration_unavailable"
+        uses_not_found = modern != (fault == "other-program")
+        code = "model_not_found" if uses_not_found else "route_configuration_unavailable"
+        if fault == "wrong-code":
+            code = "different_failure"
         body = [] if fault == "shape" else {"error": {"code": code}}
-        response_status = 200 if fault == "success" else 500 if fault == "wrong-status" else 503
+        response_status = 200 if fault == "success" else 500 if fault == "wrong-status" else (
+            404 if uses_not_found else 503
+        )
         return httpx.Response(response_status, json=body)
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
@@ -1100,6 +1117,116 @@ def test_model_absence_requires_current_program_and_exact_native_rejection(
         if fault == "head":
             verifier.verify.assert_not_called()
         projection.read_model_active.assert_called_once_with("removed-alias")
+
+
+@pytest.mark.parametrize(("stage", "status", "selected", "candidate", "corrupt", "expected"), [
+    ("model", 404, False, False, False, None),
+    ("model", 200, True, False, False, None),
+    *(("model", status, False, False, False, 503) for status in (None, 503)),
+    ("head", 404, False, False, False, 404),
+    ("head", 200, False, False, False, None),
+    ("head", 200, False, False, True, 503),
+    *(("head", status, False, False, False, 503) for status in (None, 503)),
+    ("member", 404, False, False, False, 404),
+    ("member", 404, True, False, False, 503),
+    ("member", 404, False, True, False, 503),
+    ("member", 200, False, False, False, None),
+    ("member", 200, True, False, False, None),
+    ("member", 200, False, False, True, 503),
+    *(("member", status, False, False, False, 503) for status in (None, 503)),
+    *((stage, 404, False, False, "TableNotFound", 503)
+      for stage in ("model", "head", "member")),
+    ("model", 404, False, False, "EntityNotFound", None),
+    ("head", 404, False, False, "EntityNotFound", 404),
+    ("member", 404, False, False, "EntityNotFound", 404),
+    ("model", 404, False, False, "unexpected-error", 503),
+    ("model", 404, False, False, "invalid-json", 503),
+])
+def test_unknown_alias_denials_execute_without_misclassifying_storage_faults(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    stage: str, status: int | None, selected: bool, candidate: bool,
+    corrupt: bool | str, expected: int | None,
+) -> None:
+    from turnstile_core.domain.storage_routes import ModelRouteHead
+    from turnstile_core.integrations.apim_storage_routes import READ_FIXED_HEAD, READ_FIXED_MEMBER
+
+    snapshot, program, _ = snapshot_fixture()
+    route = snapshot.routes[0]
+    head = ActiveRouteHead(approval=snapshot.approval, activated_epoch=1100)
+    model = ModelRouteHead(
+        publication_id=str(UUID(int=998)), model_id=route.model_id, alias=route.alias,
+        display_name=route.display_name, created_at=route.created_at,
+        content_sha256=route.sha256, head=head,
+    )
+
+    def response(entity: dict[str, Any], code: int = 200) -> dict[str, Any]:
+        body = json.dumps({} if corrupt else entity)
+        if code == 404:
+            body = json.dumps({"odata.error": {
+                "code": corrupt if isinstance(corrupt, str) else "ResourceNotFound",
+            }})
+            if corrupt == "invalid-json":
+                body = "{"
+        return {"__response": True, "status": code, "headers": {"ETag": '"unit"'},
+                "body": body}
+
+    variables: dict[str, Any] = {
+        "routeAlias": route.alias, "routeAliasHash": member_row(route.alias),
+        "routePartition": program.scope.partition, "routeScope": canonical_document(program.scope),
+        "routeProgram": program.program_sha256, "routeApiRevision": program.api_revision,
+        "routeProfiles": json.dumps(["openai-v1"]),
+        "routeBudgetEpoch": snapshot.approval.budget_epoch,
+        "routeModelHeadSelected": selected, "routeModelProbe": False,
+        "routeModelAdditionsEnabled": True,
+        "routeCandidateId": str(UUID(int=999)) if candidate else "",
+        "routeHead": canonical_document(head),
+        "routeModelHeadRead": response(route_entity(
+            program.scope, program.scope.partition, "model:" + member_row(route.alias),
+            canonical_document(model),
+        )),
+    }
+    read = {"model": "routeModelHeadRead", "head": "routeHeadRead",
+            "member": "routeMemberRead"}[stage]
+    entity = (
+        route_entity(program.scope, program.scope.partition, "active", canonical_document(head))
+        if stage == "head" else route_entity(
+            program.scope, member_partition(program.scope, snapshot.approval.route_version),
+            member_row(route.alias), canonical_document(snapshot.members[0]),
+        )
+    )
+    variables[read] = None if status is None else response(entity, status)
+    reader = storage_route_reader()
+    denials = [
+        node for node in reader.iter("when")
+        if node.find("return-response") is not None
+        and (read in node.attrib["condition"]
+             or stage in {"head", "member"}
+             and f'["route{stage.title()}"]' in node.attrib["condition"])
+    ]
+    steps = [] if stage == "model" else [{
+        "variable": "route" + stage.title(),
+        "expression": expression_id(READ_FIXED_HEAD if stage == "head" else READ_FIXED_MEMBER),
+    }]
+    outcomes = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(node.attrib["condition"]), "steps": steps,
+        "body": json.dumps({"model": route.alias, "stream": True}),
+        "api_id": program.scope.api_id, "api_revision": program.api_revision,
+        "variables": variables,
+    } for node in denials])
+    rejection = next((node.find("return-response") for node, matched in
+                      zip(denials, outcomes, strict=True) if matched), None)
+    if expected is None:
+        assert rejection is None
+    else:
+        assert rejection is not None
+        status_node = rejection.find("set-status")
+        body = rejection.findtext("set-body")
+        assert status_node is not None and status_node.get("code") == str(expected)
+        assert body is not None and json.loads(body) == {
+            "error": {"code": "model_not_found" if expected == 404
+                      else "route_configuration_unavailable"},
+        }
+        assert rejection.findtext("set-header[@name='Cache-Control']/value") == "no-store"
 
 
 @pytest.mark.parametrize("changed", [False, True])

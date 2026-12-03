@@ -36,6 +36,7 @@ from turnstile_core.domain.ledger import (
     settle_ledger,
 )
 from turnstile_core.domain.models import ModelPrice
+from turnstile_core.domain.storage_routes import RouteScope
 from turnstile_core.integrations import apim_budget_execution as compiler
 from turnstile_core.integrations import apim_model_availability as availability
 from turnstile_core.integrations import apim_storage_routes as storage_routes
@@ -141,6 +142,8 @@ sealed class Context {
   public Deployment Deployment = new Deployment(); public Subscription Subscription;
   public Guid RequestId = Guid.Parse("11111111-2222-3333-4444-555555555555");
   public Context(JObject source) {
+    Api.Id = (string)source["api_id"] ?? "unit-turnstile";
+    Api.Revision = (string)source["api_revision"] ?? "candidate";
         Request = new Request {
             Body = new Body((string)source["body"] ?? "{}"),
             Method = (string)source["method"] ?? "POST"
@@ -1549,6 +1552,16 @@ def test_shared_fence_executes_version_and_validation_scope_gates(
         assert json.loads(result) == document
 
 
+def storage_route_reader() -> ET.Element:
+    return storage_routes.fixed_reader(storage_routes.FixedRouteBinding(
+        scope=RouteScope(target_id=str(UUID(int=1)), api_id="unit-api", gateway_id="managed"),
+        api_revision="1", table_endpoint="https://unitstore.table.core.windows.net",
+        table_name="Routes", ledger_table_endpoint="https://unitstore.table.core.windows.net",
+        ledger_table_name="TurnstileLedger", trust_binding_sha256="a" * 64,
+        model_additions_enabled=True,
+    ))
+
+
 @pytest.fixture(scope="module")
 def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
     executable = shutil.which("dotnet")
@@ -1569,6 +1582,9 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     expressions.update(value for name, value in vars(availability).items()
                        if name.isupper() and isinstance(value, str) and value.startswith("@"))
     expressions.add(storage_routes.READ_FIXED_CONTENT)
+    expressions.update((storage_routes.READ_FIXED_HEAD, storage_routes.READ_FIXED_MEMBER))
+    expressions.update(node.attrib["condition"] for node in storage_route_reader().iter("when")
+                       if node.find("return-response") is not None)
     assembled = ET.Element("inbound")
     compiler._native_count(assembled)
     compiler._deny(assembled, "@(true)", "budget_request_invalid", cancel_preparing=True)
