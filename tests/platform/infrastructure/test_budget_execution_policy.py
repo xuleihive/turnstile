@@ -10,6 +10,8 @@ from decimal import Decimal
 from pathlib import Path
 from threading import Event
 from typing import Any, cast
+from unittest.mock import Mock, patch
+from urllib.parse import quote
 from uuid import UUID
 from xml.etree import ElementTree as ET
 
@@ -19,7 +21,14 @@ from scripts.prepare_budget_execution import CutoverReadback, render_candidate
 from tests.backend.persistence.test_price_sync_concurrency import (
     pricing_postgres as pricing_postgres,
 )
-from tests.backend.telemetry.test_atomic_ledger import EPOCH, NOW, completion, identity, summary
+from tests.backend.telemetry.test_atomic_ledger import (
+    EPOCH,
+    NOW,
+    batch_response,
+    completion,
+    identity,
+    summary,
+)
 from tests.platform.api.test_model_router_api import router_repository as router_repository
 from tests.platform.infrastructure.test_envoy_cache_adapter import execution_row, load_shipper
 from turnstile_core.domain.gateway_targets import canonical_usage_id_v2
@@ -35,12 +44,14 @@ from turnstile_core.domain.ledger import (
     reserve_ledger,
     settle_ledger,
 )
-from turnstile_core.domain.models import ModelPrice
+from turnstile_core.domain.models import ModelPrice, UsageEvent
 from turnstile_core.integrations import apim_budget_execution as compiler
 from turnstile_core.integrations import apim_model_availability as availability
 from turnstile_core.integrations import apim_storage_routes as storage_routes
+from turnstile_core.integrations import budget_completion as completion_client
 from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
 from turnstile_core.integrations.apim_policy_components import parse_policy
+from turnstile_core.integrations.table_batch import conditional_batch
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -104,12 +115,16 @@ sealed class Body {
     throw new Exception("unsupported body type");
   }
 }
-interface IResponse { int StatusCode {get;} Headers Headers {get;} Body Body {get;} }
+interface IResponse {
+  int StatusCode {get;} string StatusReason {get;} Headers Headers {get;} Body Body {get;}
+}
 sealed class Response : IResponse {
   public int StatusCode {get;set;}
+  public string StatusReason {get;set;}
   public Headers Headers {get;set;}
   public Body Body {get;set;}
   public Response(JObject source) {
+    StatusReason = (string)source["reason"];
     StatusCode = (int)source["status"]; Headers = new Headers();
     foreach (var item in ((JObject)source["headers"]).Properties()) {
       Headers[item.Name] = (string)item.Value;
@@ -135,12 +150,21 @@ sealed class Deployment {
   public Gateway Gateway = new Gateway();
   public string ServiceId = "unit-service"; public string Region = "unit-region";
 }
+sealed class PolicyError {
+  public string Section; public string Source; public string Reason;
+}
 sealed class Context {
   public Values Variables = new Values(); public Request Request; public IResponse Response;
   public Operation Operation; public Api Api = new Api();
   public Deployment Deployment = new Deployment(); public Subscription Subscription;
   public Guid RequestId = Guid.Parse("11111111-2222-3333-4444-555555555555");
+  public PolicyError LastError;
   public Context(JObject source) {
+    if (source["last_error"] is JObject) {
+      LastError = new PolicyError { Section = (string)source["last_error"]["section"],
+        Source = (string)source["last_error"]["source"],
+        Reason = (string)source["last_error"]["reason"] };
+    }
         Request = new Request {
             Body = new Body((string)source["body"] ?? "{}"),
             Method = (string)source["method"] ?? "POST"
@@ -1549,6 +1573,14 @@ def test_shared_fence_executes_version_and_validation_scope_gates(
         assert json.loads(result) == document
 
 
+def error_event_expression() -> str:
+    source = (ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    root = parse_policy(compiler.compose_budget_execution_parent(source, source, enabled=True))
+    event = root.find("./on-error//log-to-eventhub")
+    assert event is not None and event.text is not None
+    return event.text
+
+
 @pytest.fixture(scope="module")
 def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
     executable = shutil.which("dotnet")
@@ -1566,6 +1598,11 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
         expressions.update(native_router_catalog_expressions(models_path).values())
     expressions.update(business_denial_expressions().values())
     expressions.add(text_usage_expression())
+    expressions.add(error_event_expression())
+    observer_headers = ET.Element("inbound")
+    storage_routes.observer_headers(observer_headers)
+    expressions.update(node.text or "" for node in observer_headers.iter("value")
+                       if (node.text or "").startswith("@"))
     expressions.update(value for name, value in vars(availability).items()
                        if name.isupper() and isinstance(value, str) and value.startswith("@"))
     expressions.add(storage_routes.READ_FIXED_CONTENT)
@@ -1574,6 +1611,7 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     compiler._deny(assembled, "@(true)", "budget_request_invalid", cancel_preparing=True)
     assembled.append(compiler._admission())
     assembled.append(compiler._completion())
+    assembled.append(compiler._pre_dispatch_completion())
     assembled.append(compiler.budget_execution_fence(["unit-turnstile"]))
     for node in assembled.iter():
         for expression in [*node.attrib.values(), node.text or ""]:
@@ -2450,6 +2488,412 @@ def stored_response(document: dict[str, Any], etag: str = 'W/"unit"') -> dict[st
     }
 
 
+@pytest.mark.parametrize(("section", "admitted", "expected"), [
+    ("inbound", True, True),
+    ("backend", True, False),
+    ("outbound", True, False),
+    ("on-error", True, False),
+    ("inbound", False, False),
+    (None, True, False),
+])
+def test_pre_dispatch_failure_requires_native_inbound_error_and_admission(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    section: str | None, admitted: bool, expected: bool,
+) -> None:
+    case = {
+        "body": "{}", "expression": expression_id(compiler.PRE_DISPATCH_FAILURE),
+        "headers": {"x-error-section": "inbound"},
+        "last_error": {"section": section, "source": "set-header"},
+        "variables": {"executionReceiptHeader": "trusted-receipts"} if admitted else {},
+    }
+    assert run_cases(compiled_expressions, tmp_path, [case])[0] is expected
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_pre_dispatch_error_returns_admitted_reservation_without_a_charge(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    streaming: bool,
+) -> None:
+    initial = summary()
+    reserved, attempt = reserve_ledger(initial, identity(), 500, NOW)
+    receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=500)
+    case = {
+        "body": "{}", "response_status": 500, "subscription": True,
+        "last_error": {"section": "inbound", "source": "set-header"},
+        "expression": expression_id(compiler.COMPLETION),
+        "steps": [{"variable": "usagePayload",
+                   "expression": expression_id(compiler.PRE_DISPATCH_USAGE)}],
+        "variables": {
+            "isStreamedResponse": streaming,
+            "executionPlan": {"receipts": [receipt.model_dump(mode="json")]},
+            "executionSummaryRead": stored_response(reserved.model_dump(mode="json")),
+            "executionAttemptRead": stored_response(attempt.model_dump(mode="json")),
+            "executionReceipt": receipt.model_dump(mode="json"),
+        },
+    }
+    result = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert result["error"] == ""
+    assert result["summary"]["active_reserved_tokens"] == 0
+    assert result["summary"]["confirmed_tokens"] == 0
+    assert result["attempt"]["actual_tokens"] == 0
+    assert result["attempt"]["completion_evidence"]["source"] == "apim"
+    assert result["attempt"]["state"] == "settled"
+
+
+def test_pre_dispatch_completion_precedes_the_durable_error_event() -> None:
+    source = (ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    root = parse_policy(compiler.compose_budget_execution_parent(source, source, enabled=True))
+    error = root.find("on-error")
+    assert error is not None
+    first = list(error)[0]
+    payload = first.find(".//set-variable[@name='usagePayload']")
+    assert payload is not None and "executionNoForwardUsage" in payload.get("value", "")
+    gate = first.find("when")
+    assert gate is not None and gate.get("condition") == compiler.PRE_DISPATCH_FAILURE
+    for event in error.iter("log-to-eventhub"):
+        expression = event.text or ""
+        assert 'new JProperty("estimated", !beforeDispatch)' in expression
+        assert 'new JProperty("tokens_consumed", beforeDispatch ?' in expression
+        assert 'new JProperty("ingest_error", beforeDispatch ? (string)null :' in expression
+
+
+@pytest.mark.parametrize("section", ["inbound", "backend", "early-return"])
+@pytest.mark.parametrize("budget_mode", ["tokens", "usd"])
+def test_gateway_terminal_event_closes_both_admissions_only_before_upstream(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    section: str, budget_mode: str,
+) -> None:
+    correlation = "11111111-2222-3333-4444-555555555555"
+    model_id = UUID("90000000-0000-4000-8000-000000000004")
+    projection = BudgetPriceProjection.create(model_id, ModelPrice(
+        input_price_per_million=10, output_price_per_million=30,
+        cached_price_per_million=1, cache_write_price_per_million=20,
+    ), NOW)
+    receipts: list[dict[str, Any]] = []
+    read_states: list[tuple[dict[str, Any], str]] = []
+    for kind in ("person", "application"):
+        scope = LedgerScope(scope_type=kind, scope_id=(
+            "unit-person" if kind == "person" else "90000000-0000-4000-8000-000000000006"
+        ), period_start=NOW.date().replace(day=1))
+        admission = identity(correlation, scope=scope, model_id=str(model_id))
+        usd = budget_mode == "usd"
+        initial = summary(
+            scope=scope, budget_mode=budget_mode, token_limit=0 if usd else 1000,
+            usd_limit=Decimal("1") if usd else None,
+        )
+        reserved, attempt = reserve_ledger(
+            initial, admission, 500, NOW,
+            reserved_usd=Decimal("0.5") if usd else None,
+            price_snapshot=projection if usd else None,
+        )
+        receipt = LedgerAdmissionReceipt.model_validate({
+            "identity": admission, "epoch": EPOCH, "reserved_tokens": 500,
+            "budget_mode": budget_mode, "reserved_usd": Decimal("0.5") if usd else None,
+            "price_snapshot": projection if usd else None,
+        })
+        receipts.append(receipt.model_dump(mode="json"))
+        read_states.extend([
+            (reserved.model_dump(mode="json"), 'W/"summary"'),
+            (attempt.model_dump(mode="json"), 'W/"attempt"'),
+        ])
+    header = base64.b64encode(json.dumps(receipts).encode()).decode()
+    steps = [{"variable": "executionNoForwardUsage",
+              "expression": expression_id(compiler.PRE_DISPATCH_USAGE)}]
+    if section == "inbound":
+        steps.append({"variable": "usagePayload", "expression": expression_id(
+            '@(((JObject)context.Variables["executionNoForwardUsage"]).DeepClone())',
+        )})
+    expression = (
+        business_denial_expressions()["model_disabled"]
+        if section == "early-return" else error_event_expression()
+    )
+    case = {
+        "body": "{}", "response_status": 500,
+        "last_error": {"section": section, "source": "set-header", "reason": "invalid header"},
+        "steps": steps, "expression": expression_id(expression),
+        "variables": {
+            "executionReceiptHeader": header, "executionPlan": {"receipts": receipts},
+            "telemetryUsageId": canonical_usage_id_v2(
+                identity().gateway_profile_id, "unit-service", "managed", correlation,
+            ),
+            "telemetryNativeGatewayId": "managed", "telemetryNativeGatewayInstanceId": "managed",
+            "telemetryGatewayIsManaged": True, "telemetryApimServiceId": "unit-service",
+            "telemetryApimRegion": "unit-region", "telemetryApiRevision": "candidate",
+            "telemetryModelId": str(model_id), "telemetryUserId": "unit-person",
+            "availabilityModelId": str(model_id), "isInferenceOperation": True,
+            "apimSubscriptionId": "unit-subscription",
+            "telemetryApimSubscriptionId": "unit-subscription",
+            "hasEmployeeToken": True, "employeeName": "unit-person",
+        },
+    }
+    event = json.loads(run_cases(compiled_expressions, tmp_path, [case])[0])
+    UsageEvent.model_validate(event)
+    client = completion_client.BudgetCompletionClient(
+        "https://ledger.example", "Unit", lambda: "unit",
+    )
+    captured: list[list[dict[str, Any]]] = []
+    batch = conditional_batch
+
+    def capture(*args: Any, **kwargs: Any) -> tuple[str, bytes]:
+        captured.append([json.loads(entity[1]["Document"]) for entity in args[3]])
+        return batch(*args, **kwargs)
+
+    with (
+        patch.object(client, "_read", side_effect=read_states) as read,
+        patch.object(client, "_request", return_value=(
+            202, {"content-type": "multipart/mixed; boundary=unit"}, batch_response([204, 204]),
+        )) as write,
+        patch.object(completion_client, "conditional_batch", side_effect=capture),
+    ):
+        if section == "backend":
+            assert event["estimated"] is True and event["usage_complete"] is False
+            with pytest.raises(ValueError):
+                client.complete_event(event)
+            read.assert_not_called()
+            write.assert_not_called()
+        else:
+            assert client.complete_event(event) == 2
+            assert event["estimated"] is False and event["tokens_consumed"] == 0
+            for settled_state, settled_attempt in captured:
+                assert (
+                    settled_state["active_reserved_tokens"]
+                    == settled_state["confirmed_tokens"] == 0
+                )
+                assert Decimal(str(settled_state.get("active_reserved_usd", 0))) == 0
+                assert Decimal(str(settled_state.get("confirmed_usd", 0))) == 0
+                assert settled_attempt["actual_tokens"] == 0
+            read.side_effect = [(document, 'W/"completed"')
+                                for pair in captured for document in pair]
+            assert client.complete_event(event) == 2
+            assert write.call_count == 2
+
+
+def test_fixed_operation_keeps_admission_cancellable_until_all_inbound_work_is_ready() -> None:
+    binding = storage_routes.FixedRouteBinding.model_validate({
+        "scope": {"target_id": str(identity().gateway_profile_id),
+                  "api_id": "unit-turnstile", "gateway_id": "managed"},
+        "api_revision": "1", "table_endpoint": "https://unitstore.table.core.windows.net",
+        "table_name": "Routes", "ledger_table_endpoint": "https://unitstore.table.core.windows.net",
+        "ledger_table_name": "Ledger", "trust_binding_sha256": "a" * 64,
+        "observer_key_named_value": "observer-key",
+    })
+    policy = storage_routes.fixed_operation("responses", binding, logger_id="unit-logger")
+    root = parse_policy(policy)
+    inbound = root.find("inbound")
+    assert inbound is not None
+    children, nodes = list(inbound), list(inbound.iter())
+    deferred = inbound.find("set-variable[@name='executionDispatchDeferred']")
+    inherited = inbound.find("base")
+    assert deferred is not None and inherited is not None
+    assert deferred.get("value") == "@(true)"
+    assert children.index(deferred) < children.index(inherited)
+    authorization = children[-1].find(
+        ".//send-request[@response-variable-name='executionDispatchAuthorized']",
+    )
+    headers = inbound.findall(".//set-header[@name='x-user-name']")
+    assert authorization is not None and headers
+    assert all(nodes.index(header) < nodes.index(authorization) for header in headers)
+    assert all(nodes.index(body) < nodes.index(authorization)
+               for body in inbound.findall("set-body"))
+    url = children[-1].find(".//set-variable[@name='executionDispatchUrl']")
+    assert url is not None and "unitstore.table.core.windows.net/Ledger(" in url.get("value", "")
+    assert "__LEDGER_" not in policy and "__GATEWAY_PROFILE_ID__" not in policy
+    assert "__LOGGER_ID__" not in policy
+    admission = compiler._admission()
+    parent_auth = admission.find(
+        ".//send-request[@response-variable-name='executionDispatchAuthorized']",
+    )
+    assert parent_auth is not None
+    parents = {child: owner for owner in admission.iter() for child in owner}
+    owner = parent_auth
+    while owner in parents and "executionDispatchDeferred" not in owner.get("condition", ""):
+        owner = parents[owner]
+    assert "executionDispatchDeferred" in owner.get("condition", "")
+
+
+@pytest.mark.parametrize(("admitted", "prepared", "needed"), [
+    (True, True, True), (True, False, False), (False, True, False),
+])
+def test_dispatch_authorization_recognizes_old_and_deferred_parent_admissions(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    admitted: bool, prepared: bool, needed: bool,
+) -> None:
+    gate = compiler.budget_dispatch_authorization().find("when")
+    assert gate is not None
+    variables: dict[str, Any] = {}
+    if admitted:
+        variables["executionReceiptHeader"] = "trusted-receipts"
+    if prepared:
+        variables["executionNoForwardUsage"] = {}
+    assert run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(gate.attrib["condition"]), "variables": variables,
+    }])[0] is needed
+
+
+@pytest.mark.parametrize(("length", "allowed"), [(16_384, True), (16_388, False)])
+def test_dispatch_rejects_receipts_exceeding_the_existing_observer_transport_limit(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, length: int, allowed: bool,
+) -> None:
+    from turnstile_core.domain.ledger import LedgerDispatch
+
+    now = datetime.now(UTC)
+    scope = identity().scope.model_copy(update={"period_start": now.date().replace(day=1)})
+    receipt = LedgerAdmissionReceipt(
+        identity=identity(scope=scope, admitted_at=now), epoch=EPOCH, reserved_tokens=500,
+    )
+    dispatch = LedgerDispatch(owner=UUID(int=7), receipts=[receipt],
+                              expires_at=now + timedelta(seconds=45), updated_at=now)
+    node = compiler.budget_dispatch_authorization().find(
+        ".//set-variable[@name='executionDispatchEtag']",
+    )
+    assert node is not None
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(node.attrib["value"]),
+        "variables": {
+            "executionReceiptHeader": "A" * length,
+            "executionDispatchInitial": dispatch.model_dump(mode="json"),
+            "executionDispatchRead": stored_response(dispatch.model_dump(mode="json")),
+        },
+    }])[0]
+    assert result == ('W/"unit"' if allowed else "")
+
+
+@pytest.mark.parametrize("display", [
+    "\u6f14\u793a \u00b7 \u666e\u901a\u5458\u5de5", "A+B 100%", "line\r\nbreak",
+])
+def test_observer_display_header_is_http_safe_without_encoding_admission_identity(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, display: str,
+) -> None:
+    headers = ET.Element("inbound")
+    storage_routes.observer_headers(headers)
+    value = headers.find("./set-header[@name='x-user-name']/value")
+    assert value is not None and value.text is not None
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(value.text),
+        "variables": {"telemetryUser": display},
+    }])[0]
+    assert result == quote(display, safe="")
+    assert result.isascii() and "\r" not in result and "\n" not in result
+    for name in ("x-user-id", "x-model-id", "x-turnstile-budget-execution"):
+        identity_header = headers.find(f"./set-header[@name='{name}']/value")
+        assert identity_header is not None
+        assert "EscapeDataString" not in (identity_header.text or "")
+
+
+@pytest.mark.parametrize("budget_mode", ["tokens", "usd"])
+def test_native_unused_proof_persists_and_refunds_once_without_rewriting_history(
+    pricing_postgres: tuple[str, Event], budget_mode: str,
+) -> None:
+    from uuid import uuid4
+
+    from turnstile_core.domain.ledger import LedgerDispatch
+    from turnstile_core.domain.models import ReservationTerminalEvidence
+    from turnstile_core.ingestion.processor import CoefficientResolver, UsageProcessor
+    from turnstile_core.persistence.repository import PostgreSqlOpsDbProxy
+    from turnstile_core.services.budget_settlement import BudgetSettlementService
+
+    info, _waiting = pricing_postgres
+    repository = PostgreSqlOpsDbProxy(info)
+    scope = identity().scope.model_copy(update={"scope_id": "unused-" + uuid4().hex})
+    request = identity("unused-" + uuid4().hex, scope=scope, model_id=str(UUID(int=4)))
+    price = BudgetPriceProjection.create(UUID(int=4), ModelPrice(
+        input_price_per_million=10, output_price_per_million=30,
+        cached_price_per_million=1, cache_write_price_per_million=20,
+    ), NOW)
+    usd = budget_mode == "usd"
+    initial = summary(
+        scope=scope, budget_mode=budget_mode, token_limit=0 if usd else 1000,
+        usd_limit=Decimal("1") if usd else None,
+    )
+    current, attempt = reserve_ledger(
+        initial, request, 500, NOW, reserved_usd=Decimal("0.5") if usd else None,
+        price_snapshot=price if usd else None,
+    )
+    receipt = LedgerAdmissionReceipt.model_validate({
+        "identity": request, "epoch": EPOCH, "reserved_tokens": 500,
+        **({"budget_mode": "usd", "reserved_usd": Decimal("0.5"),
+            "price_snapshot": price} if usd else {}),
+    })
+    try:
+        with repository._connection() as connection:
+            connection.execute(
+                "INSERT INTO gateway_profile(id,name,implementation) VALUES(%s,%s,'apim') "
+                "ON CONFLICT DO NOTHING", (request.gateway_profile_id, "Unused proof test"),
+            )
+            connection.execute(
+                """INSERT INTO budget_execution_scope (
+                   scope_type,scope_id,period_start,epoch,state,admitted_after,legacy_fence_verified_at
+                   ) VALUES ('person',%s,%s,%s,'active',%s,%s)""",
+                (scope.scope_id, scope.period_start, EPOCH, NOW, NOW),
+            )
+        repository.register_budget_dispatch(LedgerDispatch(
+            owner=uuid4(), caller_request_id=request.correlation_id, receipts=[receipt],
+            state="dispatching", expires_at=NOW + timedelta(seconds=45), updated_at=NOW,
+        ))
+        processor = UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True)
+        record = processor.normalize({
+            "id": request.correlation_id, "ts": NOW.isoformat(),
+            "request_id": request.correlation_id, "correlation_id": request.correlation_id,
+            "model_id": request.model_id, "model": "unit-model", "provider": "microsoft_foundry",
+            "user_id": scope.scope_id, "user": scope.scope_id,
+            "status": "500", "status_code": 500, "estimated": True,
+            "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0,
+            "turn_index": 1, "latency_ms": 100,
+            "ingest_source": "eventhub", "ingest_error": "apim_policy_error",
+        })
+        assert record is not None
+        repository.write_token_usage(record)
+        with repository._connection() as connection:
+            connection.execute(
+                "UPDATE budget_execution_attempt SET usage_id=%s WHERE scope_id=%s",
+                (record.id, scope.scope_id),
+            )
+            original = connection.execute(
+                "SELECT to_jsonb(usage) AS document FROM token_usage usage WHERE id=%s",
+                (record.id,),
+            ).fetchone()
+        assert original is not None
+        observed = ReservationTerminalEvidence(
+            correlation_id=request.correlation_id, observed_at=NOW + timedelta(seconds=1),
+            status_code=500, last_error_section="inbound", last_error_source="set-header",
+        )
+        repository.record_budget_completion(receipt, None, terminal_usage=observed)
+        repository.record_budget_completion(receipt, None, terminal_usage=observed)
+        with repository._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM budget_settlement_task WHERE scope_id=%s", (scope.scope_id,),
+            ).fetchall()
+        assert len(rows) == 1
+        assert (rows[0]["evidence_rank"], rows[0]["revision"], rows[0]["total_tokens"]) == (2, 1, 0)
+        assert rows[0]["actual_usd"] == (Decimal(0) if usd else None)
+
+        def apply(charge: LedgerCharge) -> tuple[LedgerSummary, LedgerAttempt]:
+            nonlocal current, attempt
+            current, attempt = settle_ledger(current, attempt, charge, datetime.now(UTC))
+            return current, attempt
+
+        ledger = Mock()
+        ledger.settle.side_effect = apply
+        settlement = BudgetSettlementService(repository, ledger)
+        assert settlement.drain(record.id, limit=1) == 1
+        assert settlement.drain(record.id, limit=1) == 0
+        assert current.active_reserved_tokens == current.confirmed_tokens == 0
+        assert current.active_reserved_usd == current.confirmed_usd == 0
+        with repository._connection() as connection:
+            retained = connection.execute(
+                "SELECT to_jsonb(usage) AS document FROM token_usage usage WHERE id=%s",
+                (record.id,),
+            ).fetchone()
+            task = connection.execute(
+                "SELECT revision,applied_revision FROM budget_settlement_task WHERE scope_id=%s",
+                (scope.scope_id,),
+            ).fetchone()
+        assert retained == original
+        assert task is not None and task["revision"] == task["applied_revision"] == 1
+    finally:
+        repository.close()
+
+
 @pytest.mark.parametrize("actual", [0, 100, 1200])
 def test_csharp_reservation_and_completion_match_domain_math(
     compiled_expressions: tuple[Path, str],
@@ -2586,7 +3030,9 @@ def test_analysis_precedes_every_reservation_and_dispatch_authorization() -> Non
     )
     header = root.find(".//set-variable[@name='executionReceiptHeader']")
     assert authorization is not None and header is not None
-    assert nodes.index(authorization) < nodes.index(header)
+    reservations = root.findall(".//send-request[@response-variable-name='executionWrite']")
+    assert reservations and all(nodes.index(write) < nodes.index(header) for write in reservations)
+    assert nodes.index(header) < nodes.index(authorization)
     assert authorization.find("set-header[@name='If-Match']") is not None
     assert len(root.findall(".//set-variable[@name='executionReservation']")) == 2
 

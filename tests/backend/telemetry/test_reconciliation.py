@@ -105,9 +105,12 @@ def _terminal_payload(rows: list[list[Any]]) -> dict[str, Any]:
                         "PromptTokens",
                         "CompletionTokens",
                         "TotalTokens",
+                        "LastErrorSection",
+                        "LastErrorSource",
+                        "BackendResponseCode",
                     )
                 ],
-                "rows": rows,
+                "rows": [row + [None, None, None] if len(row) == 7 else row for row in rows],
             }
         ]
     }
@@ -130,6 +133,31 @@ def test_terminal_evidence_preserves_exact_and_partial_usage() -> None:
     assert not items[2].has_exact_usage
     assert not items[3].has_exact_usage
     assert _parse_terminal_rows(_terminal_payload([])) == []
+
+
+@pytest.mark.parametrize(("section", "source", "backend", "tokens", "unused"), [
+    ("inbound", "set-header", None, [None, None, None], True),
+    ("inbound", "set-header[18]", None, [None, None, None], True),
+    ("inbound", "set-body", None, [0, 0, 0], True),
+    ("backend", "forward-request", None, [None, None, None], False),
+    ("outbound", "set-header", 200, [None, None, None], False),
+    ("inbound", "set-header", 200, [None, None, None], False),
+    ("inbound", "send-request", None, [None, None, None], False),
+    ("inbound", "send-request[1]", None, [0, 0, 0], False),
+    ("inbound", "forward-request[1]", None, [0, 0, 0], False),
+    (None, "set-header", None, [None, None, None], False),
+    ("inbound", None, None, [None, None, None], False),
+    ("inbound", "set-header", None, [10, 5, 15], False),
+])
+def test_terminal_evidence_proves_an_unused_request_only_from_native_pre_dispatch_failure(
+    section: str | None, source: str | None, backend: int | None,
+    tokens: list[int | None], unused: bool,
+) -> None:
+    evidence = _parse_terminal_rows(_terminal_payload([[
+        "stopped", NOW.isoformat(), 500, "ExpressionValueValidationFailure",
+        *tokens, section, source, backend,
+    ]]))[0]
+    assert evidence.is_pre_dispatch_failure is unused
 
 
 @pytest.mark.parametrize(
@@ -201,6 +229,7 @@ def test_terminal_evidence_client_batches_and_does_not_accept_partial_http_succe
     query = json.loads(requests[0].content)["query"]
     assert '| where ApiId == "api\\"name"' in query
     assert 'dynamic(["first", "second"])' in query
+    assert "TimeGenerated + max_of(coalesce(tolong(TotalTime), 0), 0) * 1ms" in query
 
 
 class RecordingUsageLog:

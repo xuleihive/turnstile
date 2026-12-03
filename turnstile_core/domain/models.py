@@ -1105,6 +1105,9 @@ class ReservationTerminalEvidence(StrictModel):
     observed_at: datetime
     status_code: int | None = Field(default=None, ge=0, le=599, strict=True)
     last_error_reason: str | None = Field(default=None, max_length=255)
+    last_error_section: str | None = Field(default=None, max_length=64)
+    last_error_source: str | None = Field(default=None, max_length=128)
+    backend_response_code: int | None = Field(default=None, ge=0, le=599, strict=True)
     prompt_tokens: int | None = Field(default=None, ge=0, strict=True)
     completion_tokens: int | None = Field(default=None, ge=0, strict=True)
     total_tokens: int | None = Field(default=None, ge=0, strict=True)
@@ -1119,6 +1122,18 @@ class ReservationTerminalEvidence(StrictModel):
         )
 
     @property
+    def has_dispatched_usage(self) -> bool:
+        """Positive primary-backend usage; diagnostic zeros do not prove completion."""
+        return (
+            self.has_exact_usage
+            and self.total_tokens is not None
+            and self.total_tokens > 0
+            and self.backend_response_code is not None
+            and 200 <= self.backend_response_code < 300
+            and self.last_error_section != "inbound"
+        )
+
+    @property
     def is_terminal_zero(self) -> bool:
         return (
             self.status_code is not None
@@ -1127,6 +1142,20 @@ class ReservationTerminalEvidence(StrictModel):
                 value in (None, 0)
                 for value in (self.prompt_tokens, self.completion_tokens, self.total_tokens)
             )
+        )
+
+    @property
+    def is_pre_dispatch_failure(self) -> bool:
+        source = (self.last_error_source or "").split("[", 1)[0]
+        return (
+            self.status_code is not None and self.status_code >= 400
+            and self.last_error_section == "inbound"
+            and bool(source)
+            and source not in {"send-request", "forward-request"}
+            and self.backend_response_code is None
+            and all(value in (None, 0) for value in (
+                self.prompt_tokens, self.completion_tokens, self.total_tokens,
+            ))
         )
 
 

@@ -42,7 +42,7 @@ from turnstile_core.domain.ledger import (
     transition_ledger_attempt,
     update_ledger_policy,
 )
-from turnstile_core.domain.models import ModelPrice
+from turnstile_core.domain.models import ModelPrice, ReservationTerminalEvidence
 from turnstile_core.integrations.atomic_ledger import AtomicTableLedger, LedgerUnavailable
 from turnstile_core.integrations.budget_completion import BudgetCompletionClient
 from turnstile_core.integrations.table_batch import (
@@ -886,6 +886,140 @@ def test_completion_recovery_failure_does_not_invent_evidence() -> None:
     ledger.read_attempt.side_effect = TimeoutError()
     assert BudgetRecoveryService(repository, ledger).completions() == 0
     repository.record_budget_completion.assert_called_once_with(receipt, None)
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"status_code": 500, "last_error_section": "inbound",
+      "last_error_source": "set-header"}, True),
+    ({"status_code": 500, "last_error_section": "backend",
+      "last_error_source": "forward-request"}, False),
+    ({"status_code": 200, "backend_response_code": 200,
+      "prompt_tokens": 70, "completion_tokens": 30, "total_tokens": 100}, True),
+    ({"status_code": 500, "last_error_section": "outbound", "last_error_source": "set-header",
+      "backend_response_code": 200, "prompt_tokens": 70,
+      "completion_tokens": 30, "total_tokens": 100}, True),
+    ({"status_code": 500, "last_error_section": "inbound", "last_error_source": "set-header",
+      "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, False),
+    ({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}, False),
+    ({"status_code": 500, "last_error_section": "backend", "last_error_source": "forward-request",
+      "backend_response_code": 500, "prompt_tokens": 0,
+      "completion_tokens": 0, "total_tokens": 0}, False),
+    ({"status_code": 200, "backend_response_code": 200,
+      "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}, False),
+    ({"status_code": 500, "last_error_section": "inbound",
+      "last_error_source": "send-request[5]"}, False),
+    ({"status_code": 500, "last_error_section": "inbound",
+      "last_error_source": "forward-request[1]"}, False),
+    ({"status_code": 500, "prompt_tokens": 70}, False),
+])
+def test_completion_recovers_trusted_gateway_facts_without_inventing_usage_buckets(
+    fields: dict[str, Any], expected: bool,
+) -> None:
+    repository, ledger, terminal_log = Mock(), Mock(), Mock()
+    _, attempt = reserve_ledger(summary(), identity(), 500, NOW)
+    receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=500)
+    observed = ReservationTerminalEvidence(
+        correlation_id=identity().correlation_id, observed_at=NOW + timedelta(seconds=1), **fields,
+    )
+    repository.pending_budget_completions.return_value = [receipt]
+    ledger.read_attempt.return_value = attempt
+    terminal_log.fetch_correlations.return_value = [observed]
+    result = BudgetRecoveryService(repository, ledger, terminal_log=terminal_log).completions()
+    assert result == int(expected)
+    if expected:
+        repository.record_budget_completion.assert_called_once_with(
+            receipt, None, terminal_usage=observed,
+        )
+    else:
+        repository.record_budget_completion.assert_called_once_with(receipt, None)
+    ledger.complete.assert_not_called()
+    ledger.settle.assert_not_called()
+
+
+def test_missing_gateway_evidence_is_not_retried_or_replaced_with_zero() -> None:
+    repository, ledger, terminal_log = Mock(), Mock(), Mock()
+    _, attempt = reserve_ledger(summary(), identity(), 500, NOW)
+    receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=500)
+    repository.pending_budget_completions.return_value = [receipt, receipt]
+    ledger.read_attempt.return_value = attempt
+    terminal_log.fetch_correlations.side_effect = TimeoutError()
+    assert BudgetRecoveryService(repository, ledger, terminal_log=terminal_log).completions() == 0
+    terminal_log.fetch_correlations.assert_called_once()
+    assert repository.record_budget_completion.call_count == 2
+    assert all(call.args == (receipt, None)
+               for call in repository.record_budget_completion.call_args_list)
+    ledger.complete.assert_not_called()
+
+
+@pytest.mark.parametrize("budget_mode", ["tokens", "usd"])
+def test_sql_pre_dispatch_recovery_preserves_admission_and_queues_a_zero_charge(
+    budget_mode: str,
+) -> None:
+    connection, context = MagicMock(), MagicMock()
+    context.__enter__.return_value = connection
+    request = identity()
+    values: dict[str, Any] = {}
+    if budget_mode == "usd":
+        model_id = UUID("90000000-0000-4000-8000-000000000004")
+        request = identity(model_id=str(model_id))
+        values = {
+            "budget_mode": "usd", "reserved_usd": Decimal("0.5"),
+            "price_snapshot": BudgetPriceProjection.create(model_id, ModelPrice(
+                input_price_per_million=10, output_price_per_million=30,
+                cached_price_per_million=1, cache_write_price_per_million=20,
+            ), NOW),
+        }
+    receipt = LedgerAdmissionReceipt(identity=request, epoch=EPOCH, reserved_tokens=500, **values)
+    connection.execute.return_value.fetchone.return_value = {
+        "identity": request.model_dump(mode="json"), "epoch": EPOCH, "reserved_tokens": 500,
+    }
+    evidence = ReservationTerminalEvidence(
+        correlation_id=request.correlation_id, observed_at=NOW + timedelta(seconds=1),
+        status_code=500, last_error_section="inbound", last_error_source="set-header",
+    )
+    repository = PostgreSqlBudgetExecutionMixin()
+    with patch.object(repository, "_connection", return_value=context):
+        repository.record_budget_completion(receipt, None, terminal_usage=evidence)
+    queue = next(call for call in connection.execute.call_args_list
+                 if "queue_budget_execution_evidence" in call.args[0])
+    assert queue.args[1][0].startswith("rejection:pre-dispatch:")
+    assert json.loads(queue.args[1][0].split(":", 3)[3]) == [500, "inbound", "set-header", None]
+    assert queue.args[1][1:3] == (2, 0)
+    assert queue.args[1][3] == evidence.observed_at
+    assert queue.args[1][4:] == (
+        receipt.identity.scope.scope_type, receipt.identity.scope.scope_id,
+        receipt.identity.scope.period_start, receipt.identity.attempt_key,
+    )
+
+
+def test_gateway_recovery_cannot_queue_another_requests_or_unknown_outcome() -> None:
+    repository = PostgreSqlBudgetExecutionMixin()
+    receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=500)
+    cases: list[dict[str, Any]] = [
+        {"correlation_id": "another-request", "last_error_section": "inbound",
+         "last_error_source": "set-header"},
+        {"correlation_id": identity().correlation_id, "last_error_section": "backend",
+         "last_error_source": "forward-request"},
+        {"correlation_id": identity().correlation_id, "last_error_section": "backend",
+         "last_error_source": "forward-request", "backend_response_code": 500,
+         "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        {"correlation_id": identity().correlation_id, "last_error_section": "inbound",
+         "last_error_source": "set-header",
+         "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        {"correlation_id": identity().correlation_id,
+         "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        {"correlation_id": identity().correlation_id, "last_error_section": "inbound",
+         "last_error_source": "send-request[5]"},
+        {"correlation_id": identity().correlation_id, "last_error_section": "inbound",
+         "last_error_source": "forward-request[1]"},
+    ]
+    for fields in cases:
+        evidence = ReservationTerminalEvidence.model_validate({
+            "observed_at": NOW + timedelta(seconds=1), "status_code": 500, **fields,
+        })
+        with pytest.raises(ValueError), patch.object(repository, "_connection") as connect:
+            repository.record_budget_completion(receipt, None, terminal_usage=evidence)
+        connect.assert_not_called()
 
 
 def test_execution_balance_does_not_fall_back_to_legacy_for_wrong_epoch() -> None:

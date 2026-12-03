@@ -40,10 +40,12 @@ from ..domain.storage_routes import (
 from .apim_control_plane_contract import PolicyCompilationError
 from .apim_policy_components import (
     NATIVE_STREAM_REQUEST,
+    OBSERVER_DISPLAY_ENCODING_HEADER,
     component_digest,
     encode_policy_xml,
     expression_token_spans,
     expression_tokens,
+    observer_display_header_value,
     parse_policy,
     policy_document_digest,
     serialize_policy,
@@ -1785,6 +1787,7 @@ POOL_RATE_LIMITED_BODY = canonical_document({"type": "error", "error": {
 
 
 def observer_headers(parent: ET.Element) -> None:
+    header_value(parent, OBSERVER_DISPLAY_ENCODING_HEADER, "percent-v1")
     for name, value in (
         ("x-turnstile-correlation-id", "@(context.RequestId.ToString())"),
         ("x-turnstile-event-schema-version", "2"),
@@ -1803,7 +1806,7 @@ def observer_headers(parent: ET.Element) -> None:
             '@(new Uri((string)JObject.Parse((string)context.Variables["routeContent"])["connection"]["origin"]).Host)',
         ),
     ):
-        header_value(parent, name, value)
+        header_value(parent, name, observer_display_header_value(name, value))
     for name, variable_name in {
         "x-request-id": "callerRequestId",
         "x-org-name": "telemetryOrganization",
@@ -1835,7 +1838,9 @@ def observer_headers(parent: ET.Element) -> None:
         "x-turnstile-application-actor-id": "telemetryApplicationActorId",
     }.items():
         header_value(
-            parent, name, f'@(context.Variables.GetValueOrDefault<string>("{variable_name}", ""))'
+            parent, name, observer_display_header_value(
+                name, f'@(context.Variables.GetValueOrDefault<string>("{variable_name}", ""))',
+            ),
         )
 
 
@@ -1859,6 +1864,7 @@ def fixed_operation(
         )
         variable(inbound, "turnstileRouterEngineVersion", "@(2)")
         inbound.append(router_inbound)
+    variable(inbound, "executionDispatchDeferred", "@(true)")
     ET.SubElement(inbound, "base")
     if operation == "images-generations" and binding.image_limits is None:
         deny(inbound, "@(true)", "route_image_capacity_unavailable")
@@ -2037,6 +2043,26 @@ def fixed_operation(
     header_value(candidate, "x-turnstile-route-version", '@((string)JObject.Parse((string)context.Variables["routeHead"])["approval"]["route_version"])')
     if binding.pool_enabled:
         header_value(candidate, "x-turnstile-route-member", '@(context.Variables.GetValueOrDefault<string>("routeCandidateMember", ""))')
+    from .apim_budget_execution import budget_dispatch_authorization, complete_pre_dispatch_return
+
+    complete_pre_dispatch_return(
+        inbound, logger_id=logger_id, gateway_profile_id=binding.scope.target_id,
+    )
+    authorization = budget_dispatch_authorization({
+        "__LEDGER_TABLE_ENDPOINT__": binding.ledger_table_endpoint,
+        "__LEDGER_TABLE_NAME__": binding.ledger_table_name,
+        "__LOGGER_ID__": logger_id,
+        "__GATEWAY_PROFILE_ID__": binding.scope.target_id,
+    })
+    authorized = authorization.find(".//send-request[@response-variable-name='executionDispatchAuthorized']")
+    if authorized is None:
+        raise PolicyCompilationError("Fixed route dispatch authorization is missing")
+    dispatch_parent = next(node for node in authorization.iter() if authorized in list(node))
+    dispatch_parent.insert(list(dispatch_parent).index(authorized), route_dispatch_guard())
+    complete_pre_dispatch_return(
+        authorization, logger_id=logger_id, gateway_profile_id=binding.scope.target_id,
+    )
+    inbound.append(authorization)
     ET.SubElement(ET.SubElement(root, "on-error"), "base")
     return serialize_policy(root)
 
@@ -2486,6 +2512,22 @@ def upgrade_fixed_program_parent(
         ) if root.find("inbound/set-variable[@name='imageGenerationPolicyVersion']") is not None
         else canonical_parent
     )
+    on_error = root.find("on-error")
+    expected_error = outcome_template.find("on-error")
+    assert on_error is not None and expected_error is not None
+    declarations = [
+        node for node in on_error
+        if node.find("./when/set-variable[@name='usagePayload']") is not None
+    ]
+    expected_declarations = [
+        node for node in expected_error
+        if node.find("./when/set-variable[@name='usagePayload']") is not None
+    ]
+    if len(declarations) > 1 or len(expected_declarations) != 1:
+        raise PolicyCompilationError("Fixed program upgrade pre-dispatch completion is ambiguous")
+    for node in declarations:
+        on_error.remove(node)
+    on_error.insert(0, deepcopy(expected_declarations[0]))
     usage_nodes = root.findall("./outbound//set-variable[@name='usagePayload']")
     expected_usage = outcome_template.findall("./outbound//set-variable[@name='usagePayload']")
     if len(usage_nodes) != len(expected_usage):

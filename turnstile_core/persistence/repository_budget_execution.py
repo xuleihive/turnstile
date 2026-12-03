@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from datetime import UTC, date, datetime
@@ -10,7 +12,12 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 
 from ..domain.application_access import UsageApplicationAttribution
-from ..domain.budget_completion import utc_time, validate_completion, validate_terminal_observation
+from ..domain.budget_completion import (
+    exact_integer,
+    utc_time,
+    validate_completion,
+    validate_terminal_observation,
+)
 from ..domain.gateway_targets import UsageGatewayAttribution, UsageGatewayAttributionSource
 from ..domain.ledger import (
     BudgetReservationResolution,
@@ -25,7 +32,7 @@ from ..domain.ledger import (
     LedgerScopeSeed,
     LedgerSettlementTask,
 )
-from ..domain.models import TokenUsageRecord
+from ..domain.models import ReservationTerminalEvidence, TokenUsageRecord
 
 _ADMISSION_UPSERT = """
 INSERT INTO budget_execution_attempt (
@@ -557,10 +564,34 @@ class PostgreSqlBudgetExecutionMixin:
         self,
         receipt: LedgerAdmissionReceipt,
         completion: dict[str, Any] | None,
+        *, terminal_usage: ReservationTerminalEvidence | None = None,
     ) -> None:
         identity, scope = receipt.identity, receipt.identity.scope
         key = (scope.scope_type, scope.scope_id, scope.period_start, identity.attempt_key)
         evidence = validate_completion(completion) if completion is not None else None
+        recovered: tuple[str, int, int, datetime] | None = None
+        if terminal_usage is not None:
+            if (evidence is not None
+                    or terminal_usage.correlation_id != identity.correlation_id
+                    or not identity.admitted_at <= terminal_usage.observed_at <= datetime.now(UTC)):
+                raise ValueError("Gateway completion does not match its original admission")
+            digest = hashlib.sha256(terminal_usage.model_dump_json().encode()).hexdigest()
+            if terminal_usage.is_pre_dispatch_failure:
+                proof = json.dumps([
+                    terminal_usage.status_code, terminal_usage.last_error_section,
+                    terminal_usage.last_error_source, terminal_usage.backend_response_code,
+                ], separators=(",", ":"), ensure_ascii=False)
+                recovered = (
+                    "rejection:pre-dispatch:" + digest + ":" + proof,
+                    2, 0, terminal_usage.observed_at,
+                )
+            elif receipt.budget_mode == "tokens" and terminal_usage.has_dispatched_usage:
+                recovered = (
+                    "gateway-usage:" + digest, 3,
+                    exact_integer(terminal_usage.total_tokens), terminal_usage.observed_at,
+                )
+            else:
+                raise ValueError("Gateway outcome does not prove a charge or an unused admission")
         with self._connection() as connection, connection.transaction():
             current = connection.execute(
                 """SELECT identity, epoch, reserved_tokens FROM budget_execution_attempt
@@ -575,17 +606,20 @@ class PostgreSqlBudgetExecutionMixin:
                 or current["reserved_tokens"] != receipt.reserved_tokens
             ):
                 raise ValueError("Recovered completion does not match its registered admission")
-            if evidence is not None:
-                rejected = "rejection" in evidence
+            if evidence is not None or recovered is not None:
+                if recovered is None:
+                    assert evidence is not None
+                    rejected = "rejection" in evidence
+                    recovered = (
+                        ("rejection:" if rejected else "completion:") + identity.attempt_key,
+                        2 if rejected else 3, evidence["total_tokens"], evidence["observed_at"],
+                    )
                 connection.execute(
                     """SELECT queue_budget_execution_evidence(execution, %s, %s::smallint, %s, %s)
                        FROM budget_execution_attempt execution WHERE scope_type = %s
                        AND scope_id = %s AND period_start = %s AND attempt_key = %s""",
                     (
-                        ("rejection:" if rejected else "completion:") + identity.attempt_key,
-                        2 if rejected else 3,
-                        evidence["total_tokens"],
-                        evidence["observed_at"],
+                        *recovered,
                         *key,
                     ),
                 )

@@ -7,16 +7,17 @@ from copy import deepcopy
 from uuid import UUID
 from xml.etree import ElementTree as ET
 
+from ..domain.budget_completion import MAX_EXECUTION_RECEIPT_HEADER
 from ..domain.budget_delegation import BudgetDelegationTrust
 from ..domain.image_profiles import ImageGenerationProfile
 from .apim_control_plane_contract import PolicyCompilationError
 from .apim_policy_components import (
-  TEXT_CONDITION,
-  _image_usage,
-  component_digest,
-  parse_policy,
-  serialize_policy,
-  validate_parent_policy,
+    TEXT_CONDITION,
+    _image_usage,
+    component_digest,
+    parse_policy,
+    serialize_policy,
+    validate_parent_policy,
 )
 
 VERSION = 2
@@ -1556,7 +1557,7 @@ def _usd_price_read(parent: ET.Element) -> None:
 
 def _cancel_preparing(parent: ET.Element) -> None:
     branch = ET.SubElement(ET.SubElement(parent, "choose"), "when", {"condition":
-        '@(context.Variables.ContainsKey("executionDispatch") && context.Variables.ContainsKey("executionCoordinatorPartition"))'})
+        '@(context.Variables.ContainsKey("executionDispatchInitial") && context.Variables.ContainsKey("executionCoordinatorPartition"))'})
     _variable(branch, "executionCancelUrl", '''@{
       return "__LEDGER_TABLE_ENDPOINT__/__LEDGER_TABLE_NAME__(PartitionKey=\\u0027" + Uri.EscapeDataString(
         ((string)context.Variables["executionCoordinatorPartition"]).Replace("\\u0027", "\\u0027\\u0027")) + "\\u0027,RowKey=\\u0027" +
@@ -1569,7 +1570,7 @@ def _cancel_preparing(parent: ET.Element) -> None:
         if (response == null || response.StatusCode != 200) { return ""; }
         var entity = response.Body.As<JObject>(preserveContent: true);
         var stored = JObject.Parse((string)entity["Document"]);
-        var owner = JObject.Parse(((JObject)context.Variables["executionDispatch"]).ToString(Newtonsoft.Json.Formatting.None));
+        var owner = JObject.Parse(((JObject)context.Variables["executionDispatchInitial"]).ToString(Newtonsoft.Json.Formatting.None));
         if ((string)stored["state"] != "preparing" || !JToken.DeepEquals(stored, owner)) { return ""; }
         var etag = response.Headers.GetValueOrDefault("ETag", (string)entity["odata.etag"] ?? "");
         return string.IsNullOrWhiteSpace(etag) || etag == "*" || etag.Contains("\\r") || etag.Contains("\\n") ? "" : etag;
@@ -1610,6 +1611,7 @@ def pre_dispatch_denial_event(
   gateway_profile_id: str = "__GATEWAY_PROFILE_ID__",
   request_source: str | None = None,
 ) -> ET.Element:
+    """Emit only before model forwarding; admitted local returns prove zero usage."""
     values = {
         "id": "id", "event_schema_version": "known ? 2 : 1",
         "usage_id": "known ? id : null", "usage_event_source": '"apim"',
@@ -1655,6 +1657,10 @@ def pre_dispatch_denial_event(
       }
       var subscription = context.Variables.GetValueOrDefault<string>("telemetryApimSubscriptionId", "");
       if (!string.IsNullOrEmpty(subscription)) { eventData["apim_subscription_id"] = subscription; }
+      var stopped = context.Variables.GetValueOrDefault<JObject>("executionNoForwardUsage", null);
+      if (context.Variables.ContainsKey("executionReceiptHeader") && stopped != null) {
+        foreach (var field in stopped.Properties()) { eventData[field.Name] = field.Value.DeepClone(); }
+      }
       return eventData.ToString(Newtonsoft.Json.Formatting.None);
     }""".replace(
       "__DENIAL_SOURCE__",
@@ -1667,6 +1673,30 @@ def pre_dispatch_denial_event(
         ),
     )
     return event
+
+
+def complete_pre_dispatch_return(
+    inbound: ET.Element, *, logger_id: str, gateway_profile_id: str,
+) -> None:
+    parents = {child: owner for owner in inbound.iter() for child in owner}
+    for response in list(inbound.iter("return-response")):
+        owner = parents[response]
+        if owner.find("log-to-eventhub") is not None:
+            continue
+        status = response.find("set-status")
+        if status is None:
+            raise PolicyCompilationError("Pre-dispatch return requires an explicit status")
+        code = status.attrib["code"]
+        guard = ET.Element("choose")
+        branch = ET.SubElement(guard, "when", {
+            "condition": '@(context.Variables.ContainsKey("executionReceiptHeader"))',
+        })
+        branch.append(pre_dispatch_denial_event(
+            code[2:-1] if code.startswith("@(") else code,
+            {"error_message": '"Gateway returned before forwarding"'},
+            logger_id=logger_id, gateway_profile_id=gateway_profile_id,
+        ))
+        owner.insert(list(owner).index(response), guard)
 
 
 def _deny(
@@ -1815,6 +1845,73 @@ def _native_count(parent: ET.Element) -> None:
             request, "set-body"
         ).text = '@(((JObject)context.Variables["executionCountPlan"])["payload"].ToString(Newtonsoft.Json.Formatting.None))'
     _variable(enabled, "executionPlan", NATIVE_COUNT_APPLY)
+
+
+def budget_dispatch_authorization(bindings: Mapping[str, str] | None = None) -> ET.Element:
+    root = ET.Element("choose")
+    # Older parents emit receipts only after authorization.
+    branch = ET.SubElement(root, "when", {
+        "condition": '@(context.Variables.ContainsKey("executionReceiptHeader") && context.Variables.ContainsKey("executionNoForwardUsage"))',
+    })
+    _variable(
+        branch, "executionDispatchUrl",
+        """@{
+      return "__LEDGER_TABLE_ENDPOINT__/__LEDGER_TABLE_NAME__(PartitionKey=\\u0027" + Uri.EscapeDataString(
+        ((string)context.Variables["executionCoordinatorPartition"]).Replace("\\u0027", "\\u0027\\u0027")) + "\\u0027,RowKey=\\u0027" +
+        Uri.EscapeDataString("D|" + (string)((JObject)context.Variables["executionPlan"])["attempt_key"]) + "\\u0027)";
+    }""",
+    )
+    _send(branch, "executionDispatchRead", "GET", '@((string)context.Variables["executionDispatchUrl"])')
+    _variable(
+        branch, "executionDispatchEtag",
+        """@{
+      try {
+        if (context.Variables.GetValueOrDefault<string>("executionReceiptHeader", "").Length > __RECEIPT_HEADER_LIMIT__) { return ""; }
+        var response = (IResponse)context.Variables["executionDispatchRead"];
+        if (response == null || response.StatusCode != 200) { return ""; }
+        var entity = response.Body.As<JObject>(preserveContent: true);
+        var stored = JObject.Parse((string)entity["Document"]);
+        var initial = JObject.Parse(((JObject)context.Variables["executionDispatchInitial"])
+          .ToString(Newtonsoft.Json.Formatting.None));
+        if (!JToken.DeepEquals(stored, initial) || new DateTimeOffset(stored["expires_at"].Value<DateTime>()) <= DateTimeOffset.UtcNow) { return ""; }
+        var etag = response.Headers.GetValueOrDefault("ETag", (string)entity["odata.etag"] ?? "");
+        return etag == "*" || etag.Contains("\\r") || etag.Contains("\\n") ? "" : etag;
+      } catch { return ""; }
+    }""".replace("__RECEIPT_HEADER_LIMIT__", str(MAX_EXECUTION_RECEIPT_HEADER)),
+    )
+    _deny(
+        branch, '@(string.IsNullOrEmpty((string)context.Variables["executionDispatchEtag"]))',
+        f'@(context.Variables.GetValueOrDefault<string>("executionReceiptHeader", "").Length > {MAX_EXECUTION_RECEIPT_HEADER} ? "budget_receipt_too_large" : "budget_dispatch_unconfirmed")',
+        cancel_preparing=True,
+    )
+    _send(
+        branch, "executionDispatchAuthorized", "PUT",
+        '@((string)context.Variables["executionDispatchUrl"])',
+        etag='@((string)context.Variables["executionDispatchEtag"])',
+        body="""@{
+      var plan = (JObject)((JObject)context.Variables["executionDispatch"]).DeepClone();
+      plan["state"] = "dispatching"; plan["updated_at"] = DateTime.UtcNow.ToString("o");
+      return new JObject(new JProperty("PartitionKey", (string)context.Variables["executionCoordinatorPartition"]),
+        new JProperty("RecoveryPending", true),
+        new JProperty("RowKey", "D|" + (string)((JObject)context.Variables["executionPlan"])["attempt_key"]),
+        new JProperty("Document", plan.ToString(Newtonsoft.Json.Formatting.None))).ToString(Newtonsoft.Json.Formatting.None);
+    }""",
+    )
+    _deny(
+        branch,
+        '@(context.Variables.GetValueOrDefault<IResponse>("executionDispatchAuthorized", null) == null || ((IResponse)context.Variables["executionDispatchAuthorized"]).StatusCode != 204)',
+        "budget_dispatch_unconfirmed", cancel_preparing=True,
+    )
+    if bindings is not None:
+        for node in root.iter():
+            for name, value in list(node.attrib.items()):
+                for token, bound in bindings.items():
+                    value = value.replace(token, bound)
+                node.set(name, value)
+            if node.text is not None:
+                for token, bound in bindings.items():
+                    node.text = node.text.replace(token, bound)
+    return root
 
 
 def _admission() -> ET.Element:
@@ -1998,65 +2095,7 @@ def _admission() -> ET.Element:
       return true;
     }""",
     )
-    _variable(
-        branch,
-        "executionDispatchUrl",
-        """@{
-      return "__LEDGER_TABLE_ENDPOINT__/__LEDGER_TABLE_NAME__(PartitionKey=\\u0027" + Uri.EscapeDataString(
-        ((string)context.Variables["executionCoordinatorPartition"]).Replace("\\u0027", "\\u0027\\u0027")) + "\\u0027,RowKey=\\u0027" +
-        Uri.EscapeDataString("D|" + (string)((JObject)context.Variables["executionPlan"])["attempt_key"]) + "\\u0027)";
-    }""",
-    )
-    _send(
-        branch,
-        "executionDispatchRead",
-        "GET",
-        '@((string)context.Variables["executionDispatchUrl"])',
-    )
-    _variable(
-        branch,
-        "executionDispatchEtag",
-        """@{
-      try {
-        var response = (IResponse)context.Variables["executionDispatchRead"];
-        if (response == null || response.StatusCode != 200) { return ""; }
-        var entity = response.Body.As<JObject>(preserveContent: true);
-        var stored = JObject.Parse((string)entity["Document"]);
-        var initial = JObject.Parse(((JObject)context.Variables["executionDispatchInitial"])
-          .ToString(Newtonsoft.Json.Formatting.None));
-        if (!JToken.DeepEquals(stored, initial) || new DateTimeOffset(stored["expires_at"].Value<DateTime>()) <= DateTimeOffset.UtcNow) { return ""; }
-        var etag = response.Headers.GetValueOrDefault("ETag", (string)entity["odata.etag"] ?? "");
-        return etag == "*" || etag.Contains("\\r") || etag.Contains("\\n") ? "" : etag;
-      } catch { return ""; }
-    }""",
-    )
-    _deny(
-        branch,
-        '@(string.IsNullOrEmpty((string)context.Variables["executionDispatchEtag"]))',
-        "budget_dispatch_unconfirmed",
-        cancel_preparing=True,
-    )
-    _send(
-        branch,
-        "executionDispatchAuthorized",
-        "PUT",
-        '@((string)context.Variables["executionDispatchUrl"])',
-        etag='@((string)context.Variables["executionDispatchEtag"])',
-        body="""@{
-      var plan = (JObject)((JObject)context.Variables["executionDispatch"]).DeepClone();
-      plan["state"] = "dispatching"; plan["updated_at"] = DateTime.UtcNow.ToString("o");
-      return new JObject(new JProperty("PartitionKey", (string)context.Variables["executionCoordinatorPartition"]),
-        new JProperty("RecoveryPending", true),
-        new JProperty("RowKey", "D|" + (string)((JObject)context.Variables["executionPlan"])["attempt_key"]),
-        new JProperty("Document", plan.ToString(Newtonsoft.Json.Formatting.None))).ToString(Newtonsoft.Json.Formatting.None);
-    }""",
-    )
-    _deny(
-        branch,
-        '@(context.Variables.GetValueOrDefault<IResponse>("executionDispatchAuthorized", null) == null || ((IResponse)context.Variables["executionDispatchAuthorized"]).StatusCode != 204)',
-        "budget_dispatch_unconfirmed",
-        cancel_preparing=True,
-    )
+    _variable(branch, "executionNoForwardUsage", PRE_DISPATCH_USAGE)
     _variable(
         branch,
         "executionReceiptHeader",
@@ -2087,7 +2126,38 @@ def _admission() -> ET.Element:
       }
       return body.ToString(Newtonsoft.Json.Formatting.None);
     }"""
+    legacy = ET.SubElement(ET.SubElement(branch, "choose"), "when", {
+        "condition": '@(!context.Variables.GetValueOrDefault<bool>("executionDispatchDeferred", false))',
+    })
+    legacy.append(budget_dispatch_authorization())
     return root
+
+
+PRE_DISPATCH_FAILURE = '''@(context.Variables.ContainsKey("executionReceiptHeader")
+    && context.LastError != null && context.LastError.Section == "inbound")'''
+
+PRE_DISPATCH_USAGE = '''@{
+    var usage = new JObject(
+    new JProperty("input_tokens", 0L), new JProperty("cached_tokens", 0L),
+    new JProperty("cache_write_tokens", 0L), new JProperty("output_tokens", 0L),
+    new JProperty("tokens_consumed", 0L), new JProperty("usage_complete", true),
+    new JProperty("estimated", false), new JProperty("ingest_error", null));
+    var receipts = (JArray)((JObject)context.Variables["executionPlan"])["receipts"];
+    usage["budget_execution"] = receipts.DeepClone();
+    usage["native_gateway_instance_id"] = context.Deployment.Gateway.InstanceId;
+    var usd = receipts.OfType<JObject>().FirstOrDefault(receipt => (string)receipt["budget_mode"] == "usd");
+    if (usd != null) {
+      usage["usd_cost"] = "0"; usage["budget_price_projection"] = usd["price_snapshot"].DeepClone();
+    }
+    var subscription = context.Variables.GetValueOrDefault<string>("telemetryApimSubscriptionId", "");
+    if (!string.IsNullOrEmpty(subscription)) {
+      bool employee = context.Variables.GetValueOrDefault<bool>("hasEmployeeToken", false);
+      usage["application_actor_type"] = employee ? "person" : "service";
+      usage["application_actor_id"] = employee
+        ? context.Variables.GetValueOrDefault<string>("employeeName", "unattributed") : "service:" + subscription;
+    }
+    return usage;
+}'''
 
 
 def _completion() -> ET.Element:
@@ -2169,6 +2239,13 @@ def _completion() -> ET.Element:
     )
     _variable(write, "executionWriteResult", BATCH_RESULT)
     _variable(loop, "executionCompletionIndex", '@((long)context.Variables["executionCompletionIndex"] + 1L)')
+    return root
+
+
+def _pre_dispatch_completion() -> ET.Element:
+    root = ET.Element("choose")
+    branch = ET.SubElement(root, "when", {"condition": PRE_DISPATCH_FAILURE})
+    _variable(branch, "usagePayload", '@(((JObject)context.Variables["executionNoForwardUsage"]).DeepClone())')
     return root
 
 
@@ -2423,10 +2500,34 @@ def compose_budget_execution_parent(
         "./outbound/choose/otherwise/choose/when/set-variable[@name='usagePayload']",
     ):
         image.set("value", COMPLETE_IMAGE_USAGE)
-    for event in root.findall("./outbound//log-to-eventhub") + root.findall(
-        "./on-error//log-to-eventhub"
-    ):
+    on_error = root.find("on-error")
+    assert on_error is not None
+    on_error.insert(0, _pre_dispatch_completion())
+    error_events = root.findall("./on-error//log-to-eventhub")
+    for event in root.findall("./outbound//log-to-eventhub") + error_events:
         expression = event.text or ""
+        if event in error_events:
+            expression = expression.replace(
+                "@{", "@{\n      bool beforeDispatch = " + PRE_DISPATCH_FAILURE[2:-1] + ";\n", 1,
+            )
+            for name in ("input_tokens", "cached_tokens", "output_tokens"):
+                anchor = f'new JProperty("{name}", null)'
+                if expression.count(anchor) != 1:
+                    raise PolicyCompilationError("Budget failure event usage shape changed")
+                expression = expression.replace(
+                    anchor,
+                    f'new JProperty("{name}", beforeDispatch ? (JToken)new JValue(0L) : JValue.CreateNull())',
+                )
+            if (expression.count('new JProperty("estimated", true)') != 1
+                    or expression.count('new JProperty("ingest_error", ') != 1):
+                raise PolicyCompilationError("Budget failure event evidence shape changed")
+            expression = expression.replace(
+                'new JProperty("estimated", true)',
+                'new JProperty("estimated", !beforeDispatch)',
+            ).replace(
+                'new JProperty("ingest_error", ',
+                'new JProperty("ingest_error", beforeDispatch ? (string)null : ',
+            )
         anchors = (
             'new JProperty("event_schema_version", 2),',
             'new JProperty("event_schema_version", hasGatewayContext ? 2 : 1),',
@@ -2437,16 +2538,22 @@ def compose_budget_execution_parent(
                 "Budget execution requires canonical schema-two outcome events"
             )
         anchor = found[0]
+        extra_counters = (
+            '\n        new JProperty("cache_write_tokens", beforeDispatch ? (JToken)new JValue(0L) : JValue.CreateNull()),'
+            '\n        new JProperty("tokens_consumed", beforeDispatch ? (JToken)new JValue(0L) : JValue.CreateNull()),'
+        ) if event in error_events else ""
         expression = expression.replace(
             "@{",
             """@{
-      var budgetReceipts = (JArray)(context.Variables.GetValueOrDefault<JObject>("executionPlan", null)?["receipts"] as JArray ?? new JArray()).DeepClone();
+      var budgetReceipts = context.Variables.ContainsKey("executionReceiptHeader")
+        ? (JArray)((JArray)((JObject)context.Variables["executionPlan"])["receipts"]).DeepClone() : new JArray();
 """,
             1,
         )
         event.text = expression.replace(
             anchor,
             anchor
+            + extra_counters
             + """
             new JProperty("usd_cost", context.Variables.GetValueOrDefault<JObject>("usagePayload", null)?["usd_cost"] ?? JValue.CreateNull()),
             new JProperty("budget_price_projection", context.Variables.GetValueOrDefault<JObject>("usagePayload", null)?["budget_price_projection"] ?? JValue.CreateNull()),
