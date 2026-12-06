@@ -435,6 +435,7 @@ def test_gateway_authorization_preserves_original_application_ownership(mode: st
     repository.get_gateway_application.return_value = application
     repository.list_gateway_application_subscriptions.return_value = [source]
     repository.registry.return_value = {"runtimes": [], "models": []}
+    repository.list_assigned_model_routers.return_value = []
     with (
         patch("turnstile_core.services.client_gateway_authorization.directory_store"),
         patch("turnstile_core.services.client_gateway_authorization.catalog_for"),
@@ -475,6 +476,7 @@ def test_gateway_authorization_projects_model_and_runtime_role_intersection(
                "allowed_roles": ["owner"] if restriction == "runtime" else ["owner", "member"]}
     repository = Mock()
     repository.registry.return_value = {"models": [model], "runtimes": [runtime]}
+    repository.list_assigned_model_routers.return_value = []
     repository.get_gateway_application.return_value = {
         "status": "active", "system_managed": False,
         "gateway_profile_id": identity.gateway_profile_id,
@@ -505,7 +507,9 @@ def test_gateway_authorization_projects_model_and_runtime_role_intersection(
         assert tightened.identity == projected.identity
 
 
-@pytest.mark.parametrize("status", ["pending", "active", "image", "failed", "foreign_user"])
+@pytest.mark.parametrize("status", [
+    "pending", "active", "image", "failed", "foreign_user", "refresh_expiring", "grant_expiring",
+])
 def test_gateway_credentials_are_control_plane_only_and_release_only_an_active_user_key(
     status: str,
 ) -> None:
@@ -524,7 +528,9 @@ def test_gateway_credentials_are_control_plane_only_and_release_only_an_active_u
     service.store = store
     primary = service.cipher.encrypt("independent-user-primary")
     store.ensure_gateway_binding.return_value = {
-        "status": "active" if status in {"foreign_user", "image"} else status,
+        "status": "active" if status in {
+            "foreign_user", "image", "refresh_expiring", "grant_expiring",
+        } else status,
         "primary_key_cipher": primary,
     }
     store.gateway_authorization.return_value = {
@@ -535,10 +541,17 @@ def test_gateway_credentials_are_control_plane_only_and_release_only_an_active_u
         "application_id": str(gateway.application_id), "subscription_id": str(uuid4()),
         "gateway_id": str(gateway.gateway_profile_id), "base_url": "https://gateway.example.com/api",
     }
+    now = datetime.now(UTC).replace(microsecond=0)
     grant = {
         "id": gateway.grant_id, "selection": selected,
-        "access_expires_at": datetime.now(UTC) + timedelta(minutes=15),
-        "image_expires_at": datetime.now(UTC) + timedelta(minutes=2),
+        "access_expires_at": now + timedelta(minutes=15),
+        "refresh_expires_at": now + timedelta(
+            seconds=30 if status == "refresh_expiring" else 7 * 86400,
+        ),
+        "expires_at": now + timedelta(
+            seconds=30 if status == "grant_expiring" else 30 * 86400,
+        ),
+        "image_expires_at": now + timedelta(minutes=2),
         "image_revision": 1,
     }
     private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -578,6 +591,15 @@ def test_gateway_credentials_are_control_plane_only_and_release_only_an_active_u
     assert claims["scp"] == ("Model.Invoke.Images" if status == "image" else "Model.Invoke")
     if status == "image":
         assert claims["image_revision"] == 1
+        image_expiry = grant["image_expires_at"]
+        assert isinstance(image_expiry, datetime)
+        assert claims["exp"] == int(image_expiry.timestamp())
+    elif status in {"refresh_expiring", "grant_expiring"}:
+        boundary = grant["refresh_expires_at" if status == "refresh_expiring" else "expires_at"]
+        assert isinstance(boundary, datetime)
+        assert claims["exp"] == int(boundary.timestamp())
+    else:
+        assert claims["exp"] - claims["iat"] == 3600
     projection.verify.assert_called_once_with(state)
 
 
@@ -610,7 +632,7 @@ def test_gateway_user_token_binds_identity_without_a_per_request_model_or_key() 
     assert claims["subscription_id"] == str(identity.subscription_id)
     assert claims["apim_subscription_id"] == "turnstile-user-70000000000040008000000000000007"
     assert claims["scp"] == "Model.Invoke"
-    assert claims["exp"] - claims["iat"] == 300
+    assert claims["exp"] - claims["iat"] == 3600
     assert "model" not in claims and "request_id" not in claims
     assert "subscription_key" not in claims
     assert issued.access_token.get_secret_value() not in repr(issued)
@@ -1152,6 +1174,76 @@ def test_catalog_protocol_aliases_and_live_empty_policy() -> None:
     assert data["user"] == {"id": owner.id, "name": owner.name}
     repo.user_model_policies[owner.email] = {"user_id": owner.email, "model_ids": []}
     assert service.catalog(grant, owner, fresh=True)["models"] == {}
+
+
+@pytest.mark.parametrize("access", [
+    "assigned", "revoked", "disabled", "role_denied", "application_denied",
+])
+def test_personal_catalog_includes_only_its_authorized_native_routers(access: str) -> None:
+    from tests.platform.api.test_model_router_api import valid_definition
+
+    service, repo, identity = client_service()
+    identity = replace(identity, role="member", governance_user_id="router-assignee")
+    selected = service.default_subscription(identity)
+    model_id = UUID(selected["models"][0]["model_id"])
+    owner_id = uuid4()
+    router = repo.create_model_router(owner_id, "router-owner@example.test", {
+        "name": "Assigned personal router", "description": "",
+        "definition": valid_definition(model_id), "updated_by": "router-owner@example.test",
+    })
+    assert router is not None
+    router_id = UUID(str(router["id"]))
+    assert repo.publish_model_router(router_id, owner_id, "router-owner@example.test")
+    assert repo.set_model_router_assignment(
+        router_id, identity.effective_user_id, True, "fixture",
+    )
+    repo.user_model_policies[identity.effective_user_id] = {
+        "user_id": identity.effective_user_id, "model_ids": [],
+    }
+    if access == "revoked":
+        repo.set_model_router_assignment(router_id, identity.effective_user_id, False, "fixture")
+    elif access == "disabled":
+        repo.disable_model_router(router_id, owner_id, "fixture")
+    elif access == "role_denied":
+        next(m for m in repo.models if m["id"] == model_id)["allowed_roles"] = ["owner"]
+    elif access == "application_denied":
+        repo.update_gateway_application_model_access(
+            UUID(selected["application_id"]), "restricted", [], "fixture",
+        )
+    service.settings.client_gateway_enabled = True
+    data = service.catalog({"id": uuid4(), "selection": selected}, identity, fresh=True)
+    if access == "assigned":
+        assert set(data["models"]) == {router["name"]}
+        exported = data["models"][router["name"]]
+        assert exported["provider"]["api"] == selected["base_url"]
+        assert exported["provider"]["npm"] == "@ai-sdk/openai-compatible"
+        assert exported["cost"] is None
+        assert exported["limit"]["context"] > 0
+        assert data["aliases"][router["name"]] == router["name"]
+    else:
+        assert data["models"] == {}
+    gateway = gateway_identity().model_copy(update={
+        "user_id": UUID(identity.id), "person_id": identity.effective_user_id,
+        "application_id": UUID(selected["application_id"]),
+        "gateway_profile_id": UUID(selected["gateway_id"]),
+    })
+    state = GatewayUserGrantState(
+        identity=gateway, active=True, expires_at=datetime.now(UTC) + timedelta(seconds=90),
+    )
+    with (
+        patch("turnstile_core.services.client_gateway_authorization.directory_store"),
+        patch("turnstile_core.services.client_gateway_authorization.catalog_for"),
+        patch("turnstile_core.services.client_gateway_authorization.gateway_user_authorization",
+              return_value=state),
+    ):
+        projected, _ = resolve_gateway_user_authorization({
+            "user_id": gateway.user_id, "email": identity.email, "role": identity.role,
+            "application_id": gateway.application_id,
+            "source_subscription_id": UUID(selected["subscription_id"]),
+            "gateway_profile_id": gateway.gateway_profile_id,
+            "authorization_kind": "platform_default",
+        }, repo, Settings(database_url="postgresql:///isolated"))
+    assert (router["name"] in projected.role_allowed_models) is (access == "assigned")
 
 
 def test_platform_secondary_and_configured_gateway_key_take_precedence() -> None:

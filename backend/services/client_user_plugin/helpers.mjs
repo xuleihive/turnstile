@@ -23,13 +23,20 @@ export function gatewayCredentialCache({ cfg, directory, installation, call, sco
     return writing;
   };
   const hash = access => createHash("sha256").update(access).digest("hex");
-  const load = () => loaded ??= readFile(path, "utf8").then(data => { cached = JSON.parse(data); })
-    .catch(error => {
-      if (error.code !== "ENOENT") {
-        loaded = undefined;
-        throw new Error("Gateway authorization cache cannot be read");
-      }
-    });
+  const load = () => {
+    if (loaded) return loaded;
+    // Re-read shared state without replacing credentials updated during this read.
+    loaded = writing.catch(() => {}).then(() => {
+      const started = generation, previous = cached;
+      return readFile(path, "utf8").then(data => {
+        const next = JSON.parse(data);
+        if (started === generation && cached === previous) cached = next;
+      }).catch(error => {
+        if (error.code !== "ENOENT") throw new Error("Gateway authorization cache cannot be read");
+      });
+    }).finally(() => { loaded = undefined; });
+    return loaded;
+  };
   const validate = (data, selection, authorization) => {
     if (!data || data.authorization_hash !== authorization) return null;
     if (data.user_id !== cfg.userId || data.installation_id !== installation || data.scope !== scope
@@ -44,15 +51,38 @@ export function gatewayCredentialCache({ cfg, directory, installation, call, sco
       throw new Error("Invalid direct gateway authorization");
     return Date.parse(data.expires_at) > Date.now() + 15_000 ? data : null;
   };
-  const schedule = (data) => {
+  const renewalFailed = async (error, started) => {
+    if (started !== generation) return;
+    if (error.status === 401 || error.status === 403 || error.signIn === "expired") {
+      cached = undefined;
+      clearTimeout(timer);
+      timer = undefined;
+      generation += 1;
+      console.warn("AIGateway gateway authorization was denied; background renewal stopped.");
+      await persist(undefined, generation);
+      return;
+    }
+    console.warn(getAuthorization
+      ? "AIGateway gateway credential renewal failed; a background retry is scheduled."
+      : "AIGateway gateway credential renewal failed.");
+    if (getAuthorization) schedule(undefined, error.status === 425 ? 20_000 : 10_000);
+  };
+  const schedule = (data, retryDelay) => {
     clearTimeout(timer);
-    const delay = Date.parse(data.expires_at) - Date.now() - 60_000;
+    timer = undefined;
+    const delay = retryDelay ?? Date.parse(data.expires_at) - Date.now() - 60_000;
     if (!getAuthorization || delay <= 0) return;
+    const scheduled = generation;
     timer = setTimeout(async () => {
+      if (scheduled !== generation) return;
+      timer = undefined;
       try {
         const current = await getAuthorization();
-        if (current?.access) await credentials(current.access, current.selection);
-      } catch {}
+        if (scheduled === generation && current?.access)
+          await credentials(current.access, current.selection);
+      } catch (error) {
+        if (!timer) await renewalFailed(error, scheduled);
+      }
     }, delay);
     timer.unref?.();
   };
@@ -63,6 +93,7 @@ export function gatewayCredentialCache({ cfg, directory, installation, call, sco
       activeAuthorization = authorization;
       generation += 1;
       clearTimeout(timer);
+      timer = undefined;
     }
     const ready = validate(cached, selection, authorization);
     if (ready && Date.parse(ready.expires_at) > Date.now() + 60_000) {
@@ -89,13 +120,7 @@ export function gatewayCredentialCache({ cfg, directory, installation, call, sco
     })();
     pending = { binding, promise };
     const renewal = promise.catch(async error => {
-      if (started === generation && cached?.authorization_hash === authorization
-          && (error.status === 401 || error.status === 403 || error.signIn === "expired")) {
-        cached = undefined;
-        clearTimeout(timer);
-        generation += 1;
-        await persist(undefined, generation);
-      }
+      await renewalFailed(error, started);
       throw error;
     }).finally(() => { if (pending?.promise === promise) pending = undefined; });
     if (ready) {
@@ -110,10 +135,11 @@ export function gatewayCredentialCache({ cfg, directory, installation, call, sco
     generation += 1;
     activeAuthorization = hash(access);
     clearTimeout(timer);
+    timer = undefined;
     if (!ready) return;
-    const next = { ...ready, authorization_hash: hash(access) };
-    cached = next;
-    await persist(next, generation);
+    // OAuth refresh advances the grant revision and invalidates the previous JWT.
+    cached = undefined;
+    await persist(undefined, generation);
   };
   return credentials;
 }

@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { App } from "./app"
 import { ApiError } from "./data-sources/apim/api"
 import { LoginPage } from "./pages/login-page"
+import { RegistrationPage } from "./pages/registration-page"
 import { ClientAuthorizationPage } from "./pages/client-authorization-page"
 import { LocaleProvider } from "./locales/index"
 import { AuthProvider, useAuth } from "./providers/auth-provider"
@@ -68,8 +69,8 @@ const clientAuthorization = pendingClientAuthorization()
 /** Nothing behind this renders until the session is known.
  *
  *  It gates on mount rather than per route because every route in this product reads
- *  organisation-wide spend; there is no page that is meaningfully public. Rendering the
- *  shell first and hiding it afterwards would fire the whole prefetch chain as an
+ *  organisation-wide spend. Invited registration renders separately without this shell.
+ *  Rendering the shell first and hiding it afterwards would fire the whole prefetch chain as an
  *  anonymous caller, so the gate has to sit above `App`, not inside it.
  *
  *  `checking` used to render nothing, on the reasoning that it lasts one tick. That was
@@ -108,13 +109,13 @@ root.render(
       <TimezoneProvider>
         <ThemeProvider>
           <QueryClientProvider client={queryClient}>
-            <AuthProvider>
+            {window.location.pathname === "/register" ? <RegistrationPage /> : <AuthProvider>
               <AuthGate>
                 <DataRefreshProvider>
                   {clientAuthorization ? <ClientAuthorizationPage code={clientAuthorization} /> : <App />}
                 </DataRefreshProvider>
               </AuthGate>
-            </AuthProvider>
+            </AuthProvider>}
           </QueryClientProvider>
         </ThemeProvider>
       </TimezoneProvider>

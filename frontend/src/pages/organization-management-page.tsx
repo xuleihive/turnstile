@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "re
 import { Tabs as TabsPrimitive } from "@base-ui/react/tabs"
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
-  Building2, ChevronLeft, ChevronRight, Ellipsis, FolderTree, Link2, PanelLeft,
+  Building2, ChevronLeft, ChevronRight, Ellipsis, FolderTree, Link2, Mail, PanelLeft,
   Pencil, Plus, RefreshCw, Save, Search, Shield, UserRound, Users, WalletCards,
 } from "lucide-react"
 import entraIdIcon from "../assets/providers/microsoft-entra-id.svg"
@@ -30,6 +30,7 @@ import {
   DirectorySkeletonRows, useDirectoryLeaveGuard,
 } from "../components/directory-controls"
 import { DirectoryConnectionFields, DirectorySyncPanel } from "./directory-sync-panel"
+import { canInvitePerson, UserInvitationDialog } from "./user-invitation-dialog"
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger,
 } from "../components/ui/dropdown-menu"
@@ -54,6 +55,7 @@ const actionNames: Record<string, string> = {
   member_added: "添加成员",
   teams_updated: "团队成员变更", administrators_updated: "管理员变更", scheduled: "计划调岗",
   menu_administrators_updated: "菜单管理员变更",
+  registration_invited: "发送注册邀请", account_registered: "账号注册",
 }
 type Editor = {
   kind: "organization" | "department" | "team" | "person"
@@ -513,6 +515,7 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
   const [editor, setEditor] = useState<Editor | null>(null)
   const [action, setAction] = useState<{ person: DirectoryPerson; action: "link" | "teams" | "status" } | null>(null)
   const [addingMembers, setAddingMembers] = useState(false)
+  const [invitationPeople, setInvitationPeople] = useState<DirectoryPerson[] | null>(null)
   const [tab, setTab] = useState("people")
   const canRead = capabilities?.can_read === true
   const owner = capabilities?.can_manage_organizations === true
@@ -721,6 +724,11 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
                     : `${people.data?.total ?? "--"} 人`}</span>
                   {!selectedUnit && owner && <Button variant="outline" size="sm" onClick={() => setEditor({ kind: "person" })}><Plus data-icon="inline-start" />新增人员</Button>}
                   {selectedUnit && editPeople && <Button variant="outline" size="sm" onClick={() => setAddingMembers(true)}><Plus data-icon="inline-start" />添加成员</Button>}
+                  {capabilities?.can_invite_people && <Button variant="outline" size="sm"
+                    disabled={peoplePending || !people.data?.items.some(canInvitePerson)}
+                    onClick={() => { if (people.data) setInvitationPeople(people.data.items) }}>
+                    <Mail data-icon="inline-start" />发送注册邀请
+                  </Button>}
                 </div>
                 <div className="directory-people-panel" aria-busy={peoplePending}>
                 {peoplePending && <span className="sr-only" role="status">正在加载</span>}
@@ -738,8 +746,16 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
                     <td><span data-no-localize title={person.account_email ?? undefined}>{person.account_email ?? "--"}</span>
                       <small title={person.account_link_state === "awaiting_sign_in" ? "首次使用 Microsoft 登录后自动关联，无需管理员逐个操作。" : undefined}>
                         {person.app_user_id ? person.account_enabled ? "已启用" : "已停用"
+                          : person.registration_status === "pending" ? "待注册"
                           : person.account_link_state === "awaiting_sign_in" ? "等待 Microsoft 登录" : "未关联"}
-                      </small></td>
+                      </small>
+                      {person.invitation_mail_status === "failed" && !person.app_user_id &&
+                        <small className="login-error">发送未确认</small>}
+                      {person.invitation_mail_status === "pending" && !person.app_user_id &&
+                        <small>发送待确认</small>}
+                      {person.invitation_mail_status === "sent" && !person.app_user_id &&
+                        <small>邀请已发送</small>}
+                    </td>
                     <td><Badge className={person.externally_managed ? "directory-source-badge" : undefined} variant="outline">{person.externally_managed ? <><img src={entraIdIcon} width={14} height={14} alt="" aria-hidden="true" />Entra ID</> : "本地"}</Badge></td>
                     <td><Badge className="directory-person-status" variant={person.status === "active" && !person.source_disabled ? "secondary" : "outline"}>
                       {person.source_disabled ? "来源已停用" : statusNames[managedDirectoryStatus(person.status)]}</Badge></td>
@@ -749,6 +765,10 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
                         <DropdownMenuItem onClick={() => setEditor({ kind: "person", row: person })}><Pencil />编辑</DropdownMenuItem>
                         <DropdownMenuItem onClick={() => setAction({ person, action: "teams" })}><Users />团队成员</DropdownMenuItem>
                         {owner && <>
+                          {capabilities?.can_invite_people && canInvitePerson(person) &&
+                            <DropdownMenuItem onClick={() => setInvitationPeople([person])}>
+                              <Mail />{person.registration_status === "pending" ? "重新发送邀请" : "发送注册邀请"}
+                            </DropdownMenuItem>}
                           <DropdownMenuItem onClick={() => setAction({ person, action: "link" })}><Link2 />关联账号</DropdownMenuItem>
                           <DropdownMenuItem onClick={() => setAction({ person, action: "status" })}><Shield />人员状态</DropdownMenuItem>
                         </>}
@@ -803,5 +823,7 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
       units={units.data ?? []} onClose={() => setAction(null)} onSaved={() => void changed()} />}
     {addingMembers && selectedUnit && <AddMembersDialog key={selectedUnit.id} unit={selectedUnit}
       scopeKey={scope.join(":")} onClose={() => setAddingMembers(false)} onSaved={() => void changed()} />}
+    {invitationPeople && <UserInvitationDialog people={invitationPeople}
+      onClose={() => setInvitationPeople(null)} onSent={() => void refresh()} />}
   </div>
 }

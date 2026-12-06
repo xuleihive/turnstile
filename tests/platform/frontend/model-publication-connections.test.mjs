@@ -275,7 +275,15 @@ test("sidebar sections collapse independently with right-aligned disclosure arro
   toggle("AI 用量治理")
   assert.deepEqual({ ...state }, { "AI 用量治理": false, "模型平台": true })
   assert.match(source, /aria-expanded=\{!collapsedNavGroups\[group\.label\]\}/)
-  assert.match(source, /hidden=\{Boolean\(collapsedNavGroups\[group\.label\]\)\}/)
+  const hidden = source.match(/hidden=\{(\(sidebarOpen \|\| isMobile\) && Boolean\(collapsedNavGroups\[group\.label\]\))\}/)
+  assert.ok(hidden)
+  for (const [sidebarOpen, isMobile, expected] of [
+    [true, false, true], [false, false, false], [false, true, true],
+  ]) {
+    assert.equal(runInNewContext(hidden[1], {
+      sidebarOpen, isMobile, collapsedNavGroups: { group: true }, group: { label: "group" },
+    }), expected)
+  }
   assert.match(source, /aria-controls=\{`nav-group-\$\{index\}`\}/)
   assert.doesNotMatch(source, /group\.items\[0\]\.page/)
   assert.match(source, /className="nav-label nav-group-trigger"[\s\S]*?size=\{14\} className="pinned-group-caret"/)
@@ -463,13 +471,15 @@ test("select page layouts do not override shared filter colors or density", () =
   }
 })
 
-test("timezone selection sizes to its content and adds four pixels of height only to that picker", () => {
+test("timezone and refresh preferences share compact sizing without changing model selectors", () => {
   const source = readFileSync(new URL("../../../frontend/src/pages/settings-page.tsx", import.meta.url), "utf8")
   assert.match(source, /aria-label="查看时区" className="settings-select-trigger settings-timezone-trigger"/)
+  assert.match(source, /aria-label="数据自动刷新频率" className="settings-select-trigger settings-refresh-trigger"/)
   assert.match(source, /aria-label="助手模型" className="settings-select-trigger"/)
   const styles = postcss.parse(readFileSync(new URL("../../../frontend/src/styles/base.css", import.meta.url), "utf8"))
-  const rule = styles.nodes.find(node => node.selector === '.settings-section .settings-timezone-trigger[data-slot="select-trigger"]')
+  const rule = styles.nodes.find(node => node.selectors?.includes('.settings-section .settings-timezone-trigger[data-slot="select-trigger"]'))
   assert.ok(rule)
+  assert.ok(rule.selectors.includes('.settings-section .settings-refresh-trigger[data-slot="select-trigger"]'))
   const declarations = Object.fromEntries(rule.nodes.map(node => [node.prop, node.value]))
   assert.equal(declarations.width, "fit-content")
   assert.equal(declarations.height, "32px")
@@ -2218,10 +2228,44 @@ function availabilityCommandHarness(enabled, role = "owner") {
   return { client, cache, calls, tasks, initial, read, update, mount, prepare, ApiError }
 }
 
+test("personal model rows retain status evidence and errors without exposing management controls", () => {
+  const components = {}
+  runInNewContext(modelPageModule + "\nexports.ModelRow = ModelRow", {
+    exports: components,
+    require: name => name === "react/jsx-runtime" || name === "lucide-react" ? frontendRequire(name)
+      : name === "../components/model-management/model-availability" ? {
+        useModelAvailabilityCommand: () => ({ submitting: false, inFlight: false, error: null }),
+        ModelAvailabilitySwitch: "ModelAvailabilitySwitch", ModelAvailabilityStatus: "ModelAvailabilityStatus",
+      } : name === "../components/model-management/model-usage-detail" ? modelDetailExports
+        : name === "../lib/model-inventory-filters" ? { modelInventoryFamily: () => "generic" }
+          : name === "../components/brand-logos" ? {
+            providerBrandFromIdentity: () => "generic", gatewayBrandFromIdentity: () => "generic",
+          }
+            : new Proxy({}, { get: (_target, key) => key }),
+  })
+  const model = { id: "personal-model", model_key: "personal-model", display_name: "Personal model",
+    runtime_name: "Runtime", provider_name: "Provider", capabilities: ["chat"], enabled: true }
+  const availability = { model_id: model.id, desired_enabled: true, effective_enabled: true,
+    desired_revision: 2, effective_revision: 2, verified_at: "2026-12-02T00:00:00Z",
+    status: "succeeded", command_ready: false, operation: null }
+  for (const availabilityReadError of [null, "Status read failed"]) {
+    const row = components.ModelRow({ readOnly: true, model, availability,
+      availabilityLoading: true, availabilityReadError, busy: false, removing: false, publication: null })
+    const status = row.props.children[4].props.children
+    assert.equal(status.type, "ModelAvailabilityStatus")
+    assert.equal(status.props.readback, availability)
+    assert.equal(status.props.loading, true)
+    assert.equal(status.props.readError, availabilityReadError)
+    assert.equal(status.props.onOpen, undefined)
+    assert.equal(row.props.children[5], false)
+  }
+})
+
 for (const [role, permissions] of [["owner", []], ["member", ["models"]], ["member", []], [null, []]]) {
   for (const publicationId of [null, "publication-a"]) {
   test(`model queries respect ${role ?? "anonymous"} permissions [${permissions}] with publication ${publicationId}`, () => {
     const components = {}, seen = [], stop = new Error("query inspected")
+    const personalAvailability = () => ({ items: [] })
     runInNewContext(modelPageModule, {
       exports: components,
       URL,
@@ -2238,10 +2282,15 @@ for (const [role, permissions] of [["owner", []], ["member", ["models"]], ["memb
         useEffect() {},
       } : name === "../providers/auth-provider" ? { useAuth: () => ({ user: role ? { id: "current-user", role, menu_permissions: permissions } : null }) }
         : name === "../lib/menu-access" ? menuAccess
-        : name === "../api/user-settings" ? { userSettingsApi: { models: () => ({ items: [] }) } }
+        : name === "../api/user-settings" ? { userSettingsApi: {
+          models: () => ({ items: [] }), modelAvailability: personalAvailability,
+        } }
         : name === "../data-sources/apim/queries" ? { finopsQueries: {
           registry: () => ({ queryKey: ["registry"] }),
-          modelAvailability: () => ({ queryKey: ["availability"] }),
+          modelAvailability: userId => ({ queryKey: userId
+            ? ["user-settings", userId, "model-availability"] : ["availability"],
+            ...(userId ? { queryFn: personalAvailability } : {}),
+          }),
           apimTargetTopologies: () => ({ queryKey: ["topology"] }),
           gatewayPublications: () => ({ queryKey: ["publications"] }),
           gatewayPublication: id => ({ queryKey: ["publication", id], enabled: Boolean(id) }),
@@ -2253,7 +2302,13 @@ for (const [role, permissions] of [["owner", []], ["member", ["models"]], ["memb
     })
     assert.throws(() => components.ModelManagementPage({ onToggleSidebar() {} }), error => error === stop)
     const management = role === "owner" || permissions.includes("models")
-    assert.equal(seen.find(options => options.queryKey[0] === "availability").enabled, management)
+    const stateQuery = seen.find(options => options.queryKey[0] === "availability"
+      || options.queryKey.at(-1) === "model-availability")
+    assert.equal(stateQuery.enabled, Boolean(role))
+    if (role && !management) {
+      assert.deepEqual([...stateQuery.queryKey], ["user-settings", "current-user", "model-availability"])
+      assert.equal(stateQuery.queryFn, personalAvailability)
+    } else assert.equal(stateQuery.queryKey[0], "availability")
     assert.equal(seen.find(options => options.queryKey[0] === "topology").enabled, management)
     assert.equal(seen.find(options => options.queryKey[0] === "publications").enabled, role === "owner")
     assert.equal(seen.find(options => options.queryKey[0] === "publication").enabled,
@@ -3367,6 +3422,9 @@ function inventoryHarness(request) {
   const queryImports = {
     "@tanstack/react-query": queryLibrary,
     "../../api/cache-policies": { cachePolicies },
+    "../../api/user-settings": { userSettingsApi: {
+      modelAvailability: () => { throw new Error("Unexpected personal status read in inventory test") },
+    } },
     "../../lib/model-availability": { availabilityRefetchInterval },
     "../../lib/timezone": { resolveTimezone: () => "UTC" },
     "../../lib/usage-filter-scope": usageFilterScope,

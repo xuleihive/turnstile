@@ -312,6 +312,56 @@ def build_router_table_document(
     return doc_payload
 
 
+def native_user_router_documents(
+    routers: Sequence[Mapping[str, Any]],
+    registry: Mapping[str, Sequence[Mapping[str, Any]]],
+    gateway_profile_id: str,
+    role: str,
+    *,
+    allowed_model_ids: set[str] | None = None,
+) -> list[tuple[ModelRouter, dict[str, Any]]]:
+    if not routers:
+        return []
+    if not any(
+        str(row["id"]) == gateway_profile_id and row["enabled"] for row in registry["gateways"]
+    ):
+        return []
+    models = {str(row["id"]): row for row in registry["models"]}
+    runtimes = {str(row["id"]): row for row in registry["runtimes"]}
+    providers = {str(row["id"]): row for row in registry["providers"]}
+    result = []
+    for row in routers:
+        router = ModelRouter.model_validate(row)
+        document = build_router_table_document(router, registry)
+        if (document is None or document["gateway_profile_id"] != gateway_profile_id
+            or not document["candidates_by_id"]
+            or any(node.fallback_on for node in router.definition.nodes)):
+            continue
+        references = {
+            **document["candidates_by_id"], **document["routing_models_by_id"],
+        }
+        if allowed_model_ids is not None and not references.keys() <= allowed_model_ids:
+            continue
+        available = True
+        for model_id in references:
+            model = models[model_id]
+            runtime = runtimes.get(str(model["runtime_id"]))
+            provider = providers.get(str(model["provider_id"]))
+            if (runtime is None or provider is None or not model["enabled"]
+                or not runtime["enabled"] or not provider["enabled"]
+                or role not in model["allowed_roles"] or role not in runtime["allowed_roles"]):
+                available = False
+                break
+        if (available
+            and all(value["profile"] == "openai-v1"
+                    for value in document["candidates_by_id"].values())
+            and all(value["decision_protocol"] in {"chat_json", "system_one"}
+                    and value["auth_mode"] == "gateway_route"
+                    for value in document["routing_models_by_id"].values())):
+            result.append((router, document))
+    return result
+
+
 def _resolve_allowed_subscription_ids_for_router(
     router: ModelRouter,
     assigned_user_ids: Sequence[str],

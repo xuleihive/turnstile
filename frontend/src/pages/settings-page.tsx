@@ -342,7 +342,7 @@ export function SettingsPage({ dataSource, onToggleSidebar }: {
         <div><h2>数据自动刷新</h2><p>统一设置各页面的业务数据刷新频率，仅刷新当前打开的数据，后台标签页暂停。</p></div>
         <Select value={String(refresh.minutes)} items={DATA_REFRESH_OPTIONS.map(option => ({ value: String(option.minutes), label: option.label }))}
           onValueChange={(value) => value && refresh.setMinutes(normalizeDataRefreshMinutes(value))}>
-          <SelectTrigger aria-label="数据自动刷新频率" className="settings-select-trigger">
+          <SelectTrigger aria-label="数据自动刷新频率" className="settings-select-trigger settings-refresh-trigger">
             <SelectValue>{refresh.label}</SelectValue>
           </SelectTrigger>
           <SelectContent align="start" alignItemWithTrigger={false}>

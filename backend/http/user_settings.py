@@ -7,6 +7,10 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from starlette.types import ASGIApp
 
+from turnstile_core.domain.model_availability import (
+    ModelAvailabilityList,
+    ModelAvailabilityUnavailable,
+)
 from turnstile_core.persistence.auth_store import (
     AccountSessionInvalid,
     PasswordMismatch,
@@ -29,6 +33,7 @@ from ..services.user_settings_service import UserSettingsService
 from .authentication import Profile, whoami
 from .dependencies import Repository
 from .private_routes import PrivateRouteBodyLimit
+from .service_dependencies import ModelAvailabilityServiceDependency
 from .session import (
     Config,
     CurrentSession,
@@ -103,6 +108,25 @@ def budget(
 def models(identity: CurrentSession, service: Service, request: Request) -> PersonalModelList:
     query_parameters(request, set())
     return service.models(identity)
+
+
+@router.get("/models/availability", response_model=ModelAvailabilityList)
+def model_availability(
+    identity: CurrentSession, service: Service,
+    availability: ModelAvailabilityServiceDependency, request: Request,
+) -> ModelAvailabilityList:
+    query_parameters(request, set())
+    allowed = {item.id for item in service.models(identity).items}
+    if not allowed:
+        return ModelAvailabilityList(items=[])
+    try:
+        states = availability.inventory()
+    except ModelAvailabilityUnavailable as error:
+        raise HTTPException(status_code=503, detail="无法读取模型启停状态") from error
+    return ModelAvailabilityList(items=[
+        item.model_copy(update={"command_ready": False, "operation": None})
+        for item in states if item.model_id in allowed
+    ])
 
 
 @router.get("/usage", response_model=PersonalUsage)

@@ -1207,7 +1207,7 @@ section.simple-pricing { padding-top: 16px; }
 		transform: translateX(0);
 		box-shadow: none;
 	}
-	.app-shell[data-sidebar-state="collapsed"] .sidebar-peer > aside { transform: translateX(calc(var(--sidebar-width) * -1)); }
+	.app-shell[data-sidebar-state="collapsed"] .sidebar-peer > aside { width: var(--sidebar-collapsed-width, 64px); transform: translateX(0); }
 	.app-shell > main {
 		height: calc(100vh - 16px);
 		min-height: 0;
@@ -1216,7 +1216,6 @@ section.simple-pricing { padding-top: 16px; }
 		overflow: hidden;
 		border-radius: 12px;
 	}
-	.app-shell[data-sidebar-state="collapsed"] > main { margin-left: 8px; }
 	.app-shell > main > .page { overflow-y: auto; }
 	.sidebar-resize-rail { display: block; }
 	.menu-button, .sidebar-close, .settings-mobile-topbar { display: none; }

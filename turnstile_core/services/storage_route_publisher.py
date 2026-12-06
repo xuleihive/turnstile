@@ -51,6 +51,7 @@ from ..domain.storage_routes import (
     Identifier,
     ModelRouteHead,
     ProgramCapabilityProof,
+    ResponsesDisplayEncodingSource,
     RouteApprovalRenewal,
     RouteBackendPool,
     RouteCandidateProbe,
@@ -269,6 +270,7 @@ def _validate_program_cutover(
     management: AzureApimPublisherClient,
     operation_policies: Mapping[str, str] | None = None,
     *, previous_publication_id: str | None = None, original_parent_policy: str | None = None,
+    responses_display_encoding_source: ResponsesDisplayEncodingSource | None = None,
 ) -> None:
     from ..integrations.apim_budget_execution import (
         bind_budget_delegation,
@@ -278,6 +280,7 @@ def _validate_program_cutover(
     from ..integrations.apim_storage_routes import (
         FixedRouteBinding,
         auxiliary_operation,
+        encode_responses_display_headers,
         fixed_operation,
         installed_route_binding,
         models_operation,
@@ -301,8 +304,10 @@ def _validate_program_cutover(
     enables_decision = installed.decision_enabled and not previous.decision_enabled
     enables_images = installed.image_limits is not None and previous.image_limits is None
     refreshes = original_parent_policy is not None
+    display_encoding = responses_display_encoding_source
     rewrites = bool(operation_policies) and (
         enables_pool or refreshes or enables_decision or enables_images
+        or display_encoding is not None
     )
     # A resumed Decision cutover may have created its Operation before the interruption.
     if (set(operations) not in ([set(previous.operation_contracts)] + (
@@ -310,11 +315,37 @@ def _validate_program_cutover(
             or any((method, path) != installed.operation_contracts[name]
                    or fixed_policy_digest(policy) not in {
                        previous.operation_policies_sha256.get(name),
-                       installed.operation_policies_sha256[name] if rewrites
+                       installed.operation_policies_sha256[name]
+                       if rewrites and (display_encoding is None or name == "responses")
                        else previous.operation_policies_sha256.get(name),
                    }
                    for name, (method, path, policy) in operations.items())):
         raise PolicyCompilationError("Program cutover operation contract changed")
+    if display_encoding is not None:
+        if (previous_publication_id is None or refreshes or enables_pool or enables_decision
+                or enables_images or not operation_policies
+                or set(operation_policies) != set(operations)
+                or fixed_policy_digest(display_encoding.parent_policy)
+                != previous.parent_policy_sha256
+                or fixed_policy_digest(display_encoding.responses_policy)
+                != previous.operation_policies_sha256.get("responses")):
+            raise PolicyCompilationError(
+                "Responses display encoding source differs from the registered program",
+            )
+        encoded_responses = encode_responses_display_headers(display_encoding.responses_policy)
+        responses_contract = previous.operation_contracts["responses"]
+        candidate, encoded_parent = prepare_budget_delegation_upgrade(
+            previous, previous_publication_id, display_encoding.parent_policy,
+            {**operations, "responses": (*responses_contract, encoded_responses)},
+        )
+        if (candidate.installation != installed
+                or fixed_policy_digest(encoded_parent) != fixed_policy_digest(parent_policy)
+                or any(fixed_policy_digest(policy) != installed.operation_policies_sha256[name]
+                       for name, policy in operation_policies.items())):
+            raise PolicyCompilationError(
+                "Responses display encoding changed protected program behavior",
+            )
+        return
     contracts = fixed_operation_contracts(
         installed.operation_contracts["models"][1],
         installed.operation_contracts["anthropic-messages"][1], installed.retired_operations,
@@ -351,8 +382,13 @@ def _validate_program_cutover(
         canonical = configured_gateway_user_parent(
             canonical, config.gateway_profile_id, config.settings,
         )
+        normalized_parent = bind_budget_delegation(
+            original_parent_policy,
+            config.settings.budget_delegation_trust.get(config.gateway_profile_id),
+            gateway_profile_id=config.gateway_profile_id,
+        )
         refreshed = upgrade_fixed_pool_program(
-            refresh_fixed_budget_execution_policy(original_parent_policy, binding, canonical),
+            refresh_fixed_budget_execution_policy(normalized_parent, binding, canonical),
             binding,
         )
         refreshed_operations = dict(refreshed.operation_policies)
@@ -375,12 +411,14 @@ def _validate_program_cutover(
             elif pool_binding is not None:
                 original = parse_policy(
                     retired_operation() if name in installed.retired_operations else
-                    models_operation(pool_binding) if name == "models" else
+                    models_operation(pool_binding, user_gateway_policy=parent_policy)
+                    if name == "models" else
                     auxiliary_operation() if name in {
                         "storage-route-program-probe", "storage-route-configuration-probe",
                     } else fixed_operation(
                         name, pool_binding, logger_id=eventhub_logger_id(parent),
                         usage_identity=usage_identity_expression(parent),
+                        user_gateway_policy=parent_policy,
                     )
                 )
             elif name == "images-generations" and enables_images:
@@ -391,6 +429,7 @@ def _validate_program_cutover(
                         config.settings.apim_usage_observer_key_named_value,
                     ), logger_id=eventhub_logger_id(parent),
                     usage_identity=usage_identity_expression(parent),
+                    user_gateway_policy=parent_policy,
                 ))
             elif name not in selected or name == "microsoft-decision" and enables_decision:
                 if (name != "microsoft-decision" or previous.decision_enabled
@@ -413,6 +452,7 @@ def _validate_program_cutover(
                 original = parse_policy(fixed_operation(
                     name, binding, logger_id=eventhub_logger_id(parent),
                     usage_identity=usage_identity_expression(parent),
+                    user_gateway_policy=parent_policy,
                 ))
             else:
                 original = parse_policy(selected[name])
@@ -441,6 +481,7 @@ def register_verified_program_upgrade(
     operation_policies: Mapping[str, str] | None = None,
     expected_operation_etags: Mapping[str, str | None] | None = None,
     original_parent_policy: str | None = None,
+    responses_display_encoding_source: ResponsesDisplayEncodingSource | None = None,
 ) -> None:
     from ..persistence.repository_support import (
         _fixed_program_upgrade_config,
@@ -460,7 +501,12 @@ def register_verified_program_upgrade(
                     name != "microsoft-decision" or not installed.decision_enabled
                     if value is None else re.fullmatch(r'"[A-Za-z0-9+/=]{1,160}"', value) is None
                     for name, value in (expected_operation_etags or {}).items()
-                ))):
+                ))
+            or responses_display_encoding_source is not None and (
+                original_parent_policy is not None or not operation_policies
+                or "responses" not in operation_policies
+                or any(version is None for version in (expected_operation_etags or {}).values())
+            )):
         raise PolicyCompilationError("Program cutover requires its exact native parent version")
     availability = cast("ModelAvailabilityRepository", repository)
     with availability.model_availability_proof_guard(target_id, wait=True):
@@ -535,6 +581,7 @@ def register_verified_program_upgrade(
                     )
                     rewrites_operations = (
                         enables_capability or original_parent_policy is not None
+                        or responses_display_encoding_source is not None
                     ) and bool(operation_policies)
                     native_operations = management.route_program_operations(
                         previous_installation.program.api_revision,
@@ -598,6 +645,7 @@ def register_verified_program_upgrade(
                         operation_policies,
                         previous_publication_id=upgrade.previous_publication_id,
                         original_parent_policy=original_parent_policy,
+                        responses_display_encoding_source=responses_display_encoding_source,
                     )
                     observed_parent = management._request("HEAD", path)
                     if (observed_parent.status_code != 200
@@ -640,6 +688,11 @@ def register_verified_program_upgrade(
                                 "Decision admission parent readback changed",
                             )
                     for name, policy in (operation_policies or {}).items():
+                        if responses_display_encoding_source is not None and (
+                            name != "responses" or fixed_policy_digest(native_operations[name][2])
+                            == installed.operation_policies_sha256[name]
+                        ):
+                            continue
                         version = (expected_operation_etags or {})[name]
                         if version is None:
                             from ..integrations.apim_control_plane_contract import OperationResource
@@ -4711,8 +4764,12 @@ class FixedRoutePublisherPort:
         )
         value = response.json()
         error = value.get("error") if isinstance(value, dict) else None
-        if (response.status_code != 503 or not isinstance(error, dict)
-                or error.get("code") != "route_configuration_unavailable"):
+        expected_status, expected_code = (
+            (404, "model_not_found") if self._verifier.model_not_found_supported
+            else (503, "route_configuration_unavailable")
+        )
+        if (response.status_code != expected_status or not isinstance(error, dict)
+                or error.get("code") != expected_code):
             raise PolicyCompilationError("Model removal native rejection is unconfirmed")
 
     @staticmethod

@@ -78,6 +78,34 @@ paths:
       description: Current account only. Responses are no-store. Profile, avatar, and password writes
         require a password session. Microsoft sessions are read-only. Avatar bodies are bounded to 96
         KiB; password errors never echo inputs.
+  /api/v1/user-settings/me/models/availability:
+    get:
+      summary: Personal model availability
+      operationId: model_availability_api_v1_user_settings_me_models_availability_get
+      description: Read-only availability for the current account's authorized, visible models.
+        Uses the same model policy, role, runtime and routing filters as personal Models.
+        Responses are no-store, command_ready is always false and operation details are omitted.
+        Other-user and model filters are not accepted. Unavailable state storage returns 503,
+        never a successful unverified fallback.
+      tags:
+      - User Settings
+      security:
+      - sessionCookie: []
+      responses:
+        '200':
+          description: Current account's scoped availability
+          content:
+            application/json:
+              schema:
+                $ref: ../../openapi.yaml#/components/schemas/ModelAvailabilityList
+        '401':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '422':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '503':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        default:
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
   /api/v1/user-settings/me/usage:
     get:
       summary: Usage

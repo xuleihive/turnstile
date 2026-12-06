@@ -91,6 +91,7 @@ export function ModelEditDialog({ registry, model, availability, availabilityLoa
   const dirty = modelEditHasChanges(initial, draft)
   const validation = validateModelEdit(draft)
   const followingListPrice = draft.priceSource !== "manual"
+  const publicPricing = draft.priceSource === "models_dev"
   const imagePriceMissing = imageGeneration && [draft.inputPrice, draft.cacheReadPrice, draft.outputPrice].some(value => !value.trim())
   const validationMessage = (dirty || submitted) ? imagePriceMissing ? "请填写文字输入、缓存文字和图像输出单价。" : validation && validation !== "context_pricing_preview" ? VALIDATION_MESSAGES[validation] : null : null
   const update = <K extends keyof ModelEditDraft>(key: K, value: ModelEditDraft[K]) => {
@@ -139,12 +140,12 @@ export function ModelEditDialog({ registry, model, availability, availabilityLoa
             <ModelPriceSourceFields model={model} draft={draft} setDraft={setDraft}
               busy={busy} connectionDiscount={runtime?.price_discount_percent ?? null}
               showAnthropic={!decision && !imageGeneration} decision={decision} imageGeneration={imageGeneration} />
-            <div className={imageGeneration || draft.contextPricingPreview ? "form-grid" : "form-grid three"}>
+            <div className={publicPricing ? "model-editor-public-context" : imageGeneration || draft.contextPricingPreview ? "form-grid" : "form-grid three"}>
               {!imageGeneration && <EditNumberField id={`${id}-context`} label="上下文窗口" unit="Tokens" integer value={draft.contextWindow} onChange={(value) => update("contextWindow", value)} busy={busy} />}
-              {!draft.contextPricingPreview && <EditNumberField id={`${id}-input`} label={imageGeneration ? "文字输入单价" : "输入单价"} value={draft.inputPrice} onChange={(value) => update("inputPrice", value)} busy={busy || followingListPrice} />}
-              {!draft.contextPricingPreview && <EditNumberField id={`${id}-output`} label={imageGeneration ? "图像输出单价" : "输出单价"} value={draft.outputPrice} onChange={(value) => update("outputPrice", value)} busy={busy || followingListPrice} />}
+              {!publicPricing && !draft.contextPricingPreview && <EditNumberField id={`${id}-input`} label={imageGeneration ? "文字输入单价" : "输入单价"} value={draft.inputPrice} onChange={(value) => update("inputPrice", value)} busy={busy || followingListPrice} />}
+              {!publicPricing && !draft.contextPricingPreview && <EditNumberField id={`${id}-output`} label={imageGeneration ? "图像输出单价" : "输出单价"} value={draft.outputPrice} onChange={(value) => update("outputPrice", value)} busy={busy || followingListPrice} />}
             </div>
-            {!draft.contextPricingPreview && !decision && <div className="form-grid">
+            {!publicPricing && !draft.contextPricingPreview && !decision && <div className="form-grid">
               <EditNumberField id={`${id}-cache-read`} label={imageGeneration ? "缓存文字单价" : "缓存读取单价"} value={draft.cacheReadPrice} onChange={(value) => update("cacheReadPrice", value)} busy={busy || followingListPrice} help="留空按输入单价计费；填写 0 表示免费。" />
               {!imageGeneration && <EditNumberField id={`${id}-cache-write`} label="缓存写入单价" value={draft.cacheWritePrice} onChange={(value) => update("cacheWritePrice", value)} busy={busy || followingListPrice} help="留空按缓存读取单价计费；读取单价也未填写时按输入单价。填写 0 表示免费。" />}
             </div>}

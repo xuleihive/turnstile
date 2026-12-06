@@ -1,5 +1,6 @@
 import { apiUrl, ApiError, SESSION_EXPIRED_EVENT } from "../../../api/client"
 import type { MenuAdministratorScope, MenuPermissionGroup } from "../../../api/auth"
+import type { LocalePreference } from "../../../locales/index"
 
 export type DirectoryStatus = "active" | "inactive" | "archived"
 export type DirectoryCapabilities = {
@@ -7,6 +8,7 @@ export type DirectoryCapabilities = {
   can_read: boolean
   can_manage_organizations: boolean
   can_manage_connections: boolean
+  can_invite_people?: boolean
   capabilities: string[]
   department_ids: string[]
   department_capabilities?: Record<string, string[]>
@@ -43,6 +45,12 @@ export type DirectoryPerson = {
   account_link_state?: "linked" | "awaiting_sign_in" | "unlinked"
   externally_managed: boolean
   source_disabled: boolean
+  registration_status?: "not_invited" | "pending" | "registered"
+  invitation_mail_status?: "pending" | "sent" | "failed" | null
+  invited_at?: string | null
+}
+export type DirectoryInvitationResult = {
+  person_id: string; email: string | null; status: "sent" | "failed"; detail: string | null
 }
 export type DirectoryAccount = {
   id: string; email: string; display_name: string | null; role: "owner" | "member"; enabled: boolean
@@ -184,6 +192,10 @@ export const directoryApi = {
     )}`),
   createPerson: (value: unknown, key: string) =>
     directoryRequest<DirectoryPerson>("people", "POST", value, key),
+  invitePeople: (personIds: string[], locale: LocalePreference) =>
+    directoryRequest<DirectoryInvitationResult[]>("invitations", "POST", {
+      person_ids: personIds, locale,
+    }),
   addMembers: (id: string, value: unknown) =>
     directoryRequest<DirectoryUnit>(`units/${encodeURIComponent(id)}/members`, "POST", value),
   updatePerson: (id: string, value: unknown) =>

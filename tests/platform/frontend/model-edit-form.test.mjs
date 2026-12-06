@@ -40,6 +40,7 @@ async function compile(relative) {
 }
 const component = await compile("../../../frontend/src/components/model-management/model-edit-dialog.tsx")
 const priceComponent = await compile("../../../frontend/src/components/model-management/model-price-source.tsx")
+const publicPriceComponent = await compile("../../../frontend/src/components/model-management/public-model-pricing.tsx")
 
 function editorHarness(model, providerKind = "microsoft_foundry") {
   const slots = []
@@ -102,6 +103,41 @@ const model = (overrides = {}) => ({
   enabled: true,
   is_default: false,
   ...overrides,
+})
+
+test("editing catalog pricing groups all rates and actions inside its quote card", () => {
+  const exports = {}
+  let state = 0
+  runInNewContext(publicPriceComponent, { exports, require: name => name === "react"
+    ? { useEffect() {}, useRef: current => ({ current }), useState: initial => [
+      state++ === 0 ? {
+        status: "matched", match: { name: "Kimi K3", provider_id: "moonshotai", model_id: "kimi-k3", method: "manual" },
+        effective_prices: { input: 3, output: 15, cached: 0.3, cache_write: 3 },
+        candidates: [], warnings: [],
+      } : typeof initial === "function" ? initial() : initial, () => {},
+    ] }
+    : name === "react/jsx-runtime" ? frontendRequire(name)
+    : new Proxy({}, { get: (_target, key) => key }) })
+  const nodes = value => Array.isArray(value) ? value.flatMap(nodes)
+    : value && typeof value === "object" ? [value, ...nodes(value.props?.children)] : []
+  const tree = exports.PublicModelPricing({
+    request: { model_id: "model-a" }, draft: createModelEditDraft(model({ price_source: "models_dev" })),
+    onChange() {}, busy: false,
+  })
+  const card = nodes(tree).find(node => node.props?.className === "public-price-summary")
+  assert.ok(card)
+  assert.equal(nodes(card).filter(node => node.props?.["data-price-bucket"]).length, 4)
+  assert.equal(nodes(card).filter(node => node.props?.className === "public-price-actions").length, 1)
+})
+
+test("catalog edit prices use the quote readout while other sources retain their price fields", () => {
+  for (const price_source of ["models_dev", "manual", "azure_retail", "anthropic"]) {
+    const view = editorHarness(model({ price_source }))
+    const fields = view.all().filter(node => node.type === "Input" && node.props.id?.startsWith("unit-editor-"))
+    assert.deepEqual(fields.map(node => node.props.id),
+      price_source === "models_dev" ? ["unit-editor-context"]
+        : ["unit-editor-context", "unit-editor-input", "unit-editor-output", "unit-editor-cache-read", "unit-editor-cache-write"])
+  }
 })
 
 test("new pricing defaults to Azure while saved and legacy model sources are preserved", () => {

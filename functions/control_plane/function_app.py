@@ -30,8 +30,8 @@ from turnstile_core.domain.model_availability import (
     ModelAvailabilityUnavailable,
 )
 from turnstile_core.domain.storage_routes import (
-    FixedProgramCutover,
     FixedProgramInstallation,
+    PublisherProgramCutover,
     canonical_document,
     document_digest,
 )
@@ -215,7 +215,7 @@ def cutover_gateway_program(request: func.HttpRequest) -> func.HttpResponse:
     expected = request.headers.get("If-Match", "")
     try:
         target = UUID(request.route_params.get("target_id", ""))
-        write = FixedProgramCutover.model_validate_json(request.get_body())
+        write = PublisherProgramCutover.model_validate_json(request.get_body())
         if len(expected) != 64 or any(
             character not in "0123456789abcdef" for character in expected
         ):
@@ -232,6 +232,8 @@ def cutover_gateway_program(request: func.HttpRequest) -> func.HttpResponse:
             expected_parent_etag=write.expected_parent_etag,
             operation_policies=write.operation_policies or None,
             expected_operation_etags=write.expected_operation_etags or None,
+            original_parent_policy=write.original_parent_policy,
+            responses_display_encoding_source=write.responses_display_encoding_source,
         )
         return func.HttpResponse(
             write.upgrade.model_dump_json(), mimetype="application/json",

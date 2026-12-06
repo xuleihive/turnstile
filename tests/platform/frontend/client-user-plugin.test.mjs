@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { adaptModelResponse, gatewayCredentialCache, importBootstrap, syncAccountProfile } from "../../../backend/services/client_user_plugin/helpers.mjs";
 import * as entry from "../../../backend/services/client_user_plugin/index.mjs";
 
-async function gatewayCacheFixture(context, { scope = "model", getAuthorization } = {}) {
+async function gatewayCacheFixture(context, { scope = "model", getAuthorization, lifetimeMs = 300_000 } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "ts-user-renew-"));
   context.after(() => rm(directory, { recursive: true, force: true }));
   let now = Date.now();
@@ -17,12 +17,22 @@ async function gatewayCacheFixture(context, { scope = "model", getAuthorization 
     issue: token => ({ status: "active", user_id: "user", installation_id: "installation", scope,
       gateway_profile_id: selection.gateway_id, application_id: selection.application_id,
       gateway_url: selection.gateway_url, access_token: token, subscription_key: "fixture-key",
-      expires_at: new Date(now + 300_000).toISOString() }) };
+      expires_at: new Date(now + lifetimeMs).toISOString() }) };
   fixture.call = async () => fixture.issue("first-token");
-  fixture.credentials = gatewayCredentialCache({ directory, installation: "installation", scope,
+  fixture.createCredentials = (call = (...args) => fixture.call(...args)) => gatewayCredentialCache({
+    directory, installation: "installation", scope,
     cfg: { userId: "user", platformOrigin: "https://platform.example" }, getAuthorization,
-    call: (...args) => fixture.call(...args) });
+    call });
+  fixture.credentials = fixture.createCredentials();
   return fixture;
+}
+
+async function waitForCache(condition) {
+  const deadline = performance.now() + 2000;
+  while (!condition()) {
+    assert.ok(performance.now() < deadline, "Gateway cache I/O did not settle");
+    await new Promise(setImmediate);
+  }
 }
 
 test("direct user inference keeps valid gateway credentials working while the server is blocked", async () => {
@@ -45,25 +55,37 @@ test("direct user inference keeps valid gateway credentials working while the se
     const plugin = await factory({ directory: folder, project: { id: "magpie" } });
     const auth = { type: "oauth", access: "private-control-access", expires: Date.now() + 900_000 };
     const calls = [];
-    let blocked = false, rotations = 0;
+    let blocked = false, rotations = 0, expiredGatewayRequests = 0, releaseQuota, quotaStarted;
+    const pendingQuota = new Promise(resolve => { releaseQuota = resolve; });
+    const quotaReady = new Promise(resolve => { quotaStarted = resolve; });
     globalThis.fetch = async (input, init) => {
       const url = input instanceof Request ? input.url : String(input);
       calls.push({ url, init });
       if (url.startsWith("https://platform.example")) {
         assert.equal(blocked, false, "A valid credential must not require the server");
+        if (url.endsWith("/api/v1/client-runtime/usage")) {
+          assert.equal(init.headers.Authorization, "Bearer expired-account");
+          quotaStarted();
+          await pendingQuota;
+          return Response.json({ detail: "Expired account" }, { status: 401 });
+        }
         if (url.endsWith("/api/v1/client-auth/token")) {
           rotations += 1;
           return Response.json({ access_token: "rotated-access-" + rotations,
             refresh_token: "rotated-refresh-" + rotations, expires_in: 900 });
         }
         assert.equal(url, "https://platform.example/api/v1/client-auth/gateway-credentials");
+        if (init.headers.Authorization === "Bearer expired-account") {
+          expiredGatewayRequests += 1;
+          return Response.json({ detail: "Expired account" }, { status: 401 });
+        }
         assert.equal(init.body, "{}");
         return Response.json({ status: "active", user_id: "uid", installation_id: "installation", scope: "model",
           gateway_profile_id: "gateway", application_id: "application", gateway_url: selection.gateway_url,
-          access_token: "signed-gateway-jwt", subscription_key: "independent-user-key", expires_at: new Date(Date.now() + 300_000).toISOString() });
+          access_token: "signed-gateway-jwt-" + rotations, subscription_key: "independent-user-key", expires_at: new Date(Date.now() + 3_600_000).toISOString() });
       }
       assert.equal(url, selection.gateway_url + "/responses");
-      assert.equal(init.headers.get("authorization"), "Bearer signed-gateway-jwt");
+      assert.equal(init.headers.get("authorization"), "Bearer signed-gateway-jwt-" + rotations);
       assert.equal(init.headers.get("ocp-apim-subscription-key"), "independent-user-key");
       assert.equal(init.headers.get("x-user-id"), null);
       assert.equal(init.headers.get("x-turnstile-delegation-token"), null);
@@ -74,19 +96,29 @@ test("direct user inference keeps valid gateway credentials working while the se
     const request = { method: "POST", body: '{"model":"model","input":"private prompt"}',
       headers: { "x-user-id": "forged", "x-turnstile-delegation-token": "server-mi-must-not-pass" } };
     assert.match(await (await loader.fetch(loader.baseURL + "/responses", request)).text(), /\[DONE\]/);
+    assert.equal(calls.filter(call => call.url.endsWith("/usage")).length, 0);
+    const staleUsage = plugin.auth.usage(async () => ({ type: "oauth", access: "expired-account" })).catch(error => error);
+    await quotaReady;
+    assert.match(await (await loader.fetch(loader.baseURL + "/responses", request)).text(), /\[DONE\]/);
+    releaseQuota();
+    assert.equal((await staleUsage).signIn, "expired");
+    assert.equal(expiredGatewayRequests, 0, "A failed quota read must not request or invalidate gateway credentials");
     Object.assign(auth, await plugin.auth.refresh({ ...auth, refresh: "fixture-refresh" }));
     assert.equal(auth.access, "rotated-access-1");
+    await waitForCache(() => calls.filter(call => call.url.endsWith("/gateway-credentials")).length === 2);
     blocked = true;
     assert.match(await (await loader.fetch(loader.baseURL + "/responses", request)).text(), /\[DONE\]/);
-    assert.equal(calls.filter(call => call.url.endsWith("/gateway-credentials")).length, 1);
-    assert.equal(calls.filter(call => call.url.endsWith("/usage")).length, 0);
+    assert.equal(calls.filter(call => call.url.endsWith("/gateway-credentials")).length, 2);
+    assert.equal(calls.filter(call => call.url.endsWith("/usage")).length, 1);
     assert.equal((await stat(join(state, "gateway-authorization.json"))).mode & 0o777, 0o600);
     await assert.rejects(loader.fetch("https://platform.example/api/v1/client-runtime/responses", request), /outside/);
     await assert.rejects(loader.fetch("https://attacker.example/responses", request), /outside/);
-    await rm(state, { recursive: true, force: true });
     blocked = false;
     Object.assign(auth, await plugin.auth.refresh({ ...auth, refresh: "rotated-refresh-1" }));
     assert.equal(auth.access, "rotated-access-2");
+    await waitForCache(() => calls.filter(call => call.url.endsWith("/gateway-credentials")).length === 3);
+    assert.match(await (await loader.fetch(loader.baseURL + "/responses", request)).text(), /\[DONE\]/);
+    await rm(state, { recursive: true, force: true });
     globalThis.fetch = async () => new Response(null, { status: 503 });
     assert.equal((await loader.fetch(loader.baseURL + "/responses", request)).status, 503);
   } finally { globalThis.fetch = previous; await rm(folder, { recursive: true, force: true }); }
@@ -271,7 +303,7 @@ test("direct gateway credentials renew without blocking a still-valid request", 
     fixture.advance(250_000);
     let completed = false;
     request = credentials("control-access", selection).then(value => { completed = true; return value; });
-    await new Promise(setImmediate);
+    await waitForCache(() => completed && calls === 2);
     assert.equal(completed, true, "A slow renewal must not hold a still-valid gateway credential");
     assert.equal((await request).access_token, "first-token");
     assert.equal(calls, 2);
@@ -306,7 +338,7 @@ test(`gateway cache respects nonblocking renewal and expiry boundary at ${remain
       completed = true;
       return value;
     });
-    await new Promise(setImmediate);
+    await waitForCache(() => calls === (remaining > 60_000 ? 1 : 2) && completed === (remaining > 15_000));
     assert.equal(completed, remaining > 15_000);
     assert.equal(calls, remaining > 60_000 ? 1 : 2);
     releaseRenewal();
@@ -321,24 +353,149 @@ test(`gateway cache respects nonblocking renewal and expiry boundary at ${remain
   }
 });
 
-test("direct gateway credentials refresh before the next request and stop after logout", async context => {
+test("one-hour gateway credentials refresh before expiry and stop after logout", async context => {
   context.mock.timers.enable({ apis: ["setTimeout"] });
   let authorization, calls = 0;
-  const fixture = await gatewayCacheFixture(context, { getAuthorization: async () => authorization });
+  const fixture = await gatewayCacheFixture(context, {
+    lifetimeMs: 3_600_000, getAuthorization: async () => authorization,
+  });
   authorization = { access: "control-access", selection: fixture.selection };
   fixture.call = async () => fixture.issue("token-" + ++calls);
   await fixture.credentials(authorization.access, fixture.selection);
-  fixture.advance(240_000);
-  context.mock.timers.tick(240_000);
-  await new Promise(setImmediate);
+  fixture.advance(3_540_000);
+  context.mock.timers.tick(3_540_000);
+  await waitForCache(() => calls === 2);
   assert.equal(calls, 2, "Refresh must start without waiting for another inference request");
   fixture.advance(60_000);
   assert.equal((await fixture.credentials(authorization.access, fixture.selection)).access_token, "token-2");
   authorization = null;
+  fixture.advance(3_540_000);
+  context.mock.timers.tick(3_540_000);
+  await new Promise(setImmediate);
+  assert.equal(calls, 2, "Logging out must stop scheduled credential requests");
+});
+
+test("shared gateway cache reuses another instance's refreshed authorization without contacting the server", async context => {
+  const fixture = await gatewayCacheFixture(context, { lifetimeMs: 3_600_000 });
+  let issues = 0;
+  fixture.call = async () => fixture.issue("token-" + ++issues);
+  const unexpected = context.mock.fn(async () => { throw new Error("The control plane is blocked"); });
+  const reader = fixture.createCredentials(unexpected);
+  const issued = await fixture.credentials("previous-access", fixture.selection);
+  await reader("previous-access", fixture.selection);
+  await fixture.credentials.rotateAuthorization("previous-access", "current-access", fixture.selection);
+  const renewed = await fixture.credentials("current-access", fixture.selection);
+  assert.notEqual(renewed.access_token, issued.access_token);
+  assert.equal((await reader("current-access", fixture.selection)).access_token, renewed.access_token);
+  assert.equal(unexpected.mock.callCount(), 0);
+});
+
+test("shared gateway cache observes a credential renewed while its reader was idle", async context => {
+  const fixture = await gatewayCacheFixture(context, { lifetimeMs: 3_600_000 });
+  let issued = 0;
+  fixture.call = async () => fixture.issue("token-" + ++issued);
+  const unexpected = context.mock.fn(async () => { throw new Error("The control plane is blocked"); });
+  const reader = fixture.createCredentials(unexpected);
+  await fixture.credentials("control-access", fixture.selection);
+  await reader("control-access", fixture.selection);
+  fixture.advance(3_600_001);
+  const renewed = await fixture.credentials("control-access", fixture.selection);
+  assert.equal((await reader("control-access", fixture.selection)).access_token, renewed.access_token);
+  assert.equal(unexpected.mock.callCount(), 0);
+});
+
+test("a lagging OAuth rotation preserves another instance's newly authorized credential", async context => {
+  const fixture = await gatewayCacheFixture(context, { lifetimeMs: 3_600_000 });
+  let issued = 0;
+  fixture.call = async () => fixture.issue("token-" + ++issued);
+  const reader = fixture.createCredentials();
+  await fixture.credentials("previous-access", fixture.selection);
+  await reader("previous-access", fixture.selection);
+  await fixture.credentials.rotateAuthorization("previous-access", "current-access", fixture.selection);
+  const renewed = await fixture.credentials("current-access", fixture.selection);
+  await reader.rotateAuthorization("previous-access", "current-access", fixture.selection);
+  const unexpected = context.mock.fn(async () => { throw new Error("The control plane is blocked"); });
+  assert.equal((await fixture.createCredentials(unexpected)("current-access", fixture.selection)).access_token,
+    renewed.access_token);
+  assert.equal(unexpected.mock.callCount(), 0);
+});
+
+for (const failure of ["authorization", "credential"])
+test(`background gateway renewal recovers after a transient ${failure} failure`, async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const warnings = [];
+  context.mock.method(console, "warn", message => warnings.push(message));
+  let authorization, calls = 0, fail = true;
+  const fixture = await gatewayCacheFixture(context, { getAuthorization: async () => {
+    if (failure === "authorization" && fail) {
+      fail = false;
+      throw new Error("Temporary local authorization read failure");
+    }
+    return authorization;
+  } });
+  authorization = { access: "control-access", selection: fixture.selection };
+  fixture.call = async () => {
+    calls += 1;
+    if (failure === "credential" && calls === 2)
+      throw Object.assign(new Error("Service temporarily unavailable"), { status: 503 });
+    return fixture.issue("token-" + calls);
+  };
+  await fixture.credentials(authorization.access, fixture.selection);
+  fixture.advance(240_000);
+  context.mock.timers.tick(240_000);
+  await waitForCache(() => warnings.length === 1);
+  assert.equal(warnings.length, 1, "Background failure must be visible");
+  fixture.advance(10_000);
+  context.mock.timers.tick(10_000);
+  const expectedCalls = failure === "credential" ? 3 : 2;
+  await waitForCache(() => calls === expectedCalls);
+  assert.equal(calls, expectedCalls, "Renewal must recover without another inference request");
+  fixture.advance(60_000);
+  assert.equal((await fixture.credentials(authorization.access, fixture.selection)).access_token,
+    "token-" + expectedCalls);
+  assert.equal(calls, expectedCalls, "The recovered credential must already be cached");
+});
+
+test("signing out during a gateway renewal backoff stops the retry", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.method(console, "warn", () => {});
+  let authorization, calls = 0;
+  const fixture = await gatewayCacheFixture(context, { getAuthorization: async () => authorization });
+  authorization = { access: "control-access", selection: fixture.selection };
+  fixture.call = async () => {
+    calls += 1;
+    if (calls > 1) throw Object.assign(new Error("Service unavailable"), { status: 503 });
+    return fixture.issue("first-token");
+  };
+  await fixture.credentials(authorization.access, fixture.selection);
+  fixture.advance(240_000);
+  context.mock.timers.tick(240_000);
+  await waitForCache(() => calls === 2);
+  assert.equal(calls, 2);
+  authorization = null;
+  fixture.advance(60_000);
+  context.mock.timers.tick(60_000);
+  await new Promise(setImmediate);
+  assert.equal(calls, 2, "Backoff must re-check the live account instead of restoring old authorization");
+});
+
+for (const denial of [{ status: 401 }, { status: 403 }, { signIn: "expired" }])
+test(`background gateway renewal stops after authorization denial ${JSON.stringify(denial)}`, async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.method(console, "warn", () => {});
+  let calls = 0;
+  const fixture = await gatewayCacheFixture(context, { getAuthorization: async () => {
+    throw Object.assign(new Error("Authorization denied"), denial);
+  } });
+  fixture.call = async () => fixture.issue("token-" + ++calls);
+  await fixture.credentials("control-access", fixture.selection);
   fixture.advance(240_000);
   context.mock.timers.tick(240_000);
   await new Promise(setImmediate);
-  assert.equal(calls, 2, "Logging out must stop scheduled credential requests");
+  fixture.advance(60_000);
+  context.mock.timers.tick(60_000);
+  await new Promise(setImmediate);
+  assert.equal(calls, 1, "Denied authorization must not issue another gateway credential");
 });
 
 for (const scope of ["model", "image"])

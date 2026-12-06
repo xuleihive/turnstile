@@ -41,6 +41,7 @@ from .apim_control_plane_contract import PolicyCompilationError
 from .apim_policy_components import (
     NATIVE_STREAM_REQUEST,
     OBSERVER_DISPLAY_ENCODING_HEADER,
+    OBSERVER_DISPLAY_HEADERS,
     component_digest,
     encode_policy_xml,
     expression_token_spans,
@@ -91,6 +92,18 @@ class FixedProgramVerifier:
             raise PolicyCompilationError(
                 "Installed API parent policy requires a deployment Pool reader upgrade"
             )
+
+    @property
+    def model_not_found_supported(self) -> bool:
+        if self._verified_parent is None:
+            raise PolicyCompilationError("Fixed route program verification is required")
+        return any(
+            response.find("set-status[@code='404']") is not None
+            and response.findtext("set-body") == canonical_document(
+                {"error": {"code": "model_not_found"}},
+            )
+            for response in parse_policy(self._verified_parent).iter("return-response")
+        )
 
     @classmethod
     def native_installation(
@@ -1116,14 +1129,31 @@ def variable(parent: ET.Element, name: str, value: str) -> ET.Element:
     return ET.SubElement(parent, "set-variable", {"name": name, "value": value})
 
 
-def deny(parent: ET.Element, condition: str, code: str = "route_configuration_unavailable") -> None:
+def deny(
+    parent: ET.Element, condition: str, code: str = "route_configuration_unavailable",
+    *, status_code: Literal[404, 503] = 503,
+) -> None:
     branch = ET.SubElement(ET.SubElement(parent, "choose"), "when", {"condition": condition})
     response = ET.SubElement(branch, "return-response")
-    ET.SubElement(response, "set-status", {"code": "503", "reason": "Service Unavailable"})
+    ET.SubElement(response, "set-status", {
+        "code": str(status_code),
+        "reason": "Not Found" if status_code == 404 else "Service Unavailable",
+    })
     for name, value in (("Content-Type", "application/json"), ("Cache-Control", "no-store")):
         header = ET.SubElement(response, "set-header", {"name": name, "exists-action": "override"})
         ET.SubElement(header, "value").text = value
     ET.SubElement(response, "set-body").text = canonical_document({"error": {"code": code}})
+
+
+def deny_table_lookup_failure(parent: ET.Element, response_name: str) -> None:
+    deny(parent, r'''@{ try {
+        var response = context.Variables.GetValueOrDefault<IResponse>("__ROUTE_LOOKUP__", null);
+        if (response == null) { return true; }
+        if (response.StatusCode == 200) { return false; }
+        if (response.StatusCode != 404) { return true; }
+        var code = (string)response.Body.As<JObject>(preserveContent: true)["odata.error"]?["code"];
+        return code != "ResourceNotFound" && code != "EntityNotFound";
+    } catch { return true; } }'''.replace("__ROUTE_LOOKUP__", response_name))
 
 
 def table_read(parent: ET.Element, name: str, partition: str, row: str) -> None:
@@ -1268,7 +1298,7 @@ def fixed_reader(binding: FixedRouteBinding) -> ET.Element:
         }''')
         table_read(model_lookup, "routeModelHeadRead", '(string)context.Variables["routePartition"]',
                    '"model:" + (string)context.Variables["routeAliasHash"]')
-        deny(model_lookup, '@(context.Variables.GetValueOrDefault<IResponse>("routeModelHeadRead", null) == null || (((IResponse)context.Variables["routeModelHeadRead"]).StatusCode != 200 && ((IResponse)context.Variables["routeModelHeadRead"]).StatusCode != 404))')
+        deny_table_lookup_failure(model_lookup, "routeModelHeadRead")
         variable(model_lookup, "routeModelHeadSelected", '@(((IResponse)context.Variables["routeModelHeadRead"]).StatusCode == 200)')
         deny(model_lookup, '@((bool)context.Variables["routeModelProbe"] && !(bool)context.Variables["routeModelHeadSelected"])')
     for response, partition, row, name, expression in (
@@ -1293,6 +1323,9 @@ def fixed_reader(binding: FixedRouteBinding) -> ET.Element:
                 "condition": '@(string.IsNullOrEmpty((string)context.Variables["routeCandidateId"]) && !context.Variables.GetValueOrDefault<bool>("routeModelHeadSelected", false))',
             })
         table_read(read_parent, response, partition, row)
+        if response == "routeHeadRead" and binding.model_additions_enabled:
+            deny_table_lookup_failure(read_parent, response)
+            deny(read_parent, '@(!string.IsNullOrEmpty(context.Variables.GetValueOrDefault<string>("routeAlias", "")) && context.Variables.GetValueOrDefault<IResponse>("routeHeadRead", null) != null && ((IResponse)context.Variables["routeHeadRead"]).StatusCode == 404)', "model_not_found", status_code=404)
         variable(branch, name, expression)
         deny(branch, '@(string.IsNullOrEmpty((string)context.Variables["' + name + '"]))')
     variable(branch, "routeCandidateExpires", r'''@{
@@ -1365,6 +1398,9 @@ def fixed_reader(binding: FixedRouteBinding) -> ET.Element:
         '(string)context.Variables["routePartition"] + ":" + (string)JObject.Parse((string)context.Variables["routeHead"])["approval"]["route_version"]',
         '(string)context.Variables["routeAliasHash"]',
     )
+    deny_table_lookup_failure(branch, "routeMemberRead")
+    # Legacy aliases use the global head; a selected per-model head must have its member.
+    deny(branch, '@(!context.Variables.GetValueOrDefault<bool>("routeModelHeadSelected", false) && string.IsNullOrEmpty(context.Variables.GetValueOrDefault<string>("routeCandidateId", "")) && context.Variables.GetValueOrDefault<IResponse>("routeMemberRead", null) != null && ((IResponse)context.Variables["routeMemberRead"]).StatusCode == 404)', "model_not_found", status_code=404)
     variable(branch, "routeMember", (
         READ_FIXED_MEMBER_METADATA if binding.model_additions_enabled else READ_FIXED_MEMBER
     ))
@@ -1844,9 +1880,37 @@ def observer_headers(parent: ET.Element) -> None:
         )
 
 
+def encode_responses_display_headers(source: str) -> str:
+    root = parse_policy(source)
+    required = {"x-turnstile-correlation-id", "x-turnstile-api-format", "x-user-name"}
+    branches = [
+        branch for branch in root.findall("./inbound//when")
+        if required <= {node.get("name") for node in branch.findall("set-header")}
+    ]
+    if len(branches) != 1:
+        raise PolicyCompilationError("Responses display encoding requires a unique Observer branch")
+    branch = branches[0]
+    headers = {node.get("name"): node for node in branch.findall("set-header")}
+    if (OBSERVER_DISPLAY_ENCODING_HEADER in headers
+            or "openai_responses" not in headers["x-turnstile-api-format"].findtext("value", "")
+            or "telemetryUser" not in headers["x-user-name"].findtext("value", "")):
+        raise PolicyCompilationError("Responses display encoding requires the legacy Observer headers")
+    for name in OBSERVER_DISPLAY_HEADERS & headers.keys():
+        value = headers[name].find("value")
+        if value is None or value.text is None or "Uri.EscapeDataString(" in value.text:
+            raise PolicyCompilationError("Responses display encoding requires raw display values")
+        value.text = observer_display_header_value(name, value.text)
+    header_value(branch, OBSERVER_DISPLAY_ENCODING_HEADER, "percent-v1")
+    marker = branch[-1]
+    branch.remove(marker)
+    branch.insert(list(branch).index(headers["x-turnstile-correlation-id"]), marker)
+    return serialize_policy(root)
+
+
 def fixed_operation(
     operation: str, binding: FixedRouteBinding, *, logger_id: str = "__LOGGER_ID__",
     usage_identity: str = "__ROUTER_USAGE_IDENTITY__",
+    user_gateway_policy: str | None = None,
 ) -> str:
     if operation not in FIXED_OPERATIONS or (
         operation == "microsoft-decision" and not binding.decision_enabled
@@ -1861,9 +1925,11 @@ def fixed_operation(
         router_inbound, router_outbound = fixed_router_operation_stages(
             binding.ledger_table_endpoint, binding.ledger_table_name, binding.scope.api_id,
             binding.scope.target_id, logger_id=logger_id, usage_identity=usage_identity,
+            user_gateway_policy=user_gateway_policy,
         )
         variable(inbound, "turnstileRouterEngineVersion", "@(2)")
         inbound.append(router_inbound)
+    variable(inbound, "executionDispatchDeferred", "@(true)")
     ET.SubElement(inbound, "base")
     if operation == "images-generations" and binding.image_limits is None:
         deny(inbound, "@(true)", "route_image_capacity_unavailable")
@@ -2042,6 +2108,26 @@ def fixed_operation(
     header_value(candidate, "x-turnstile-route-version", '@((string)JObject.Parse((string)context.Variables["routeHead"])["approval"]["route_version"])')
     if binding.pool_enabled:
         header_value(candidate, "x-turnstile-route-member", '@(context.Variables.GetValueOrDefault<string>("routeCandidateMember", ""))')
+    from .apim_budget_execution import budget_dispatch_authorization, complete_pre_dispatch_return
+
+    complete_pre_dispatch_return(
+        inbound, logger_id=logger_id, gateway_profile_id=binding.scope.target_id,
+    )
+    authorization = budget_dispatch_authorization({
+        "__LEDGER_TABLE_ENDPOINT__": binding.ledger_table_endpoint,
+        "__LEDGER_TABLE_NAME__": binding.ledger_table_name,
+        "__LOGGER_ID__": logger_id,
+        "__GATEWAY_PROFILE_ID__": binding.scope.target_id,
+    })
+    authorized = authorization.find(".//send-request[@response-variable-name='executionDispatchAuthorized']")
+    if authorized is None:
+        raise PolicyCompilationError("Fixed route dispatch authorization is missing")
+    dispatch_parent = next(node for node in authorization.iter() if authorized in list(node))
+    dispatch_parent.insert(list(dispatch_parent).index(authorized), route_dispatch_guard())
+    complete_pre_dispatch_return(
+        authorization, logger_id=logger_id, gateway_profile_id=binding.scope.target_id,
+    )
+    inbound.append(authorization)
     ET.SubElement(ET.SubElement(root, "on-error"), "base")
     return serialize_policy(root)
 
@@ -2500,6 +2586,22 @@ def upgrade_fixed_program_parent(
         ) if root.find("inbound/set-variable[@name='imageGenerationPolicyVersion']") is not None
         else canonical_parent
     )
+    on_error = root.find("on-error")
+    expected_error = outcome_template.find("on-error")
+    assert on_error is not None and expected_error is not None
+    declarations = [
+        node for node in on_error
+        if node.find("./when/set-variable[@name='usagePayload']") is not None
+    ]
+    expected_declarations = [
+        node for node in expected_error
+        if node.find("./when/set-variable[@name='usagePayload']") is not None
+    ]
+    if len(declarations) > 1 or len(expected_declarations) != 1:
+        raise PolicyCompilationError("Fixed program upgrade pre-dispatch completion is ambiguous")
+    for node in declarations:
+        on_error.remove(node)
+    on_error.insert(0, deepcopy(expected_declarations[0]))
     usage_nodes = root.findall("./outbound//set-variable[@name='usagePayload']")
     expected_usage = outcome_template.findall("./outbound//set-variable[@name='usagePayload']")
     if len(usage_nodes) != len(expected_usage):
@@ -2709,6 +2811,7 @@ def prepare_capability_upgrade(
         if component_digest(parse_policy(operations[name][2]), normalize_text_defaults=False) != (
             component_digest(parse_policy(fixed_operation(
                 name, previous, logger_id=logger_id, usage_identity=usage_identity,
+                user_gateway_policy=parent,
             )), normalize_text_defaults=False)
         ):
             raise PolicyCompilationError(
@@ -2720,6 +2823,7 @@ def prepare_capability_upgrade(
     ):
         policies[name] = compact_fixed_policy(fixed_operation(
             name, enabled, logger_id=logger_id, usage_identity=usage_identity,
+            user_gateway_policy=parent,
         ))
     baseline = serialize_policy(_without_fixed_route_parent(parent, previous))
     contracts = fixed_operation_contracts(
@@ -2739,11 +2843,51 @@ def prepare_capability_upgrade(
 def refresh_fixed_budget_execution_policy(
     source: str, binding: FixedRouteBinding, canonical_parent: str,
 ) -> str:
-    from .apim_budget_execution import eventhub_logger_id
+    from copy import deepcopy
+
+    from .apim_budget_execution import budget_execution_fence, eventhub_logger_id
     from .apim_model_availability import _admission_locations, admission_guard
 
     current = refresh_fixed_connection_approval_policy(source, binding)
     root = _without_fixed_route_parent(current, binding)
+    logger_id = eventhub_logger_id(root)
+
+    def refresh_events(actual: ET.Element, expected: ET.Element) -> ET.Element:
+        serialized = serialize_policy(expected)
+        for parameter, value in (
+            ("__LOGGER_ID__", logger_id),
+            ("__GATEWAY_PROFILE_ID__", binding.scope.target_id),
+            ("__LEDGER_TABLE_ENDPOINT__", binding.ledger_table_endpoint),
+            ("__LEDGER_TABLE_NAME__", binding.ledger_table_name),
+        ):
+            serialized = serialized.replace(parameter, value)
+        expected = parse_policy(serialized)
+        rewritten = deepcopy(actual)
+        events = rewritten.findall(".//log-to-eventhub")
+        expected_events = expected.findall(".//log-to-eventhub")
+        if len(events) != len(expected_events):
+            raise PolicyCompilationError("Fixed admission telemetry location changed")
+        for event, expected_event in zip(events, expected_events, strict=True):
+            event.text = expected_event.text
+        if component_digest(rewritten, normalize_text_defaults=False) != component_digest(
+            expected, normalize_text_defaults=False,
+        ):
+            raise PolicyCompilationError("Fixed admission control flow changed")
+        return rewritten
+
+    inbound = root.find("inbound")
+    assert inbound is not None
+    for index, node in enumerate(inbound):
+        if node.find(".//send-request[@response-variable-name='budgetExecutionFenceRead']") is not None:
+            inbound[index] = refresh_events(node, budget_execution_fence([binding.scope.api_id]))
+    for branch, anchor in _admission_locations(root):
+        index = list(branch).index(anchor) + 1
+        if branch[index].find(".//log-to-eventhub") is not None:
+            branch[index] = refresh_events(
+                branch[index], admission_guard(
+                    native_gateway_scope=binding.native_gateway_scope, logger_id=logger_id,
+                ),
+            )
     if binding.native_gateway_scope:
         guards = [serialize_policy(admission_guard(
             native_gateway_scope=native, logger_id=eventhub_logger_id(root),
@@ -3049,10 +3193,12 @@ def upgrade_fixed_pool_program(
     operations = {
         name: compact_fixed_policy(
             fixed_operation(name, enabled, logger_id=eventhub_logger_id(root),
-                            usage_identity=usage_identity_expression(root))
+                            usage_identity=usage_identity_expression(root),
+                            user_gateway_policy=source)
             if name in FIXED_OPERATIONS else
             retired_operation() if name in binding.retired_operations else
-            models_operation(enabled) if name == "models" else auxiliary_operation()
+            models_operation(enabled, user_gateway_policy=source)
+            if name == "models" else auxiliary_operation()
         ) for name, _, _ in contracts
     }
     digest = fixed_program_digest(
@@ -3201,7 +3347,9 @@ def auxiliary_operation() -> str:
     return serialize_policy(root)
 
 
-def models_operation(binding: FixedRouteBinding) -> str:
+def models_operation(
+    binding: FixedRouteBinding, *, user_gateway_policy: str | None = None,
+) -> str:
     root = parse_policy(auxiliary_operation())
     if binding.router_enabled:
         from .apim_router_global_policy import fixed_router_catalog_stage
@@ -3211,6 +3359,7 @@ def models_operation(binding: FixedRouteBinding) -> str:
         inbound.insert(0, fixed_router_catalog_stage(
             binding.ledger_table_endpoint, binding.ledger_table_name,
             binding.scope.api_id, binding.scope.target_id, binding.models_path,
+            user_gateway_policy=user_gateway_policy,
         ))
     return serialize_policy(root)
 
@@ -3346,12 +3495,14 @@ def compile_fixed_route_program(
         name: compact_fixed_policy(fixed_operation(
             name, binding, logger_id=eventhub_logger_id(baseline_root),
             usage_identity=usage_identity_expression(baseline_root),
+            user_gateway_policy=baseline,
         )) for name in FIXED_OPERATIONS
         if name != "microsoft-decision" or binding.decision_enabled
     }
     operations.update(
         {name: compact_fixed_policy(
-            models_operation(binding) if name == "models" else auxiliary_operation(),
+            models_operation(binding, user_gateway_policy=baseline)
+            if name == "models" else auxiliary_operation(),
         ) for name in AUXILIARY_OPERATIONS}
     )
     operations.update({
@@ -3418,10 +3569,12 @@ def validate_fixed_route_program(
     for name, policy in operations.items():
         expected_policy = (
             fixed_operation(name, expected, logger_id=eventhub_logger_id(baseline_root),
-                            usage_identity=usage_identity_expression(baseline_root))
+                            usage_identity=usage_identity_expression(baseline_root),
+                            user_gateway_policy=baseline)
             if name in FIXED_OPERATIONS
             else retired_operation() if name in expected.retired_operations
-            else models_operation(expected) if name == "models" else auxiliary_operation()
+            else models_operation(expected, user_gateway_policy=baseline)
+            if name == "models" else auxiliary_operation()
         )
         validate_executable_policy(policy)
         from .apim_policy_components import validate_native_stream_policy

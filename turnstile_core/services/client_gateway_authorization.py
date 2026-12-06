@@ -148,6 +148,22 @@ def resolve_gateway_user_authorization(
             and state.identity.role in model["allowed_roles"]
             and state.identity.role in runtime["allowed_roles"]):
             role_allowed_models.append(str(model["model_key"]))
+    from ..integrations.router_table_projection import native_user_router_documents
+
+    routers = repository.list_assigned_model_routers(state.identity.person_id)
+    if routers:
+        application_models = repository.list_gateway_application_model_access(
+            [state.identity.application_id],
+        )
+        role_allowed_models.extend(
+            router.name for router, _ in native_user_router_documents(
+                routers, registry, str(state.identity.gateway_profile_id), state.identity.role,
+                allowed_model_ids=(
+                    {str(row["model_id"]) for row in application_models
+                     if row["model_id"] is not None} if application_models else None
+                ),
+            )
+        )
     state = state.model_copy(update={
         "role_allowed_models": tuple(sorted(set(role_allowed_models))),
     })

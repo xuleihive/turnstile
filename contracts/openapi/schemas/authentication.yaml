@@ -1,4 +1,100 @@
 schemas:
+  RegistrationConfiguration:
+    type: object
+    additionalProperties: false
+    required:
+    - available
+    properties:
+      available:
+        type: boolean
+      minimum_password_length:
+        type: integer
+        default: 12
+      maximum_password_length:
+        type: integer
+        default: 256
+      code_length:
+        type: integer
+        default: 6
+      code_validity_seconds:
+        type: integer
+        default: 600
+      resend_seconds:
+        type: integer
+        default: 60
+  RegistrationCodeWrite:
+    type: object
+    additionalProperties: false
+    required:
+    - token
+    - email
+    properties:
+      token:
+        type: string
+        format: password
+        writeOnly: true
+        description: Single-use 256-bit invitation credential from the email URL fragment.
+      email:
+        type: string
+        minLength: 3
+        maxLength: 255
+      locale:
+        type: string
+        enum:
+        - en
+        - zh-CN
+        - zh-TW
+        - ja
+        - ko
+        default: en
+  RegistrationWrite:
+    type: object
+    additionalProperties: false
+    required:
+    - token
+    - email
+    - code
+    - password
+    - confirm_password
+    properties:
+      token:
+        type: string
+        format: password
+        writeOnly: true
+      email:
+        type: string
+        minLength: 3
+        maxLength: 255
+      code:
+        type: string
+        format: password
+        writeOnly: true
+        description: Six-digit email code, valid for ten minutes and consumed once.
+      password:
+        type: string
+        format: password
+        writeOnly: true
+        description: Between twelve and 256 characters.
+      confirm_password:
+        type: string
+        format: password
+        writeOnly: true
+  RegistrationCodeResult:
+    type: object
+    additionalProperties: false
+    properties:
+      sent:
+        type: boolean
+        const: true
+        default: true
+  RegistrationResult:
+    type: object
+    additionalProperties: false
+    properties:
+      registered:
+        type: boolean
+        const: true
+        default: true
   PasswordLogin:
     properties:
       email:

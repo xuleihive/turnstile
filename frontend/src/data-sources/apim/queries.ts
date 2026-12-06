@@ -1,6 +1,7 @@
 import { infiniteQueryOptions, queryOptions, type QueryClient } from "@tanstack/react-query"
 
 import { cachePolicies } from "../../api/cache-policies"
+import { userSettingsApi } from "../../api/user-settings"
 import type { BudgetDirectoryPeople } from "../../lib/budget-directory"
 import { availabilityRefetchInterval } from "../../lib/model-availability"
 import { resolveTimezone } from "../../lib/timezone"
@@ -309,9 +310,9 @@ export const finopsQueries = {
     ...cachePolicies.reference,
   }),
   registry: registryQuery,
-  modelAvailability: () => queryOptions({
-    queryKey: finopsKeys.modelAvailability,
-    queryFn: dataSource.modelAvailability,
+  modelAvailability: (userId?: string) => queryOptions({
+    queryKey: userId ? ["user-settings", userId, "model-availability"] as const : finopsKeys.modelAvailability,
+    queryFn: userId ? userSettingsApi.modelAvailability : dataSource.modelAvailability,
     retry: false,
     staleTime: 0,
     refetchOnWindowFocus: false,

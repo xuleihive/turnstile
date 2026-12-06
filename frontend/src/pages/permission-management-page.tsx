@@ -171,7 +171,7 @@ export function PermissionManagementPage({ onToggleSidebar }: { onToggleSidebar:
   return <section className="permission-workspace">
     <header className="smh-page-header permission-header">
       <div>
-      <Button variant="ghost" size="icon-sm" aria-label="切换侧边栏" title="切换侧边栏" onClick={onToggleSidebar}>
+      <Button variant="ghost" size="icon-sm" className="model-mobile-sidebar-toggle" aria-label="切换侧边栏" title="切换侧边栏" onClick={onToggleSidebar}>
         <PanelLeft />
       </Button>
       <span className="smh-header-icon"><ShieldCheck size={17} /></span>

@@ -234,9 +234,11 @@ test("idle model statuses never poll, including empty, failed and unverified rea
 
 test("model management owning queries do not refresh on focus or reconnect", () => {
   const exports = {}
+  const personalReader = () => ({ items: [] })
   const imports = {
     "@tanstack/react-query": { queryOptions: options => options, infiniteQueryOptions: options => options },
     "../../api/cache-policies": { cachePolicies: { aggregate: { staleTime: 300000 } } },
+    "../../api/user-settings": { userSettingsApi: { modelAvailability: personalReader } },
     "../../lib/model-availability": { availabilityRefetchInterval },
     "../../lib/timezone": { resolveTimezone: value => value },
     "./api": { dataSource: new Proxy({}, { get: () => () => {} }), usageWindow: () => ({}) },
@@ -250,6 +252,12 @@ test("model management owning queries do not refresh on focus or reconnect", () 
     assert.equal(options.refetchOnReconnect, false)
   }
   const availability = queries.modelAvailability()
+  const personal = queries.modelAvailability("user-a")
+  assert.deepEqual([...personal.queryKey], ["user-settings", "user-a", "model-availability"])
+  assert.equal(personal.queryFn, personalReader)
+  assert.notDeepEqual([...personal.queryKey], [...queries.modelAvailability("user-b").queryKey])
+  assert.notEqual(personal.queryFn, availability.queryFn)
+  assert.equal(personal.refetchInterval({ state: { data: { items: [readback()] } } }), 2000)
   assert.equal(availability.refetchInterval({ state: { data: { items: [ready()] } } }), false)
   assert.equal(availability.refetchInterval({ state: { data: { items: [readback()] } } }), 2000)
   const publications = queries.gatewayPublications()

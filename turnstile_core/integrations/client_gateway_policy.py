@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import re
 from collections.abc import Sequence
+from copy import deepcopy
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -11,7 +12,12 @@ from xml.etree import ElementTree as ET
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
 
 from ..domain.client_gateway import gateway_token_audience
-from .apim_policy_components import component_digest, parse_policy, serialize_policy
+from .apim_policy_components import (
+    component_digest,
+    expression_tokens,
+    parse_policy,
+    serialize_policy,
+)
 from .budget_delegation_headers import DELEGATION_ENCODING_HEADER, delegation_metadata_variable
 
 _IDENTITY_HEADERS = {
@@ -406,10 +412,11 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
         snapshot = inbound.find(f"set-variable[@name='{name}']")
         if snapshot is not None:
             original_snapshots[name] = snapshot.attrib["value"]
-            if snapshot.attrib["value"] == _name_snapshot(header):
+            tokens = expression_tokens(snapshot.attrib["value"])
+            if tokens == expression_tokens(_name_snapshot(header)):
                 snapshot.set("value", '@(context.Request.Headers.GetValueOrDefault('
                              f'"{header}", "unattributed"))')
-            elif snapshot.attrib["value"] == _name_snapshot(header, True):
+            elif tokens == expression_tokens(_name_snapshot(header, True)):
                 snapshot.set("value", '@(context.Variables.GetValueOrDefault<string>("'
                              + delegation_metadata_variable(header)
                              + '", context.Request.Headers.GetValueOrDefault('
@@ -431,3 +438,31 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
         if component_digest(legacy) != digest:
             raise ValueError("User gateway authentication integrity changed")
     return base, configuration
+
+
+def gateway_user_router_guard(
+    source: str | None, gateway_profile_id: str,
+) -> ET.Element | None:
+    if source is None:
+        return None
+    _, configuration = split_verified_gateway_user_policy(source)
+    if configuration is None:
+        return None
+    if str(configuration["gateway_profile_id"]) != gateway_profile_id:
+        raise ValueError("Router user authorization belongs to another gateway")
+    root = parse_policy(source)
+    validator = root.find(
+        ".//validate-jwt[@output-token-variable-name='budgetDelegationToken']",
+    )
+    assert validator is not None
+    parents = {child: owner for owner in root.iter() for child in owner}
+    authentication = parents[validator]
+    grant = root.find(".//set-variable[@name='gatewayUserGrantAllowed']")
+    assert grant is not None
+    grant_owner = parents[grant]
+    stage = ET.Element("choose")
+    branch = ET.SubElement(stage, "when", {"condition": GATEWAY_USER_SUBSCRIPTION})
+    branch.extend(deepcopy(node) for node in list(authentication)[:2])
+    # Reuse the verified parent checks before Router planning, without stripping its JWT.
+    branch.extend(deepcopy(node) for node in list(grant_owner)[:3])
+    return stage

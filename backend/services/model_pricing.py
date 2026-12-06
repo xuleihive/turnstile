@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
@@ -181,7 +181,9 @@ class ModelPricingService:
             self._public_entries = tuple(self.catalog.public_entries())
         return self._public_entries
 
-    def preview(self, request: PricePreviewRequest) -> PricePreviewResponse:
+    def preview(
+        self, request: PricePreviewRequest, *, names: Sequence[str] | None = None,
+    ) -> PricePreviewResponse:
         model = next(
             (model for model in self.registry.models if model.id == request.model_id),
             None,
@@ -256,7 +258,7 @@ class ModelPricingService:
                     return PricePreviewResponse(status="stale", warnings=["公网目录未配置"])
                 matched = match_model(
                     self._entries(),
-                    [
+                    names if names is not None else [
                         request.deployment_name
                         or request.upstream_model_id
                         or (model.upstream_model_id if model else "")

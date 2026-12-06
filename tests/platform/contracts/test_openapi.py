@@ -198,6 +198,33 @@ def test_split_domains_reference_components_through_the_openapi_root() -> None:
         assert not local_component_refs(_yaml_document(path)), path
 
 
+def test_invited_registration_contract_keeps_proof_public_and_sender_owner_authenticated() -> None:
+    paths = _documented_paths()
+    schemas = _documented_schemas()
+    served = app.openapi()
+    public = {
+        "/api/v1/auth/registration/config": "get",
+        "/api/v1/auth/registration/code": "post",
+        "/api/v1/auth/registration": "post",
+    }
+    for path, method in public.items():
+        assert method in served["paths"][path]
+        operation = cast(dict[str, object], paths[path][method])
+        assert operation["security"] == []
+    sender = cast(
+        dict[str, object], paths["/api/v1/organization-management/invitations"]["post"],
+    )
+    assert sender["security"] == [{"sessionCookie": []}]
+    for name in (
+        "InvitationSendWrite", "InvitationSendResult", "RegistrationCodeWrite",
+        "RegistrationWrite", "RegistrationConfiguration", "RegistrationCodeResult",
+        "RegistrationResult",
+    ):
+        assert _schema_contract(schemas[name]) == _schema_contract(
+            served["components"]["schemas"][name],
+        )
+
+
 def test_user_settings_contract_matches_served_self_service_routes() -> None:
     documented = _operations(_documented_paths())
     served = _operations(app.openapi()["paths"])

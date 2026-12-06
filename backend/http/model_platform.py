@@ -743,7 +743,10 @@ def create_gateway_publication(
 ) -> GatewayPublicationRequestAccepted:
     pricing_values = None
     model = write.model
-    if model.price_source is not None and not model.context_price_references:
+    if (
+        model.price_source is not None and not model.context_price_references
+        and (model.price_source is PriceSource.MANUAL or write.runtime.existing_id is not None)
+    ):
         pricing_values = {
             "price_source": model.price_source.value,
             "price_reference": model.price_reference,
@@ -764,8 +767,14 @@ def create_gateway_publication(
                 ),
                 user_id=owner_email,
             )
+            if preview.status == "stale":
+                raise HTTPException(
+                    status_code=503, detail="The selected price source is unavailable",
+                )
             if preview.status == "matched" and preview.match:
-                if model.price_entry_digest and preview.entry_digest != model.price_entry_digest:
+                if model.price_entry_digest and model.price_entry_digest not in (
+                    preview.entry_digest, preview.source_metadata.get("entry_digest"),
+                ):
                     raise HTTPException(status_code=409, detail="目录价格已变化，请重新同步并确认")
                 accepted = pricing_service._accepted_price_values(preview)
                 write = write.model_copy(

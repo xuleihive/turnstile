@@ -31,6 +31,7 @@ from .http.client_user import router as client_user_router
 from .http.dependencies import get_repository
 from .http.directory_sync import router as directory_sync_router
 from .http.governance import router as governance_router
+from .http.invitations import router as invitations_router
 from .http.model_platform import (
     gateway_compat_router as model_platform_gateway_compat_router,
 )
@@ -192,6 +193,10 @@ app.include_router(assistant_title_router)
 app.include_router(model_platform_publication_router)
 app.include_router(github_copilot_router)
 app.include_router(authentication_router)
+app.include_router(invitations_router)
+app.add_middleware(
+    PrivateRouteBodyLimit, path_prefix="/api/v1/auth/registration", max_body_bytes=8192,
+)
 app.include_router(user_settings_router)
 app.include_router(client_downloads_router)
 app.include_router(client_user_router)

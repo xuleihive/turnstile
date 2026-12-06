@@ -1,5 +1,6 @@
-import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type ReactElement, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Tooltip as NavTooltip } from "@base-ui/react/tooltip";
 import {
   AreaChart,
   Bar,
@@ -220,11 +221,28 @@ function pageFromUrl(): Page {
 }
 
 const SIDEBAR_WIDTH_DEFAULT = 256;
+const SIDEBAR_COLLAPSED_WIDTH = 64;
 const SIDEBAR_WIDTH_MIN = 200;
 const SIDEBAR_WIDTH_MAX = 360;
 const SIDEBAR_COOKIE_NAME = "sidebar_state";
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7;
 const SIDEBAR_WIDTH_STORAGE_KEY = "sidebar_width";
+
+function SidebarHint({ label, enabled, children }: {
+  label: string;
+  enabled: boolean;
+  children: ReactElement;
+}) {
+  if (!enabled) return children;
+  return <NavTooltip.Root>
+      <NavTooltip.Trigger render={children} />
+      <NavTooltip.Portal>
+        <NavTooltip.Positioner side="right" sideOffset={10} className="sidebar-tooltip-positioner">
+          <NavTooltip.Popup role="tooltip" className="sidebar-tooltip-popup">{label}</NavTooltip.Popup>
+        </NavTooltip.Positioner>
+      </NavTooltip.Portal>
+    </NavTooltip.Root>;
+}
 
 function clampSidebarWidth(width: number) {
   return Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, width));
@@ -1321,7 +1339,8 @@ export function App() {
       data-sidebar-state={sidebarOpen ? "expanded" : "collapsed"}
       style={{
         "--sidebar-width": `${sidebarWidth}px`,
-        "--sidebar-layout-width": sidebarOpen ? `${sidebarWidth}px` : "0px",
+        "--sidebar-collapsed-width": `${SIDEBAR_COLLAPSED_WIDTH}px`,
+        "--sidebar-layout-width": `${sidebarOpen ? sidebarWidth : SIDEBAR_COLLAPSED_WIDTH}px`,
       } as CSSProperties}
     >
       {sidebarOpenMobile && (
@@ -1335,15 +1354,16 @@ export function App() {
       <div
         className="sidebar-peer"
         data-state={sidebarOpen ? "expanded" : "collapsed"}
-        data-collapsible={sidebarOpen ? "" : "offcanvas"}
+        data-collapsible={sidebarOpen ? "" : "icon"}
       >
         <div className="sidebar-gap" data-slot="sidebar-gap" />
         <aside
           className={sidebarOpenMobile ? "open" : ""}
           data-state={sidebarOpen ? "expanded" : "collapsed"}
-          data-collapsible={sidebarOpen ? "" : "offcanvas"}
+          data-collapsible={sidebarOpen ? "" : "icon"}
           data-slot="sidebar-container"
         >
+        <NavTooltip.Provider delay={0} closeDelay={0}>
         <div className="sidebar-inner" data-sidebar="sidebar">
           <div className="sidebar-header" data-sidebar="header">
           <ul className="sidebar-menu">
@@ -1353,12 +1373,14 @@ export function App() {
                 <b data-no-localize>Turnstile</b>
               </div>
               <DropdownMenu>
+                <SidebarHint label="切换数据源" enabled={!sidebarOpen && !isMobile}>
                 <DropdownMenuTrigger className="workspace-source-switcher" aria-label="切换数据源">
                   <span className="workspace-source-logo" aria-hidden="true">
                     {selectedDataSource === "apim" ? <ApimLogo size={17} /> : <CopilotLogo size={17} />}
                   </span>
                   <ChevronDown className="workspace-switcher-chevron" size={14} />
                 </DropdownMenuTrigger>
+                </SidebarHint>
                 <DropdownMenuContent align="end" sideOffset={6} className="workspace-source-menu">
                   <DropdownMenuItem onClick={() => selectDataSource("apim")}>
                     <ApimLogo size={17} />
@@ -1370,6 +1392,19 @@ export function App() {
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
+              {!isMobile && <SidebarHint label="展开导航栏" enabled={!sidebarOpen}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="sidebar-header-toggle"
+                aria-label="切换导航栏"
+                aria-expanded={sidebarOpen}
+                onClick={toggleSidebar}
+              >
+                <PanelLeft size={16} />
+              </Button>
+              </SidebarHint>}
               <button
                 className="icon-button sidebar-close"
                 aria-label="关闭导航栏"
@@ -1381,16 +1416,20 @@ export function App() {
           </ul>
           <ul className="sidebar-menu sidebar-search-menu">
             <li className="sidebar-menu-item">
-              <button className="sidebar-menu-button sidebar-search-trigger" type="button" onClick={() => { setSearchOpen(true); setSidebarOpenMobile(false); }}>
+              <SidebarHint label="搜索..." enabled={!sidebarOpen && !isMobile}>
+              <button className="sidebar-menu-button sidebar-search-trigger" type="button" aria-label="搜索..." onClick={() => { setSearchOpen(true); setSidebarOpenMobile(false); }}>
                 <Search size={16} />
                 <span>搜索...</span>
                 <kbd><span>⌘</span>K</kbd>
               </button>
+              </SidebarHint>
             </li>
             {selectedDataSource === "apim" && canAccessMenu(user, "finops-invoke") && <li className="sidebar-menu-item">
+              <SidebarHint label="新建调用" enabled={!sidebarOpen && !isMobile}>
               <button
                 className={`sidebar-menu-button sidebar-quick-action ${page === "finops-invoke" ? "active" : ""}`}
                 aria-current={page === "finops-invoke" ? "page" : undefined}
+                aria-label="新建调用"
                 type="button"
                 onClick={() => {
                   navigatePage("finops-invoke");
@@ -1401,11 +1440,14 @@ export function App() {
                 <span>新建调用</span>
                 <kbd>C</kbd>
               </button>
+              </SidebarHint>
             </li>}
             {canAccessMenu(user, "my-usage") && <li className="sidebar-menu-item">
+              <SidebarHint label="我的用量" enabled={!sidebarOpen && !isMobile}>
               <button
                 className={`sidebar-menu-button sidebar-quick-action ${page === "my-usage" ? "active" : ""}`}
                 aria-current={page === "my-usage" ? "page" : undefined}
+                aria-label="我的用量"
                 type="button"
                 onClick={() => {
                   navigatePage("my-usage");
@@ -1415,11 +1457,14 @@ export function App() {
                 <ChartColumnIncreasing size={16} />
                 <span>我的用量</span>
               </button>
+              </SidebarHint>
             </li>}
             {canAccessMenu(user, "client-downloads") && <li className="sidebar-menu-item">
+              <SidebarHint label="下载客户端" enabled={!sidebarOpen && !isMobile}>
               <button
                 className={`sidebar-menu-button sidebar-quick-action ${page === "client-downloads" ? "active" : ""}`}
                 aria-current={page === "client-downloads" ? "page" : undefined}
+                aria-label="下载客户端"
                 data-page="client-downloads"
                 type="button"
                 onClick={() => {
@@ -1430,6 +1475,7 @@ export function App() {
                 <Download size={16} />
                 <span>下载客户端</span>
               </button>
+              </SidebarHint>
             </li>}
           </ul>
           </div>
@@ -1460,13 +1506,15 @@ export function App() {
                     <span>{group.label}</span>
                     <ChevronRight size={14} className="pinned-group-caret" aria-hidden="true" />
                   </button>
-                  <div id={`nav-group-${index}`} className="sidebar-group-content" hidden={Boolean(collapsedNavGroups[group.label])}>
+                  <div id={`nav-group-${index}`} className="sidebar-group-content" hidden={(sidebarOpen || isMobile) && Boolean(collapsedNavGroups[group.label])}>
                     <ul className="sidebar-menu sidebar-nav-menu">
                       {group.items.map((item) => (
                         <li className="sidebar-menu-item" key={item.label}>
+                          <SidebarHint label={item.label} enabled={!sidebarOpen && !isMobile}>
                           <button
                             className={`sidebar-menu-button ${item.page === page ? "active" : ""}`}
                             aria-current={item.page === page ? "page" : undefined}
+                            aria-label={item.label}
                             onMouseEnter={() => prefetchNavigation(item.page)}
                             onFocus={() => prefetchNavigation(item.page)}
                             data-page={item.page}
@@ -1483,6 +1531,7 @@ export function App() {
                             </em>}
                             {item.page === "finops-governance" && anomalyCount > 0 && <em>{anomalyCount}</em>}
                           </button>
+                          </SidebarHint>
                         </li>
                       ))}
                     </ul>
@@ -1530,10 +1579,6 @@ export function App() {
                   </DropdownMenuContent>
                 </DropdownMenu>
               )}
-              {/* The help button that used to sit here offered Executive Overview and
-                  Settings -- both of them rows in the navigation a few pixels above. An
-                  affordance labelled "help" that only repeats the menu teaches people
-                  that it is not worth opening. */}
             </div>
           </div>
         </div>
@@ -1548,6 +1593,7 @@ export function App() {
           onClick={handleSidebarRailClick}
           onMouseDown={startSidebarResize}
         />
+        </NavTooltip.Provider>
         </aside>
       </div>
       <SearchCommand

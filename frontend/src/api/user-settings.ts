@@ -1,5 +1,6 @@
 import { type AuthUser } from "./auth"
 import { apiUrl, ApiError, SESSION_EXPIRED_EVENT } from "./client"
+import type { ModelAvailabilityList } from "../data-sources/apim/types"
 
 export type PersonalAvatar = { avatar_url: string | null; updated_at: string | null }
 export type AccountInformation = {
@@ -73,6 +74,7 @@ export const userSettingsApi = {
   account: () => personalRequest<AccountInformation>("account"),
   budget: (period: string) => personalRequest<PersonalBudget>(`budget?${new URLSearchParams({ period })}`),
   models: () => personalRequest<PersonalModelList>("models"),
+  modelAvailability: () => personalRequest<ModelAvailabilityList>("models/availability"),
   usage: (period: string, interval: "hour" | "day", timezone: string) =>
     personalRequest<PersonalUsage>(`usage?${new URLSearchParams({ period, interval, timezone })}`),
   updateName: (display_name: string | null) =>

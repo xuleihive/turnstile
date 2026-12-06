@@ -116,6 +116,7 @@ function harness(initial = peopleResponse(), { seed = true } = {}) {
     "@tanstack/react-query": queryLibrary,
     "./api": { dataSource },
     "../../api/cache-policies": frontendRequire("./src/api/cache-policies.ts"),
+    "../../api/user-settings": { userSettingsApi: {} },
     "../../lib/model-availability": {}, "../../lib/timezone": {},
     "../../lib/usage-filter-scope": usageFilterScope,
   }

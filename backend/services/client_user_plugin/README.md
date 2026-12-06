@@ -122,16 +122,33 @@ set; an explicit `false` is preserved.
 The Server handles login, device approval, catalog updates and credential refresh.
 Model and image bodies and response streams go directly from Magpie to APIM and
 the existing Observer/provider path. There is no Server inference fallback.
+The catalog also includes published native Routers owned by or assigned to the
+current person. Router entries use Chat Completions and remain scoped to the
+selected gateway, application access and model roles. Router assignment does not
+add direct access to its candidate models. Unsupported native Router definitions
+are not advertised; refreshing models never grants additional permissions.
 With valid cached credentials, blocking access to the Server does not prevent
 dispatch; an expired credential still needs the ordinary control-plane refresh.
 
-The control endpoints issue RS256 user JWTs for at most five minutes and an
+The control endpoints issue RS256 user JWTs for at most one hour and an
 independent, API-scoped consumer Key for the approved installation grant. Both
 credentials are required by APIM. They are stored in private runtime files with
 mode 0600, not in the downloaded ZIP. No signing private key, backend identity
 token or shared platform Key is sent to the client. A pending publication returns
 202 without usable credentials; the client reports the wait without retrying an
 inference through the Server.
+
+Gateway JWTs remain bounded by the installation grant and its refresh validity;
+image JWTs also respect the image capability expiry. The platform OAuth access
+token retains its separate 15-minute lifetime. The plugin renews gateway
+credentials one minute before expiry. OAuth refresh advances the grant's
+authorization revision, so the plugin also discards the previous gateway JWT and
+prefetches its replacement during that refresh. A cached JWT is never retagged
+as authorization for a newer grant revision. A transient background failure is logged
+and retried after ten seconds (twenty seconds while publication is pending),
+without waiting for another inference request. Each retry rechecks the current
+account. Signing out or receiving an authorization denial stops renewal; expired
+credentials are never used as a fallback.
 
 APIM checks the current account, grant and directory revisions from the existing
 ledger projection. An authorization projection is valid for at most 90 seconds;

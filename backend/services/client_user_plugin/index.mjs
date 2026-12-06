@@ -326,10 +326,6 @@ export default async function AIGatewayUserPlugin(input) {
       async usage(getAuth) {
         if (pricingWorker) throw new Error("Usage is unavailable in a maintenance worker");
         const auth = await getAuth(); if (auth?.type !== "oauth" || !auth.access) throw expired();
-        if (readGatewayCredentials) {
-          gatewayAuthorization = getAuth;
-          void readGatewayCredentials(auth.access, cached.selection ?? cfg.selection).catch(() => {});
-        }
         const usage = await readQuota(auth.access);
         await recordQuota(directory, cfg, usage).catch(() => {});
         return input.project?.id === "magpie" ? quotaForMagpie(directory, cfg, usage) : usage;

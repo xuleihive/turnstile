@@ -543,6 +543,11 @@ class DirectoryStore:
                           u.name AS department_name,
                           COALESCE(u.organization_id,p.organization_id) AS organization_id,
                           l.app_user_id, a.email AS account_email, a.enabled AS account_enabled,
+                          CASE WHEN l.app_user_id IS NOT NULL THEN 'registered'
+                            WHEN invitation.id IS NOT NULL THEN 'pending'
+                            ELSE 'not_invited' END AS registration_status,
+                          invitation.mail_status AS invitation_mail_status,
+                          invitation.sent_at AS invited_at,
                           CASE WHEN l.app_user_id IS NOT NULL THEN 'linked'
                             WHEN p.status='active' AND NOT p.manual_disabled
                               AND NOT EXISTS(SELECT 1 FROM directory_external_binding disabled
@@ -597,6 +602,7 @@ class DirectoryStore:
                    LEFT JOIN directory_unit u ON u.id = membership.unit_id
                    LEFT JOIN directory_account_link l ON l.person_id = p.id
                    LEFT JOIN app_user a ON a.id = l.app_user_id
+                   LEFT JOIN directory_user_invitation invitation ON invitation.person_id=p.id
                    LEFT JOIN LATERAL (
                      SELECT array_agg(DISTINCT menu_group ORDER BY menu_group) AS ids
                      FROM (

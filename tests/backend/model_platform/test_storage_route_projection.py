@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import Mock
 from urllib.parse import unquote
@@ -13,6 +14,14 @@ import httpx
 import pytest
 
 from tests.backend.model_platform.test_storage_route_contracts import route_fixture
+from tests.platform.infrastructure.test_budget_execution_policy import (
+    compiled_expressions as compiled_expressions,
+)
+from tests.platform.infrastructure.test_budget_execution_policy import (
+    expression_id,
+    run_cases,
+    storage_route_reader,
+)
 from turnstile_core.domain.storage_routes import (
     ActiveRouteHead,
     ConfigurationApproval,
@@ -1055,9 +1064,12 @@ def test_independent_removal_executor_keeps_program_and_never_replays_unknown(
     assert repository.effective_gateway_publication.return_value == base.model_dump(mode="python")
 
 
-@pytest.mark.parametrize("fault", [None, "head", "success", "wrong-code", "wrong-status", "shape"])
+@pytest.mark.parametrize("modern", [False, True])
+@pytest.mark.parametrize(
+    "fault", [None, "head", "success", "wrong-code", "wrong-status", "shape", "other-program"],
+)
 def test_model_absence_requires_current_program_and_exact_native_rejection(
-    fault: str | None,
+    fault: str | None, modern: bool,
 ) -> None:
     from types import SimpleNamespace
 
@@ -1074,16 +1086,21 @@ def test_model_absence_requires_current_program_and_exact_native_rejection(
     verifier = Mock(installation=SimpleNamespace(
         gateway_endpoint="https://native.example.test/models",
         program=SimpleNamespace(api_revision="1"),
-    ))
+    ), model_not_found_supported=modern)
 
     def respond(request: httpx.Request) -> httpx.Response:
         verifier.verify.assert_called_once()
         assert request.url.path == "/models;rev=1/responses"
         assert request.headers["Ocp-Apim-Subscription-Key"] == "unit-probe-key"
         assert json.loads(request.content) == {"model": "removed-alias", "input": False}
-        code = "different_failure" if fault == "wrong-code" else "route_configuration_unavailable"
+        uses_not_found = modern != (fault == "other-program")
+        code = "model_not_found" if uses_not_found else "route_configuration_unavailable"
+        if fault == "wrong-code":
+            code = "different_failure"
         body = [] if fault == "shape" else {"error": {"code": code}}
-        response_status = 200 if fault == "success" else 500 if fault == "wrong-status" else 503
+        response_status = 200 if fault == "success" else 500 if fault == "wrong-status" else (
+            404 if uses_not_found else 503
+        )
         return httpx.Response(response_status, json=body)
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
@@ -1100,6 +1117,116 @@ def test_model_absence_requires_current_program_and_exact_native_rejection(
         if fault == "head":
             verifier.verify.assert_not_called()
         projection.read_model_active.assert_called_once_with("removed-alias")
+
+
+@pytest.mark.parametrize(("stage", "status", "selected", "candidate", "corrupt", "expected"), [
+    ("model", 404, False, False, False, None),
+    ("model", 200, True, False, False, None),
+    *(("model", status, False, False, False, 503) for status in (None, 503)),
+    ("head", 404, False, False, False, 404),
+    ("head", 200, False, False, False, None),
+    ("head", 200, False, False, True, 503),
+    *(("head", status, False, False, False, 503) for status in (None, 503)),
+    ("member", 404, False, False, False, 404),
+    ("member", 404, True, False, False, 503),
+    ("member", 404, False, True, False, 503),
+    ("member", 200, False, False, False, None),
+    ("member", 200, True, False, False, None),
+    ("member", 200, False, False, True, 503),
+    *(("member", status, False, False, False, 503) for status in (None, 503)),
+    *((stage, 404, False, False, "TableNotFound", 503)
+      for stage in ("model", "head", "member")),
+    ("model", 404, False, False, "EntityNotFound", None),
+    ("head", 404, False, False, "EntityNotFound", 404),
+    ("member", 404, False, False, "EntityNotFound", 404),
+    ("model", 404, False, False, "unexpected-error", 503),
+    ("model", 404, False, False, "invalid-json", 503),
+])
+def test_unknown_alias_denials_execute_without_misclassifying_storage_faults(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    stage: str, status: int | None, selected: bool, candidate: bool,
+    corrupt: bool | str, expected: int | None,
+) -> None:
+    from turnstile_core.domain.storage_routes import ModelRouteHead
+    from turnstile_core.integrations.apim_storage_routes import READ_FIXED_HEAD, READ_FIXED_MEMBER
+
+    snapshot, program, _ = snapshot_fixture()
+    route = snapshot.routes[0]
+    head = ActiveRouteHead(approval=snapshot.approval, activated_epoch=1100)
+    model = ModelRouteHead(
+        publication_id=str(UUID(int=998)), model_id=route.model_id, alias=route.alias,
+        display_name=route.display_name, created_at=route.created_at,
+        content_sha256=route.sha256, head=head,
+    )
+
+    def response(entity: dict[str, Any], code: int = 200) -> dict[str, Any]:
+        body = json.dumps({} if corrupt else entity)
+        if code == 404:
+            body = json.dumps({"odata.error": {
+                "code": corrupt if isinstance(corrupt, str) else "ResourceNotFound",
+            }})
+            if corrupt == "invalid-json":
+                body = "{"
+        return {"__response": True, "status": code, "headers": {"ETag": '"unit"'},
+                "body": body}
+
+    variables: dict[str, Any] = {
+        "routeAlias": route.alias, "routeAliasHash": member_row(route.alias),
+        "routePartition": program.scope.partition, "routeScope": canonical_document(program.scope),
+        "routeProgram": program.program_sha256, "routeApiRevision": program.api_revision,
+        "routeProfiles": json.dumps(["openai-v1"]),
+        "routeBudgetEpoch": snapshot.approval.budget_epoch,
+        "routeModelHeadSelected": selected, "routeModelProbe": False,
+        "routeModelAdditionsEnabled": True,
+        "routeCandidateId": str(UUID(int=999)) if candidate else "",
+        "routeHead": canonical_document(head),
+        "routeModelHeadRead": response(route_entity(
+            program.scope, program.scope.partition, "model:" + member_row(route.alias),
+            canonical_document(model),
+        )),
+    }
+    read = {"model": "routeModelHeadRead", "head": "routeHeadRead",
+            "member": "routeMemberRead"}[stage]
+    entity = (
+        route_entity(program.scope, program.scope.partition, "active", canonical_document(head))
+        if stage == "head" else route_entity(
+            program.scope, member_partition(program.scope, snapshot.approval.route_version),
+            member_row(route.alias), canonical_document(snapshot.members[0]),
+        )
+    )
+    variables[read] = None if status is None else response(entity, status)
+    reader = storage_route_reader()
+    denials = [
+        node for node in reader.iter("when")
+        if node.find("return-response") is not None
+        and (read in node.attrib["condition"]
+             or stage in {"head", "member"}
+             and f'["route{stage.title()}"]' in node.attrib["condition"])
+    ]
+    steps = [] if stage == "model" else [{
+        "variable": "route" + stage.title(),
+        "expression": expression_id(READ_FIXED_HEAD if stage == "head" else READ_FIXED_MEMBER),
+    }]
+    outcomes = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(node.attrib["condition"]), "steps": steps,
+        "body": json.dumps({"model": route.alias, "stream": True}),
+        "api_id": program.scope.api_id, "api_revision": program.api_revision,
+        "variables": variables,
+    } for node in denials])
+    rejection = next((node.find("return-response") for node, matched in
+                      zip(denials, outcomes, strict=True) if matched), None)
+    if expected is None:
+        assert rejection is None
+    else:
+        assert rejection is not None
+        status_node = rejection.find("set-status")
+        body = rejection.findtext("set-body")
+        assert status_node is not None and status_node.get("code") == str(expected)
+        assert body is not None and json.loads(body) == {
+            "error": {"code": "model_not_found" if expected == 404
+                      else "route_configuration_unavailable"},
+        }
+        assert rejection.findtext("set-header[@name='Cache-Control']/value") == "no-store"
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -4820,12 +4947,358 @@ def test_router_pool_upgrade_cutover_validates_bound_models_operation(
         assert upgrade.installation.pool_enabled and upgrade.installation.router_enabled
 
 
+@pytest.mark.parametrize("fault", [None, "parent", "responses", "neighbor", "source", "resume"])
+def test_program_cutover_verifies_only_responses_display_encoding(
+    monkeypatch: pytest.MonkeyPatch, fault: str | None,
+) -> None:
+    from turnstile_core.domain.storage_routes import (
+        FixedProgramInstallation,
+        ResponsesDisplayEncodingSource,
+    )
+    from turnstile_core.integrations.apim_storage_routes import (
+        fixed_operation_contracts,
+        fixed_policy_digest,
+        prepare_budget_delegation_upgrade,
+    )
+    from turnstile_core.services import storage_route_publisher as publisher
+
+    _, program, _ = snapshot_fixture()
+    old_parent = (
+        f'<policies><inbound><set-variable name="routeProgram" '
+        f'value="{program.program_sha256}" /></inbound></policies>'
+    )
+    old_response = (
+        '<policies><inbound><base /><choose><when condition="@(true)">'
+        '<set-header name="x-turnstile-correlation-id" exists-action="override">'
+        '<value>@(context.RequestId.ToString())</value></set-header>'
+        '<set-header name="x-turnstile-api-format" exists-action="override">'
+        '<value>openai_responses</value></set-header>'
+        '<set-header name="x-user-name" exists-action="override">'
+        '<value>@(context.Variables.GetValueOrDefault&lt;string&gt;("telemetryUser", ""))'
+        '</value></set-header><set-header name="x-user-id" exists-action="override">'
+        '<value>unit-person</value></set-header></when></choose></inbound>'
+        '<outbound><base /></outbound></policies>'
+    )
+    expected_response = old_response.replace(
+        '<set-header name="x-turnstile-correlation-id"',
+        '<set-header name="x-turnstile-display-metadata-encoding" exists-action="override">'
+        '<value>percent-v1</value></set-header><set-header name="x-turnstile-correlation-id"',
+    ).replace(
+        '@(context.Variables.GetValueOrDefault&lt;string&gt;("telemetryUser", ""))',
+        '@(Uri.EscapeDataString(context.Variables.GetValueOrDefault&lt;string&gt;'
+        '("telemetryUser", "")))',
+    )
+    contracts = fixed_operation_contracts()
+    original = {name: "<policies />" for name in contracts}
+    original["responses"] = old_response
+    previous = FixedProgramInstallation(
+        program=program, target_identity_sha256="b" * 64,
+        storage_endpoint="https://unitstore.table.core.windows.net", storage_table="Routes",
+        gateway_endpoint="https://unit.azure-api.net/llm",
+        publisher_subscription_id="unit-publisher",
+        parent_policy_sha256=fixed_policy_digest(old_parent),
+        operation_contracts=contracts,
+        operation_policies_sha256={n: fixed_policy_digest(p) for n, p in original.items()},
+        supported_profiles=("openai-v1",), model_additions_enabled=True,
+    )
+    candidate_ops = {**original, "responses": expected_response}
+    candidate_parent = old_parent
+    if fault == "parent":
+        candidate_parent = old_parent.replace("</inbound>", "<base /></inbound>")
+    if fault == "responses":
+        candidate_ops["responses"] = expected_response.replace("unit-person", "other-person")
+    if fault == "neighbor":
+        candidate_ops["models"] = "<policies><inbound><base /></inbound></policies>"
+    publication_id = str(UUID(int=75))
+    upgrade, parent = prepare_budget_delegation_upgrade(
+        previous, publication_id, candidate_parent,
+        {name: (*contract, candidate_ops[name]) for name, contract in contracts.items()},
+    )
+    live = candidate_ops if fault == "resume" else original
+    management = Mock()
+    management.route_program_operations.return_value = {
+        name: (*contract, live[name]) for name, contract in contracts.items()
+    }
+    monkeypatch.setattr(publisher, "validate_policy_upload", Mock())
+    source = ResponsesDisplayEncodingSource(
+        parent_policy=old_parent,
+        responses_policy=old_response.replace("unit-person", "other-person")
+        if fault == "source" else old_response,
+    )
+
+    def validate() -> None:
+        publisher._validate_program_cutover(
+            parent, previous, upgrade.installation, Mock(), management, candidate_ops,
+            previous_publication_id=publication_id, responses_display_encoding_source=source,
+        )
+
+    if fault in {"parent", "responses", "neighbor", "source"}:
+        with pytest.raises(ValueError, match="Responses display encoding"):
+            validate()
+    else:
+        validate()
+
+
+@pytest.mark.parametrize("fault", [
+    None, "missing-snapshot", "snapshot", "fence", "availability", "event-logger", "operation",
+])
+def test_publisher_refresh_validates_same_capabilities_and_legacy_events(
+    monkeypatch: pytest.MonkeyPatch, fault: str | None,
+) -> None:
+    from contextlib import nullcontext
+
+    import azure.functions as func
+    from pydantic import SecretStr
+
+    from functions.control_plane import function_app as control_plane
+    from tests.backend.model_platform.control_plane_support import (
+        GatewayControlPlaneService,
+        bedrock_publication,
+    )
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from tests.support.paths import REPOSITORY_ROOT
+    from turnstile_core.config import Settings
+    from turnstile_core.domain.control_plane import PublicationStatus
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.domain.storage_routes import PublisherProgramCutover, canonical_document
+    from turnstile_core.integrations.apim_model_availability import (
+        _admission_locations,
+        compose_availability_parent,
+    )
+    from turnstile_core.integrations.apim_onboarding_policy import (
+        onboarding_canonical_parent,
+        render_onboarding_fixed_program,
+    )
+    from turnstile_core.integrations.apim_policy_components import parse_policy, serialize_policy
+    from turnstile_core.integrations.apim_storage_routes import (
+        fixed_policy_digest,
+        fixed_program_digest,
+        prepare_budget_delegation_upgrade,
+        refresh_fixed_budget_execution_policy,
+        upgrade_fixed_pool_program,
+    )
+    from turnstile_core.integrations.apim_target_client_factory import ApimTargetClientConfig
+    from turnstile_core.persistence.in_memory import InMemoryRepository
+    from turnstile_core.services import storage_route_publisher as publisher
+
+    plan = onboarding_plan(service_tier="StandardV2")
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    current = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template,
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+    legacy = parse_policy(current.parent_policy)
+    inbound = legacy.find("inbound")
+    assert inbound is not None
+    fence = next(node for node in inbound if node.find(
+        ".//send-request[@response-variable-name='budgetExecutionFenceRead']",
+    ) is not None)
+    delegation = next(
+        branch for branch in legacy.findall("./inbound/choose/when")
+        if branch.get("condition") == '@((bool)context.Variables["budgetDelegationPresented"])'
+    )
+    stages = [fence, delegation, *[
+        branch[list(branch).index(anchor) + 1] for branch, anchor in _admission_locations(legacy)
+    ]]
+    for stage in stages:
+        events = list(stage.iter("log-to-eventhub"))
+        assert len(events) == 1
+        events[0].text = '@("legacy admission event")'
+    if fault == "fence":
+        fence_branch = fence.find("when")
+        assert fence_branch is not None
+        fence_branch.set("condition", "@(true)")
+    if fault == "availability":
+        validation = stages[2].find(".//set-variable[@name='availabilityBindingValid']")
+        assert validation is not None
+        validation.set("value", "@(true)")
+    if fault == "event-logger":
+        event = stages[2].find(".//log-to-eventhub")
+        assert event is not None
+        event.set("logger-id", "unapproved-logger")
+    operations = dict(current.operation_policies)
+    old_operations = {}
+    for name, policy in operations.items():
+        operation = parse_policy(policy)
+        operation_inbound = operation.find("inbound")
+        assert operation_inbound is not None
+        deferred = operation_inbound.find("set-variable[@name='executionDispatchDeferred']")
+        if deferred is not None:
+            operation_inbound.remove(deferred)
+        old_operations[name] = serialize_policy(operation)
+    legacy_digest = fixed_program_digest(
+        serialize_policy(legacy), old_operations, current.operation_contracts,
+    )
+    marker = legacy.find(".//set-variable[@name='routeProgram']")
+    assert marker is not None
+    marker.set("value", legacy_digest)
+    original = serialize_policy(legacy)
+    initial = current.installation(
+        "b" * 64, str(plan.managed_gateway_origin).rstrip("/") + "/" + plan.api_path,
+    )
+    previous = initial.model_copy(update={
+        "program": initial.program.model_copy(update={"program_sha256": legacy_digest}),
+        "parent_policy_sha256": fixed_policy_digest(original),
+        "operation_policies_sha256": {
+            name: fixed_policy_digest(policy) for name, policy in old_operations.items()
+        },
+    })
+    publication_id = str(UUID(int=75))
+    refreshed = upgrade_fixed_pool_program(
+        refresh_fixed_budget_execution_policy(current.parent_policy, current.binding, canonical),
+        current.binding,
+    )
+    upgrade, parent = prepare_budget_delegation_upgrade(
+        previous, publication_id, refreshed.parent_policy,
+        {name: (method, path, operations[name])
+         for name, method, path in current.operation_contracts},
+    )
+    assert previous.pool_enabled == upgrade.installation.pool_enabled
+    assert previous.router_enabled == upgrade.installation.router_enabled
+    assert previous.decision_enabled == upgrade.installation.decision_enabled
+    assert previous.image_limits == upgrade.installation.image_limits
+    config = ApimTargetClientConfig(
+        gateway_profile_id=UUID(current.binding.scope.target_id),
+        target_identity_sha256="b" * 64, route_target_identity_sha256="b" * 64,
+        enforce_identity_snapshot=False,
+        settings=Settings(
+            apim_api_id=previous.program.scope.api_id,
+            apim_gateway_url=previous.gateway_endpoint,
+            apim_probe_subscription_id=previous.publisher_subscription_id,
+            apim_probe_subscription_key=SecretStr("unit-publisher"),
+            control_plane_parent_policy_path=(
+                REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml"
+            ),
+            ledger_table_endpoint=current.binding.ledger_table_endpoint,
+            ledger_table_name=current.binding.ledger_table_name,
+            apim_usage_observer_key_named_value=current.binding.observer_key_named_value,
+        ),
+    )
+    management, repository, configurations = Mock(), Mock(), Mock()
+    target = UUID(current.binding.scope.target_id)
+    version = str(UUID(int=76))
+    _, manifest, dependencies = configuration_manifests(
+        previous.program.scope, version, (), {}, 1100,
+    )
+    approval = ConfigurationApproval(
+        approval_id=str(UUID(int=77)), scope=previous.program.scope, route_version=version,
+        generation=1, manifest_sha256=manifest, dependency_manifest_sha256=dependencies,
+        catalog_sha256=catalog_digest(()), entry_count=0,
+        required_program_sha256=previous.program.program_sha256, required_profiles=(),
+        budget_epoch=str(UUID(int=78)), issued_epoch=1100, activate_before_epoch=1700,
+    )
+    snapshot = RouteSnapshot.prepare(approval, (), {}, 1100)
+    head = ActiveRouteHead(approval=approval, activated_epoch=1100)
+    source = GatewayControlPlaneService(InMemoryRepository()).publish(bedrock_publication(), "unit")
+    source = source.model_copy(update={
+        "id": UUID(publication_id), "gateway_profile_id": target,
+        "status": PublicationStatus.ACTIVE,
+        "desired_spec": source.desired_spec.model_copy(update={"gateway_profile_id": target}),
+        "resource_manifest": {
+            "fixed_route_program": previous.model_dump(mode="json"),
+            "fixed_route_snapshot": snapshot.model_dump(mode="json"),
+            "fixed_route_head": head.model_dump(mode="json"),
+        },
+    })
+    repository.effective_gateway_publication.return_value = source.model_dump(mode="python")
+    repository.get_gateway_profiles.return_value = [{"id": target, "config": {}}]
+    repository.model_availability_proof_guard.side_effect = lambda *a, **k: nullcontext()
+    configurations.resolve.return_value = config
+    management.route_program_operations.return_value = {
+        name: (method, path, old_operations[name])
+        for name, method, path in current.operation_contracts
+    }
+
+    management._read_policy.return_value = (
+        httpx.Response(200, headers={"ETag": '"parent"'}), original,
+    )
+    writes = []
+
+    def request(method: str, path: str, **options: Any) -> httpx.Response:
+        if method == "PUT":
+            writes.append(path)
+            assert options["extra_headers"]["If-Match"] == (
+                '"operation"' if "/operations/" in path else '"parent"'
+            )
+        return httpx.Response(200, headers={
+            "ETag": '"operation"' if "/operations/" in path else '"parent"',
+        })
+
+    management._request.side_effect = request
+    old_proof = ProgramCapabilityProof(
+        proof_id=str(UUID(int=79)), identity=previous.program,
+        supported_profiles=previous.supported_profiles, issued_epoch=1050, expires_epoch=1170,
+    )
+    new_proof = old_proof.model_copy(update={"identity": upgrade.installation.program})
+    projection, prior_verifier, next_verifier = Mock(), Mock(), Mock()
+    projection.read_program_proof.side_effect = lambda identity: (
+        new_proof if identity == upgrade.installation.program else old_proof, 'W/"proof"',
+    )
+    projection.read_active.return_value = (head, 'W/"head"')
+    next_verifier.verify.return_value = new_proof
+    recorded = []
+
+    def record(value: Any, expected: str, **options: Any) -> None:
+        assert expected == document_digest({})
+        options["before_record"]()
+        recorded.append(value)
+
+    repository.record_fixed_program_upgrade.side_effect = record
+    monkeypatch.setattr(publisher, "AzureApimPublisherClient", Mock(return_value=management))
+    monkeypatch.setattr(publisher, "FixedProgramVerifier",
+                        Mock(side_effect=[next_verifier, prior_verifier]))
+    monkeypatch.setattr(publisher, "TableRouteProjection", Mock(return_value=projection))
+
+    write = PublisherProgramCutover(
+        upgrade=upgrade, parent_policy=parent, expected_parent_etag='"parent"',
+        operation_policies=operations,
+        expected_operation_etags={name: '"operation"' for name in operations},
+        original_parent_policy=None if fault == "missing-snapshot" else original.replace(
+            "availabilityProtocolVersion", "changedProtocolVersion", 1,
+        ) if fault == "snapshot" else original,
+    )
+    if fault == "operation":
+        write.operation_policies["responses"] = "<policies/>"
+    monkeypatch.setattr(control_plane, "get_settings", lambda: Mock(control_plane_enabled=True))
+    monkeypatch.setattr(control_plane, "create_repository", lambda _: repository)
+    monkeypatch.setattr(control_plane, "apim_target_client_config_resolver",
+                        lambda *_: configurations)
+    errors = []
+
+    def register(*args: Any, **options: Any) -> None:
+        try:
+            publisher.register_verified_program_upgrade(*args, **options, clock=lambda: 1100)
+        except ValueError as error:
+            errors.append(str(error))
+            raise
+
+    monkeypatch.setattr(control_plane, "register_verified_program_upgrade", register)
+    response = control_plane.cutover_gateway_program(func.HttpRequest(
+        method="POST", url="https://publisher.example.test/api/model-programs/cutover",
+        headers={"If-Match": document_digest({})}, body=canonical_document(write).encode(),
+        route_params={"target_id": current.binding.scope.target_id},
+    ))
+    assert response.status_code == (409 if fault else 200), errors
+    assert len(recorded) == (0 if fault else 1)
+    assert len(writes) == (0 if fault else len(operations) + 1)
+
+
 @pytest.mark.parametrize("complete_operations,decision,fault", [
     (complete, decision, fault)
     for complete, decision in ((False, False), (True, False), (True, True))
     for fault in (None, "etag", "bytes", "old-proof", "native", "pending-pg", "config-pg",
                   "operation-etag")
-] + [(True, True, "parent-readback")] + [
+] + [
+    (True, True, "parent-readback"),
+    (True, False, "encoding-cutover"),
+    (True, False, "encoding-resume"),
+] + [
     (False, False, state) for state in (
         "written", "xml-normalized", "foreign-parent", "post-put-verifier", "written-expired",
     )
@@ -4846,6 +5319,7 @@ def test_program_upgrade_cutover_holds_proof_guard_until_registration(
     from turnstile_core.domain.storage_routes import (
         FixedProgramInstallation,
         FixedProgramUpgrade,
+        ResponsesDisplayEncodingSource,
         document_digest,
     )
     from turnstile_core.integrations.apim_storage_routes import fixed_policy_digest
@@ -4859,14 +5333,23 @@ def test_program_upgrade_cutover_holds_proof_guard_until_registration(
     target = UUID(program.scope.target_id)
     head = ActiveRouteHead(approval=snapshot.approval, activated_epoch=1100)
     old_parent = "<policies><inbound><base /></inbound></policies>"
+    encoding = fault in {"encoding-cutover", "encoding-resume"}
+    old_responses = "<policies><inbound><base /></inbound></policies>"
+    new_responses = "<policies><inbound><base /></inbound><outbound><base /></outbound></policies>"
     previous = FixedProgramInstallation(
         program=program, target_identity_sha256="b" * 64,
         storage_endpoint="https://unitstore.table.core.windows.net", storage_table="Routes",
         gateway_endpoint="https://unit.azure-api.net/llm",
         publisher_subscription_id="unit-publisher",
         parent_policy_sha256=fixed_policy_digest(old_parent),
-        operation_policies_sha256={"models": "c" * 64},
-        operation_contracts={"models": ("GET", "/models")}, supported_profiles=("openai-v1",),
+        operation_policies_sha256={
+            "models": "c" * 64,
+            **({"responses": fixed_policy_digest(old_responses)} if encoding else {}),
+        },
+        operation_contracts={
+            "models": ("GET", "/models"),
+            **({"responses": ("POST", "/responses")} if encoding else {}),
+        }, supported_profiles=("openai-v1",),
     )
     parent = (
         '<policies><inbound><set-variable name="routeProgram" '
@@ -4879,6 +5362,9 @@ def test_program_upgrade_cutover_holds_proof_guard_until_registration(
             "program": program.model_copy(update={"program_sha256": "e" * 64}),
             "parent_policy_sha256": "f" * 64 if fault == "bytes" else fixed_policy_digest(parent),
             "model_additions_enabled": True, "legacy_program_sha256": program.program_sha256,
+            **({"operation_policies_sha256": {**previous.operation_policies_sha256,
+                                              "responses": fixed_policy_digest(new_responses)}}
+               if encoding else {}),
             **({"decision_enabled": True,
                 "supported_profiles": (*previous.supported_profiles, "microsoft-decision"),
                 "operation_contracts": {**previous.operation_contracts,
@@ -4925,6 +5411,8 @@ def test_program_upgrade_cutover_holds_proof_guard_until_registration(
     })
     def request(method: str, *args: Any, **kwargs: Any) -> Mock:
         if method == "PUT":
+            if encoding and "/operations/" in args[0]:
+                assert args[0].endswith("/operations/responses/policies/policy")
             events.append("operation-put" if "/operations/" in args[0] else "parent-put")
             assert kwargs["extra_headers"] == {"If-Match": '"original"'}
             if "/operations/" not in args[0]:
@@ -4950,6 +5438,9 @@ def test_program_upgrade_cutover_holds_proof_guard_until_registration(
     management._policy_response_value.return_value = parent
     management.route_program_operations.return_value = {
         "models": ("GET", "/models", "<policies />"),
+        **({"responses": ("POST", "/responses",
+                          new_responses if fault == "encoding-resume" else old_responses)}
+           if encoding else {}),
     }
     native_parent = parent if fault in {"written", "written-expired"} else (
         ET.tostring(ET.fromstring(parent), encoding="unicode") if fault == "xml-normalized"
@@ -5033,15 +5524,22 @@ def test_program_upgrade_cutover_holds_proof_guard_until_registration(
             repository, configurations, upgrade, document_digest({}), clock=lambda: 1100,
             parent_policy=parent, expected_parent_etag='"original"',
             operation_policies={"models": "<policies />",
+                **({"responses": new_responses} if encoding else {}),
                 **({"microsoft-decision": "<policies />"} if decision else {})}
             if complete_operations else None,
             expected_operation_etags={"models": '"original"',
+                **({"responses": '"original"'} if encoding else {}),
                 **({"microsoft-decision": None} if decision else {})}
             if complete_operations else None,
+            responses_display_encoding_source=ResponsesDisplayEncodingSource(
+                parent_policy=old_parent, responses_policy=old_responses,
+            ) if encoding else None,
         )
 
-    recovering = fault in {"written", "xml-normalized", "written-expired"}
-    if fault and not recovering and (fault != "operation-etag" or complete_operations):
+    recovering = fault in {"written", "xml-normalized", "written-expired", "encoding-resume"}
+    if fault and fault != "encoding-cutover" and not recovering and (
+        fault != "operation-etag" or complete_operations
+    ):
         with pytest.raises(ValueError):
             cutover()
         assert not {"operation-put", "operation-create", "new-policy-put", "registration"} & set(
@@ -5052,7 +5550,7 @@ def test_program_upgrade_cutover_holds_proof_guard_until_registration(
         cutover()
         assert events == [
             "guard-enter", "database-enter", *(["parent-put", "parent-read"] if decision else []),
-            *(["operation-put"] if complete_operations else []),
+            *(["operation-put"] if complete_operations and fault != "encoding-resume" else []),
             *(["operation-create", "new-policy-put"] if decision else (
                 [] if fault in {"written", "written-expired"} else ["parent-put"]
             )),

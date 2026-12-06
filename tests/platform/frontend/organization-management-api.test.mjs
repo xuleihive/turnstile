@@ -8,6 +8,40 @@ import { runInNewContext } from "node:vm"
 const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
 const { rolldown } = await import(pathToFileURL(frontendRequire.resolve("rolldown")).href)
 
+test("password invitations exclude Entra personnel before batch selection", async () => {
+  const source = readFileSync(new URL("../../../frontend/src/pages/user-invitation-dialog.tsx", import.meta.url), "utf8")
+  const { parse } = await import(pathToFileURL(frontendRequire.resolve("rolldown/utils")).href)
+  const { program } = await parse("user-invitation-dialog.tsx", source)
+  const declaration = program.body.find(node =>
+    node.type === "ExportNamedDeclaration" && node.declaration?.id?.name === "canInvitePerson")
+  assert.ok(declaration)
+  const entry = "\0invitation-eligibility.ts"
+  const bundle = await rolldown({
+    input: entry,
+    plugins: [{
+      name: "actual-invitation-eligibility",
+      resolveId: name => name === entry ? entry : null,
+      load: name => name === entry ? source.slice(declaration.start, declaration.end) : null,
+    }],
+  })
+  let code
+  try { code = (await bundle.generate({ format: "cjs" })).output[0].code }
+  finally { await bundle.close() }
+  const module = { exports: {} }
+  runInNewContext(code, { module, exports: module.exports })
+  const local = {
+    app_user_id: null, status: "active", manual_disabled: false,
+    source_disabled: false, externally_managed: false, department_id: "department-one",
+  }
+  assert.equal(module.exports.canInvitePerson(local), true)
+  assert.equal(module.exports.canInvitePerson({
+    ...local, externally_managed: true, account_link_state: "awaiting_sign_in",
+  }), false)
+  assert.equal(module.exports.canInvitePerson({
+    ...local, externally_managed: true, account_link_state: "unlinked",
+  }), false)
+})
+
 test("account caption uses the server's automatic-link state and keeps old-backend fallback honest", async () => {
   const source = readFileSync(new URL("../../../frontend/src/pages/organization-management-page.tsx", import.meta.url), "utf8")
   const { parse } = await import(pathToFileURL(frontendRequire.resolve("rolldown/utils")).href)
@@ -49,12 +83,20 @@ test("account caption uses the server's automatic-link state and keeps old-backe
     [{ app_user_id: null, account_link_state: "awaiting_sign_in" }, "等待 Microsoft 登录"],
     [{ app_user_id: null, account_link_state: "unlinked" }, "未关联"],
     [{ app_user_id: null }, "未关联"],
+    [{ app_user_id: null, registration_status: "pending", account_link_state: "awaiting_sign_in" }, "待注册"],
+    [{ app_user_id: null, registration_status: "pending", invitation_mail_status: "failed" }, "待注册"],
+    [{ app_user_id: null, registration_status: "pending", invitation_mail_status: "pending" }, "待注册"],
+    [{ app_user_id: null, registration_status: "pending", invitation_mail_status: "sent" }, "待注册"],
     [{ app_user_id: "account", account_email: "employee@example.com", account_enabled: true }, "已启用"],
+    [{ app_user_id: "account", account_enabled: true, registration_status: "pending", invitation_mail_status: "failed" }, "已启用"],
     [{ app_user_id: "account", account_email: "employee@example.com", account_enabled: false }, "已停用"],
   ]) {
     const html = renderToStaticMarkup(module.exports.AccountCell({ person }))
     assert.ok(html.includes(`>${label}</small>`))
     assert.equal(html.includes("无需管理员逐个操作"), person.account_link_state === "awaiting_sign_in")
+    assert.equal(html.includes("发送未确认"), person.invitation_mail_status === "failed" && !person.app_user_id)
+    assert.equal(html.includes("发送待确认"), person.invitation_mail_status === "pending" && !person.app_user_id)
+    assert.equal(html.includes("邀请已发送"), person.invitation_mail_status === "sent" && !person.app_user_id)
   }
 })
 const entry = fileURLToPath(new URL("../../../frontend/src/data-sources/apim/api/organization-management.ts", import.meta.url))
@@ -79,6 +121,24 @@ function directoryModule(fetch) {
   })
   return module.exports
 }
+
+test("invitation selection and partial failures stay explicit without changing employee grants", async () => {
+  const ids = Object.freeze(["person-one", "person-two"])
+  const outcomes = Object.freeze([
+    { person_id: ids[0], email: "one@example.com", status: "sent", detail: null },
+    { person_id: ids[1], email: null, status: "failed", detail: "Already registered" },
+  ])
+  const calls = []
+  const api = directoryModule(async (url, init) => {
+    calls.push({ url, ...init, body: JSON.parse(init.body) })
+    return { ok: true, status: 200, json: async () => outcomes }
+  })
+  assert.equal(await api.directoryApi.invitePeople(ids, "zh-CN"), outcomes)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, "/api/v1/organization-management/invitations")
+  assert.equal(calls[0].credentials, "include")
+  assert.deepEqual(calls[0].body, { person_ids: [...ids], locale: "zh-CN" })
+})
 
 async function mappingRequest(items) {
   const calls = []

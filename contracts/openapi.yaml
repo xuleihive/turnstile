@@ -365,6 +365,12 @@ paths:
     $ref: ./openapi/paths/authentication.yaml#/paths/~1api~1v1~1auth~1me
   /api/v1/auth/logout:
     $ref: ./openapi/paths/authentication.yaml#/paths/~1api~1v1~1auth~1logout
+  /api/v1/auth/registration/config:
+    $ref: ./openapi/paths/authentication.yaml#/paths/~1api~1v1~1auth~1registration~1config
+  /api/v1/auth/registration/code:
+    $ref: ./openapi/paths/authentication.yaml#/paths/~1api~1v1~1auth~1registration~1code
+  /api/v1/auth/registration:
+    $ref: ./openapi/paths/authentication.yaml#/paths/~1api~1v1~1auth~1registration
   /api/v1/model-management/apim-targets/{gateway_profile_id}/inventory-syncs:
     $ref: ./openapi/paths/model-platform.yaml#/paths/~1api~1v1~1model-management~1apim-targets~1{gateway_profile_id}~1inventory-syncs
   /api/v1/model-management/gateways/{gateway_profile_id}/managed-program-initializations:
@@ -433,6 +439,8 @@ paths:
     $ref: ./openapi/paths/user-settings.yaml#/paths/~1api~1v1~1user-settings~1me~1budget
   /api/v1/user-settings/me/models:
     $ref: ./openapi/paths/user-settings.yaml#/paths/~1api~1v1~1user-settings~1me~1models
+  /api/v1/user-settings/me/models/availability:
+    $ref: ./openapi/paths/user-settings.yaml#/paths/~1api~1v1~1user-settings~1me~1models~1availability
   /api/v1/user-settings/me/usage:
     $ref: ./openapi/paths/user-settings.yaml#/paths/~1api~1v1~1user-settings~1me~1usage
   /api/v1/user-settings/me/profile:
@@ -443,6 +451,8 @@ paths:
     $ref: ./openapi/paths/user-settings.yaml#/paths/~1api~1v1~1user-settings~1me~1password
   /api/v1/organization-management/accounts:
     $ref: ./openapi/paths/organization-management.yaml#/paths/~1api~1v1~1organization-management~1accounts
+  /api/v1/organization-management/invitations:
+    $ref: ./openapi/paths/organization-management.yaml#/paths/~1api~1v1~1organization-management~1invitations
   /api/v1/enterprise/query-entities:
     $ref: ./openapi/paths/observability.yaml#/paths/~1api~1v1~1enterprise~1query-entities
   /api/v1/organization-management/audit:
@@ -998,6 +1008,20 @@ components:
       $ref: ./openapi/schemas/authentication.yaml#/schemas/EntraLogin
     AuthProfile:
       $ref: ./openapi/schemas/authentication.yaml#/schemas/AuthProfile
+    RegistrationConfiguration:
+      $ref: ./openapi/schemas/authentication.yaml#/schemas/RegistrationConfiguration
+    RegistrationCodeWrite:
+      $ref: ./openapi/schemas/authentication.yaml#/schemas/RegistrationCodeWrite
+    RegistrationWrite:
+      $ref: ./openapi/schemas/authentication.yaml#/schemas/RegistrationWrite
+    RegistrationCodeResult:
+      $ref: ./openapi/schemas/authentication.yaml#/schemas/RegistrationCodeResult
+    RegistrationResult:
+      $ref: ./openapi/schemas/authentication.yaml#/schemas/RegistrationResult
+    InvitationSendWrite:
+      $ref: ./openapi/schemas/organization-management.yaml#/schemas/InvitationSendWrite
+    InvitationSendResult:
+      $ref: ./openapi/schemas/organization-management.yaml#/schemas/InvitationSendResult
     TimeInterval:
       $ref: ./openapi/schemas/observability.yaml#/schemas/TimeInterval
     TrendDimension:

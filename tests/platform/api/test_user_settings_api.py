@@ -5,16 +5,25 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from typing import Any
+from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
 from PIL import Image
 
 from backend.api import app
+from backend.http.dependencies import get_repository
+from backend.http.service_dependencies import model_availability_service
 from backend.http.session import get_auth_store
 from backend.services.auth_service import hash_password, hash_session_token, verify_password
 from tests.platform.api.api_support import _usage_record, client
+from turnstile_core.domain.model_availability import (
+    ModelAvailabilityOperation,
+    ModelAvailabilityReadback,
+    ModelAvailabilityUnavailable,
+)
 from turnstile_core.persistence.auth_store import PasswordMismatch, PasswordRateLimited
+from turnstile_core.services.model_availability import ModelAvailabilityService
 
 pytest_plugins = ["tests.platform.api.api_fixtures"]
 
@@ -256,7 +265,9 @@ def test_wrong_password_attempts_are_rate_limited(store: PersonalStore) -> None:
     assert response.status_code == 429 and response.headers["retry-after"] == "60"
 
 
-@pytest.mark.parametrize("path", ["account", "budget", "models", "usage", "avatar"])
+@pytest.mark.parametrize(
+    "path", ["account", "budget", "models", "models/availability", "usage", "avatar"],
+)
 def test_personal_queries_reject_other_user_filters(store: PersonalStore, path: str) -> None:
     response = client.get(f"/api/v1/user-settings/me/{path}?user_id=someone@example.com")
     assert response.status_code == 422
@@ -286,9 +297,90 @@ def test_personal_usage_is_not_organization_wide(store: PersonalStore, role: str
     assert "someone@example.com" not in response.text
 
 
-def test_personal_queries_require_a_session(store: PersonalStore) -> None:
+@pytest.mark.parametrize("path", ["account", "models/availability"])
+def test_personal_queries_require_a_session(store: PersonalStore, path: str) -> None:
     client.cookies.clear()
-    assert client.get("/api/v1/user-settings/me/account").status_code == 401
+    assert client.get(f"/api/v1/user-settings/me/{path}").status_code == 401
+
+
+@pytest.mark.parametrize("role", ["owner", "member"])
+@pytest.mark.parametrize("status", ["succeeded", "pending"])
+def test_personal_model_availability_is_scoped_and_read_only(
+    store: PersonalStore, role: str, status: str,
+) -> None:
+    store.role = role
+    repository = app.dependency_overrides[get_repository]()
+    repository.user_model_policies.clear()
+    models = client.get("/api/v1/user-settings/me/models").json()["items"]
+    assert models
+    model_id = UUID(models[0]["id"])
+    repository.user_model_policies["test.user01@contoso.com"] = {
+        "user_id": "test.user01@contoso.com", "model_ids": [model_id],
+    }
+    now = datetime.now(UTC)
+    operation = ModelAvailabilityOperation(
+        id=uuid4(), model_id=model_id, idempotency_key=uuid4(),
+        expected_revision=1, desired_revision=2, desired_enabled=False,
+        created_by="owner@contoso.com", created_at=now, updated_at=now, status="pending",
+    ) if status == "pending" else None
+    state = ModelAvailabilityReadback(
+        model_id=model_id, desired_enabled=status == "succeeded", desired_revision=2,
+        effective_enabled=True, effective_revision=2 if status == "succeeded" else 1,
+        verified_at=now,
+        status="pending" if status == "pending" else "succeeded",
+        command_ready=True, operation=operation,
+    )
+    outside_id = uuid4()
+    availability = Mock(spec=ModelAvailabilityService)
+    availability.inventory.return_value = [
+        state, state.model_copy(update={"model_id": outside_id, "operation": None}),
+    ]
+    with patch.dict(app.dependency_overrides, {
+        model_availability_service: lambda: availability,
+    }):
+        response = client.get("/api/v1/user-settings/me/models/availability")
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        payload = response.json()["items"]
+        assert len(payload) == 1 and payload[0]["model_id"] == str(model_id)
+        assert payload[0]["status"] == status
+        assert payload[0]["desired_enabled"] is (status == "succeeded")
+        assert payload[0]["effective_enabled"] is True
+        assert payload[0]["desired_revision"] == 2
+        assert payload[0]["effective_revision"] == (2 if status == "succeeded" else 1)
+        assert payload[0]["verified_at"] == state.model_dump(mode="json")["verified_at"]
+        assert payload[0]["command_ready"] is False and payload[0]["operation"] is None
+        assert str(outside_id) not in response.text and "owner@contoso.com" not in response.text
+        if role == "member":
+            assert client.put(
+                f"/api/v1/model-management/models/{model_id}/availability", json={},
+            ).status_code == 403
+        assert client.put(
+            "/api/v1/user-settings/me/models/availability", json={},
+        ).status_code == 405
+        repository.user_model_policies["test.user01@contoso.com"]["model_ids"] = []
+        availability.reset_mock()
+        denied = client.get("/api/v1/user-settings/me/models/availability")
+        assert denied.status_code == 200 and denied.json()["items"] == []
+        availability.inventory.assert_not_called()
+    assert state.command_ready is True and state.operation is operation
+
+
+def test_personal_model_availability_failure_is_not_unverified_success(
+    store: PersonalStore,
+) -> None:
+    repository = app.dependency_overrides[get_repository]()
+    repository.user_model_policies.clear()
+    assert client.get("/api/v1/user-settings/me/models").json()["items"]
+    availability = Mock(spec=ModelAvailabilityService)
+    availability.inventory.side_effect = ModelAvailabilityUnavailable("private-storage-detail")
+    with patch.dict(app.dependency_overrides, {
+        model_availability_service: lambda: availability,
+    }):
+        response = client.get("/api/v1/user-settings/me/models/availability")
+    assert response.status_code == 503
+    assert response.json()["detail"] == "无法读取模型启停状态"
+    assert "private-storage-detail" not in response.text
 
 
 def test_profile_writes_reject_foreign_origins(store: PersonalStore) -> None:

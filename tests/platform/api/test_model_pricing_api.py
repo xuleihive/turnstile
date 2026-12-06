@@ -1,18 +1,22 @@
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
+import httpx
 import pytest
 
-from backend.api import app
+from backend.api import app, control_plane_service
 from backend.http.session import require_authenticated_session
 from backend.services.runtime_service import ModelRuntimeService
 from tests.platform.api.test_model_management_api import (
     bedrock_publication,
     client,
+    foundry_publication,
     gateway_id,
 )
 from tests.platform.api.test_model_management_api import (
@@ -228,12 +232,17 @@ def test_price_match_is_owner_only_and_rejects_an_untrusted_origin(
         invoke.assert_not_called()
 
 
+@pytest.mark.parametrize("with_model_id", [False, True])
 def test_ai_match_requires_explicit_request_and_uses_the_signed_in_actor(
     publication_api: InMemoryRepository,
     management_runtime_service: ModelRuntimeService,
+    with_model_id: bool,
 ) -> None:
     model = publication_api.models[0]
-    model.update(is_default=True, enabled=True, capabilities=["chat"])
+    model.update(
+        is_default=True, enabled=True, capabilities=["chat"],
+        model_key="FW GPT 5", upstream_model_id="FW GPT 5", display_name="FW GPT 5",
+    )
     next(item for item in publication_api.runtimes if item["id"] == model["runtime_id"])[
         "enabled"
     ] = True
@@ -258,7 +267,11 @@ def test_ai_match_requires_explicit_request_and_uses_the_signed_in_actor(
             ModelsDevCatalog(fetch=lambda: payload),
         ]
     )
-    values = {"runtime_id": str(model["runtime_id"]), "names": ["FW GPT 5"]}
+    names = ["FW GPT 5", "Customer-supplied alias"]
+    values = {
+        "runtime_id": str(model["runtime_id"]), "names": names,
+        **({"model_id": str(model["id"])} if with_model_id else {}),
+    }
     before = deepcopy(publication_api.models)
     with patch.object(
         management_runtime_service,
@@ -288,7 +301,88 @@ def test_ai_match_requires_explicit_request_and_uses_the_signed_in_actor(
         assert request.metadata.request_source == "model-pricing-match"
         assert request.max_output_tokens == 512
         assert invoke.call_args.kwargs["timeout_ms"] == 15000
+        prompt = json.loads(request.messages[-1].content)
+        assert all(name in prompt["names"] for name in names)
     assert publication_api.models == before
+
+
+def _catalog_publication(
+    repository: InMemoryRepository, runtime_service: ModelRuntimeService, *, existing: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    catalog = CompositeCatalog([StubAzure([
+        meter("gpt 4.1 Inp regnl Tokens", 0.002),
+        meter("gpt 4.1 Outp regnl Tokens", 0.008),
+    ])])
+    runtime_service._price_catalog = catalog
+    app.dependency_overrides[control_plane_service]()._price_catalog = catalog
+    response = client.get(
+        "/api/v1/model-management/price-catalog/options",
+        params={"model": GPT_41_MODEL.key},
+    )
+    assert response.status_code == 200
+    quote = response.json()["options"][0]
+    row = repository.models[0]
+    payload: dict[str, Any] = foundry_publication(gateway_id(repository))
+    payload["provider"] = {"existing_id": str(row["provider_id"])}
+    payload["runtime"] = {
+        "foundry_project_endpoint": "https://unit-new.services.ai.azure.com/api/projects/unit",
+    }
+    if existing:
+        runtime = next(item for item in repository.runtimes if item["id"] == row["runtime_id"])
+        endpoint = "https://unit.services.ai.azure.com/api/projects/unit"
+        runtime["config"].update(
+            backend_url=endpoint, project_endpoint=endpoint, auth_strategy="managed_identity",
+            managed_identity_resource="https://ai.azure.com", control_plane_managed=True,
+        )
+        payload["runtime"] = {"existing_id": str(row["runtime_id"])}
+    payload["model"].update(
+        deployment_name="gpt-4.1", price_source="azure_retail",
+        price_reference=quote["reference"],
+    )
+    return payload, quote
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("valid_digest", [False, True])
+def test_catalog_publication_preserves_selected_quote_identity(
+    publication_api: InMemoryRepository, management_runtime_service: ModelRuntimeService,
+    existing: bool, valid_digest: bool,
+) -> None:
+    payload, quote = _catalog_publication(
+        publication_api, management_runtime_service, existing=existing,
+    )
+    payload["model"]["price_entry_digest"] = quote["entry_digest"] if valid_digest else "0" * 64
+    before = deepcopy(publication_api.gateway_publications)
+    response = client.post(
+        "/api/v1/model-management/publications",
+        headers={"Origin": "http://localhost:5173"}, json=payload,
+    )
+    assert response.status_code == (202 if valid_digest else 409), response.text
+    if not valid_digest:
+        assert publication_api.gateway_publications == before
+
+
+def test_publication_reports_unavailable_catalog_as_service_unavailable(
+    publication_api: InMemoryRepository, management_runtime_service: ModelRuntimeService,
+) -> None:
+    payload, _ = _catalog_publication(
+        publication_api, management_runtime_service, existing=True,
+    )
+
+    class UnavailableAzure(StubAzure):
+        def entry(self, reference: str) -> None:
+            raise httpx.ConnectError("Unit catalog unavailable")
+
+    catalog = CompositeCatalog([UnavailableAzure([])])
+    management_runtime_service._price_catalog = catalog
+    app.dependency_overrides[control_plane_service]()._price_catalog = catalog
+    before = deepcopy(publication_api.gateway_publications)
+    response = client.post(
+        "/api/v1/model-management/publications",
+        headers={"Origin": "http://localhost:5173"}, json=payload,
+    )
+    assert response.status_code == 503
+    assert publication_api.gateway_publications == before
 
 
 def test_owner_price_preview_is_read_only_and_member_is_denied(

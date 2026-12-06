@@ -80,6 +80,7 @@ def capabilities(
     return {
         "available": True,
         **DirectoryService(store).capabilities(principal),
+        "can_invite_people": principal.owner and settings.auth_invitations_enabled,
         "sync_available": settings.directory_sync_enabled,
         "identity_projection_available": settings.directory_identity_projection_enabled,
         "managed_identity_tenant_id": (

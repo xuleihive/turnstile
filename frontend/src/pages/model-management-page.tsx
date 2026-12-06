@@ -217,7 +217,10 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
   const data = readOnly && registry.data ? { ...registry.data, models: registry.data.models.filter(model => modelIds.has(model.id)) } : registry.data
   const isLoading = registry.isLoading || (readOnly && personalModels.isLoading)
   const error = registry.error ?? (readOnly ? personalModels.error : null)
-  const availability = useQuery({ ...finopsQueries.modelAvailability(), enabled: Boolean(user) && !readOnly })
+  const availability = useQuery({
+    ...finopsQueries.modelAvailability(readOnly ? user?.id : undefined),
+    enabled: Boolean(user),
+  })
   const [availabilityModelId, setAvailabilityModelId] = useState<string | null>(null)
   const [tab, setTab] = useState<Tab>(() => readOnly ? "models" : modelManagementTabFromUrl())
   const [editor, setEditor] = useState<{ kind: RegistryKind; item?: RegistryItem } | null>(null)
@@ -1439,7 +1442,7 @@ function ModelRow({ readOnly, model, runtime, target, availability, availability
     <div className="model-pricing-cell"><b>{model.context_window?.toLocaleString() ?? "—"}</b>{model.context_price_tiers?.length
       ? <span>分档价格 <span data-no-localize>({model.context_price_tiers.length})</span></span>
       : <span>输入 ${model.input_cost_per_million ?? "—"} · 缓存读 ${model.cached_cost_per_million ?? model.input_cost_per_million ?? "—"} · 缓存写 ${model.cache_write_cost_per_million ?? model.cached_cost_per_million ?? model.input_cost_per_million ?? "—"} · 输出 ${model.output_cost_per_million ?? "—"}</span>}</div>
-    <div className="model-status-cell">{publication ? <ModelPublicationStatus publication={publication} onOpen={onOpenPublication} /> : removing ? <span className="model-removing-status"><RefreshCw className="spin" size={12} />正在删除</span> : <ModelAvailabilityStatus readback={readOnly ? undefined : availability} loading={!readOnly && availabilityLoading} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} error={availabilityAction.error} readError={readOnly ? undefined : availabilityReadError} onOpen={readOnly ? undefined : onOpenAvailability} />}</div>
+    <div className="model-status-cell">{publication ? <ModelPublicationStatus publication={publication} onOpen={onOpenPublication} /> : removing ? <span className="model-removing-status"><RefreshCw className="spin" size={12} />正在删除</span> : <ModelAvailabilityStatus readback={availability} loading={availabilityLoading} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} error={availabilityAction.error} readError={availabilityReadError} onOpen={readOnly ? undefined : onOpenAvailability} />}</div>
   {!readOnly && <div className="model-row-actions"><button className="model-edit-action" title="编辑" disabled={busy || removing || Boolean(publication && publication.status !== "failed" && publication.status !== "rolled_back")} onClick={onEdit}><Edit3 size={14} /></button><button className="model-delete-action" title={deleteDisabledReason ?? "删除模型"} disabled={busy || removing || availabilityAction.inFlight || Boolean(publication) || Boolean(deleteDisabledReason)} onClick={onDelete}><Trash2 size={14} /></button>{canRotateCredential && <button className="model-credential-action" title={runtime?.config.auth_strategy === "oauth_client_credentials" ? "更新 OAuth Secret" : "更新 API Key"} disabled={busy || removing || Boolean(publication)} onClick={onRotateCredential}><KeyRound size={14} /></button>}<ModelAvailabilitySwitch readback={availability} loading={availabilityLoading} registryEnabled={model.enabled} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} disabled={busy || removing || Boolean(publication)} onChange={availabilityAction.change} /></div>}
   </article>
 }

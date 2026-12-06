@@ -241,6 +241,59 @@ schemas:
     additionalProperties: false
     type: object
     title: GroupMappingsWrite
+  InvitationSendResult:
+    properties:
+      person_id:
+        type: string
+        format: uuid
+        title: Person Id
+      email:
+        anyOf:
+        - type: string
+        - type: 'null'
+        title: Email
+      status:
+        type: string
+        enum:
+        - sent
+        - failed
+        title: Status
+      detail:
+        anyOf:
+        - type: string
+        - type: 'null'
+        title: Detail
+    additionalProperties: false
+    type: object
+    required:
+    - person_id
+    - status
+    title: InvitationSendResult
+  InvitationSendWrite:
+    properties:
+      person_ids:
+        items:
+          type: string
+          format: uuid
+        type: array
+        maxItems: 50
+        minItems: 1
+        title: Person Ids
+      locale:
+        type: string
+        enum:
+        - en
+        - zh-CN
+        - zh-TW
+        - ja
+        - ko
+        title: Locale
+        default: en
+    additionalProperties: false
+    type: object
+    required:
+    - person_ids
+    title: InvitationSendWrite
   OrganizationPersonCreate:
     properties:
       expected_revision:

@@ -13,18 +13,29 @@ from backend.services.client_user_policy import (
     strip_verified_client_user_policy,
 )
 from tests.support.paths import REPOSITORY_ROOT
-from turnstile_core.integrations.apim_budget_execution import compose_budget_execution_parent
+from turnstile_core.domain.budget_delegation import BudgetDelegationTrust
+from turnstile_core.integrations.apim_budget_execution import (
+    bind_budget_delegation,
+    compose_budget_execution_parent,
+)
 from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
 from turnstile_core.integrations.apim_model_availability import compose_availability_parent
 from turnstile_core.integrations.apim_policy_compiler import ApimPolicyCompiler
 from turnstile_core.integrations.apim_policy_components import (
     component_digest,
+    expression_tokens,
     parse_policy,
     validate_parent_policy,
+)
+from turnstile_core.integrations.apim_storage_routes import compact_fixed_policy
+from turnstile_core.integrations.budget_delegation_headers import (
+    DELEGATION_METADATA_SNAPSHOTS,
+    delegation_metadata_variable,
 )
 from turnstile_core.integrations.client_gateway_policy import (
     compose_gateway_user_policy,
     gateway_user_authentication,
+    gateway_user_router_guard,
     split_verified_gateway_user_policy,
 )
 
@@ -64,6 +75,76 @@ def test_offline_client_policy_reversal_refuses_tampered_or_unknown_authenticati
         node.set("value", "@(2)")
     with pytest.raises(ValueError):
         strip_verified_client_user_policy(ET.tostring(root, encoding="unicode"))
+
+
+@pytest.mark.parametrize("mutation", ["valid", "gateway", "grant"])
+def test_router_entry_reuses_the_verified_parent_user_authentication(mutation: str) -> None:
+    from tests.platform.infrastructure.test_budget_execution_policy import direct_identity_policy
+    from turnstile_core.integrations.apim_policy_components import serialize_policy
+
+    parent = direct_identity_policy()
+    gateway = parent.findtext(
+        ".//validate-jwt/required-claims/claim[@name='gateway_profile_id']/value", "",
+    )
+    if mutation == "gateway":
+        gateway = str(uuid4())
+    elif mutation == "grant":
+        guard = parent.find(".//set-variable[@name='gatewayUserGrantAllowed']")
+        assert guard is not None
+        guard.set("value", "@(true)")
+    source = serialize_policy(parent)
+    if mutation != "valid":
+        with pytest.raises(ValueError):
+            gateway_user_router_guard(source, gateway)
+        return
+    stage = gateway_user_router_guard(source, gateway)
+    assert stage is not None
+    validator = stage.find(".//validate-jwt")
+    original = parent.find(".//validate-jwt")
+    assert validator is not None and original is not None
+    assert ET.tostring(validator) == ET.tostring(original)
+    assert stage.find(".//send-request[@response-variable-name='gatewayUserGrantRead']") is not None
+    assert stage.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None
+    assert stage.find(".//set-header[@name='Authorization']") is None
+    assert stage.find(".//set-body") is not None
+    assert serialize_policy(parent) == source
+
+
+def test_user_router_program_upgrade_binds_both_entry_points_to_the_parent_trust() -> None:
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_fixed_program
+    from turnstile_core.integrations.apim_storage_routes import upgrade_fixed_pool_program
+
+    plan = onboarding_plan(service_tier="StandardV2")
+    program = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(),
+        (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    public = gateway_verification_key(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048), "router-parent-key",
+    )
+    source = compose_gateway_user_policy(
+        program.parent_policy, issuer="https://platform.example.com",
+        gateway_profile_id=plan.request.gateway_profile_id, public_keys=[public],
+        ledger_endpoint=program.binding.ledger_table_endpoint,
+        ledger_table=program.binding.ledger_table_name,
+    )
+    upgraded = upgrade_fixed_pool_program(source, program.binding)
+    for operation in ("chat-completions", "models"):
+        root = parse_policy(dict(upgraded.operation_policies)[operation])
+        validator = root.find(".//validate-jwt")
+        assert validator is not None
+        assert validator.findtext("issuers/issuer") == "https://platform.example.com"
+        key = validator.find("issuer-signing-keys/key")
+        assert key is not None and key.get("n") == public["n"]
+        assert root.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None
+    assert upgraded.binding.program_sha256 != program.binding.program_sha256
+    assert split_verified_gateway_user_policy(upgraded.parent_policy)[1] is not None
 
 
 def test_legacy_parent_can_be_verified_but_cannot_silently_enable_budget_execution() -> None:
@@ -168,6 +249,59 @@ def test_direct_gateway_authentication_rejects_untrusted_key_configuration(mutat
         keys = [gateway_verification_key(weak, "weak-key")]
     with pytest.raises(ValueError):
         gateway_user_authentication("https://platform.example.com", uuid4(), keys)
+
+
+@pytest.mark.parametrize("user_gateway", [False, True])
+@pytest.mark.parametrize("compacted", [False, True])
+def test_delegation_trust_transitions_preserve_snapshot_precedence_and_reversal(
+    user_gateway: bool, compacted: bool,
+) -> None:
+    template = ApimPolicyCompiler._patch_provider_header_hygiene(
+        (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+    )
+    base = compose_availability_parent(
+        compose_budget_execution_parent(template, template, enabled=True),
+    )
+    original = parse_policy(base)
+    snapshots = {}
+    for header, name in DELEGATION_METADATA_SNAPSHOTS.items():
+        snapshot = original.find(f"./inbound/set-variable[@name='{name}']")
+        assert snapshot is not None
+        snapshots[header] = snapshot.attrib["value"]
+    gateway_id = uuid4()
+    trust = BudgetDelegationTrust(
+        tenant_id=uuid4(), audience="api://trusted", client_ids=(uuid4(),), object_ids=(uuid4(),),
+    )
+    current = base
+    if user_gateway:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        current = compose_gateway_user_policy(
+            current, issuer="https://platform.example.com", gateway_profile_id=gateway_id,
+            public_keys=[gateway_verification_key(key, "transition-key")],
+            ledger_endpoint="https://ledger.example.com", ledger_table="Ledger",
+        )
+    for selected in (trust, trust, None, None):
+        if compacted:
+            current = compact_fixed_policy(current)
+        current = bind_budget_delegation(current, selected, gateway_profile_id=gateway_id)
+        assert bind_budget_delegation(
+            current, selected, gateway_profile_id=gateway_id,
+        ) == current
+        restored, configuration = split_verified_gateway_user_policy(current)
+        assert (configuration is not None) is user_gateway
+        if configuration is not None:
+            assert configuration["gateway_profile_id"] == gateway_id
+        root = parse_policy(restored)
+        for header, name in DELEGATION_METADATA_SNAPSHOTS.items():
+            snapshot = root.find(f"./inbound/set-variable[@name='{name}']")
+            assert snapshot is not None
+            expected = snapshots[header]
+            if selected is not None:
+                expected = (
+                    '@(context.Variables.GetValueOrDefault<string>("'
+                    + delegation_metadata_variable(header) + '", ' + expected[2:-1] + '))'
+                )
+            assert expression_tokens(snapshot.attrib["value"]) == expression_tokens(expected)
 
 
 @pytest.mark.parametrize("legacy_names", [False, True])

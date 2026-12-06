@@ -105,27 +105,30 @@ export function PublicModelPricing({ request, draft, onChange, busy }: {
     return () => { cancelled = true; clearTimeout(timer) }
   }, [requestKey, action.sequence])
 
-  return <div className="model-price-follow" aria-busy={loading}>
+  return <div className="model-price-follow public-model-pricing" aria-busy={loading}>
+    <div className="public-price-summary">
+    <div className="public-price-summary-header">
+    {preview?.match && <div className="model-price-chosen">
+      <b data-no-localize>{preview.match.name}</b>
+      <small data-no-localize>{preview.match.provider_id} / {preview.match.model_id}</small>
+      <small>{preview.match.method === "ai" ? "默认模型辅助匹配" : "目录匹配"}</small>
+    </div>}
     <div className="public-price-actions">
-      <Button type="button" size="sm" variant="secondary" title="重新同步定价"
+      <Button type="button" size="sm" variant="ghost" title="重新同步定价"
         disabled={busy || loading} onClick={() => setAction(current => ({
           sequence: current.sequence + 1, refresh: true, rematch: false, reference: "",
         }))}>
         {loading ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
         {loading ? "正在同步" : "同步定价"}
       </Button>
-      <Button type="button" size="icon" variant="ghost" title="重新匹配模型"
+      <Button type="button" size="icon-sm" variant="ghost" title="重新匹配模型"
         aria-label="重新匹配模型" disabled={busy || loading}
         onClick={() => setAction(current => ({
           sequence: current.sequence + 1, refresh: true, rematch: true, reference: "",
         }))}><Search size={14} /></Button>
     </div>
-    {preview?.match && <div className="model-price-chosen">
-      <b data-no-localize>{preview.match.name}</b>
-      <small data-no-localize>{preview.match.provider_id} / {preview.match.model_id}</small>
-      <small>{preview.match.method === "ai" ? "默认模型辅助匹配" : "目录匹配"}</small>
-    </div>}
-    {rates && !request.model_id && <div className="public-price-readout">
+    </div>
+    {rates && <div className="public-price-readout">
       <span className="model-editor-unit" data-no-localize>USD / 1M Tokens</span>
       <dl className="public-price-rates" aria-label="实际单价">
       {rows.map(([bucket, label, value]) => <div key={bucket} data-price-bucket={bucket}>
@@ -135,6 +138,7 @@ export function PublicModelPricing({ request, draft, onChange, busy }: {
       </div>)}
       </dl>
     </div>}
+    </div>
     {pendingContext !== null && pendingContext.toString() !== draft.contextWindow && (
       <div className="public-price-context">
         <span>目录上下文 <b data-no-localize>{pendingContext.toLocaleString()}</b></span>

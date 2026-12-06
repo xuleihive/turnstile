@@ -658,6 +658,51 @@ paths:
         create retries use Idempotency-Key. No-store responses and safe errors never
         expose credentials or cursors. Sync does not grant login roles, model access
         or tenant-wide consent.
+  /api/v1/organization-management/invitations:
+    post:
+      tags:
+      - Organization Management
+      summary: Send Invitations
+      operationId: send_invitations_api_v1_organization_management_invitations_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/InvitationSendWrite
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                items:
+                  $ref: ../../openapi.yaml#/components/schemas/InvitationSendResult
+                type: array
+                title: Response Send Invitations Api V1 Organization Management Invitations
+                  Post
+        '401':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '403':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '404':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '409':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '422':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '503':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        default:
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+      security:
+      - sessionCookie: []
+      description: Persistent APIM organization directory. Owner manages organizations,
+        account links, connections and reviewed sync jobs. A delegated Member is restricted
+        to explicitly granted departments and capabilities. Writes enforce revisions;
+        create retries use Idempotency-Key. No-store responses and safe errors never
+        expose credentials or cursors. Sync does not grant login roles, model access
+        or tenant-wide consent.
   /api/v1/organization-management/menu-administrators/{scope_kind}/{scope_id}:
     get:
       tags:

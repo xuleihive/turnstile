@@ -599,6 +599,20 @@ class FixedProgramCutover(RouteModel):
         return self
 
 
+class ResponsesDisplayEncodingSource(RouteModel):
+    parent_policy: str = Field(min_length=1, max_length=1048576)
+    responses_policy: str = Field(min_length=1, max_length=524288)
+
+
+class PublisherProgramCutover(FixedProgramCutover):
+    original_parent_policy: str | None = Field(
+        default=None, min_length=1, max_length=1048576, exclude_if=lambda value: value is None,
+    )
+    responses_display_encoding_source: ResponsesDisplayEncodingSource | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+
+
 class ProgramCapabilityProof(RouteModel):
     proof_id: CanonicalUuid
     identity: ProgramIdentity

@@ -14,7 +14,7 @@ from turnstile_core.domain.client_gateway import GatewayUserIdentity, gateway_to
 from turnstile_core.domain.models import StrictModel
 from turnstile_core.security import CredentialCipher
 
-GATEWAY_TOKEN_LIFETIME = timedelta(minutes=5)
+GATEWAY_TOKEN_LIFETIME = timedelta(hours=1)
 
 
 class GatewaySigningStore(Protocol):

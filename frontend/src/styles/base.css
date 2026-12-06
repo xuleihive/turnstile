@@ -314,7 +314,7 @@ table { font-size: 10px; }th { color: var(--muted-foreground); font-size: 8px; l
 .theme-preview > b { position: absolute; right: 7px; bottom: 7px; width: 19px; height: 19px; display: grid; place-items: center; border-radius: 50%; background: var(--brand); color: white; }
 .settings-section.compact { gap: 14px; }.language-control { display: flex; gap: 7px; }.language-control button { min-height: 34px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); border-radius: 6px; padding: 0 13px; background: var(--card); color: var(--foreground); font-size: 10px; cursor: pointer; }.language-control button.active { border-color: var(--brand); color: var(--foreground); background: var(--brand-soft); }
 .settings-section .settings-select-trigger { width: 330px; max-width: 100%; }
-.settings-section .settings-timezone-trigger[data-slot="select-trigger"] { width: fit-content; height: 32px; }
+.settings-section .settings-timezone-trigger[data-slot="select-trigger"], .settings-section .settings-refresh-trigger[data-slot="select-trigger"] { width: fit-content; height: 32px; }
 @media (max-width: 760px) {
 	.management-heading { align-items: flex-start; flex-direction: column; }.registry-summary { grid-template-columns: repeat(2,minmax(0,1fr)); }.registry-summary > div { border-bottom: 1px solid var(--border); }.registry-summary > div:nth-child(2) { border-right: 0; }.registry-summary > div:nth-last-child(-n+2) { border-bottom: 0; }.registry-row { grid-template-columns: 32px minmax(0,1fr); }.registry-actions { grid-column: 2; justify-content: flex-end; }.registry-tabs { gap: 12px; overflow-x: auto; }.form-grid, .form-grid.three { grid-template-columns: 1fr; }
 	.gateway-result { grid-template-columns: repeat(2,minmax(0,1fr)); }.gateway-result > div:nth-child(2) { border-right: 0; }.gateway-result > div:nth-child(-n+2) { border-bottom: 1px solid var(--border); }
@@ -364,7 +364,7 @@ table { font-size: 12px; line-height: 16px; } th { font-size: 12px; line-height:
 .settings-sidebar { padding: 16px; }.settings-sidebar h1 { margin-bottom: 16px; padding: 0 8px; font-size: 14px; line-height: 20px; }.settings-sidebar > span { min-height: 28px; display: flex; align-items: center; margin: 4px 0 0; padding: 0 8px; font-size: 12px; line-height: 16px; }.settings-sidebar button { min-height: 36px; gap: 8px; padding: 0 8px; font-size: 14px; line-height: 20px; }.settings-sidebar button svg { width: 16px; height: 16px; }
 .settings-content { width: min(760px,100%); padding: 24px; }.settings-section { gap: 16px; padding-bottom: 32px; }.settings-section + .settings-section { padding-top: 32px; }.settings-section h2 { font-size: 14px; line-height: 20px; }.settings-section p, .settings-section > small { font-size: 12px; line-height: 16px; }
 .theme-options { display: flex; gap: 24px; }.theme-options > button { width: 144px; flex: 0 0 144px; gap: 8px; }.theme-preview { width: 144px; height: 108px; border-radius: 10px; }.theme-options > button > span:last-child { font-size: 14px; line-height: 20px; }
-.language-control { gap: 12px; }.language-control button:not([data-slot="select-trigger"]) { min-height: 38px; padding: 8px 16px; font-size: 14px; line-height: 20px; }
+.language-control { gap: 12px; }.language-control button:not([data-slot="select-trigger"]) { min-height: 36px; padding: 7px 16px; font-size: 14px; line-height: 20px; }
 .language-control button:not([data-slot="select-trigger"]):disabled { cursor: not-allowed; opacity: .5; }
 /* The model option carries a second line, so the item is a two-row block rather than the
    single-line label every other Select in this app uses. */
@@ -526,8 +526,7 @@ nav button em {
 	transition: transform 200ms ease-linear;
 }
 @media (min-width: 768px) {
-	.app-shell[data-sidebar-state="collapsed"] .sidebar-peer > aside { transform: translateX(calc(var(--sidebar-width) * -1)); }
-	.app-shell[data-sidebar-state="collapsed"] > main { margin-left: 8px; }
+	.app-shell[data-sidebar-state="collapsed"] .sidebar-peer > aside { width: var(--sidebar-collapsed-width, 64px); transform: translateX(0); }
 }
 .workspace-switcher { border-bottom: 0; }
 .module-nav { border-top: 0; }

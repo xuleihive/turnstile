@@ -50,6 +50,7 @@ def _exact_counter(row: dict[str, Any], key: str, *, optional: bool = False) -> 
 
 def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
     from turnstile_core.domain.budget_completion import (
+        MAX_EXECUTION_RECEIPT_HEADER,
         exact_integer,
         exact_usd_amount,
         normalized_identity,
@@ -58,7 +59,7 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
     )
 
     encoded = row.get("budget_execution")
-    if not isinstance(encoded, str) or not 1 <= len(encoded) <= 16384:
+    if not isinstance(encoded, str) or not 1 <= len(encoded) <= MAX_EXECUTION_RECEIPT_HEADER:
         raise ValueError("Execution receipt header is invalid")
     receipts = json.loads(base64.b64decode(encoded, validate=True).decode("utf-8"))
     if not isinstance(receipts, list) or not 1 <= len(receipts) <= 2:

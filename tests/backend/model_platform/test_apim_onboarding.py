@@ -264,6 +264,50 @@ def test_program_refresh_adopts_missing_delegation_metadata_header(tier: str) ->
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+def test_program_refresh_adopts_missing_pre_dispatch_completion(tier: str) -> None:
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_onboarding_policy import _render_onboarding_parent
+    from turnstile_core.integrations.apim_policy_components import (
+        component_digest,
+        policy_document_digest,
+        serialize_policy,
+    )
+    from turnstile_core.integrations.apim_storage_routes import upgrade_fixed_program_parent
+
+    plan = onboarding_plan(service_tier=tier)
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    program = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template,
+        self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
+    )
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+    baseline = _render_onboarding_parent(plan.request, onboarding_configuration(), canonical)
+    installed = parse_policy(baseline)
+    on_error = installed.find("on-error")
+    assert on_error is not None
+    declarations = [
+        node for node in on_error
+        if node.find("./when/set-variable[@name='usagePayload']") is not None
+    ]
+    assert len(declarations) == 1
+    on_error.remove(declarations[0])
+    source = serialize_policy(installed)
+
+    upgraded = upgrade_fixed_program_parent(
+        source, program.binding, canonical, policy_document_digest(source),
+    )
+    again = upgrade_fixed_program_parent(
+        upgraded, program.binding, canonical, policy_document_digest(upgraded),
+    )
+    assert component_digest(parse_policy(upgraded)) == component_digest(
+        parse_policy(baseline)
+    )
+    assert again == upgraded
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
 def test_program_refresh_adopts_the_current_model_assignment_denial(tier: str) -> None:
     from turnstile_core.integrations.apim_model_availability import compose_availability_parent
     from turnstile_core.integrations.apim_policy_components import component_digest

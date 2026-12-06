@@ -336,6 +336,10 @@ class ModelRuntimeService:
                 upstream_model_id=None if model else request.names[0],
                 operation="image_generation" if image else "chat", rematch=True,
             ),
+            names=(
+                [model.upstream_model_id or model.model_key, model.display_name]
+                if model else []
+            ) + request.names,
         )
 
         def candidate(match: PriceMatch) -> PriceCatalogModel:

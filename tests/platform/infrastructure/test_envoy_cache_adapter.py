@@ -201,6 +201,43 @@ def test_observer_rejects_unsupported_or_invalid_display_encoding(
         ))
 
 
+@pytest.mark.parametrize("display", ["\u6f14\u793a \u00b7 \u666e\u901a\u5458\u5de5", "A+B 100%"])
+def test_observer_decodes_display_metadata_without_changing_budget_identity(display: str) -> None:
+    from turnstile_core.domain.ledger import LedgerAdmissionReceipt
+
+    original = execution_row()
+    row = execution_row(
+        display_metadata_encoding="percent-v1", user=quote(display, safe=""),
+        department=quote(display, safe=""), request_source=quote(display, safe=""),
+    )
+    event = load_shipper().normalize_access_row(row)
+    assert event is not None
+    assert event["user"] == event["department"] == event["request_source"] == display
+    assert event["user_id"] == original["user_id"]
+    assert event["model_id"] == original["model_id"]
+    original_receipts = json.loads(base64.b64decode(str(original["budget_execution"])))
+    normalized = [
+        LedgerAdmissionReceipt.model_validate(value) for value in event["budget_execution"]
+    ]
+    assert normalized == [
+        LedgerAdmissionReceipt.model_validate(value) for value in original_receipts
+    ]
+    UsageEvent.model_validate(event)
+
+
+def test_observer_keeps_unmarked_display_percent_sequences_literal() -> None:
+    event = load_shipper().normalize_access_row(access_row(user="A%20B+100%"))
+    assert event is not None and event["user"] == "A%20B+100%"
+
+
+@pytest.mark.parametrize(("encoding", "user"), [("unknown", "name"), ("percent-v1", "%FF")])
+def test_observer_rejects_invalid_display_encoding(encoding: str, user: str) -> None:
+    with pytest.raises(ValueError):
+        load_shipper().normalize_access_row(
+            access_row(display_metadata_encoding=encoding, user=user),
+        )
+
+
 @pytest.mark.parametrize("protocol", ["openai_chat", "openai_responses", "anthropic_messages"])
 def test_observer_execution_requires_complete_protocol_usage(protocol: str) -> None:
     row = execution_row(api_format=protocol, response_status="completed",

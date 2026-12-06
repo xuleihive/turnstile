@@ -2059,13 +2059,30 @@ button.router-new-button:disabled { cursor: not-allowed; opacity: .5; }
 
 /* Price source: following a published list price instead of typing four numbers. */
 .public-price-actions, .public-price-context { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.public-model-pricing.model-price-follow { gap: 12px; padding-top: 4px; }
+.public-price-summary { min-width: 0; display: grid; gap: 16px; border: 1px solid var(--border); border-radius: 10px; padding: 16px; background: var(--muted); }
+.public-price-summary:empty { display: none; }
+.public-price-summary-header { min-width: 0; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.public-price-summary-header > .public-price-actions { flex: 0 0 auto; flex-wrap: nowrap; gap: 2px; margin-inline-start: auto; }
+.public-price-summary-header .public-price-actions > button { height: 28px; font-size: 11px; }
 .model-price-chosen { display: grid; min-width: 0; gap: 4px; }
-.model-price-chosen > small { display: block; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.model-price-chosen > b { font-size: 14px; line-height: 20px; overflow-wrap: anywhere; }
+.model-price-chosen > small { display: block; color: var(--muted-foreground); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
+.model-price-chosen > small:last-child { font-size: 10px; }
 .public-price-context { justify-content: space-between; font-size: 12px; }
-.public-price-rates { margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; padding-block: 4px; }
+.public-price-readout { min-width: 0; display: grid; gap: 10px; border-top: 1px solid var(--border); padding-top: 12px; }
+.public-price-readout > .model-editor-unit { font-size: 10px; line-height: 16px; }
+.public-price-rates { margin: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
 .public-price-rates > div { min-width: 0; }
 .public-price-rates dt { color: var(--muted-foreground); font-size: 11px; line-height: 16px; }
-.public-price-rates dd { margin: 2px 0 0; overflow-wrap: anywhere; font-size: 12px; line-height: 18px; }
+.public-price-rates dd { margin: 4px 0 0; overflow-wrap: anywhere; font-size: 18px; line-height: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.public-model-pricing > [role="status"]:empty { display: none; }
+.model-editor-public-context { min-width: 0; }
+@media (max-width: 480px) {
+	.public-price-summary { padding: 12px; }
+	.public-price-rates { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+	.public-price-summary-header .public-price-actions > button { padding-inline: 6px; }
+}
 .model-price-follow > ul.model-price-results { min-width: 0; max-height: min(264px, 40dvh); padding: 0; }
 .model-price-results > li > .public-price-candidate { display: grid; width: 100%; min-width: 0; height: auto; justify-content: stretch; gap: 2px; text-align: start; white-space: normal; }
 .public-price-candidate > span, .public-price-candidate > small { min-width: 0; overflow-wrap: anywhere; }
