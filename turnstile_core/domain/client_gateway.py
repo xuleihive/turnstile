@@ -38,6 +38,9 @@ class GatewayUserGrantState(StrictModel):
     image_revision: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
     image_expires_at: AwareDatetime | None = None
     role_allowed_models: tuple[str, ...] = ()
+    router_allowed_models: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value,
+    )
 
 
 def gateway_token_audience(gateway_profile_id: UUID) -> str:

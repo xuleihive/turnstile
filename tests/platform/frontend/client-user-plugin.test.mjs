@@ -12,7 +12,7 @@ async function gatewayCacheFixture(context, { scope = "model", getAuthorization,
   context.after(() => rm(directory, { recursive: true, force: true }));
   let now = Date.now();
   context.mock.method(Date, "now", () => now);
-  const selection = { gateway_id: "gateway", application_id: "application", gateway_url: "https://gateway.example/llm/v1" };
+  const selection = { gateway_id: "gateway", application_id: "application", subscription_id: "subscription", gateway_url: "https://gateway.example/llm/v1" };
   const fixture = { directory, selection, advance: delta => { now += delta; },
     issue: token => ({ status: "active", user_id: "user", installation_id: "installation", scope,
       gateway_profile_id: selection.gateway_id, application_id: selection.application_id,
@@ -43,12 +43,13 @@ test("direct user inference keeps valid gateway credentials working while the se
       await copyFile(new URL("../../../backend/services/client_user_plugin/" + file, import.meta.url), join(folder, file));
     await copyFile(new URL("../../../backend/services/client_plugin/pricing.mjs", import.meta.url), join(folder, "pricing.mjs"));
     const providerId = "aigateway-user-direct-fixture";
-    const selection = { gateway_id: "gateway", application_id: "application", gateway_url: "https://gateway.example/llm/v1" };
+    const selection = { gateway_id: "gateway", application_id: "application", subscription_id: "subscription", gateway_url: "https://gateway.example/llm/v1" };
     const catalog = { user: { id: "uid", name: "User" }, models: { model: { id: "model" } }, aliases: {}, images: [], selection };
     const state = join(folder, "aigateway-proxy-user", providerId);
     await mkdir(state, { recursive: true });
     await writeFile(join(state, "installation.json"), '{"id":"installation"}');
     await writeFile(join(state, "catalog.json"), JSON.stringify(catalog));
+    await writeFile(join(state, "profile.json"), JSON.stringify({ userId: "uid", selection }));
     await writeFile(join(folder, "aigateway-user.config.json"), JSON.stringify({ version: 5,
       platformOrigin: "https://platform.example", providerId, userId: "uid", userName: "User", selection }));
     const factory = (await import(pathToFileURL(join(folder, "index.mjs")))).default;
@@ -124,6 +125,220 @@ test("direct user inference keeps valid gateway credentials working while the se
   } finally { globalThis.fetch = previous; await rm(folder, { recursive: true, force: true }); }
 });
 
+async function catalogLifecycleFixture(context, version = 5) {
+  const folder = await mkdtemp(join(tmpdir(), "ts-user-catalog-lifecycle-"));
+  context.after(() => rm(folder, { recursive: true, force: true }));
+  for (const file of ["index.mjs", "images.mjs", "native-images.mjs", "quota.mjs"])
+    await copyFile(new URL("../../../backend/services/client_user_plugin/" + file, import.meta.url), join(folder, file));
+  const helpers = new URL("../../../backend/services/client_user_plugin/helpers.mjs", import.meta.url).href;
+  await writeFile(join(folder, "helpers.mjs"), `
+    export { adaptModelResponse, importBootstrap, privateJSON, syncAccountProfile }
+      from ${JSON.stringify(helpers)};
+    export function gatewayCredentialCache() {
+      return Object.assign(async () => ({}), { rotateAuthorization: async () => {} });
+    }
+  `);
+  await writeFile(join(folder, "pricing.mjs"), `
+    export const syncPricing = async () => ({ state: "external", resolved: [] });
+    export const costForHost = () => null;
+  `);
+  const providerId = "aigateway-user-catalog-lifecycle";
+  const selection = {
+    application_id: "application", subscription_id: "subscription", gateway_id: "gateway",
+    ...(version === 5 ? { gateway_url: "https://gateway.example/llm" } : {}),
+  };
+  const auth = {
+    type: "oauth", uid: "uid", accountId: "User", access: "fixture-access",
+    refresh: "fixture-refresh", expires: Date.now() + 900_000,
+  };
+  const catalog = {
+    user: { id: "uid", name: "User" },
+    models: { mini: { id: "mini" }, luna: { id: "luna" } },
+    aliases: {}, images: [], selection,
+  };
+  const state = join(folder, "aigateway-proxy-user", providerId);
+  await mkdir(state, { recursive: true });
+  await writeFile(join(state, "installation.json"), '{"id":"installation"}');
+  await writeFile(join(state, "catalog.json"), JSON.stringify(catalog));
+  await writeFile(join(folder, "plugin-auth.json"), JSON.stringify({ [providerId]: auth }));
+  await writeFile(join(folder, "aigateway-user.config.json"), JSON.stringify({
+    version, platformOrigin: "https://platform.example", providerId, userId: "uid",
+    userName: "User", name: "User", ...(version >= 4 ? { selection } : {}),
+  }));
+  await writeFile(join(state, "profile.json"), JSON.stringify({ userId: "uid", selection }));
+  let serverCatalog = catalog;
+  const calls = [];
+  context.mock.method(globalThis, "fetch", async address => {
+    const endpoint = new URL(String(address)).pathname;
+    calls.push(endpoint);
+    if (endpoint.endsWith("/catalog") || endpoint.endsWith("/refresh-models"))
+      return Response.json(serverCatalog);
+    assert.equal(endpoint, "/api/v1/client-auth/token");
+    return Response.json({
+      access_token: "fixture-renewed-access", refresh_token: "fixture-renewed-refresh",
+      expires_in: 900,
+    });
+  });
+  const factory = (await import(pathToFileURL(join(folder, "index.mjs")))).default;
+  const input = {
+    directory: folder, project: { id: "magpie" },
+    client: { auth: { set: async () => assert.fail("Unexpected account mutation") } },
+  };
+  return {
+    auth, catalog, providerId, calls, folder, state, load: () => factory(input),
+    setServerCatalog: next => { serverCatalog = next; },
+    writeCache: next => writeFile(join(state, "catalog.json"), JSON.stringify(next)),
+    removeCache: () => rm(join(state, "catalog.json")),
+  };
+}
+
+for (const version of [2, 3, 4, 5]) {
+  test(`catalog lifecycle: shared refresh plus OAuth renewal v${version}`, async context => {
+    const f = await catalogLifecycleFixture(context, version);
+    const older = await f.load(), refresher = await f.load(), config = {};
+    await older.config(config);
+    const heldModels = config.provider[f.providerId].models;
+    f.setServerCatalog({
+      ...f.catalog, models: { ...f.catalog.models, router: { id: "router" } },
+    });
+    await (await refresher.auth.methods[0].authorize()).callback();
+    const renewed = { ...f.auth, ...await older.auth.refresh(f.auth) };
+    const models = await older.provider.models({}, { auth: renewed });
+    assert.deepEqual(Object.keys(models), ["mini", "luna", "router"]);
+    assert.deepEqual(Object.keys(heldModels), ["mini", "luna", "router"]);
+    assert.equal(config.provider[f.providerId].models, heldModels);
+    assert.deepEqual(f.calls, [
+      "/api/v1/client-runtime/refresh-models", "/api/v1/client-auth/token",
+    ]);
+  });
+}
+
+test("catalog lifecycle: stable config maps preserve overrides and model removal", async context => {
+  const f = await catalogLifecycleFixture(context);
+  const plugin = await f.load();
+  const unrelated = { models: { unrelated: {} } };
+  const config = { provider: { unrelated } };
+  await plugin.config(config);
+  const provider = config.provider[f.providerId], heldModels = provider.models;
+  provider.api = "https://manual-override.example";
+  provider.headers = { "x-manual": "keep" };
+  await f.writeCache({
+    ...f.catalog, models: { ...f.catalog.models, router: { id: "router" } },
+  });
+  await plugin.config(config);
+  assert.equal(provider.models, heldModels);
+  assert.deepEqual(Object.keys(heldModels), ["mini", "luna", "router"]);
+  assert.equal(provider.api, "https://manual-override.example");
+  assert.deepEqual(provider.headers, { "x-manual": "keep" });
+  assert.equal(config.provider.unrelated, unrelated);
+  const override = { models: { manual: {} }, npm: "manual-sdk" };
+  const overriddenConfig = { provider: { [f.providerId]: override } };
+  await plugin.config(overriddenConfig);
+  assert.equal(overriddenConfig.provider[f.providerId], override);
+  assert.deepEqual(Object.keys(override.models), ["manual"]);
+  await f.writeCache({ ...f.catalog, models: {} });
+  await plugin.config(config);
+  assert.equal(provider.models, heldModels);
+  assert.deepEqual(Object.keys(heldModels), []);
+  assert.deepEqual(f.calls, []);
+});
+
+test("catalog lifecycle: invalid shared cache is explicit and cannot clobber valid state", async context => {
+  const f = await catalogLifecycleFixture(context);
+  const plugin = await f.load(), config = {};
+  const good = {
+    ...f.catalog, models: { ...f.catalog.models, router: { id: "router" } },
+  };
+  await f.writeCache(good);
+  await plugin.config(config);
+  const heldModels = config.provider[f.providerId].models;
+  const mutations = [
+    next => { next.user.id = "foreign-user"; },
+    next => { delete next.user; },
+    next => { next.selection.application_id = "foreign-application"; },
+    next => { next.selection.subscription_id = "foreign-subscription"; },
+    next => { next.selection.gateway_id = "foreign-gateway"; },
+    next => { next.selection.gateway_url = "https://foreign.example/llm"; },
+    next => { next.models = []; },
+  ];
+  for (const mutate of mutations) {
+    const invalid = structuredClone(good);
+    mutate(invalid);
+    await f.writeCache(invalid);
+    await assert.rejects(plugin.config(config), /catalog/i);
+    await assert.rejects(plugin.provider.models({}, { auth: f.auth }), /catalog/i);
+    assert.equal(config.provider[f.providerId].models, heldModels);
+    assert.deepEqual(Object.keys(heldModels), ["mini", "luna", "router"]);
+    await f.writeCache(good);
+    assert.deepEqual(Object.keys(await plugin.provider.models({}, { auth: f.auth })),
+      ["mini", "luna", "router"]);
+  }
+  assert.deepEqual(f.calls, []);
+});
+
+test("catalog lifecycle: a missing cache retains offline models without a server call", async context => {
+  const f = await catalogLifecycleFixture(context);
+  const plugin = await f.load(), config = {};
+  await plugin.config(config);
+  await f.removeCache();
+  const models = await plugin.provider.models({}, { auth: f.auth });
+  assert.deepEqual(Object.keys(models), ["mini", "luna"]);
+  assert.deepEqual(f.calls, []);
+});
+
+test("catalog lifecycle: a new instance rejects a cache with a foreign binding", async context => {
+  const f = await catalogLifecycleFixture(context);
+  await f.writeCache({
+    ...f.catalog, selection: { ...f.catalog.selection, application_id: "foreign-application" },
+  });
+  await assert.rejects(f.load(), /catalog/i);
+  assert.deepEqual(f.calls, []);
+});
+
+test("catalog lifecycle: authenticated bootstrap without a catalog replaces a stale profile", async context => {
+  const f = await catalogLifecycleFixture(context);
+  const cfgPath = join(f.folder, "aigateway-user.config.json");
+  const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
+  await writeFile(join(f.folder, "plugin-auth.json"), "{}");
+  await writeFile(join(f.state, "profile.json"), JSON.stringify({
+    userId: "uid", selection: { ...f.catalog.selection, application_id: "stale-application" },
+  }));
+  await writeFile(cfgPath, JSON.stringify({
+    ...cfg, installationId: "installation", authorization: {
+      ...f.auth, access: "tsca_fixture", refresh: "tscr_fixture", installationId: "installation",
+    },
+  }));
+  const plugin = await f.load();
+  assert.deepEqual(Object.keys(await plugin.provider.models({}, { auth: f.auth })), ["mini", "luna"]);
+  const reloaded = await f.load();
+  assert.deepEqual(Object.keys(await reloaded.provider.models({}, { auth: f.auth })), ["mini", "luna"]);
+  assert.deepEqual(f.calls, ["/api/v1/client-runtime/catalog"]);
+});
+
+for (const invalidField of ["user", "binding"]) {
+  test(`catalog lifecycle: invalid ${invalidField} bootstrap cannot promote state`, async context => {
+    const f = await catalogLifecycleFixture(context);
+    const cfgPath = join(f.folder, "aigateway-user.config.json");
+    const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
+    const invalid = structuredClone(f.catalog);
+    if (invalidField === "user") invalid.user.id = "foreign-user";
+    else invalid.selection.application_id = "foreign-application";
+    await writeFile(join(f.folder, "plugin-auth.json"), "{}");
+    await writeFile(cfgPath, JSON.stringify({
+      ...cfg, installationId: "installation", authorization: {
+        ...f.auth, access: "tsca_fixture", refresh: "tscr_fixture", installationId: "installation",
+      }, catalog: invalid,
+    }));
+    await assert.rejects(f.load(), /catalog|profile/i);
+    assert.deepEqual(JSON.parse(await readFile(join(f.state, "catalog.json"), "utf8")), f.catalog);
+    assert.deepEqual(JSON.parse(await readFile(join(f.state, "profile.json"), "utf8")), {
+      userId: "uid", selection: f.catalog.selection,
+    });
+    assert.deepEqual(JSON.parse(await readFile(join(f.folder, "plugin-auth.json"), "utf8")), {});
+    assert.deepEqual(f.calls, []);
+  });
+}
+
 test("native model registration prefetches and renews gateway credentials before inference", async context => {
   const folder = await mkdtemp(join(tmpdir(), "ts-user-register-"));
   const previous = globalThis.fetch, nativeTimeout = globalThis.setTimeout, timers = [];
@@ -141,10 +356,10 @@ test("native model registration prefetches and renews gateway credentials before
       await copyFile(new URL("../../../backend/services/client_user_plugin/" + file, import.meta.url), join(folder, file));
     await writeFile(join(folder, "pricing.mjs"), "export const syncPricing = async () => ({ state: 'external' }); export const costForHost = () => ({});");
     const providerId = "aigateway-user-registration-fixture";
-    const selection = { gateway_id: "gateway", application_id: "application", gateway_url: "https://gateway.example/llm/v1" };
-    const catalog = { models: { model: { id: "model" } }, aliases: {}, images: [], selection };
+    const selection = { gateway_id: "gateway", application_id: "application", subscription_id: "subscription", gateway_url: "https://gateway.example/llm/v1" };
+    const catalog = { user: { id: "uid", name: "uid" }, models: { model: { id: "model" } }, aliases: {}, images: [], selection };
     const state = join(folder, "aigateway-proxy-user", providerId);
-    const auth = { type: "oauth", uid: "uid", access: "control-access", refresh: "control-refresh", expires: now + 900_000 };
+    const auth = { type: "oauth", uid: "uid", accountId: "uid", access: "control-access", refresh: "control-refresh", expires: now + 900_000 };
     await mkdir(state, { recursive: true });
     await writeFile(join(state, "installation.json"), '{"id":"installation"}');
     await writeFile(join(state, "catalog.json"), JSON.stringify(catalog));
@@ -231,7 +446,7 @@ test(`manual model refresh cannot restore an account signed out during ${phase}`
     return timer;
   });
   const providerId = "aigateway-user-logout-renew-fixture";
-  const selection = { gateway_id: "gateway", application_id: "application", gateway_url: "https://gateway.example/llm/v1" };
+  const selection = { gateway_id: "gateway", application_id: "application", subscription_id: "subscription", gateway_url: "https://gateway.example/llm/v1" };
   const auth = { type: "oauth", uid: "uid", access: "old-access", refresh: "old-refresh",
     expires: Date.now() + (phase === "OAuth renewal" ? 30_000 : 900_000) };
   const catalog = { user: { id: "uid", name: "User" }, models: {}, aliases: {}, images: [], selection };
@@ -618,13 +833,14 @@ test(`${workerFlag} workers do not bootstrap, rename accounts or start image com
       await copyFile(new URL("../../../backend/services/client_user_plugin/" + file, import.meta.url), join(folder, file));
     await copyFile(new URL("../../../backend/services/client_plugin/pricing.mjs", import.meta.url), join(folder, "pricing.mjs"));
     const providerId = "aigateway-user-worker-fixture", state = join(folder, "aigateway-proxy-user", providerId);
+    const selection = { application_id: "application", subscription_id: "subscription", gateway_id: "gateway" };
     await mkdir(state, { recursive: true });
     await writeFile(join(state, "installation.json"), '{"id":"keep-installation"}');
     await writeFile(join(state, "catalog.json"), JSON.stringify({ user: { id: "uid", name: "Edwin" },
       models: { m: { cost: { input: 2, output: 10, cache_read: .2, cache_write: 2.5 } } },
-      images: [{ id: "image-fixture", protocol: "openai_images" }] }));
+      images: [{ id: "image-fixture", protocol: "openai_images" }], selection }));
     await writeFile(join(folder, "aigateway-user.config.json"), JSON.stringify({ version: 4,
-      platformOrigin: "https://platform.example", providerId, userId: "uid", userName: "Edwin", name: "User" }));
+      platformOrigin: "https://platform.example", providerId, userId: "uid", userName: "Edwin", name: "User", selection }));
     const auth = '{"aigateway-user-worker-fixture":{"type":"oauth","uid":"uid","accountId":"Keep manual label","access":"fixture-access"}}';
     await writeFile(join(folder, "plugin-auth.json"), auth);
     process.env[workerFlag] = "1";
@@ -679,10 +895,11 @@ test("user plugin has OAuth only, dynamically replaces models and isolates crede
     assert.deepEqual(plugin.auth.methods.map((x) => x.label), ["刷新模型", "重新登录", "查看额度趋势", "额度控制"]);
     assert.ok(plugin.auth.methods.every((x) => x.type === "oauth"));
     let current = { new: { id: "new", provider: { npm: "@ai-sdk/openai", api: "https://platform.example/api/v1/client-runtime" }, tool_call: true, reasoning: true, modalities: { input: ["text", "image"] } } };
+    const selection = { application_id: "application", subscription_id: "subscription", gateway_id: "gateway" };
     let last;
     globalThis.fetch = async (url, init) => {
       last = { url: String(url), init };
-      if (String(url).endsWith("/catalog") || String(url).endsWith("/refresh-models")) return Response.json({ user: { id: "uid", name: "Edwin" }, models: current, aliases: { new: "upstream" }, images: [] });
+      if (String(url).endsWith("/catalog") || String(url).endsWith("/refresh-models")) return Response.json({ user: { id: "uid", name: "Edwin" }, models: current, aliases: { new: "upstream" }, images: [], selection });
       if (String(url).endsWith("/usage")) return Response.json({ user: "Edwin", as_of: "2026-10-13T00:00:00Z",
         windows: [{ name: "个人月度 Token", amount: 100, limit: 100, used: 100, aside: true,
           resetsAt: "2026-11-01T00:00:00Z", span: 31 * 86400 }] });
@@ -798,7 +1015,7 @@ test("first authorized import replaces stale unauthenticated installation and ca
     await writeFile(join(state, "installation.json"), JSON.stringify({ id: "old-install" }));
     await writeFile(join(state, "catalog.json"), JSON.stringify({ models: { stale: {} }, images: [] }));
     const authorization = { type: "oauth", access: "tsca_new", refresh: "tscr_new", expires: Date.now() + 900_000, uid: "user", accountId: "user", installationId: "new-install" };
-    await writeFile(join(folder, "aigateway-user.config.json"), JSON.stringify({ version: 3, platformOrigin: "https://platform.example", providerId, userId: "user", name: "User", installationId: "new-install", authorization, catalog: { models: { bundled: { id: "bundled" } }, images: [], aliases: {} } }));
+    await writeFile(join(folder, "aigateway-user.config.json"), JSON.stringify({ version: 3, platformOrigin: "https://platform.example", providerId, userId: "user", name: "User", installationId: "new-install", authorization, catalog: { user: { id: "user", name: "user" }, models: { bundled: { id: "bundled" } }, images: [], aliases: {}, selection: { application_id: "application", subscription_id: "subscription", gateway_id: "gateway" } } }));
     const factory = (await import(pathToFileURL(join(folder, "index.mjs")).href)).default;
     const plugin = await factory({ project: { id: "magpie" }, directory: folder });
     assert.equal(JSON.parse(await readFile(join(state, "installation.json"), "utf8")).id, "new-install");

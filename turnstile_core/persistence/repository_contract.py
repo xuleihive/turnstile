@@ -247,7 +247,7 @@ class QueryRepository(ABC):
     def delete_anomaly_rule(self, rule_id: UUID) -> bool: ...
 
     @abstractmethod
-    def list_model_routers(self, owner_id: UUID) -> Sequence[dict[str, Any]]: ...
+    def list_model_routers(self, owner_id: UUID | None) -> Sequence[dict[str, Any]]: ...
 
     @abstractmethod
     def model_router_model_references(
@@ -256,7 +256,7 @@ class QueryRepository(ABC):
 
     @abstractmethod
     def get_model_router(
-        self, router_id: UUID, owner_id: UUID
+        self, router_id: UUID, owner_id: UUID | None
     ) -> dict[str, Any] | None: ...
 
     @abstractmethod
@@ -266,12 +266,12 @@ class QueryRepository(ABC):
 
     @abstractmethod
     def update_model_router(
-        self, router_id: UUID, owner_id: UUID, values: Mapping[str, Any]
+        self, router_id: UUID, owner_id: UUID | None, values: Mapping[str, Any]
     ) -> dict[str, Any] | None: ...
 
     @abstractmethod
     def publish_model_router(
-        self, router_id: UUID, owner_id: UUID, published_by: str,
+        self, router_id: UUID, owner_id: UUID | None, published_by: str,
         *, before_record: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any] | None: ...
 
@@ -282,18 +282,20 @@ class QueryRepository(ABC):
 
     @abstractmethod
     def disable_model_router(
-        self, router_id: UUID, owner_id: UUID, changed_by: str
+        self, router_id: UUID, owner_id: UUID | None, changed_by: str
     ) -> dict[str, Any] | None: ...
 
     @abstractmethod
-    def delete_model_router(self, router_id: UUID, owner_id: UUID) -> bool: ...
+    def delete_model_router(
+        self, router_id: UUID, owner_id: UUID | None, *, changed_by: str | None = None,
+    ) -> bool: ...
 
     @abstractmethod
-    def list_model_routers_v3(self, owner_id: UUID) -> Sequence[dict[str, Any]]: ...
+    def list_model_routers_v3(self, owner_id: UUID | None) -> Sequence[dict[str, Any]]: ...
 
     @abstractmethod
     def get_model_router_v3(
-        self, router_id: UUID, owner_id: UUID
+        self, router_id: UUID, owner_id: UUID | None
     ) -> dict[str, Any] | None: ...
 
     @abstractmethod
@@ -303,25 +305,27 @@ class QueryRepository(ABC):
 
     @abstractmethod
     def update_model_router_v3(
-        self, router_id: UUID, owner_id: UUID, values: Mapping[str, Any]
+        self, router_id: UUID, owner_id: UUID | None, values: Mapping[str, Any]
     ) -> dict[str, Any] | None: ...
 
     @abstractmethod
     def publish_model_router_v3(
         self,
         router_id: UUID,
-        owner_id: UUID,
+        owner_id: UUID | None,
         published_by: str,
         compiled_plan: Mapping[str, Any],
     ) -> dict[str, Any] | None: ...
 
     @abstractmethod
     def disable_model_router_v3(
-        self, router_id: UUID, owner_id: UUID, changed_by: str
+        self, router_id: UUID, owner_id: UUID | None, changed_by: str
     ) -> dict[str, Any] | None: ...
 
     @abstractmethod
-    def delete_model_router_v3(self, router_id: UUID, owner_id: UUID) -> bool: ...
+    def delete_model_router_v3(
+        self, router_id: UUID, owner_id: UUID | None, *, changed_by: str | None = None,
+    ) -> bool: ...
 
     @abstractmethod
     def list_model_router_context_fields(

@@ -298,7 +298,9 @@ def encode_policy_xml(root: ET.Element) -> str:
             parts.append("/>")
         else:
             text = node.text or ""
-            encoded_text = xml_escape(text, {"\r": "&#13;"})
+            encoded_text = xml_escape(text, {"\r": "&#13;"}).replace("&gt;", ">").replace(
+                "]]>", "]]&gt;",
+            )
             if "]]>" not in text and "\r" not in text and len(text) + 12 < len(encoded_text):
                 encoded_text = "<![CDATA[" + text + "]]>"
             parts.extend([">", encoded_text])

@@ -13,11 +13,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
-from turnstile_core.domain.enterprise import (
-    enterprise_catalog,
-    merge_application_owners,
-    merge_observed_users,
-)
+from turnstile_core.config import get_settings
 from turnstile_core.domain.model_router import (
     ModelRouter,
     ModelRouterAssignedList,
@@ -63,7 +59,9 @@ from turnstile_core.integrations.router_table_projection import (
     project_router_to_table_if_configured,
 )
 from turnstile_core.persistence.repository import QueryRepository
+from turnstile_core.services.directory_catalog import catalog_for
 
+from .auth_service import SessionIdentity
 from .runtime_service import ModelRuntimeService
 
 _USER_REQUEST_RE = re.compile(r"<userRequest>\s*(.*?)\s*</userRequest>", re.DOTALL)
@@ -141,14 +139,31 @@ class ModelRouterNotFoundError(ValueError):
     pass
 
 
+def router_management_scope(
+    identity: SessionIdentity | None, actor_id: UUID | None = None,
+    *, owner_only: bool = False,
+) -> tuple[SessionIdentity, UUID | None]:
+    if identity is None or (
+        identity.role != "owner" and "model-router" not in identity.menu_permissions
+    ):
+        raise HTTPException(status_code=403, detail="Router management access is not granted")
+    if actor_id is not None and str(actor_id) != identity.id:
+        raise HTTPException(status_code=403, detail="Router management actor changed")
+    if owner_only and identity.role != "owner":
+        raise HTTPException(status_code=403, detail="Owner role is required")
+    return identity, None if identity.role == "owner" else UUID(identity.id)
+
+
 class _ModelRouterLifecycleService(ABC):
     def __init__(
         self,
         repository: QueryRepository,
         project_model_access: Callable[[Sequence[str]], None] | None = None,
+        *, identity: SessionIdentity | None = None,
     ) -> None:
         self._repository = repository
         self._project_model_access = project_model_access
+        self._identity = identity
 
     def _publish_assignee_model_access(self, user_ids: Sequence[str]) -> None:
         if self._project_model_access is None or not user_ids:
@@ -186,10 +201,13 @@ class _ModelRouterLifecycleService(ABC):
     @abstractmethod
     def _values(write: ModelRouterWrite, changed_by: str) -> Mapping[str, Any]: ...
 
-    def list(self, owner_id: UUID) -> ModelRouterListResponse:
+    def list(self, owner_id: UUID, *, owned_only: bool = False) -> ModelRouterListResponse:
+        actor, scope = router_management_scope(self._identity, owner_id)
         items = [
             ModelRouter.model_validate(row)
-            for row in self._repository.list_model_routers(owner_id)
+            for row in self._repository.list_model_routers(
+                UUID(actor.id) if owned_only else scope,
+            )
         ]
         model_ids = sorted({
             model_id
@@ -224,8 +242,7 @@ class _ModelRouterLifecycleService(ABC):
         user_email: str,
         role: str,
     ) -> ModelRouterDecisionPreview:
-        self._assert_models_allowed(write.definition, user_email, role)
-        available = self._available_model_ids(user_email, role)
+        available = self.decision_model_access(write.definition)
         models = {
             UUID(str(model["id"])): model
             for model in self._repository.registry()["models"]
@@ -233,8 +250,14 @@ class _ModelRouterLifecycleService(ABC):
         }
         return ModelRouterExecutionService.decision_preview(write, models)
 
+    def decision_model_access(self, definition: ModelRouterDefinition) -> set[UUID]:
+        actor, _ = router_management_scope(self._identity)
+        self._assert_models_allowed(definition, actor.effective_user_id, actor.role)
+        return self._available_model_ids(actor.effective_user_id, actor.role)
+
     def get(self, router_id: UUID, owner_id: UUID) -> ModelRouter:
-        row = self._repository.get_model_router(router_id, owner_id)
+        _, scope = router_management_scope(self._identity, owner_id)
+        row = self._repository.get_model_router(router_id, scope)
         if row is None:
             raise ModelRouterNotFoundError("Model router not found")
         return ModelRouter.model_validate(row)
@@ -246,9 +269,10 @@ class _ModelRouterLifecycleService(ABC):
         owner_email: str,
         role: str,
     ) -> ModelRouter:
-        values = self._values(write, owner_email)
-        self._assert_models_allowed(write.definition, owner_email, role)
-        row = self._repository.create_model_router(owner_id, owner_email, values)
+        actor, _ = router_management_scope(self._identity, owner_id)
+        values = self._values(write, actor.email)
+        self._assert_models_allowed(write.definition, actor.effective_user_id, actor.role)
+        row = self._repository.create_model_router(UUID(actor.id), actor.email, values)
         if row is None:
             raise ModelRouterConflictError("A model router with this name already exists")
         return ModelRouter.model_validate(row)
@@ -261,10 +285,11 @@ class _ModelRouterLifecycleService(ABC):
         owner_email: str,
         role: str,
     ) -> ModelRouter:
-        existing = self._repository.get_model_router(router_id, owner_id)
-        values = self._values(write, owner_email)
-        self._assert_models_allowed(write.definition, owner_email, role)
-        row = self._repository.update_model_router(router_id, owner_id, values)
+        actor, scope = router_management_scope(self._identity, owner_id)
+        existing = self._repository.get_model_router(router_id, scope)
+        values = self._values(write, actor.email)
+        self._assert_models_allowed(write.definition, actor.effective_user_id, actor.role)
+        row = self._repository.update_model_router(router_id, scope, values)
         if row is None:
             if existing is None:
                 raise ModelRouterNotFoundError("Model router not found")
@@ -304,15 +329,17 @@ class _ModelRouterLifecycleService(ABC):
     def validate(
         self, router_id: UUID, owner_id: UUID, user_email: str, role: str
     ) -> ModelRouterValidationResult:
+        actor, _ = router_management_scope(self._identity, owner_id)
         router = self.get(router_id, owner_id)
         return self.validate_definition(
             router.definition,
-            available_model_ids=self._available_model_ids(user_email, role),
+            available_model_ids=self._available_model_ids(actor.effective_user_id, actor.role),
         )
 
     def publish(
         self, router_id: UUID, owner_id: UUID, user_email: str, role: str
     ) -> ModelRouter:
+        actor, scope = router_management_scope(self._identity, owner_id)
         result = self.validate(router_id, owner_id, user_email, role)
         if not result.valid:
             raise ModelRouterConflictError(
@@ -337,35 +364,39 @@ class _ModelRouterLifecycleService(ABC):
             )
 
         row = self._repository.publish_model_router(
-            router_id, owner_id, user_email,
+            router_id, scope, actor.email,
             before_record=project_before_commit,
         )
         if row is None:
             raise ModelRouterNotFoundError("Model router not found")
         published = ModelRouter.model_validate(row)
         project_router_to_table_if_configured(published, self._repository)
-        self._publish_assignee_model_access([*assignees, user_email])
+        self._publish_assignee_model_access(assignees)
         return published
 
     def disable(
         self, router_id: UUID, owner_id: UUID, user_email: str
     ) -> ModelRouter:
+        actor, scope = router_management_scope(self._identity, owner_id)
         assignees = list(self._repository.list_model_router_assignees(router_id))
-        row = self._repository.disable_model_router(router_id, owner_id, user_email)
+        row = self._repository.disable_model_router(router_id, scope, actor.email)
         if row is None:
-            router = self._repository.get_model_router(router_id, owner_id)
+            router = self._repository.get_model_router(router_id, scope)
             if router is None:
                 raise ModelRouterNotFoundError("Model router not found")
             raise ModelRouterConflictError("Only a published model router can be disabled")
         disabled = ModelRouter.model_validate(row)
         project_router_to_table_if_configured(disabled, self._repository)
-        self._publish_assignee_model_access([*assignees, user_email])
+        self._publish_assignee_model_access(assignees)
         return disabled
 
     def remove(self, router_id: UUID, owner_id: UUID) -> None:
-        existing = self._repository.get_model_router(router_id, owner_id)
+        actor, scope = router_management_scope(self._identity, owner_id)
+        existing = self._repository.get_model_router(router_id, scope)
         assignees = list(self._repository.list_model_router_assignees(router_id))
-        if not self._repository.delete_model_router(router_id, owner_id):
+        if not self._repository.delete_model_router(
+            router_id, scope, changed_by=actor.email,
+        ):
             raise ModelRouterNotFoundError("Model router not found")
         project_router_to_table_if_configured(
             None,
@@ -373,10 +404,7 @@ class _ModelRouterLifecycleService(ABC):
             deleted_id=router_id,
             deleted_name=str(existing["name"]) if existing else None,
         )
-        creator = str(existing.get("created_by") or "") if existing else ""
-        self._publish_assignee_model_access(
-            [*assignees, *([creator] if creator else [])]
-        )
+        self._publish_assignee_model_access(assignees)
 
     def assigned(self, user_id: str) -> ModelRouterAssignedList:
         return ModelRouterAssignedList(
@@ -387,6 +415,7 @@ class _ModelRouterLifecycleService(ABC):
         )
 
     def assignees(self, router_id: UUID, owner_id: UUID) -> Sequence[str]:
+        router_management_scope(self._identity, owner_id, owner_only=True)
         self.get(router_id, owner_id)
         return list(self._repository.list_model_router_assignees(router_id))
 
@@ -395,17 +424,15 @@ class _ModelRouterLifecycleService(ABC):
         owner_email: str | None = None,
         owner_name: str | None = None,
     ) -> tuple[Sequence[tuple[str, str]], Sequence[tuple[str, str, str, str]]]:
-        catalog = merge_application_owners(
-            merge_observed_users(enterprise_catalog(), self._repository.observed_users()),
-            self._repository.application_owners(),
-        )
+        catalog = catalog_for(self._repository)
         departments = [(dept.id, dept.name) for dept in catalog.departments]
         dept_names = dict(departments)
         fallback_dept_id = departments[0][0] if departments else "__unassigned__"
         fallback_dept_name = dept_names.get(fallback_dept_id, "未分配")
 
         raw_users = list(catalog.users)
-        if owner_email and not any(person.id == owner_email for person in raw_users):
+        if (get_settings().directory_source != "database" and owner_email
+                and not any(person.id == owner_email for person in raw_users)):
             raw_users.insert(
                 0,
                 type(raw_users[0])(
@@ -443,9 +470,10 @@ class _ModelRouterLifecycleService(ABC):
         offset: int = 0,
         limit: int = 50,
     ) -> ModelRouterPeopleAccessResponse:
+        actor, _ = router_management_scope(self._identity, owner_id, owner_only=True)
         self.get(router_id, owner_id)
         assigned_set = set(self._repository.list_model_router_assignees(router_id))
-        departments, resolved_users = self._directory_people(owner_email, owner_name)
+        departments, resolved_users = self._directory_people(actor.email, actor.name)
         normalized_query = (query or "").strip().casefold()
         active_dept = (
             department_id
@@ -510,13 +538,16 @@ class _ModelRouterLifecycleService(ABC):
         owner_id: UUID,
         changed_by: str,
     ) -> ModelRouterAssignment:
-        router = self.get(router_id, owner_id)
-        if router.status != "published":
+        actor, _ = router_management_scope(self._identity, owner_id, owner_only=True)
+        self.get(router_id, owner_id)
+        published = self._repository.get_published_model_router(router_id)
+        if published is None:
             raise ModelRouterConflictError("Only a published model router can be assigned")
+        router = ModelRouter.model_validate(published)
         if write.assigned:
             self._assert_assignee_models(router.definition, write.user_id)
         if not self._repository.set_model_router_assignment(
-            router_id, write.user_id, write.assigned, changed_by
+            router_id, write.user_id, write.assigned, actor.email
         ):
             raise ModelRouterNotFoundError("Published model router not found")
         project_router_to_table_if_configured(router, self._repository)
@@ -535,13 +566,16 @@ class _ModelRouterLifecycleService(ABC):
         changed_by: str,
         owner_name: str | None = None,
     ) -> ModelRouterBulkAssignmentResult:
-        router = self.get(router_id, owner_id)
-        if router.status != "published":
+        actor, _ = router_management_scope(self._identity, owner_id, owner_only=True)
+        self.get(router_id, owner_id)
+        published = self._repository.get_published_model_router(router_id)
+        if published is None:
             raise ModelRouterConflictError("Only a published model router can be assigned")
+        router = ModelRouter.model_validate(published)
 
         effective: dict[str, bool] = {}
         if write.all_matching_assigned is not None or write.department_assignments:
-            _, resolved_users = self._directory_people(changed_by, owner_name)
+            _, resolved_users = self._directory_people(actor.email, actor.name)
             if write.all_matching_assigned is not None:
                 active_dept = (
                     write.department_id
@@ -577,7 +611,7 @@ class _ModelRouterLifecycleService(ABC):
             effective[change.user_id] = change.assigned
 
         if any(effective.values()):
-            self._assert_assignee_models(router.definition, changed_by)
+            self._assert_assignee_models(router.definition, actor.effective_user_id)
 
         if not effective:
             return ModelRouterBulkAssignmentResult(
@@ -587,7 +621,7 @@ class _ModelRouterLifecycleService(ABC):
             )
 
         changed_users = self._repository.set_model_router_assignments_bulk(
-            router_id, effective, changed_by
+            router_id, effective, actor.email
         )
         if changed_users is None:
             raise ModelRouterNotFoundError("Published model router not found")

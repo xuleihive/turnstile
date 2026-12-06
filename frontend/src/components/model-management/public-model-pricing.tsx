@@ -1,5 +1,5 @@
 import { Check, LoaderCircle, RefreshCw, Search } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 
 import { dataSource } from "../../data-sources/apim/api"
 import type { PricePreviewRequest, PricePreviewResponse } from "../../data-sources/apim/types"
@@ -19,11 +19,12 @@ export function emptyPricingDraft(): PricingDraft {
   }
 }
 
-export function PublicModelPricing({ request, draft, onChange, busy }: {
+export function PublicModelPricing({ request, draft, onChange, busy, renderPricing }: {
   request: PricePreviewRequest
   draft: PricingDraft
   onChange: (updater: (value: PricingDraft) => PricingDraft) => void
   busy: boolean
+  renderPricing: (preview: PricePreviewResponse | null) => ReactNode
 }) {
   const [preview, setPreview] = useState<PricePreviewResponse | null>(null)
   const [pendingContext, setPendingContext] = useState<number | null>(null)
@@ -40,14 +41,6 @@ export function PublicModelPricing({ request, draft, onChange, busy }: {
     price_discount_percent: draft.discountPercent.trim() ? Number(draft.discountPercent) : null,
     refresh: action.refresh, rematch: action.rematch && !action.reference,
   })
-  const rates = preview?.status === "matched" ? preview.effective_prices : null
-  const image = request.operation === "image_generation"
-  const rows: Array<[string, string, number | null]> = rates ? [
-    ["input", image ? "文字输入单价" : "输入", rates.input],
-    ["output", image ? "图像输出单价" : "输出", rates.output],
-    ["cached", image ? "缓存文字单价" : "缓存读取", rates.cached],
-    ...(!image ? [["cache_write", "缓存写入", rates.cache_write] as [string, string, number | null]] : []),
-  ] : []
 
   useEffect(() => {
     const token = ++generation.current
@@ -106,7 +99,6 @@ export function PublicModelPricing({ request, draft, onChange, busy }: {
   }, [requestKey, action.sequence])
 
   return <div className="model-price-follow public-model-pricing" aria-busy={loading}>
-    <div className="public-price-summary">
     <div className="public-price-summary-header">
     {preview?.match && <div className="model-price-chosen">
       <b data-no-localize>{preview.match.name}</b>
@@ -128,17 +120,7 @@ export function PublicModelPricing({ request, draft, onChange, busy }: {
         }))}><Search size={14} /></Button>
     </div>
     </div>
-    {rates && <div className="public-price-readout">
-      <span className="model-editor-unit" data-no-localize>USD / 1M Tokens</span>
-      <dl className="public-price-rates" aria-label="实际单价">
-      {rows.map(([bucket, label, value]) => <div key={bucket} data-price-bucket={bucket}>
-        <dt>{label}</dt>
-        <dd data-no-localize data-value={value ?? ""}>{value === null ? "\u2014"
-          : value.toLocaleString("en-US", { maximumFractionDigits: 8 })}</dd>
-      </div>)}
-      </dl>
-    </div>}
-    </div>
+    {renderPricing(preview)}
     {pendingContext !== null && pendingContext.toString() !== draft.contextWindow && (
       <div className="public-price-context">
         <span>目录上下文 <b data-no-localize>{pendingContext.toLocaleString()}</b></span>

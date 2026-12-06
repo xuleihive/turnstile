@@ -36,7 +36,12 @@ from turnstile_core.domain.models import ModelPrice
 from turnstile_core.integrations.atomic_ledger import AtomicTableLedger
 from turnstile_core.integrations.budget_delegation_headers import encode_delegation_metadata
 from turnstile_core.integrations.gateway_protocol import invocation_api_paths
-from turnstile_core.integrations.router_table_projection import native_user_router_documents
+from turnstile_core.integrations.router_table_projection import (
+    native_user_router_documents,
+    personal_router_program_ready,
+    published_gateway_model_keys,
+    published_router_bindings,
+)
 from turnstile_core.persistence.client_gateway_store import GatewayBindingError
 from turnstile_core.persistence.repository import QueryRepository
 from turnstile_core.security import CredentialCipher
@@ -488,25 +493,9 @@ class ClientUserService:
                     ).model_contracts
                 except ValueError:
                     raise HTTPException(503, "Personal USD model catalogue is not ready") from None
-            spec = publication["desired_spec"]
-            if not isinstance(spec, dict):
-                spec = spec.model_dump(mode="json")
-            published = {str(x["id"]) for x in spec.get("discovery_models", [])}
-            published.update(
-                str(b.get("model", {}).get("model_key", ""))
-                for b in spec.get("bindings", [])
-                if isinstance(b, dict)
+            published = published_gateway_model_keys(
+                self.repository, app.gateway_profile_id, publication,
             )
-            for binding in self.repository.list_apim_target_route_bindings(
-                apim_target_id=app.gateway_profile_id,
-            ):
-                if not binding["enabled"] or not binding["is_default_serving"]:
-                    continue
-                route = self.repository.invocation_route(
-                    UUID(str(binding["runtime_id"])), UUID(str(binding["logical_model_id"])),
-                )
-                if route is not None:
-                    published.add(str(route["model_key"]))
             models = []
             for m in rows["models"]:
                 r, p = runtimes.get(str(m["runtime_id"])), providers.get(str(m["provider_id"]))
@@ -577,10 +566,17 @@ class ClientUserService:
                         "capabilities": capabilities,
                     }
                 )
-            if self.settings.client_gateway_enabled:
+            if self.settings.client_gateway_enabled and personal_router_program_ready(
+                publication, str(app.gateway_profile_id), g.get("config") or {},
+            ):
+                model_rows = {str(model["id"]): model for model in rows["models"]}
                 for router, document in native_user_router_documents(
                     self.repository.list_assigned_model_routers(identity.effective_user_id),
                     rows, str(app.gateway_profile_id), identity.role,
+                    published_model_keys=published,
+                    published_bindings=published_router_bindings(
+                        publication, str(app.gateway_profile_id),
+                    ),
                     allowed_model_ids=(
                         {str(model_id) for model_id in app.allowed_model_ids}
                         if app.model_policy_configured else None
@@ -593,23 +589,18 @@ class ClientUserService:
                             "microsoft-decision" if model.get("decision_protocol") == "system_one"
                             else "chat-completions"
                         ) not in verified_budget_operations(contract)
-                        or ModelPrice.from_registry(next(
-                            row for row in rows["models"] if str(row["id"]) == model_id
-                        )) is None
+                        or ModelPrice.from_registry(model_rows[model_id]) is None
                         for model_id, model in {
                             **document["candidates_by_id"], **document["routing_models_by_id"],
                         }.items()
                     ):
                         continue
-                    candidates = [
-                        next(m for m in rows["models"] if str(m["id"]) == model_id)
-                        for model_id in document["candidates_by_id"]
-                    ]
+                    candidates = [model_rows[model_id] for model_id in document["candidates_by_id"]]
                     models.append({
-                        "id": router.name, "name": router.name,
+                        "id": str(router.id), "name": router.name,
                         "model_id": "router:" + str(router.id),
                         "runtime_id": str(candidates[0]["runtime_id"]),
-                        "protocol": "openai_chat", "upstream_model_id": router.name,
+                        "protocol": "openai_chat", "upstream_model_id": str(router.id),
                         "context_window": min(m.get("context_window") or 32768 for m in candidates),
                         "capabilities": [
                             capability for capability in ("chat", "tools", "vision", "reasoning")

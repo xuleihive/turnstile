@@ -278,7 +278,6 @@ def _validate_program_cutover(
         usage_identity_expression,
     )
     from ..integrations.apim_storage_routes import (
-        FixedRouteBinding,
         auxiliary_operation,
         encode_responses_display_headers,
         fixed_operation,
@@ -300,7 +299,8 @@ def _validate_program_cutover(
     )
     operations = management.route_program_operations(previous.program.api_revision)
     enables_pool = ((installed.pool_enabled and not previous.pool_enabled)
-                    or (installed.router_enabled and not previous.router_enabled))
+                    or (installed.router_enabled and not previous.router_enabled)
+                    or (installed.personal_router_enabled and not previous.personal_router_enabled))
     enables_decision = installed.decision_enabled and not previous.decision_enabled
     enables_images = installed.image_limits is not None and previous.image_limits is None
     refreshes = original_parent_policy is not None
@@ -435,20 +435,11 @@ def _validate_program_cutover(
                 if (name != "microsoft-decision" or previous.decision_enabled
                         or not installed.decision_enabled):
                     raise PolicyCompilationError("Program cutover adds an unsupported Operation")
-                binding = FixedRouteBinding.model_validate({
-                    "scope": installed.program.scope,
-                    "api_revision": installed.program.api_revision,
-                    "table_endpoint": installed.storage_endpoint,
-                    "table_name": installed.storage_table,
-                    "ledger_table_endpoint": config.settings.ledger_table_endpoint,
-                    "ledger_table_name": config.settings.ledger_table_name,
-                    "trust_binding_sha256": installed.program.trust_binding_sha256,
-                    "program_sha256": installed.program.program_sha256,
-                    "supported_profiles": installed.supported_profiles,
-                    "image_limits": installed.image_limits, "pool_enabled": installed.pool_enabled,
-                    "oauth_enabled": installed.oauth_enabled, "decision_enabled": True,
-                    "observer_key_named_value": config.settings.apim_usage_observer_key_named_value,
-                })
+                binding = installed_route_binding(
+                    installed, config.settings.ledger_table_endpoint,
+                    config.settings.ledger_table_name,
+                    config.settings.apim_usage_observer_key_named_value,
+                )
                 original = parse_policy(fixed_operation(
                     name, binding, logger_id=eventhub_logger_id(parent),
                     usage_identity=usage_identity_expression(parent),
@@ -575,6 +566,8 @@ def register_verified_program_upgrade(
                     enables_capability = (
                         installed.pool_enabled and not previous_installation.pool_enabled
                         or installed.router_enabled and not previous_installation.router_enabled
+                        or installed.personal_router_enabled
+                        and not previous_installation.personal_router_enabled
                         or installed.decision_enabled and not previous_installation.decision_enabled
                         or installed.image_limits is not None
                         and previous_installation.image_limits is None

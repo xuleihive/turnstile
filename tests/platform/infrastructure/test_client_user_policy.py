@@ -154,6 +154,190 @@ def test_legacy_parent_can_be_verified_but_cannot_silently_enable_budget_executi
         compose_budget_execution_parent(source, source, enabled=True)
 
 
+@pytest.mark.parametrize("mutation", ["valid", "gateway", "grant"])
+def test_router_entry_reuses_the_verified_parent_user_authentication(mutation: str) -> None:
+    from tests.platform.infrastructure.test_budget_execution_policy import direct_identity_policy
+    from turnstile_core.integrations.apim_policy_components import serialize_policy
+
+    parent = direct_identity_policy()
+    gateway = parent.findtext(
+        ".//validate-jwt/required-claims/claim[@name='gateway_profile_id']/value", "",
+    )
+    if mutation == "gateway":
+        gateway = str(uuid4())
+    elif mutation == "grant":
+        grant = parent.find(".//set-variable[@name='gatewayUserGrantAllowed']")
+        assert grant is not None
+        grant.set("value", "@(true)")
+    source = serialize_policy(parent)
+    if mutation != "valid":
+        with pytest.raises(ValueError):
+            gateway_user_router_guard(source, gateway)
+        return
+    stage = gateway_user_router_guard(source, gateway)
+    assert stage is not None
+    validator = stage.find(".//validate-jwt")
+    original = parent.find(".//validate-jwt")
+    assert validator is not None and original is not None
+    assert ET.tostring(validator) == ET.tostring(original)
+    assert stage.find(".//send-request[@response-variable-name='gatewayUserGrantRead']") is not None
+    assert stage.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None
+    assert stage.find(".//set-header[@name='Authorization']") is None
+    assert serialize_policy(parent) == source
+
+
+@pytest.mark.parametrize("proof_key_available,decision_upgrade", [
+    (False, False), (True, False), (True, True),
+])
+def test_personal_router_program_upgrade_registers_both_authenticated_entry_points(
+    proof_key_available: bool, decision_upgrade: bool,
+) -> None:
+    from unittest.mock import Mock
+
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from turnstile_core.config import Settings
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.integrations.apim_onboarding_policy import (
+        onboarding_canonical_parent,
+        render_onboarding_fixed_program,
+    )
+    from turnstile_core.integrations.apim_policy_components import serialize_policy
+    from turnstile_core.integrations.apim_storage_routes import (
+        _without_fixed_route_parent,
+        compile_fixed_route_program,
+        prepare_budget_delegation_upgrade,
+        prepare_capability_upgrade,
+        upgrade_fixed_pool_program,
+    )
+    from turnstile_core.integrations.apim_target_client_factory import ApimTargetClientConfig
+    from turnstile_core.services.storage_route_publisher import _validate_program_cutover
+
+    plan = onboarding_plan(service_tier="StandardV2")
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    program = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(),
+        template,
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    if proof_key_available:
+        baseline = serialize_policy(_without_fixed_route_parent(
+            program.parent_policy, program.binding,
+        ))
+        program = compile_fixed_route_program(
+            baseline, program.binding.model_copy(update={
+                "observer_key_named_value": "unit-observer-key",
+                "decision_enabled": not decision_upgrade,
+                "supported_profiles": tuple(
+                    profile for profile in program.binding.supported_profiles
+                    if not decision_upgrade or profile != "microsoft-decision"
+                ),
+            }), canonical_parent=compose_availability_parent(onboarding_canonical_parent(
+                template, plan.request.api_id,
+            )),
+        )
+    public = gateway_verification_key(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048), "router-parent-key",
+    )
+    source = compose_gateway_user_policy(
+        program.parent_policy, issuer="https://platform.example.com",
+        gateway_profile_id=plan.request.gateway_profile_id, public_keys=[public],
+        ledger_endpoint=program.binding.ledger_table_endpoint,
+        ledger_table=program.binding.ledger_table_name,
+    )
+    assert not program.binding.personal_router_enabled
+    upgraded = upgrade_fixed_pool_program(source, program.binding)
+    assert upgraded.binding.personal_router_enabled is proof_key_available
+    if not proof_key_available:
+        return
+    installation = upgraded.installation("a" * 64, "https://gateway.example.test/llm")
+    assert installation.personal_router_enabled
+    policies = dict(upgraded.operation_policies)
+    registration, _ = prepare_budget_delegation_upgrade(
+        program.installation("a" * 64, "https://gateway.example.test/llm"), str(uuid4()),
+        upgraded.parent_policy, {
+            name: (method, path, policies[name])
+            for name, method, path in upgraded.operation_contracts
+        },
+    )
+    assert registration.installation.personal_router_enabled
+    for operation in ("chat-completions", "models"):
+        root = parse_policy(dict(upgraded.operation_policies)[operation])
+        validator = root.find(".//validate-jwt")
+        assert validator is not None
+        assert validator.findtext("issuers/issuer") == "https://platform.example.com"
+        key = validator.find("issuer-signing-keys/key")
+        assert key is not None and key.get("n") == public["n"]
+        assert root.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None
+    chat = parse_policy(dict(upgraded.operation_policies)["chat-completions"])
+    inbound = chat.find("inbound")
+    assert inbound is not None
+    admission = inbound.find(".//set-variable[@name='gatewayUserRouterModel']")
+    assert admission is not None
+    assert inbound.find(
+        ".//set-header[@name='x-turnstile-router-proof'][@exists-action='delete']",
+    ) is not None
+    assert chat.find(".//set-header[@name='x-turnstile-router-proof']/value") is not None
+    assert upgraded.binding.program_sha256 != program.binding.program_sha256
+    assert split_verified_gateway_user_policy(upgraded.parent_policy)[1] is not None
+    if decision_upgrade:
+        binding = upgraded.binding
+        operations = {
+            name: (method, path, policies[name])
+            for name, method, path in upgraded.operation_contracts
+        }
+        upgrade, parent, changed = prepare_capability_upgrade(
+            installation, str(uuid4()), upgraded.parent_policy, operations,
+            binding.ledger_table_endpoint, binding.ledger_table_name,
+            binding.observer_key_named_value, enable_decision=True, enable_images=False,
+        )
+        management = Mock()
+        management.route_program_operations.return_value = operations
+        config = ApimTargetClientConfig(
+            gateway_profile_id=plan.request.gateway_profile_id,
+            target_identity_sha256="a" * 64, enforce_identity_snapshot=False,
+            settings=Settings(
+                ledger_table_endpoint=binding.ledger_table_endpoint,
+                ledger_table_name=binding.ledger_table_name,
+                apim_usage_observer_key_named_value=binding.observer_key_named_value,
+                apim_usage_observer_url="https://observer.example.test",
+            ),
+        )
+        _validate_program_cutover(
+            parent, installation, upgrade.installation, config, management, changed,
+        )
+
+
+def test_legacy_personal_parent_is_verifiable_without_advertising_router_support() -> None:
+    from tests.platform.infrastructure.test_budget_execution_policy import direct_identity_policy
+    from turnstile_core.integrations.apim_policy_components import serialize_policy
+
+    current = direct_identity_policy()
+    source, configuration = split_verified_gateway_user_policy(serialize_policy(current))
+    assert configuration is not None
+    original = parse_policy(source)
+    branch = current.find("./inbound/choose/when/validate-jwt/..")
+    assert branch is not None
+    for node in list(branch):
+        if (node.tag == "set-variable" and node.get("name") == "gatewayUserPhysicalModel"
+            or node.tag == "set-header" and node.get("name") in {"x-model-id", "x-hive-model"}):
+            branch.remove(node)
+    application = current.find(".//set-variable[@name='applicationRequestedModel']")
+    original_application = original.find(".//set-variable[@name='applicationRequestedModel']")
+    assert application is not None and original_application is not None
+    application.set("value", original_application.attrib["value"])
+    marker = current.find(".//set-variable[@name='gatewayUserPolicyVersion']")
+    assert marker is not None
+    marker.set("value", "@(1)")
+    legacy = serialize_policy(current)
+    restored, old_configuration = split_verified_gateway_user_policy(legacy)
+    assert component_digest(parse_policy(restored)) == component_digest(original)
+    assert old_configuration == configuration
+    assert gateway_user_router_guard(legacy, str(configuration["gateway_profile_id"])) is None
+
+
 def test_trusted_client_preserves_employee_and_subscription_branches() -> None:
     original = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
     before = ET.fromstring(original)
@@ -445,7 +629,7 @@ def test_direct_gateway_integrity_rejects_tampering_or_unapproved_trust(mutation
         elif mutation == "version":
             node = root.find("./inbound/set-variable[@name='gatewayUserPolicyVersion']")
             assert node is not None
-            node.set("value", "@(2)")
+            node.set("value", "@(3)")
         else:
             node = root.find(".//set-variable[@name='gatewayUserGrantAllowed']")
             assert node is not None

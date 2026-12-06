@@ -163,6 +163,7 @@ class FixedProgramVerifier:
             "OAuth": installed.oauth_enabled, "Pool": installed.pool_enabled,
             "Decision": installed.decision_enabled,
             "Router": installed.router_enabled,
+            "PersonalRouter": installed.personal_router_enabled,
             "ModelAdditions": installed.model_additions_enabled,
             "NativeGatewayScope": installed.native_gateway_scope,
         }.items():
@@ -325,6 +326,7 @@ class FixedRouteBinding(RouteModel):
     oauth_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     pool_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     router_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
+    personal_router_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     decision_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     model_additions_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     native_gateway_scope: bool = Field(default=False, exclude_if=lambda value: value is False)
@@ -350,6 +352,10 @@ class FixedRouteBinding(RouteModel):
 
     @model_validator(mode="after")
     def validate_storage(self) -> FixedRouteBinding:
+        if self.personal_router_enabled and (
+            not self.router_enabled or self.observer_key_named_value is None
+        ):
+            raise ValueError("PERSONAL_ROUTER_PROGRAM_REQUIRES_GATEWAY_PROOF_KEY")
         if self.legacy_program_sha256 is not None and not self.model_additions_enabled:
             raise ValueError("MODEL_ADDITION_LEGACY_PROGRAM_REQUIRES_CAPABILITY")
         if self.predecessor_program_sha256 and (
@@ -1231,6 +1237,8 @@ def fixed_reader(binding: FixedRouteBinding) -> ET.Element:
         variable(branch, name, value)
     if binding.router_enabled:
         variable(branch, "routeRouterEnabled", "@(true)")
+    if binding.personal_router_enabled:
+        variable(branch, "routePersonalRouterEnabled", "@(true)")
     if binding.native_gateway_scope:
         variable(branch, "routeNativeGatewayScopeEnabled", "@(true)")
     if binding.decision_enabled:
@@ -1919,13 +1927,24 @@ def fixed_operation(
     root = ET.Element("policies")
     inbound = ET.SubElement(root, "inbound")
     router_outbound = None
+    if binding.personal_router_enabled and operation in {"chat-completions", "microsoft-decision"}:
+        from .apim_router_global_policy import fixed_router_user_admission
+        from .client_gateway_policy import gateway_user_router_guard
+
+        if gateway_user_router_guard(user_gateway_policy, binding.scope.target_id) is None:
+            raise PolicyCompilationError("Personal Router requires its verified user gateway parent")
+        assert binding.observer_key_named_value is not None
+        inbound.append(fixed_router_user_admission(
+            binding.scope.target_id, binding.scope.api_id, binding.observer_key_named_value,
+        ))
     if binding.router_enabled and operation == "chat-completions":
         from .apim_router_global_policy import fixed_router_operation_stages
 
         router_inbound, router_outbound = fixed_router_operation_stages(
             binding.ledger_table_endpoint, binding.ledger_table_name, binding.scope.api_id,
             binding.scope.target_id, logger_id=logger_id, usage_identity=usage_identity,
-            user_gateway_policy=user_gateway_policy,
+            user_gateway_policy=user_gateway_policy if binding.personal_router_enabled else None,
+            proof_key=binding.observer_key_named_value,
         )
         variable(inbound, "turnstileRouterEngineVersion", "@(2)")
         inbound.append(router_inbound)
@@ -2768,6 +2787,9 @@ def prepare_budget_delegation_upgrade(
             },
             **({"pool_enabled": True} if enable_pool or enable_router else {}),
             **({"router_enabled": True} if enable_router else {}),
+            **({"personal_router_enabled": True} if root.find(
+                ".//set-variable[@name='routePersonalRouterEnabled'][@value='@(true)']",
+            ) is not None else {}),
             **capabilities,
         }),
     )
@@ -3124,7 +3146,7 @@ def installed_route_binding(
     values = installation.model_dump(mode="python", include={
         "publisher_subscription_id", "supported_profiles", "image_limits", "oauth_enabled",
         "pool_enabled", "decision_enabled", "model_additions_enabled", "native_gateway_scope",
-        "router_enabled",
+        "router_enabled", "personal_router_enabled",
         "legacy_program_sha256", "predecessor_program_sha256", "supported_adapters",
         "trusted_vault_origins", "retired_operations",
     })
@@ -3174,6 +3196,7 @@ def upgrade_fixed_pool_program(
     enabled = binding.model_copy(update={
         "pool_enabled": True, **({"router_enabled": True} if enable_router else {}),
     })
+    enabled = _personal_router_binding(enabled, source)
     root = parse_policy(source)
     inbound = root.find("inbound")
     assert inbound is not None
@@ -3287,33 +3310,35 @@ def compact_fixed_policy(source: str) -> str:
         pieces: list[str] = []
         previous_end = 0
         previous_token = ""
-        preserve_line_end = False
         delimiters = {"{", "}", "(", ")", "[", "]", ";", ","}
         operators = {"=", "!", "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "?", ":"}
+        compound_operators = {
+            "==", "!=", "<=", ">=", "++", "--", "&&", "||", "??", "<<", ">>", "=>",
+            "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "->", "::", "/*", "//",
+        }
         for token, start, end in expression_token_spans(value):
-            if start > previous_end and pieces:
-                newline = preserve_line_end and "\n" in value[previous_end:start]
-                if newline:
-                    pieces.append("\n")
-                    preserve_line_end = False
-                elif (
-                    previous_token not in delimiters and token not in delimiters
-                    and not (token == "." and previous_token.isidentifier())
-                    and not (previous_token == "." and token.isidentifier())
-                    and not (previous_token in {"return", "case"}
-                             and token.startswith(('"', '@"', "'")))
-                    and not (token in operators and (
-                        previous_token.isidentifier() or previous_token.isdecimal()
-                        or previous_token.startswith(('"', '@"', "'"))
-                    ))
-                    and not (previous_token in operators and (
-                        token.isidentifier() or token.isdecimal()
-                        or token.startswith(('"', '@"', "'"))
-                    ))
-                ):
-                    pieces.append(" ")
+            if (
+                start > previous_end and pieces
+                and previous_token not in delimiters and token not in delimiters
+                and not (token == "." and previous_token.isidentifier())
+                and not (previous_token == "." and token.isidentifier())
+                and not (previous_token in {"return", "case"}
+                         and token.startswith(('"', '@"', "'")))
+                and not (token in operators and (
+                    previous_token.isidentifier() or previous_token.isdecimal()
+                    or previous_token.startswith(('"', '@"', "'"))
+                ))
+                and not (previous_token in operators and (
+                    token.isidentifier() or token.isdecimal()
+                    or token.startswith(('"', '@"', "'"))
+                ))
+                and not (
+                    previous_token in operators and token in operators
+                    and previous_token + token not in compound_operators
+                )
+            ):
+                pieces.append(" ")
             pieces.append(token)
-            preserve_line_end = preserve_line_end or "//" in token
             previous_end = end
             previous_token = token
         return "".join(pieces)
@@ -3359,7 +3384,7 @@ def models_operation(
         inbound.insert(0, fixed_router_catalog_stage(
             binding.ledger_table_endpoint, binding.ledger_table_name,
             binding.scope.api_id, binding.scope.target_id, binding.models_path,
-            user_gateway_policy=user_gateway_policy,
+            user_gateway_policy=user_gateway_policy if binding.personal_router_enabled else None,
         ))
     return serialize_policy(root)
 
@@ -3414,6 +3439,7 @@ class FixedRouteProgram:
             oauth_enabled=self.binding.oauth_enabled,
             pool_enabled=self.binding.pool_enabled,
             router_enabled=self.binding.router_enabled,
+            personal_router_enabled=self.binding.personal_router_enabled,
             decision_enabled=self.binding.decision_enabled,
             model_additions_enabled=self.binding.model_additions_enabled,
             native_gateway_scope=self.binding.native_gateway_scope,
@@ -3470,6 +3496,18 @@ def fixed_program_digest(
     )
 
 
+def _personal_router_binding(binding: FixedRouteBinding, source: str) -> FixedRouteBinding:
+    from .client_gateway_policy import gateway_user_router_guard
+
+    ready = (
+        binding.router_enabled and binding.observer_key_named_value is not None
+        and gateway_user_router_guard(source, binding.scope.target_id) is not None
+    )
+    if binding.personal_router_enabled and not ready:
+        raise PolicyCompilationError("Personal Router gateway authentication is unavailable")
+    return binding.model_copy(update={"personal_router_enabled": ready})
+
+
 def compile_fixed_route_program(
     baseline: str,
     binding: FixedRouteBinding,
@@ -3479,6 +3517,7 @@ def compile_fixed_route_program(
     from .apim_budget_execution import eventhub_logger_id, usage_identity_expression
 
     binding = FixedRouteBinding.model_validate_json(binding.model_dump_json(), strict=True)
+    binding = _personal_router_binding(binding, baseline)
     validate_parent_policy(baseline, canonical_parent, image_program_profiles(binding))
     baseline_root = _baseline_root(baseline)
     if len(baseline_root.findall(".//set-variable[@name='budgetExecutionFence']")) != 1:

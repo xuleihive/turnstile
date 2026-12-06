@@ -17,6 +17,8 @@ from ..config import get_settings
 from ..domain.enterprise import enterprise_catalog
 from ..domain.model_router import ModelRouter
 from ..domain.models import ModelPrice, TokenUsageRecord
+from ..domain.runtime_models import InvocationApiFormat
+from .gateway_protocol import invocation_api_paths
 from .reconciliation import ManagedIdentityTokenProvider
 from .table_batch import TableBatchConflict, conditional_batch, validate_batch_response
 
@@ -36,8 +38,63 @@ def _sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def router_row_key(name_or_id: str) -> str:
-    return "router:" + _sha256_hex(name_or_id.strip().lower())
+def router_row_key(name: str) -> str:
+    return "router:" + _sha256_hex(name.strip().lower())
+
+
+def router_id_row_key(router_id: UUID | str) -> str:
+    return "router-id:" + _sha256_hex(str(UUID(str(router_id))))
+
+
+def published_router_bindings(
+    publication: Mapping[str, Any] | None, gateway_profile_id: str,
+) -> dict[tuple[str, str], Mapping[str, Any]]:
+    if publication is None:
+        return {}
+    spec = publication["desired_spec"]
+    if not isinstance(spec, dict):
+        spec = spec.model_dump(mode="json")
+    return {
+        (gateway_profile_id, str(binding["model"]["model_key"])): binding
+        for binding in spec.get("bindings", [])
+    }
+
+
+def _published_registry_bindings(
+    repository: Any, registry: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> dict[tuple[str, str], Mapping[str, Any]]:
+    return {
+        key: binding for gateway in registry["gateways"]
+        for key, binding in published_router_bindings(
+            repository.effective_gateway_publication(UUID(str(gateway["id"]))),
+            str(gateway["id"]),
+        ).items()
+    }
+
+
+def _router_model_paths(
+    model: Mapping[str, Any], runtime: Mapping[str, Any], provider: Mapping[str, Any],
+    bindings: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> dict[InvocationApiFormat, str]:
+    binding = bindings.get((str(runtime.get("gateway_profile_id")), str(model["model_key"])))
+    config = dict(binding["runtime_config"] if binding is not None else runtime.get("config") or {})
+    if binding is not None:
+        config.update(
+            api_format=binding["api_format"], backend_path=binding["backend_path"],
+            control_plane_managed=binding["routing_managed"],
+        )
+    return invocation_api_paths({
+        "model_key": model["model_key"], "upstream_model_id": model.get("upstream_model_id"),
+        "model_family_key": model.get("family_key"),
+        "model_capabilities": model.get("capabilities"),
+        "provider_kind": binding["provider_kind"] if binding is not None
+            else provider.get("provider_kind"),
+        "provider_endpoint_url": binding.get("backend_url") if binding is not None
+            else provider.get("endpoint_url"),
+        "runtime_kind": binding["runtime_kind"] if binding is not None
+            else runtime.get("runtime_kind"),
+        "runtime_config": config, "gateway_implementation": "apim",
+    }, tools="tools" in (model.get("capabilities") or []))
 
 
 def _endpoint_origin(url: str | None) -> str:
@@ -107,9 +164,11 @@ def build_router_table_document(
     *,
     assigned_user_ids: Sequence[str] = (),
     allowed_subscription_ids: Sequence[str] | None = None,
+    published_bindings: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     if router.status != "published":
         return None
+    bindings = published_bindings if published_bindings is not None else {}
     models_by_id = {
         str(row["id"]): row for row in registry.get("models", []) if row.get("enabled")
     }
@@ -177,12 +236,23 @@ def build_router_table_document(
                     or rm_row.get("model_key")
                 )
                 rm_caps = [str(c) for c in (rm_row.get("capabilities") or [])]
-                is_system_one = "decision" in rm_caps
+                binding = bindings.get((
+                    str(rt.get("gateway_profile_id")), str(rm_row["model_key"]),
+                ))
+                is_system_one = (
+                    binding["api_format"] == "microsoft_decision"
+                    if binding is not None else "decision" in rm_caps
+                )
+                if not is_system_one and InvocationApiFormat.OPENAI_CHAT not in _router_model_paths(
+                    rm_row, rt, prov, bindings,
+                ):
+                    continue
                 raw_auth = str(
                     rt_cfg.get("auth_strategy") or rt_cfg.get("auth_mode") or ""
                 ).strip().lower()
                 auth_mode = (
-                    "gateway_route" if rt_cfg.get("control_plane_managed") is True else
+                    "gateway_route" if binding is not None
+                    or rt_cfg.get("control_plane_managed") is True else
                     "managed_identity"
                     if is_system_one or raw_auth in {"", "managed_identity"}
                     else "gateway_route"
@@ -231,13 +301,13 @@ def build_router_table_document(
                 cand_pricing = _resolve_model_pricing(m_row)
                 model_key = str(m_row.get("model_key") or m_row["display_name"])
                 display_name = str(m_row["display_name"])
-                family_key = str(m_row.get("family_key") or "").lower()
-                is_anthropic = (
-                    "claude" in model_key.lower()
-                    or "anthropic" in family_key
-                    or "claude" in display_name.lower()
-                )
-                profile = "anthropic-messages" if is_anthropic else "openai-v1"
+                paths = _router_model_paths(m_row, rt, prov, bindings)
+                if InvocationApiFormat.OPENAI_CHAT in paths:
+                    profile = "openai-v1"
+                elif InvocationApiFormat.ANTHROPIC_MESSAGES in paths:
+                    profile = "anthropic-messages"
+                else:
+                    continue
                 candidates_by_id[cid] = {
                     "model_id": cid,
                     "apim_alias": model_key,
@@ -277,7 +347,6 @@ def build_router_table_document(
             for uid in assigned_user_ids
             if str(uid).strip()
         }
-        | ({owner_email} if owner_email else set())
     )
     doc_payload: dict[str, Any] = {
         "router_id": str(router.id),
@@ -312,17 +381,74 @@ def build_router_table_document(
     return doc_payload
 
 
+def personal_router_program_ready(
+    publication: Mapping[str, Any] | None, gateway_profile_id: str,
+    gateway_config: Mapping[str, Any],
+) -> bool:
+    if not publication:
+        return False
+    program = publication.get("resource_manifest", {}).get("fixed_route_program", {})
+    if any(gateway_config.get(name) for name in (
+        "fixed_route_program_upgrade", "fixed_route_program_upgrade_history",
+        "managed_route_program_initialization",
+    )):
+        from ..domain.storage_routes import FixedProgramInstallation, canonical_document
+        from ..persistence.repository_support import (
+            _managed_program_publication,
+            _registered_program_installation,
+        )
+
+        original = _managed_program_publication(publication, {
+            **gateway_config, "fixed_route_program_upgrade_history": [],
+        })
+        if original is None:
+            return False
+        installation = FixedProgramInstallation.model_validate_json(canonical_document(
+            original["resource_manifest"]["fixed_route_program"],
+        ))
+        program = _registered_program_installation(
+            str(publication["id"]), installation, gateway_config,
+        ).model_dump(mode="json")
+    return (
+        program.get("personal_router_enabled") is True
+        and program.get("router_enabled") is True
+        and program.get("program", {}).get("scope", {}).get("target_id") == gateway_profile_id
+    )
+
+
+def published_gateway_model_keys(
+    repository: Any, gateway_profile_id: UUID, publication: Mapping[str, Any],
+) -> set[str]:
+    spec = publication["desired_spec"]
+    if not isinstance(spec, dict):
+        spec = spec.model_dump(mode="json")
+    published = {str(model["id"]) for model in spec.get("discovery_models", [])}
+    published.update(
+        str(binding.get("model", {}).get("model_key", ""))
+        for binding in spec.get("bindings", []) if isinstance(binding, dict)
+    )
+    for binding in repository.list_apim_target_route_bindings(apim_target_id=gateway_profile_id):
+        if not binding["enabled"] or not binding["is_default_serving"]:
+            continue
+        route = repository.invocation_route(
+            UUID(str(binding["runtime_id"])), UUID(str(binding["logical_model_id"])),
+        )
+        if route is not None:
+            published.add(str(route["model_key"]))
+    return published
+
+
 def native_user_router_documents(
     routers: Sequence[Mapping[str, Any]],
     registry: Mapping[str, Sequence[Mapping[str, Any]]],
     gateway_profile_id: str,
     role: str,
     *,
+    published_model_keys: set[str],
     allowed_model_ids: set[str] | None = None,
+    published_bindings: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
 ) -> list[tuple[ModelRouter, dict[str, Any]]]:
-    if not routers:
-        return []
-    if not any(
+    if not routers or not any(
         str(row["id"]) == gateway_profile_id and row["enabled"] for row in registry["gateways"]
     ):
         return []
@@ -332,7 +458,9 @@ def native_user_router_documents(
     result = []
     for row in routers:
         router = ModelRouter.model_validate(row)
-        document = build_router_table_document(router, registry)
+        document = build_router_table_document(
+            router, registry, published_bindings=published_bindings,
+        )
         if (document is None or document["gateway_profile_id"] != gateway_profile_id
             or not document["candidates_by_id"]
             or any(node.fallback_on for node in router.definition.nodes)):
@@ -340,7 +468,17 @@ def native_user_router_documents(
         references = {
             **document["candidates_by_id"], **document["routing_models_by_id"],
         }
-        if allowed_model_ids is not None and not references.keys() <= allowed_model_ids:
+        required = {
+            str(candidate.model_id) for node in router.definition.nodes
+            for candidate in node.candidates
+        } | {
+            str(node.routing_model_id) for node in router.definition.nodes
+            if node.routing_model_id is not None
+        }
+        if (references.keys() != required
+            or allowed_model_ids is not None and not references.keys() <= allowed_model_ids
+            or any(value["apim_alias"] not in published_model_keys
+                   for value in references.values())):
             continue
         available = True
         for model_id in references:
@@ -353,7 +491,7 @@ def native_user_router_documents(
                 available = False
                 break
         if (available
-            and all(value["profile"] == "openai-v1"
+            and all(value["profile"] == "openai-v1" and "chat" in value["capabilities"]
                     for value in document["candidates_by_id"].values())
             and all(value["decision_protocol"] in {"chat_json", "system_one"}
                     and value["auth_mode"] == "gateway_route"
@@ -374,16 +512,11 @@ def _resolve_allowed_subscription_ids_for_router(
         return []
     try:
         apps = list(list_apps())
-        owner_email = (
-            str(router.created_by or router.updated_at and router.updated_by or "")
-            .strip()
-            .lower()
-        )
         authorized_users = {
             str(uid).strip().lower()
             for uid in assigned_user_ids
             if str(uid).strip()
-        } | ({owner_email} if owner_email else set())
+        }
         cand_ids: set[str] = set()
         for node in router.definition.nodes:
             if node.type == "candidate_models":
@@ -524,17 +657,19 @@ class RouterTableProjector:
         *,
         assigned_user_ids: Sequence[str] = (),
         allowed_subscription_ids: Sequence[str] | None = None,
+        published_bindings: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     ) -> bool:
         document = build_router_table_document(
             router, registry, assigned_user_ids=assigned_user_ids,
             allowed_subscription_ids=allowed_subscription_ids,
+            published_bindings=published_bindings,
         )
         if document is None:
             return False
         serialized = json.dumps(document, separators=(",", ":"), sort_keys=True)
         payload: dict[str, Any] = {
             "PartitionKey": ROUTER_PREPARED_PARTITION,
-            "RowKey": router_row_key(str(router.id)), "Status": "prepared",
+            "RowKey": router_id_row_key(router.id), "Status": "prepared",
             "RouterId": str(router.id), "RouterVersion": router.version,
             "Document": serialized, "Sha256": _sha256_hex(serialized),
         }
@@ -553,12 +688,14 @@ class RouterTableProjector:
         *,
         assigned_user_ids: Sequence[str] = (),
         allowed_subscription_ids: Sequence[str] | None = None,
+        published_bindings: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
     ) -> bool:
         doc = build_router_table_document(
             router,
             registry,
             assigned_user_ids=assigned_user_ids,
             allowed_subscription_ids=allowed_subscription_ids,
+            published_bindings=published_bindings,
         )
         if doc is None:
             self.delete_router(router.id, router.name)
@@ -566,7 +703,7 @@ class RouterTableProjector:
         doc_json = json.dumps(doc, separators=(",", ":"), sort_keys=True)
         doc_sha = _sha256_hex(doc_json)
         name_rk = router_row_key(router.name)
-        id_rk = router_row_key(str(router.id))
+        id_rk = router_id_row_key(router.id)
         target_id = str(router.id).strip().lower()
         with _SYNC_LOCK, httpx.Client(timeout=self._timeout) as client:
             id_payload: dict[str, Any] = {
@@ -645,12 +782,15 @@ class RouterTableProjector:
                     if attempt < 2:
                         continue
                     raise
+                legacy_id_rk = router_row_key(str(router.id))
+                if legacy_id_rk != name_rk:
+                    self._remove_router_alias(client, legacy_id_rk, target_id, str(router.id))
                 return True
         return True
 
     def delete_router(self, router_id: UUID | str, router_name: str | None = None) -> None:
         target_id = str(router_id).strip().lower()
-        id_rk = router_row_key(str(router_id))
+        id_rk = router_id_row_key(router_id)
         with _SYNC_LOCK, httpx.Client(timeout=self._timeout) as client:
             resp = client.delete(
                 self._entity_url(ROUTER_CATALOG_PARTITION, id_rk),
@@ -658,82 +798,70 @@ class RouterTableProjector:
             )
             if resp.status_code not in {200, 204, 404}:
                 resp.raise_for_status()
-            if not router_name:
+            for alias in dict.fromkeys((str(UUID(str(router_id))), router_name)):
+                if alias is not None:
+                    self._remove_router_alias(client, router_row_key(alias), target_id, alias)
+
+    def _remove_router_alias(
+        self, client: httpx.Client, name_rk: str, target_id: str, router_name: str,
+    ) -> None:
+        for attempt in range(3):
+            get_resp = client.get(
+                self._entity_url(ROUTER_CATALOG_PARTITION, name_rk), headers=self._headers(),
+            )
+            if get_resp.status_code == 404:
                 return
-            name_rk = router_row_key(router_name)
-            for attempt in range(3):
-                get_resp = client.get(
-                    self._entity_url(ROUTER_CATALOG_PARTITION, name_rk),
-                    headers=self._headers(),
-                )
-                if get_resp.status_code == 404:
-                    return
-                if get_resp.status_code != 200:
-                    get_resp.raise_for_status()
-                entity = get_resp.json()
-                etag = self._extract_etag(get_resp, entity)
-                existing_docs = self._parse_entity_documents(entity)
-                remaining_docs = [
-                    d
-                    for d in existing_docs
-                    if str(d.get("router_id") or "").strip().lower() != target_id
-                ]
-                entity_router_id = str(entity.get("RouterId") or "").strip().lower()
-                if remaining_docs:
-                    if (
-                        len(remaining_docs) != len(existing_docs)
-                        or entity_router_id == target_id
-                    ):
-                        primary_doc = remaining_docs[0]
-                        alt_docs = remaining_docs[1:]
-                        primary_json = json.dumps(
-                            primary_doc, separators=(",", ":"), sort_keys=True
+            get_resp.raise_for_status()
+            entity = get_resp.json()
+            etag = self._extract_etag(get_resp, entity)
+            existing_docs = self._parse_entity_documents(entity)
+            remaining_docs = [
+                document for document in existing_docs
+                if str(document.get("router_id") or "").strip().lower() != target_id
+            ]
+            entity_router_id = str(entity.get("RouterId") or "").strip().lower()
+            if remaining_docs:
+                if len(remaining_docs) != len(existing_docs) or entity_router_id == target_id:
+                    primary_doc, *alt_docs = remaining_docs
+                    primary_json = json.dumps(primary_doc, separators=(",", ":"), sort_keys=True)
+                    replacement: dict[str, Any] = {
+                        "PartitionKey": ROUTER_CATALOG_PARTITION, "RowKey": name_rk,
+                        "SchemaVersion": 2, "PrimaryEntry": True,
+                        "RouterId": str(primary_doc["router_id"]),
+                        "RouterName": str(primary_doc.get("router_name") or router_name),
+                        "RouterVersion": int(primary_doc.get("router_version") or 1),
+                        "Status": "published", "Document": primary_json,
+                        "Sha256": _sha256_hex(primary_json),
+                    }
+                    if alt_docs:
+                        replacement["AlternateDocuments"] = json.dumps(
+                            alt_docs, separators=(",", ":"), sort_keys=True,
                         )
-                        replacement: dict[str, Any] = {
-                            "PartitionKey": ROUTER_CATALOG_PARTITION,
-                            "RowKey": name_rk,
-                            "SchemaVersion": 2,
-                            "PrimaryEntry": True,
-                            "RouterId": str(primary_doc["router_id"]),
-                            "RouterName": str(
-                                primary_doc.get("router_name") or router_name
-                            ),
-                            "RouterVersion": int(
-                                primary_doc.get("router_version") or 1
-                            ),
-                            "Status": "published",
-                            "Document": primary_json,
-                            "Sha256": _sha256_hex(primary_json),
-                        }
-                        if alt_docs:
-                            replacement["AlternateDocuments"] = json.dumps(
-                                alt_docs, separators=(",", ":"), sort_keys=True
-                            )
-                        put_resp = client.put(
-                            self._entity_url(ROUTER_CATALOG_PARTITION, name_rk),
-                            headers={**self._headers(write=True), "If-Match": etag},
-                            json=replacement,
-                        )
-                        if put_resp.status_code in {409, 412} and attempt < 2:
-                            continue
-                        put_resp.raise_for_status()
-                    return
-                if entity_router_id and entity_router_id != target_id:
-                    return
-                del_resp = client.delete(
-                    self._entity_url(ROUTER_CATALOG_PARTITION, name_rk),
-                    headers={**self._headers(), "If-Match": etag},
-                )
-                if del_resp.status_code in {409, 412} and attempt < 2:
-                    continue
-                if del_resp.status_code not in {200, 204, 404}:
-                    del_resp.raise_for_status()
+                    put_resp = client.put(
+                        self._entity_url(ROUTER_CATALOG_PARTITION, name_rk),
+                        headers={**self._headers(write=True), "If-Match": etag}, json=replacement,
+                    )
+                    if put_resp.status_code in {409, 412} and attempt < 2:
+                        continue
+                    put_resp.raise_for_status()
                 return
+            if entity_router_id and entity_router_id != target_id:
+                return
+            del_resp = client.delete(
+                self._entity_url(ROUTER_CATALOG_PARTITION, name_rk),
+                headers={**self._headers(), "If-Match": etag},
+            )
+            if del_resp.status_code in {409, 412} and attempt < 2:
+                continue
+            if del_resp.status_code not in {200, 204, 404}:
+                del_resp.raise_for_status()
+            return
 
     def sync_all_published_routers(
         self, repository: Any, *, gateway_profile_id: UUID | None = None,
     ) -> int:
         registry = repository.registry()
+        bindings = _published_registry_bindings(repository, registry)
         published_rows = list(repository.list_published_model_routers())
         projected = 0
         list_assignees = getattr(repository, "list_model_router_assignees", None)
@@ -748,7 +876,9 @@ class RouterTableProjector:
                 router, assignees, repository
             )
             if gateway_profile_id is not None:
-                document = build_router_table_document(router, registry)
+                document = build_router_table_document(
+                    router, registry, published_bindings=bindings,
+                )
                 if (document is None
                     or document.get("gateway_profile_id") != str(gateway_profile_id)):
                     continue
@@ -761,6 +891,7 @@ class RouterTableProjector:
                 return self.upsert_router(
                     ModelRouter.model_validate(current), registry,
                     assigned_user_ids=assigned, allowed_subscription_ids=subscriptions,
+                    published_bindings=bindings,
                 )
 
             if repository.project_published_model_router(
@@ -1106,16 +1237,19 @@ def project_router_to_table_if_configured(
                     effective, assignees, repository
                 )
                 registry = repository.registry()
+                bindings = _published_registry_bindings(repository, registry)
                 if prepare_only:
                     projected = projector.prepare_router(
                         effective, registry, assigned_user_ids=assignees,
                         allowed_subscription_ids=allowed_subs,
+                        published_bindings=bindings,
                     )
                 else:
                     projected = repository.project_published_model_router(
                         effective.id, effective.version, lambda current: projector.upsert_router(
                             ModelRouter.model_validate(current), registry,
                             assigned_user_ids=assignees, allowed_subscription_ids=allowed_subs,
+                            published_bindings=bindings,
                         ),
                     )
                 if required and not projected:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -12,9 +13,11 @@ from uuid import UUID
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from backend.api import app, runtime_service
 from backend.http.dependencies import get_repository
+from backend.http.menu_access import require_menu_access
 from backend.http.session import SessionIdentity, require_authenticated_session
 from backend.services.model_router_service import (
     ModelRouterExecutionService,
@@ -25,7 +28,11 @@ from turnstile_core.domain.assistant_models import (
     AssistantRouterProposal,
     AssistantRouterProposalModel,
 )
-from turnstile_core.domain.model_router import ModelRouterCondition, ModelRouterDefinition
+from turnstile_core.domain.model_router import (
+    ModelRouterCondition,
+    ModelRouterDefinition,
+    ModelRouterWrite,
+)
 from turnstile_core.domain.runtime_models import (
     DecisionInvocationRequest,
     DecisionInvocationResponse,
@@ -60,6 +67,197 @@ def router_repository() -> Iterator[tuple[InMemoryRepository, dict[str, SessionI
     yield repository, current
     app.dependency_overrides.pop(get_repository, None)
     app.dependency_overrides.pop(require_authenticated_session, None)
+
+
+@pytest.mark.parametrize("method,suffix", [
+    ("GET", ""), ("GET", "/{id}"), ("POST", ""), ("PUT", "/{id}"),
+    ("POST", "/{id}/duplicate"), ("POST", "/{id}/validate"),
+    ("POST", "/{id}/publish"), ("POST", "/{id}/disable"), ("DELETE", "/{id}"),
+    ("POST", "/decision-preview"), ("POST", "/decision-trial"),
+])
+def test_employee_without_management_permission_cannot_manage_an_owned_router(
+    router_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]],
+    method: str, suffix: str,
+) -> None:
+    repository, current = router_repository
+    model_id = enabled_model_ids(repository)[0]
+    definition = valid_definition(model_id)
+    row = repository.create_model_router(MEMBER_ID, "member@contoso.com", {
+        "name": "Historical employee router", "description": "", "definition": definition,
+        "updated_by": "member@contoso.com",
+    })
+    assert row is not None
+    assert repository.publish_model_router(row["id"], MEMBER_ID, "member@contoso.com")
+    current["identity"] = replace(
+        identity(MEMBER_ID, "member@contoso.com", "member"),
+        menu_permissions=("user-settings", "finops-invoke"),
+    )
+    path = "/api/v1/model-routers" + suffix.format(id=row["id"])
+    write: dict[str, Any] = {"name": "Unauthorized change", "definition": definition}
+    if suffix.endswith("/duplicate"):
+        write = {"name": "Unauthorized duplicate"}
+    elif suffix in {"/decision-preview", "/decision-trial"}:
+        write = {
+            "definition": definition, "strategy_node_id": "strategy",
+            "sample_prompt": "Permission test",
+        }
+    before = deepcopy(repository.model_routers)
+    revisions = deepcopy(repository.model_router_revisions)
+    with pytest.raises(HTTPException) as denied:
+        require_menu_access(
+            Request({"type": "http", "method": method, "path": path, "headers": []}),
+            current["identity"],
+        )
+    assert denied.value.status_code == 403
+    response = client.request(method, path, json=write)
+    assert response.status_code == 403
+    assert repository.model_routers == before
+    assert repository.model_router_revisions == revisions
+    assert repository.user_model_router_access == {}
+
+
+@pytest.mark.parametrize("actor", [None, "employee", "spoofed_actor"])
+def test_direct_router_service_cannot_bypass_management_authorization(actor: str | None) -> None:
+    repository = InMemoryRepository()
+    session = (
+        None if actor is None else identity(
+            MEMBER_ID if actor == "employee" else OWNER_ID,
+            "member@contoso.com" if actor == "employee" else "owner@contoso.com",
+            "member" if actor == "employee" else "owner",
+        )
+    )
+    service = ModelRouterService(repository, identity=session)
+    with pytest.raises(HTTPException) as denied:
+        service.create(
+            ModelRouterWrite(name="Bypass", definition=ModelRouterDefinition.model_validate(
+                valid_definition(enabled_model_ids(repository)[0]),
+            )),
+            MEMBER_ID, "owner@contoso.com", "owner",
+        )
+    assert denied.value.status_code == 403
+    assert repository.model_routers == []
+
+
+def test_platform_owner_governs_employee_router_without_changing_its_creator(
+    router_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]],
+) -> None:
+    repository, current = router_repository
+    model_id = enabled_model_ids(repository)[0]
+    definition = valid_definition(model_id)
+    row = repository.create_model_router(MEMBER_ID, "member@contoso.com", {
+        "name": "Employee-owned router", "description": "", "definition": definition,
+        "updated_by": "member@contoso.com",
+    })
+    assert row is not None
+    assert repository.publish_model_router(row["id"], MEMBER_ID, "member@contoso.com")
+    assert client.get("/api/v1/model-routers").json()["items"][0]["id"] == str(row["id"])
+    assert client.get(f"/api/v1/model-routers/{row['id']}").status_code == 200
+    updated = client.put(f"/api/v1/model-routers/{row['id']}", json={
+        "name": row["name"], "description": "Governed by platform Owner", "definition": definition,
+    })
+    assert updated.status_code == 200
+    assert updated.json()["created_by"] == "member@contoso.com"
+    assert updated.json()["updated_by"] == "owner@contoso.com"
+    granted = client.put(f"/api/v1/model-routers/{row['id']}/assignment", json={
+        "user_id": "stable-member-person", "assigned": True,
+    })
+    assert granted.status_code == 200
+    assert client.get(f"/api/v1/model-routers/{row['id']}/assignees").json() == [
+        "stable-member-person",
+    ]
+    current["identity"] = replace(
+        identity(MEMBER_ID, "member@contoso.com", "member"),
+        governance_user_id="stable-member-person", directory_person_active=True,
+        menu_permissions=("user-settings", "finops-invoke"),
+    )
+    assert client.get("/api/v1/model-routers").status_code == 403
+    assigned = client.get("/api/v1/model-routers/assigned")
+    assert assigned.status_code == 200
+    assert assigned.json()["items"][0]["id"] == str(row["id"])
+    assert repository.get_callable_model_router(row["id"], "member@contoso.com") is None
+    assert repository.get_callable_model_router(row["id"], "stable-member-person") is not None
+    current["identity"] = identity(OWNER_ID, "owner@contoso.com")
+    revoked = client.put(f"/api/v1/model-routers/{row['id']}/assignment", json={
+        "user_id": "stable-member-person", "assigned": False,
+    })
+    assert revoked.status_code == 200
+    assert repository.list_assigned_model_routers("stable-member-person") == []
+    assert repository.get_callable_model_router(row["id"], "stable-member-person") is None
+    assert repository.model_routers[0]["owner_id"] == MEMBER_ID
+    assert repository.user_model_policies == {}
+    assert len(repository.model_router_revisions) == 1
+
+
+def test_creator_invocation_access_is_an_explicit_revocable_assignment(
+    router_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]],
+) -> None:
+    repository, _ = router_repository
+    model_id = enabled_model_ids(repository)[0]
+    created = client.post("/api/v1/model-routers", json={
+        "name": "Explicit creator grant", "definition": valid_definition(model_id),
+    })
+    assert created.status_code == 201
+    router_id = UUID(created.json()["id"])
+    assert client.post(f"/api/v1/model-routers/{router_id}/publish").status_code == 200
+    assert repository.list_assigned_model_routers("owner@contoso.com") == []
+    assert repository.get_callable_model_router(router_id, "owner@contoso.com") is None
+    for assigned in (True, False):
+        response = client.put(f"/api/v1/model-routers/{router_id}/assignment", json={
+            "user_id": "owner@contoso.com", "assigned": assigned,
+        })
+        assert response.status_code == 200
+        assert bool(repository.list_assigned_model_routers("owner@contoso.com")) is assigned
+        assert (repository.get_callable_model_router(
+            router_id, "owner@contoso.com",
+        ) is not None) is assigned
+
+
+def test_manager_model_catalog_uses_the_verified_person_policy(
+    router_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]],
+) -> None:
+    repository, current = router_repository
+    first, second = enabled_model_ids(repository)[:2]
+    current["identity"] = replace(
+        identity(MEMBER_ID, "manager@contoso.com", "member"),
+        governance_user_id="stable-manager-person", directory_person_active=True,
+        menu_permissions=("model-router", "finops-invoke"),
+    )
+    repository.user_model_policies["stable-manager-person"] = {
+        "user_id": "stable-manager-person", "model_ids": [first],
+    }
+    assert client.get("/api/v1/model-routers/catalog").json()["model_ids"] == [str(first)]
+    denied = client.post("/api/v1/model-routers", json={
+        "name": "Unassigned candidate", "definition": valid_definition(second),
+    })
+    assert denied.status_code == 409
+    allowed = client.post("/api/v1/model-routers", json={
+        "name": "Authorized candidate", "definition": valid_definition(first),
+    })
+    assert allowed.status_code == 201
+    assert allowed.json()["created_by"] == "manager@contoso.com"
+
+
+def test_assignments_validate_the_active_publication_not_an_unpublished_draft(
+    router_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]],
+) -> None:
+    repository, _ = router_repository
+    first, second = enabled_model_ids(repository)[:2]
+    created = client.post("/api/v1/model-routers", json={
+        "name": "Published assignment", "definition": valid_definition(first),
+    })
+    router_id = created.json()["id"]
+    assert client.post(f"/api/v1/model-routers/{router_id}/publish").status_code == 200
+    assert client.put(f"/api/v1/model-routers/{router_id}", json={
+        "name": "Published assignment", "definition": valid_definition(second),
+    }).status_code == 200
+    next(model for model in repository.models if model["id"] == second)["enabled"] = False
+    response = client.put(f"/api/v1/model-routers/{router_id}/assignment", json={
+        "user_id": "member@contoso.com", "assigned": True,
+    })
+    assert response.status_code == 200
+    assigned = repository.list_assigned_model_routers("member@contoso.com")
+    assert assigned[0]["definition"]["default_model_id"] == str(first)
+    assert assigned[0]["version"] == 1
 
 
 def test_assigned_router_reads_use_verified_self_governance_identity(
@@ -1016,7 +1214,10 @@ def test_model_router_is_user_scoped_and_rejects_unassigned_candidates(
     )
     assert created.status_code == 201
 
-    current["identity"] = identity(MEMBER_ID, "member@contoso.com", "member")
+    current["identity"] = replace(
+        identity(MEMBER_ID, "member@contoso.com", "member"),
+        menu_permissions=("model-router",),
+    )
     repository.user_model_policies["member@contoso.com"] = {
         "user_id": "member@contoso.com",
         "model_ids": [first_model],
@@ -1067,6 +1268,9 @@ def test_router_without_callable_candidates_is_denied_with_a_trace(
     assert created.status_code == 201
     router_id = created.json()["id"]
     assert client.post(f"/api/v1/model-routers/{router_id}/publish").status_code == 200
+    assert client.put(f"/api/v1/model-routers/{router_id}/assignment", json={
+        "user_id": "owner@contoso.com", "assigned": True,
+    }).status_code == 200
     next(model for model in repository.models if model["id"] == model_id)["enabled"] = False
 
     denied = client.post("/api/v1/model-gateway/invoke", json=invocation_payload(router_id))
@@ -1133,10 +1337,7 @@ def test_published_assigned_router_falls_back_and_persists_attempt_trace(
         assert client.post(
             f"/api/v1/model-routers/{router_id}/publish"
         ).status_code == 200
-        # Creator (owner@contoso.com) can already see and call their own published router
-        assert client.get("/api/v1/model-routers/assigned").json()["items"][0][
-            "id"
-        ] == router_id
+        assert client.get("/api/v1/model-routers/assigned").json()["items"] == []
         # Unassigned user (member@contoso.com) gets 403, not a silent fallback to gpt-5.6-luna
         assert client.post(
             "/api/v1/model-gateway/invoke",
@@ -2311,6 +2512,9 @@ def test_subscription_key_exposes_routers_in_models_and_invokes_chat_completions
             client.post(f"/api/v1/model-routers/{router_id}/publish").status_code
             == 200
         )
+        assert client.put(f"/api/v1/model-routers/{router_id}/assignment", json={
+            "user_id": "owner@contoso.com", "assigned": True,
+        }).status_code == 200
         # Remove session override so require_authenticated_session uses Ocp-Apim-Subscription-Key
         app.dependency_overrides.pop(require_authenticated_session, None)
         client.cookies.clear()
@@ -2816,7 +3020,9 @@ def same_name_router_backfill_scenario(
     projector = RouterTableProjector("https://unitstore.table.core.windows.net", "Ledger")
     assert projector.sync_all_published_routers(repository, gateway_profile_id=TARGET) == 1
     assert repository.get_published_model_router(second_id) is not None
-    assert (ROUTER_CATALOG_PARTITION, router_row_key(str(second_id))) in table.entities
+    from turnstile_core.integrations.router_table_projection import router_id_row_key
+
+    assert (ROUTER_CATALOG_PARTITION, router_id_row_key(second_id)) in table.entities
     return before, table.entities[key], second_id
 
 
@@ -2939,6 +3145,7 @@ def test_fixed_native_router_ui_publication_preserves_legacy_contract(
     )
     monkeypatch.setattr(repository, "effective_gateway_publication", lambda _: {
         "id": OWNER_ID, "status": "active",
+        "desired_spec": {"bindings": []},
         "resource_manifest": {"fixed_route_program": installed.model_dump(mode="json")},
     })
     for row in repository.models:
@@ -4116,7 +4323,7 @@ def test_audit_fixes_start_node_partial_candidates_sub_key_bounds_and_trace_pagi
         assert str(first_model) in doc["candidates_by_id"]
         assert str(second_model) not in doc["candidates_by_id"]
         assert doc["owner_email"] == "owner@contoso.com"
-        assert doc["assigned_user_ids"] == ["member@contoso.com", "owner@contoso.com"]
+        assert doc["assigned_user_ids"] == ["member@contoso.com"]
         assert doc["candidate_model_ids"] == [str(first_model)]
     finally:
         for row in repository.models:
@@ -4124,7 +4331,7 @@ def test_audit_fixes_start_node_partial_candidates_sub_key_bounds_and_trace_pagi
                 row["enabled"] = True
 
     # 2. Direct model access ("M" row) does NOT include router candidate models,
-    #    but DOES include router:<router_id> for assigned users and creators.
+    #    but DOES include router:<router_id> for explicitly assigned users.
     repository.user_model_policies["member@contoso.com"] = {
         "user_id": "member@contoso.com",
         "model_ids": [third_model],
@@ -4888,8 +5095,10 @@ def test_router_security_audit_spoofing_failclosed_and_same_name_isolation(
         restored_doc = json_mod.loads(str(restored_entity["Document"]))
         assert restored_doc["router_id"] == str(owner_router.id)
         assert "AlternateDocuments" not in restored_entity
-        assert router_row_key(str(second_router.id)) not in table_store
-        assert router_row_key(str(owner_router.id)) in table_store
+        from turnstile_core.integrations.router_table_projection import router_id_row_key
+
+        assert router_id_row_key(second_router.id) not in table_store
+        assert router_id_row_key(owner_router.id) in table_store
     finally:
         httpx.Client = orig_client  # type: ignore[misc]
 

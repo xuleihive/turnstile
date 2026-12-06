@@ -4156,6 +4156,10 @@ schemas:
         type: boolean
         title: Router Enabled
         default: false
+      personal_router_enabled:
+        type: boolean
+        title: Personal Router Enabled
+        default: false
       decision_enabled:
         type: boolean
         title: Decision Enabled

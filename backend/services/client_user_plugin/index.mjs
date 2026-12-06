@@ -19,6 +19,26 @@ export default async function AIGatewayUserPlugin(input) {
       || origin.search || origin.hash || origin.pathname !== "/" || !/^aigateway-user-[\p{L}\p{N}-]+$/u.test(cfg.providerId))
     throw new Error("Invalid user plugin bootstrap");
   const base = origin.origin;
+  const direct = cfg.version === 5;
+  const bindingKeys = ["application_id", "subscription_id", "gateway_id"];
+  const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  const validSelection = value => record(value)
+    && bindingKeys.every(key => typeof value[key] === "string" && value[key])
+    && (!direct || (typeof value.gateway_url === "string" && value.gateway_url));
+  const requireCatalog = (next, binding) => {
+    if (!record(next) || !record(next.user) || next.user.id !== cfg.userId
+        || typeof next.user.name !== "string" || !next.user.name.trim()
+        || !record(next.models) || (next.aliases != null && !record(next.aliases))
+        || (next.images != null && !Array.isArray(next.images)))
+      throw new Error("Model catalog does not match this user");
+    if (!validSelection(binding) || !validSelection(next.selection)
+        || bindingKeys.some(key => next.selection[key] !== binding[key])
+        || (direct && next.selection.gateway_url !== binding.gateway_url))
+      throw new Error("Model catalog subscription changed");
+  };
+  let boundSelection = validSelection(cfg.selection) ? cfg.selection : cfg.catalog?.selection;
+  if (!pricingWorker && cfg.authorization && cfg.catalog)
+    requireCatalog(cfg.catalog, boundSelection);
   const directory = join(input.directory ?? fileURLToPath(new URL(".", import.meta.url)), "aigateway-proxy-user", cfg.providerId);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const bootstrapped = !pricingWorker && await importBootstrap(input, cfg);
@@ -38,17 +58,56 @@ export default async function AIGatewayUserPlugin(input) {
     }
   }
   const runtime = base + "/api/v1/client-runtime";
-  const direct = cfg.version === 5;
-  let cached = (bootstrapped ? cfg.catalog : null) ?? { models: {}, aliases: {}, images: [] };
-  let hasCatalog = bootstrapped && Boolean(cfg.catalog);
+  const catalogModels = Object.create(null);
+  let cached = { models: catalogModels, aliases: {}, images: [] };
+  let hasCatalog = false;
+  let userName = cfg.userName;
   const cachePath = join(directory, "catalog.json");
+  const profilePath = join(directory, "profile.json");
   if (!bootstrapped) {
-    try { cached = JSON.parse(await readFile(cachePath, "utf8")); hasCatalog = true; } catch { /* Display cache is optional. */ }
+    try {
+      const profile = JSON.parse(await readFile(profilePath, "utf8"));
+      if (profile.userId !== cfg.userId || !validSelection(profile.selection))
+        throw new Error("User catalog binding profile is invalid");
+      boundSelection = profile.selection;
+    } catch (error) {
+      if (error.code !== "ENOENT")
+        throw new Error("User catalog binding profile cannot be read", { cause: error });
+    }
   }
-  if (bootstrapped) await privateJSON(cachePath, cached);
-  if (direct && !cached.selection?.gateway_url) hasCatalog = false;
-  let userName = cached.user?.name ?? cfg.userName;
-  if (cached.user && cached.user.id !== cfg.userId) throw new Error("Cached profile belongs to another user");
+  const useCatalog = next => {
+    if (next.models !== catalogModels) {
+      for (const id of Object.keys(catalogModels)) delete catalogModels[id];
+      Object.assign(catalogModels, next.models);
+    }
+    cached = { ...next, models: catalogModels, aliases: next.aliases ?? {}, images: next.images ?? [] };
+    hasCatalog = true;
+    userName = next.user?.name ?? userName;
+  };
+  const reloadCatalog = async () => {
+    if (!validSelection(boundSelection) || (bootstrapped && !cfg.catalog && !hasCatalog)) return;
+    const previous = cached;
+    let next;
+    try { next = JSON.parse(await readFile(cachePath, "utf8")); }
+    catch (error) {
+      if (error.code !== "ENOENT")
+        throw new Error("User model catalog cache cannot be read", { cause: error });
+      if (hasCatalog) console.warn("AIGateway model catalog cache is missing; keeping the last valid catalog.");
+      return;
+    }
+    // An in-process refresh is newer than this pending disk read.
+    if (cached !== previous) return;
+    requireCatalog(next, boundSelection);
+    useCatalog(next);
+  };
+  if (bootstrapped) {
+    if (cfg.catalog) {
+      requireCatalog(cfg.catalog, boundSelection);
+      await privateJSON(cachePath, cfg.catalog);
+      await privateJSON(profilePath, { userId: cfg.userId, selection: boundSelection });
+      useCatalog(cfg.catalog);
+    }
+  } else await reloadCatalog();
   if (!pricingWorker && cached.user) await syncAccountProfile(input, cfg, cached.user);
   else if (!pricingWorker && cfg.userName) await syncAccountProfile(input, cfg, { id: cfg.userId, name: cfg.userName });
   const expired = () => Object.assign(new Error("请重新登录 AIGateway 平台"), { signIn: "expired" });
@@ -90,8 +149,7 @@ export default async function AIGatewayUserPlugin(input) {
             await new Promise((resolve) => setTimeout(resolve, wait * 1000));
             try {
               const data = await call("/api/v1/client-auth/token", { grant_type: "device_code", device_code: device.device_code });
-              const latest = await updateCatalog(data.access_token, true);
-              await privateJSON(join(directory, "profile.json"), { userId: cfg.userId, selection: latest.selection });
+              await updateCatalog(data.access_token, true, true);
               return { type: "success", access: data.access_token, refresh: data.refresh_token,
                 expires: Date.now() + data.expires_in * 1000, accountId: userName ?? cfg.userId, uid: cfg.userId,
                 installationId: installation };
@@ -198,18 +256,21 @@ export default async function AIGatewayUserPlugin(input) {
       }
     } finally { imageSync = undefined; }
   };
-  const updateCatalog = async (access, fresh = false) => {
+  const updateCatalog = async (access, fresh = false, allowRebind = false) => {
     const data = await call(fresh ? "/api/v1/client-runtime/refresh-models" : "/api/v1/client-runtime/catalog", fresh ? {} : undefined, access);
+    const next = { user: data.user, models: data.models ?? {}, aliases: data.aliases ?? {}, images: data.images ?? [], selection: data.selection ?? null };
+    const binding = allowRebind || !validSelection(boundSelection) ? next.selection : boundSelection;
+    requireCatalog(next, binding);
     if (data.user) {
       if (data.user.id !== cfg.userId) throw new Error("Platform profile belongs to another user");
       if (!pricingWorker) await syncAccountProfile(input, cfg, data.user);
       userName = data.user.name;
     }
-    const next = { user: data.user, models: data.models ?? {}, aliases: data.aliases ?? {}, images: data.images ?? [], selection: data.selection ?? null };
     // Keep a usable previous catalog if fetching or persistence fails.
     await privateJSON(cachePath, next);
-    cached = next;
-    hasCatalog = true;
+    await privateJSON(profilePath, { userId: cfg.userId, selection: next.selection });
+    boundSelection = binding;
+    useCatalog(next);
     await syncImages(cached.images, access).catch(() => {});
     return data;
   };
@@ -306,6 +367,7 @@ export default async function AIGatewayUserPlugin(input) {
   };
   return {
     config: async (config) => {
+      await reloadCatalog();
       config.provider ??= {};
       config.provider[cfg.providerId] ??= { name: cfg.name, npm: "@ai-sdk/openai-compatible",
         api: direct ? cached.selection?.gateway_url ?? cfg.selection?.gateway_url : runtime, models: cached.models };
@@ -381,6 +443,7 @@ export default async function AIGatewayUserPlugin(input) {
     },
     provider: { id: cfg.providerId, async models(provider, { auth } = {}) {
       if (auth?.type !== "oauth" || !auth.access) return {};
+      await reloadCatalog();
       if (!hasCatalog) await updateCatalog(auth.access);
       if (readGatewayCredentials && nativeMagpie && !pricingWorker) {
         gatewayAuthorization ??= () => currentAuthorization({ refresh: false });

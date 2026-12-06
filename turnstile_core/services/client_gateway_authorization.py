@@ -16,6 +16,12 @@ from ..integrations.apim_control_plane_contract import (
 )
 from ..integrations.apim_model_availability import compose_availability_parent
 from ..integrations.client_gateway_policy import compose_gateway_user_policy
+from ..integrations.router_table_projection import (
+    native_user_router_documents,
+    personal_router_program_ready,
+    published_gateway_model_keys,
+    published_router_bindings,
+)
 from ..persistence.client_gateway_store import ClientGatewayStore, GatewayBindingError
 from ..persistence.repository import QueryRepository
 from ..security import CredentialCipher
@@ -148,24 +154,40 @@ def resolve_gateway_user_authorization(
             and state.identity.role in model["allowed_roles"]
             and state.identity.role in runtime["allowed_roles"]):
             role_allowed_models.append(str(model["model_key"]))
-    from ..integrations.router_table_projection import native_user_router_documents
-
-    routers = repository.list_assigned_model_routers(state.identity.person_id)
-    if routers:
+    publication = repository.effective_gateway_publication(state.identity.gateway_profile_id)
+    router_allowed_models: tuple[str, ...] = ()
+    gateway = next(
+        (row for row in registry.get("gateways", [])
+         if str(row["id"]) == str(state.identity.gateway_profile_id)), None,
+    )
+    if personal_router_program_ready(
+        publication, str(state.identity.gateway_profile_id),
+        gateway.get("config") or {} if gateway is not None else {},
+    ):
+        assert publication is not None
         application_models = repository.list_gateway_application_model_access(
             [state.identity.application_id],
         )
-        role_allowed_models.extend(
-            router.name for router, _ in native_user_router_documents(
-                routers, registry, str(state.identity.gateway_profile_id), state.identity.role,
+        router_allowed_models = tuple(sorted({
+            str(router.id) for router, _ in native_user_router_documents(
+                repository.list_assigned_model_routers(state.identity.person_id),
+                registry, str(state.identity.gateway_profile_id), state.identity.role,
+                published_model_keys=published_gateway_model_keys(
+                    repository, state.identity.gateway_profile_id, publication,
+                ),
+                published_bindings=published_router_bindings(
+                    publication, str(state.identity.gateway_profile_id),
+                ),
                 allowed_model_ids=(
                     {str(row["model_id"]) for row in application_models
                      if row["model_id"] is not None} if application_models else None
                 ),
             )
-        )
+        }))
+        role_allowed_models.extend(router_allowed_models)
     state = state.model_copy(update={
         "role_allowed_models": tuple(sorted(set(role_allowed_models))),
+        "router_allowed_models": router_allowed_models,
     })
     return state, str(source["apim_subscription_id"])
 

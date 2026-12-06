@@ -935,6 +935,306 @@ def client_service() -> tuple[ClientUserService, InMemoryRepository, SessionIden
     return service, repository, identity
 
 
+@pytest.mark.parametrize("access", [
+    "assigned", "revoked", "creator_revoked", "disabled", "role_denied", "application_denied",
+    "unpublished_candidate", "legacy_program", "foreign_gateway",
+])
+def test_personal_catalog_and_gateway_grant_agree_on_native_router_access(access: str) -> None:
+    from tests.platform.api.test_model_router_api import valid_definition
+
+    service, repo, identity = client_service()
+    identity = replace(
+        identity, role="member",
+        governance_user_id=identity.email if access == "creator_revoked" else "router-assignee",
+    )
+    selected = service.default_subscription(identity)
+    model_id = UUID(selected["models"][0]["model_id"])
+    owner_id = UUID(identity.id) if access == "creator_revoked" else uuid4()
+    creator = identity.email if access == "creator_revoked" else "router-owner@example.test"
+    router = repo.create_model_router(owner_id, creator, {
+        "name": "Assigned personal router", "description": "",
+        "definition": valid_definition(model_id), "updated_by": "router-owner@example.test",
+    })
+    assert router is not None
+    router_id = UUID(str(router["id"]))
+    assert repo.publish_model_router(router_id, owner_id, "router-owner@example.test")
+    assert repo.set_model_router_assignment(
+        router_id, identity.effective_user_id, True, "fixture",
+    )
+    repo.user_model_policies[identity.effective_user_id] = {
+        "user_id": identity.effective_user_id, "model_ids": [],
+    }
+    publication = repo.gateway_publications[0]
+    publication["resource_manifest"] = {"fixed_route_program": {
+        "router_enabled": True, "personal_router_enabled": access != "legacy_program",
+        "program": {"scope": {"target_id": selected["gateway_id"]}},
+    }}
+    if access in {"revoked", "creator_revoked"}:
+        repo.set_model_router_assignment(router_id, identity.effective_user_id, False, "fixture")
+    elif access == "disabled":
+        repo.disable_model_router(router_id, owner_id, "fixture")
+    elif access == "role_denied":
+        next(m for m in repo.models if m["id"] == model_id)["allowed_roles"] = ["owner"]
+    elif access == "application_denied":
+        repo.update_gateway_application_model_access(
+            UUID(selected["application_id"]), "restricted", [], "fixture",
+        )
+    elif access == "unpublished_candidate":
+        publication["desired_spec"]["discovery_models"] = []
+    elif access == "foreign_gateway":
+        publication["resource_manifest"]["fixed_route_program"]["program"]["scope"] = {
+            "target_id": str(uuid4()),
+        }
+    service.settings.client_gateway_enabled = True
+    data = service.catalog({"id": uuid4(), "selection": selected}, identity, fresh=True)
+    if access == "assigned":
+        assert set(data["models"]) == {str(router_id)}
+        exported = data["models"][str(router_id)]
+        assert exported["name"] == router["name"]
+        assert exported["provider"]["api"] == selected["base_url"]
+        assert exported["provider"]["npm"] == "@ai-sdk/openai-compatible"
+        assert exported["cost"] is None
+        assert exported["limit"]["context"] > 0
+        assert data["aliases"][str(router_id)] == str(router_id)
+    else:
+        assert data["models"] == {}
+    gateway = gateway_identity().model_copy(update={
+        "user_id": UUID(identity.id), "person_id": identity.effective_user_id,
+        "application_id": UUID(selected["application_id"]),
+        "gateway_profile_id": UUID(selected["gateway_id"]),
+    })
+    state = GatewayUserGrantState(
+        identity=gateway, active=True, expires_at=datetime.now(UTC) + timedelta(seconds=90),
+    )
+    with (
+        patch("turnstile_core.services.client_gateway_authorization.directory_store"),
+        patch("turnstile_core.services.client_gateway_authorization.catalog_for"),
+        patch("turnstile_core.services.client_gateway_authorization.gateway_user_authorization",
+              return_value=state),
+    ):
+        projected, _ = resolve_gateway_user_authorization({
+            "user_id": gateway.user_id, "email": identity.email, "role": identity.role,
+            "application_id": gateway.application_id,
+            "source_subscription_id": UUID(selected["subscription_id"]),
+            "gateway_profile_id": gateway.gateway_profile_id,
+            "authorization_kind": "platform_default",
+        }, repo, Settings(database_url="postgresql:///isolated"))
+    assert (str(router_id) in projected.role_allowed_models) is (access == "assigned")
+    assert projected.router_allowed_models == ((str(router_id),) if access == "assigned" else ())
+
+
+def test_personal_router_name_collision_preserves_the_physical_catalog_entry() -> None:
+    from tests.platform.api.test_model_router_api import valid_definition
+
+    service, repo, identity = client_service()
+    service.settings.client_gateway_enabled = True
+    selected = service.default_subscription(identity)
+    grant = {"id": uuid4(), "selection": selected}
+    before = service.catalog(grant, identity, fresh=True)
+    model = selected["models"][0]
+    router = repo.create_model_router(UUID(identity.id), identity.effective_user_id, {
+        "name": model["id"], "description": "", "definition": valid_definition(
+            UUID(model["model_id"]),
+        ), "updated_by": identity.effective_user_id,
+    })
+    assert router is not None
+    assert repo.publish_model_router(
+        UUID(str(router["id"])), UUID(identity.id), identity.effective_user_id,
+    )
+    assert repo.set_model_router_assignment(
+        UUID(str(router["id"])), identity.effective_user_id, True, "fixture",
+    )
+    repo.gateway_publications[0]["resource_manifest"] = {"fixed_route_program": {
+        "router_enabled": True, "personal_router_enabled": True,
+        "program": {"scope": {"target_id": selected["gateway_id"]}},
+    }}
+    after = service.catalog(grant, identity, fresh=True)
+    router_key = str(router["id"])
+    assert after["models"].pop(router_key)["name"] == model["id"]
+    assert after["aliases"].pop(router_key) == router_key
+    assert after["models"] == before["models"]
+    assert after["aliases"] == before["aliases"]
+
+
+@pytest.mark.parametrize("state", ["registered", "pending", "tampered"])
+def test_personal_catalog_and_grant_use_verified_upgrade_without_mutating_the_release(
+    state: str,
+) -> None:
+    from tests.platform.api.test_model_router_api import valid_definition
+    from turnstile_core.domain.storage_routes import (
+        FixedProgramInstallation,
+        FixedProgramUpgrade,
+        ProgramIdentity,
+        RouteScope,
+        document_digest,
+    )
+
+    service, repo, identity = client_service()
+    selected = service.default_subscription(identity)
+    model_id = UUID(selected["models"][0]["model_id"])
+    router = repo.create_model_router(UUID(identity.id), identity.effective_user_id, {
+        "name": "Upgraded program router", "description": "",
+        "definition": valid_definition(model_id),
+        "updated_by": identity.effective_user_id,
+    })
+    assert router is not None
+    assert repo.publish_model_router(
+        UUID(str(router["id"])), UUID(identity.id), identity.effective_user_id,
+    )
+    assert repo.set_model_router_assignment(
+        UUID(str(router["id"])), identity.effective_user_id, True, "fixture",
+    )
+    original = FixedProgramInstallation(
+        program=ProgramIdentity(
+            scope=RouteScope(
+                target_id=selected["gateway_id"], api_id="unit-api", gateway_id="managed",
+            ), api_revision="1", instance_id="managed",
+            program_sha256="a" * 64, trust_binding_sha256="b" * 64,
+        ),
+        target_identity_sha256="c" * 64, storage_endpoint="https://unitstore.table.core.windows.net",
+        storage_table="Routes", gateway_endpoint="https://gateway.example.com/turnstile/llm",
+        publisher_subscription_id="unit-probe", parent_policy_sha256="d" * 64,
+        operation_policies_sha256={"models": "e" * 64},
+        operation_contracts={"models": ("GET", "/v1/models")},
+        supported_profiles=("openai-v1",), router_enabled=True,
+    )
+    publication = repo.gateway_publications[0]
+    publication["resource_manifest"] = {"fixed_route_program": original.model_dump(mode="json")}
+    upgrade = FixedProgramUpgrade(
+        previous_publication_id=str(publication["id"]),
+        previous_installation_sha256=document_digest(original),
+        installation=original.model_copy(update={
+            "program": original.program.model_copy(update={"program_sha256": "f" * 64}),
+            "parent_policy_sha256": "1" * 64, "personal_router_enabled": True,
+            "model_additions_enabled": True, "legacy_program_sha256": "a" * 64,
+        }),
+    )
+    upgrade.require_previous(str(publication["id"]), original)
+    config = repo.gateways[0]["config"]
+    if state == "pending":
+        config["budget_delegation_cutover"] = {"candidate": upgrade.model_dump(mode="json")}
+    else:
+        config["fixed_route_program_upgrade"] = upgrade.model_dump(mode="json")
+        if state == "tampered":
+            config["fixed_route_program_upgrade"]["previous_installation_sha256"] = "0" * 64
+    service.settings.client_gateway_enabled = True
+    if state == "tampered":
+        with pytest.raises(ValueError, match="MODEL_PROGRAM_UPGRADE_BINDING_CHANGED"):
+            service.catalog({"id": uuid4(), "selection": selected}, identity, fresh=True)
+    else:
+        data = service.catalog({"id": uuid4(), "selection": selected}, identity, fresh=True)
+        assert (str(router["id"]) in data["models"]) is (state == "registered")
+    gateway = gateway_identity().model_copy(update={
+        "user_id": UUID(identity.id), "person_id": identity.effective_user_id,
+        "application_id": UUID(selected["application_id"]),
+        "gateway_profile_id": UUID(selected["gateway_id"]),
+    })
+    authorization = GatewayUserGrantState(
+        identity=gateway, active=True, expires_at=datetime.now(UTC) + timedelta(seconds=90),
+    )
+    grant = {
+        "user_id": gateway.user_id, "email": identity.email, "role": identity.role,
+        "application_id": gateway.application_id,
+        "source_subscription_id": UUID(selected["subscription_id"]),
+        "gateway_profile_id": gateway.gateway_profile_id,
+        "authorization_kind": "platform_default",
+    }
+    with (
+        patch("turnstile_core.services.client_gateway_authorization.directory_store"),
+        patch("turnstile_core.services.client_gateway_authorization.catalog_for"),
+        patch("turnstile_core.services.client_gateway_authorization.gateway_user_authorization",
+              return_value=authorization),
+    ):
+        if state == "tampered":
+            with pytest.raises(ValueError, match="MODEL_PROGRAM_UPGRADE_BINDING_CHANGED"):
+                resolve_gateway_user_authorization(
+                    grant, repo, Settings(database_url="postgresql:///isolated"),
+                )
+        else:
+            projected, _ = resolve_gateway_user_authorization(
+                grant, repo, Settings(database_url="postgresql:///isolated"),
+            )
+            assert projected.router_allowed_models == (
+                (str(router["id"]),) if state == "registered" else ()
+            )
+            assert (str(router["id"]) in projected.role_allowed_models) is (state == "registered")
+    assert publication["resource_manifest"]["fixed_route_program"] == original.model_dump(
+        mode="json",
+    )
+
+
+@pytest.mark.parametrize("runtime_format,published_format,expected_profile", [
+    ("openai_chat", "openai_chat", "openai-v1"),
+    ("anthropic_messages", "openai_chat", "openai-v1"),
+    ("openai_chat", "anthropic_messages", "anthropic-messages"),
+    ("openai_responses", None, None),
+])
+def test_personal_router_protocol_uses_the_published_operation_not_its_name(
+    runtime_format: str, published_format: str | None, expected_profile: str | None,
+) -> None:
+    from tests.platform.api.test_model_router_api import valid_definition
+    from turnstile_core.domain.model_router import ModelRouter
+    from turnstile_core.integrations.router_table_projection import (
+        build_router_table_document,
+        published_router_bindings,
+    )
+
+    service, repo, identity = client_service()
+    selected = service.default_subscription(identity)
+    model = next(row for row in repo.models if str(row["id"]) == selected["models"][0]["model_id"])
+    model.update(
+        model_key="claude-compatible", display_name="Claude compatible", family_key="claude",
+    )
+    runtime = next(row for row in repo.runtimes if row["id"] == model["runtime_id"])
+    runtime.update(runtime_kind="openai_compatible", config={
+        "api_format": runtime_format, "control_plane_managed": True,
+        "path": "/chat/completions", "backend_path": "/openai/v1/chat/completions",
+    })
+    provider = next(row for row in repo.providers if row["id"] == model["provider_id"])
+    provider.update(
+        provider_kind="openai_compatible", endpoint_url="https://compatible.example.test",
+    )
+    publication = repo.gateway_publications[0]
+    publication["desired_spec"]["discovery_models"] = [{"id": model["model_key"]}]
+    if published_format is not None:
+        publication["desired_spec"]["bindings"] = [{
+            "model": {"model_key": model["model_key"]}, "api_format": published_format,
+            "provider_kind": provider["provider_kind"], "runtime_kind": runtime["runtime_kind"],
+            "runtime_config": {}, "routing_managed": True,
+            "backend_path": "/openai/v1/chat/completions",
+        }]
+    publication["resource_manifest"] = {"fixed_route_program": {
+        "router_enabled": True, "personal_router_enabled": True,
+        "program": {"scope": {"target_id": selected["gateway_id"]}},
+    }}
+    router = repo.create_model_router(UUID(identity.id), identity.effective_user_id, {
+        "name": "Protocol router", "description": "", "definition": valid_definition(model["id"]),
+        "updated_by": identity.effective_user_id,
+    })
+    assert router is not None
+    router_id = UUID(str(router["id"]))
+    published = repo.publish_model_router(router_id, UUID(identity.id), identity.effective_user_id)
+    assert published is not None
+    assert repo.set_model_router_assignment(
+        router_id, identity.effective_user_id, True, "fixture",
+    )
+    document = build_router_table_document(
+        ModelRouter.model_validate(published), repo.registry(),
+        published_bindings=published_router_bindings(publication, selected["gateway_id"]),
+    )
+    if expected_profile is None:
+        assert document is None
+    else:
+        assert document is not None
+        assert document["candidates_by_id"][str(model["id"])]["profile"] == expected_profile
+    repo.user_model_policies[identity.effective_user_id] = {
+        "user_id": identity.effective_user_id, "model_ids": [],
+    }
+    service.settings.client_gateway_enabled = True
+    data = service.catalog({"id": uuid4(), "selection": selected}, identity, fresh=True)
+    assert set(data["models"]) == ({str(router_id)} if expected_profile == "openai-v1" else set())
+
+
 @pytest.mark.parametrize("role", ["owner", "member"])
 def test_user_download_without_personal_budget_denies_before_creating_grant(
     role: Literal["owner", "member"],
