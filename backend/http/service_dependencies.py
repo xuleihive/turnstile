@@ -381,10 +381,12 @@ def anomaly_rule_service(repository: Repository) -> AnomalyRuleService:
 AnomalyRuleServiceDependency = Annotated[AnomalyRuleService, Depends(anomaly_rule_service)]
 
 
-def model_router_service(repository: Repository) -> ModelRouterService:
+def model_router_service(
+    repository: Repository, identity: CurrentSession,
+) -> ModelRouterService:
     settings = get_settings()
     if not settings.ledger_sync_enabled or not settings.ledger_table_endpoint:
-        return ModelRouterService(repository)
+        return ModelRouterService(repository, identity=identity)
     endpoint = settings.ledger_table_endpoint
 
     def project(user_ids: Sequence[str]) -> None:
@@ -392,7 +394,7 @@ def model_router_service(repository: Repository) -> ModelRouterService:
             service = LedgerSyncService(repository, store)
             service.project_model_access(service.model_access(user_ids))
 
-    return ModelRouterService(repository, project)
+    return ModelRouterService(repository, project, identity=identity)
 
 
 ModelRouterServiceDependency = Annotated[
@@ -400,10 +402,12 @@ ModelRouterServiceDependency = Annotated[
 ]
 
 
-def model_router_v3_service(repository: Repository) -> ModelRouterV3Service:
+def model_router_v3_service(
+    repository: Repository, identity: CurrentSession,
+) -> ModelRouterV3Service:
     if not get_settings().model_router_v3_enabled:
         raise HTTPException(status_code=404, detail="Not Found")
-    return ModelRouterV3Service(repository)
+    return ModelRouterV3Service(repository, identity=identity)
 
 
 ModelRouterV3ServiceDependency = Annotated[

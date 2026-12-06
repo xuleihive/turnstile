@@ -1032,7 +1032,9 @@ def test_pool_resubmission_preserves_zero_effect_credential_denial(
 
 def test_fixed_policy_compaction_preserves_xml_strings_and_executable_tokens() -> None:
     expression = ('@{ var url = "https://unit.example.test/a b";\n'
-                  ' // unit comment\n return url + " x"; }')
+                  ' // unit comment\n var n = 2; n += -1;\n'
+                  ' var keep = n > 0 && !false || !true;\n'
+                  ' return url + (n + +n - -n).ToString() + " x"; }')
     spans = expression_token_spans(expression)
     assert all(expression[start:end] == token for token, start, end in spans)
     assert not any(token.startswith("//") for token, _, _ in spans)
@@ -1042,10 +1044,22 @@ def test_fixed_policy_compaction_preserves_xml_strings_and_executable_tokens() -
     source = ElementTree.tostring(root, encoding="unicode")
     compacted = compact_fixed_policy(source)
     assert len(compacted) < len(source)
+    compacted_node = parse_policy(compacted).find("./inbound/set-variable")
+    assert compacted_node is not None
+    compacted_value = compacted_node.attrib["value"]
+    assert "\n" not in compacted_value
+    assert "+ +" in compacted_value and "- -" in compacted_value
     original_digest = component_digest(parse_policy(source), normalize_text_defaults=False)
     compacted_digest = component_digest(parse_policy(compacted), normalize_text_defaults=False)
     assert compacted_digest == original_digest
     assert validate_executable_policy(compacted) == compacted
+    body = ElementTree.SubElement(inbound, "set-body")
+    body.text = "@(2 > 1 ? \"]]>&gt;\" : \"\")"
+    encoded = compact_fixed_policy(ElementTree.tostring(root, encoding="unicode"))
+    decoded = parse_policy(encoded).findtext("./inbound/set-body", "")
+    assert tuple(token for token, _, _ in expression_token_spans(decoded)) == tuple(
+        token for token, _, _ in expression_token_spans(body.text)
+    )
     with pytest.raises(ValueError, match="unbound parameters"):
         validate_executable_policy(
             '<policies><inbound><set-header name="__UNIT__"/></inbound></policies>',

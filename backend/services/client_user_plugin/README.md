@@ -122,6 +122,50 @@ set; an explicit `false` is preserved.
 The Server handles login, device approval, catalog updates and credential refresh.
 Model and image bodies and response streams go directly from Magpie to APIM and
 the existing Observer/provider path. There is no Server inference fallback.
+The catalog includes published native Routers explicitly assigned to the current
+person after the selected gateway has registered its personal-Router program.
+Router creation and publication do not grant implicit invocation access. Platform
+Owners govern all Routers and assign or revoke person access without changing the
+creator or granting direct access to the Router's candidate models. Other managers
+need the explicit `model-router` entitlement and remain creator-scoped.
+Catalogs and live grants resolve the verified registration chain from gateway
+configuration, keeping the original publication immutable.
+Plugin configuration and model enumeration reload the user- and binding-validated
+shared catalog and update a stable model map, so older plugin instances keep
+refreshed Routers through OAuth renewal without changing provider overrides.
+Cold starts validate catalogs before registration, profile synchronization or
+bootstrap persistence; unbound legacy installations use their first authenticated
+catalog fetch.
+Refresh the gateway program before refreshing models in Magpie; a key-only or
+pending gateway upgrade does not advertise unusable Router entries. Routers use
+their UUID as the catalog ID, invocation model and live-grant identity; names are
+display metadata. Renaming a Router or sharing its name with another author or
+a physical model does not change or redirect its identity. Existing subscription
+clients retain their name aliases. UUID lookup rows use a separate storage-key
+namespace, including during publication and deletion. Legacy subscription calls
+keep name-alias priority and can still use a bare UUID when no such name exists.
+
+Routers use Chat Completions, require published candidates and routing models, and retain
+application and role restrictions. Assignment grants the Router, not direct
+access to its candidates. Projection and eligibility use the published binding's
+API format and the shared gateway protocol resolver, never the model's name.
+Unsupported native operations and definitions are omitted. Router prices remain
+unknown because execution is billed at the selected physical model's rates.
+Live user grants list eligible Router UUIDs separately from physical model roles.
+Router admission uses verified in-process state. Decision requests carry a
+short-lived, request-bound proof signed with the gateway's existing Observer
+secret; caller-supplied routing headers cannot grant model access. Personal
+admission checks the Router assignment while application admission checks the
+physical model being called. Existing subscription-only clients keep their path.
+User gateway policy version 2 reuses canonical request-model attribution and
+immutable selected-route metadata instead of duplicating a physical-model cache.
+Version 1 authentication is fully verified before its upgrade; the revision
+does not relax JWT, live-grant or model-admission checks.
+New programs reserve 32 KiB within APIM's 512 KiB policy limit. Upgrades of
+existing programs retain the original 512 KiB limit so subsequent features can
+use that reserve. All parent and operation artifacts remain verified.
+XML/expression compaction preserves executable tokens and string contents;
+refreshing an unchanged program is idempotent.
 With valid cached credentials, blocking access to the Server does not prevent
 dispatch; an expired credential still needs the ordinary control-plane refresh.
 

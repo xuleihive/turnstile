@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import re
 from collections.abc import Sequence
+from copy import deepcopy
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -11,7 +12,13 @@ from xml.etree import ElementTree as ET
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
 
 from ..domain.client_gateway import gateway_token_audience
-from .apim_policy_components import component_digest, parse_policy, serialize_policy
+from .apim_policy_components import (
+    component_digest,
+    expression_token_spans,
+    expression_tokens,
+    parse_policy,
+    serialize_policy,
+)
 from .budget_delegation_headers import DELEGATION_ENCODING_HEADER, delegation_metadata_variable
 
 _IDENTITY_HEADERS = {
@@ -45,6 +52,28 @@ GATEWAY_USER_TOKEN_INVALID = (
     '@(((Jwt)context.Variables["budgetDelegationToken"]).Algorithm != "RS256"'
     ' || ((Jwt)context.Variables["budgetDelegationToken"]).Type != "at+jwt")'
 )
+
+GATEWAY_USER_PHYSICAL_MODEL = '''@{
+    try {
+        var model = context.Request.Body.As<JObject>(true)["model"];
+        return model?.Type == JTokenType.String ? (string)model : "";
+    } catch { return ""; }
+}'''
+
+_APPLICATION_MODEL_PREFIX = '''@{
+    if ((bool)context.Variables["gatewayUserPresented"]) {
+        return ((string)context.Variables["selectedBudgetModelKey"]).Trim().ToLowerInvariant();
+    }
+'''
+
+
+def _without_application_model_prefix(value: str) -> str:
+    prefix = expression_tokens(_APPLICATION_MODEL_PREFIX)
+    tokens = expression_token_spans(value)
+    if tuple(token for token, _, _ in tokens[:len(prefix)]) == prefix:
+        return "@{" + value[tokens[len(prefix) - 1][2]:]
+    return value
+
 
 GATEWAY_USER_BODY = '''@{
     try {
@@ -251,7 +280,7 @@ def compose_gateway_user_policy(
         raise ValueError(
             "User gateway authorization requires existing model availability admission",
         )
-    version = ET.Element("set-variable", {"name": "gatewayUserPolicyVersion", "value": "@(1)"})
+    version = ET.Element("set-variable", {"name": "gatewayUserPolicyVersion", "value": "@(2)"})
     selected = ET.Element("set-variable", {
         "name": "gatewayUserPresented", "value": GATEWAY_USER_SUBSCRIPTION,
     })
@@ -260,6 +289,16 @@ def compose_gateway_user_policy(
         '@((bool)context.Variables["gatewayUserPresented"])'
     )})
     branch.extend(gateway_user_authentication(issuer, gateway_profile_id, public_keys))
+    _header(branch, "x-model-id", (
+        '@(context.Variables.GetValueOrDefault<string>("gatewayUserRouterModel", ""))'
+    ))
+    ET.SubElement(branch, "set-header", {"name": "x-hive-model", "exists-action": "delete"})
+    application_model = root.find(".//set-variable[@name='applicationRequestedModel']")
+    if application_model is None or not application_model.get("value", "").startswith("@{"):
+        raise ValueError("User gateway authorization requires application model admission")
+    application_model.set(
+        "value", _APPLICATION_MODEL_PREFIX + application_model.attrib["value"][2:],
+    )
     grant_guard = ET.Element("choose")
     grant_branch = ET.SubElement(grant_guard, "when", {"condition": (
         '@((bool)context.Variables["gatewayUserPresented"])'
@@ -362,7 +401,7 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
         return source, None
     inbound = root.find("inbound")
     if (inbound is None or len(markers) != 1 or markers[0] not in list(inbound)
-        or markers[0].get("value") != "@(1)"):
+        or markers[0].get("value") not in {"@(1)", "@(2)"}):
         raise ValueError("User gateway policy marker changed")
     digest = component_digest(root)
     position = list(inbound).index(markers[0])
@@ -401,15 +440,24 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
     parents[grant_guard].remove(grant_guard)
     for node in nodes:
         inbound.remove(node)
+    application_model = root.find(".//set-variable[@name='applicationRequestedModel']")
+    if application_model is not None:
+        application_model.set(
+            "value", _without_application_model_prefix(application_model.attrib["value"]),
+        )
     original_snapshots = {}
     for header, name in _NAME_SNAPSHOTS.items():
         snapshot = inbound.find(f"set-variable[@name='{name}']")
         if snapshot is not None:
             original_snapshots[name] = snapshot.attrib["value"]
-            if snapshot.attrib["value"] == _name_snapshot(header):
+            if expression_tokens(snapshot.attrib["value"]) == expression_tokens(
+                _name_snapshot(header),
+            ):
                 snapshot.set("value", '@(context.Request.Headers.GetValueOrDefault('
                              f'"{header}", "unattributed"))')
-            elif snapshot.attrib["value"] == _name_snapshot(header, True):
+            elif expression_tokens(snapshot.attrib["value"]) == expression_tokens(
+                _name_snapshot(header, True),
+            ):
                 snapshot.set("value", '@(context.Variables.GetValueOrDefault<string>("'
                              + delegation_metadata_variable(header)
                              + '", context.Request.Headers.GetValueOrDefault('
@@ -418,16 +466,67 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
     rebuilt = compose_gateway_user_policy(base, **configuration)
     if component_digest(parse_policy(rebuilt)) != digest:
         legacy = parse_policy(rebuilt)
+        legacy_marker = legacy.find(".//set-variable[@name='gatewayUserPolicyVersion']")
+        assert legacy_marker is not None
+        legacy_marker.set("value", "@(1)")
         branch = legacy.find("./inbound/choose/when/validate-jwt/..")
         assert branch is not None
-        for header, name in _NAME_SNAPSHOTS.items():
-            value = branch.find(f"set-header[@name='{header}']/value")
-            assert value is not None
-            value.text = ('@(((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
-                          f'GetValueOrDefault("{_IDENTITY_HEADERS[header]}", ""))')
-            snapshot = legacy.find(f"./inbound/set-variable[@name='{name}']")
-            if snapshot is not None:
-                snapshot.set("value", original_snapshots[name])
-        if component_digest(legacy) != digest:
+        for node in list(branch):
+            if (node.tag == "set-variable" and node.get("name") == "gatewayUserPhysicalModel"
+                or node.tag == "set-header" and node.get("name") in {"x-model-id", "x-hive-model"}):
+                branch.remove(node)
+        application_model = legacy.find(".//set-variable[@name='applicationRequestedModel']")
+        if application_model is not None:
+            application_model.set(
+                "value", _without_application_model_prefix(application_model.attrib["value"]),
+            )
+        verified = False
+        for candidate in (parse_policy(rebuilt), legacy):
+            if component_digest(candidate) == digest:
+                verified = True
+                break
+            branch = candidate.find("./inbound/choose/when/validate-jwt/..")
+            assert branch is not None
+            for header, name in _NAME_SNAPSHOTS.items():
+                value = branch.find(f"set-header[@name='{header}']/value")
+                assert value is not None
+                value.text = ('@(((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
+                              f'GetValueOrDefault("{_IDENTITY_HEADERS[header]}", ""))')
+                snapshot = candidate.find(f"./inbound/set-variable[@name='{name}']")
+                if snapshot is not None:
+                    snapshot.set("value", original_snapshots[name])
+            if component_digest(candidate) == digest:
+                verified = True
+                break
+        if not verified:
             raise ValueError("User gateway authentication integrity changed")
     return base, configuration
+
+
+def gateway_user_router_guard(
+    source: str | None, gateway_profile_id: str,
+) -> ET.Element | None:
+    if source is None:
+        return None
+    _, configuration = split_verified_gateway_user_policy(source)
+    if configuration is None:
+        return None
+    if str(configuration["gateway_profile_id"]) != gateway_profile_id:
+        raise ValueError("Router user authorization belongs to another gateway")
+    root = parse_policy(source)
+    validator = root.find(
+        ".//validate-jwt[@output-token-variable-name='budgetDelegationToken']",
+    )
+    assert validator is not None
+    parents = {child: owner for owner in root.iter() for child in owner}
+    authentication = parents[validator]
+    marker = root.find(".//set-variable[@name='gatewayUserPolicyVersion']")
+    if marker is None or marker.get("value") != "@(2)":
+        return None
+    grant = root.find(".//set-variable[@name='gatewayUserGrantAllowed']")
+    assert grant is not None
+    stage = ET.Element("choose")
+    branch = ET.SubElement(stage, "when", {"condition": GATEWAY_USER_SUBSCRIPTION})
+    branch.extend(deepcopy(node) for node in list(authentication)[:2])
+    branch.extend(deepcopy(node) for node in list(parents[grant])[:3])
+    return stage

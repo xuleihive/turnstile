@@ -39,6 +39,14 @@ def require_menu_access(request: Request, identity: SessionIdentity) -> None:
     choices: tuple[str, ...] = ()
     if path.startswith("/api/v1/permission-management"):
         choices = ("permission-management",)
+    elif path.startswith("/api/v1/model-router-specs"):
+        choices = ("model-router",)
+    elif path.startswith("/api/v1/model-routers"):
+        choices = ("model-router", "finops-invoke") if (
+            request.method == "GET" and path.rstrip("/") in {
+                "/api/v1/model-routers/assigned", "/api/v1/model-routers/catalog",
+            }
+        ) else ("model-router",)
     elif path.startswith(("/api/v1/directory", "/api/v1/organization-management")):
         choices = ("organization-management",)
     elif path.startswith("/api/v1/budgets"):

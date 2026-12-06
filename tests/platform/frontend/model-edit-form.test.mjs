@@ -401,13 +401,13 @@ function catalogResponse(overrides = {}) {
   }
 }
 
-function priceSourceHarness(response, model = savedModel(), api = {}) {
+function priceSourceHarness(response, model = savedModel(), api = {}, source = "azure_retail") {
   const slots = []
   const effects = []
   const pending = []
   let cursor = 0
   let effectCursor = 0
-  let draft = { ...createModelEditDraft(model), priceSource: "azure_retail" }
+  let draft = { ...createModelEditDraft(model), priceSource: source }
   const imports = {
     react: {
       useState(initial) {
@@ -434,6 +434,9 @@ function priceSourceHarness(response, model = savedModel(), api = {}) {
     },
     "react/jsx-runtime": frontendRequire("react/jsx-runtime"),
     "./model-edit-form": modelEditForm,
+    "./public-model-pricing": {
+      PublicModelPricing: props => props.renderPricing(response),
+    },
     "../../data-sources/apim/api": { dataSource: { priceCatalogOptions: async () => response, ...api } },
     "../../locales/index": { useLocale: () => ({ locale: "zh-CN" }), translateForLocale: async text => text },
   }
@@ -456,6 +459,39 @@ function priceSourceHarness(response, model = savedModel(), api = {}) {
     async flush() { await Promise.resolve(); await Promise.resolve(); return render() },
   }
 }
+
+test("models.dev uses the Azure price grid with reference, discount and proposed rates", () => {
+  const preview = {
+    status: "matched",
+    list_prices: { input: 3, output: 15, cached: 0.3, cache_write: 3 },
+    effective_prices: { input: 2.7, output: 13.5, cached: 0.27, cache_write: 2.7 },
+    effective_discount_percent: 90,
+  }
+  const harness = priceSourceHarness(preview, savedModel({
+    price_source: "models_dev", price_reference: "models_dev:moonshotai/kimi-k3",
+  }), {}, "models_dev")
+  const table = harness.find(node => node.props?.className === "model-price-grid")
+  assert.equal(table.props["aria-label"], "拟采用计费价")
+  const rows = harness.all().filter(node => node.props?.className === "model-price-grid-row")
+  assert.deepEqual(JSON.parse(JSON.stringify(rows.map(row =>
+    row.props.children.map(cell => cell.props.children)))), [
+    ["输入", "$3.00", "90%", "$2.70"],
+    ["输出", "$15.00", "90%", "$13.50"],
+    ["缓存读取", "$0.3000", "90%", "$0.2700"],
+    ["缓存写入", "$3.00", "90%", "$2.70"],
+  ])
+})
+
+test("models.dev does not duplicate its rate grid as disabled editor inputs", () => {
+  const publicView = editorHarness(savedModel({
+    price_source: "models_dev", price_reference: "models_dev:moonshotai/kimi-k3",
+  }))
+  assert.ok(publicView.find(node => node.props?.id === "unit-editor-context"))
+  for (const field of ["input", "output", "cache-read", "cache-write"]) {
+    assert.equal(publicView.find(node => node.props?.id === `unit-editor-${field}`), undefined)
+    assert.ok(editorHarness(savedModel()).find(node => node.props?.id === `unit-editor-${field}`))
+  }
+})
 
 for (const complete of [false, undefined]) {
   test(`an incomplete catalog (${complete}) cannot replace the model's typed prices`, async () => {

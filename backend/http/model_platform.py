@@ -1941,7 +1941,7 @@ def list_gateway_models(
         str(http_request.headers.get("x-user-id") or "").strip()
         if identity.role == "owner"
         else ""
-    ) or identity.email
+    ) or identity.effective_user_id
     allowed_models = (
         set(identity.allowed_model_ids)
         if identity.allowed_model_ids is not None
@@ -2039,7 +2039,7 @@ def chat_completions(
         ).strip()
         if identity.role == "owner"
         else ""
-    ) or identity.email
+    ) or identity.effective_user_id
     user_entry = next(
         (u for u in catalog.users if u.id.casefold() == requested_user.casefold()),
         None,

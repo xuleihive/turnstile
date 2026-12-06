@@ -2145,7 +2145,9 @@ export type PricePreviewResponse = {
   status: "matched" | "unmapped" | "ambiguous" | "stale" | "unsupported" | "deferred"
   match: PriceMatch | null
   context_window: number | null
+  list_prices?: { input: number | null; output: number | null; cached: number | null; cache_write: number | null } | null
   effective_prices: { input: number | null; output: number | null; cached: number | null; cache_write: number | null } | null
+  effective_discount_percent?: number | null
   entry_digest: string | null
   warnings: string[]
   candidates: PriceMatch[]

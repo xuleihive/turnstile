@@ -11,6 +11,7 @@ import type {
   PriceSource,
   PriceSyncStatus,
   PricePreviewRequest,
+  PricePreviewResponse,
 } from "../../data-sources/apim/types"
 import { ModelBrandLogo } from "../brand-logos"
 import { Button } from "../ui/button"
@@ -388,7 +389,7 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
     </div>
     {!following && manualFromCatalog && <p className="publication-form-note">已保留切换前的单价，保存后按手动价格计费，不再跟随官方价更新。</p>}
 
-    {draft.priceSource === "models_dev" && <>
+    {draft.priceSource === "models_dev" &&
       <PublicModelPricing
         key={JSON.stringify(publicRequest ?? { model_id: model?.id })}
         request={publicRequest ?? { model_id: model?.id,
@@ -397,9 +398,15 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
         onChange={updater => setDraft(current => ({
           ...current, ...updater({ ...current, contextWindow: current.contextWindow ?? "" }),
         }))}
-        busy={busy} />
-      <DiscountField draft={draft} setDraft={setDraft} busy={busy} connectionDiscount={connectionDiscount} />
-    </>}
+        busy={busy}
+        renderPricing={preview => <>
+          <DiscountField draft={draft} setDraft={setDraft} busy={busy} connectionDiscount={connectionDiscount} />
+          <PriceArithmetic model={model} draft={draft} setDraft={setDraft} busy={busy}
+            percent={preview?.status === "matched" && preview.effective_discount_percent !== undefined
+              ? preview.effective_discount_percent : discount.percent}
+            option={null} otherMeters={[]} imageGeneration={imageGeneration} decision={decision}
+            preview={preview} />
+        </>} />}
 
     {following && <div className="model-price-follow">
       <div className="model-price-catalog-fields">
@@ -804,7 +811,7 @@ function ContextPriceTable({ pricing, percent }: {
 
 const priceArithmeticColumnMinWidths = [120, 100, 80, 120] as const
 
-function PriceArithmetic<Draft extends ModelPriceDraft>({ model, draft, setDraft, busy, percent, option, otherMeters, imageGeneration, decision, refreshAction }: {
+function PriceArithmetic<Draft extends ModelPriceDraft>({ model, draft, setDraft, busy, percent, option, otherMeters, imageGeneration, decision, refreshAction, preview }: {
   model?: ManagedModel
   draft: Draft
   setDraft: (updater: (current: Draft) => Draft) => void
@@ -815,10 +822,18 @@ function PriceArithmetic<Draft extends ModelPriceDraft>({ model, draft, setDraft
   imageGeneration: boolean
   decision: boolean
   refreshAction?: ReactNode
+  preview?: PricePreviewResponse | null
 }) {
   // A freshly picked option wins over the last sync, so the list price and the charged rate in
   // each row always come from the same place and the multiplication reads true.
-  const list = option !== null ? {
+  const previewList = preview?.status === "matched" ? preview.list_prices : null
+  const previewRates = preview?.status === "matched" ? preview.effective_prices : null
+  const list = previewList ? {
+    input: previewList.input,
+    output: previewList.output,
+    cached: previewList.cached,
+    cacheWrite: previewList.cache_write,
+  } : option !== null ? {
     input: option.input_per_million,
     output: option.output_per_million,
     cached: option.cached_per_million,
@@ -829,7 +844,12 @@ function PriceArithmetic<Draft extends ModelPriceDraft>({ model, draft, setDraft
     cached: model?.list_cached_cost_per_million ?? null,
     cacheWrite: model?.list_cache_write_cost_per_million ?? null,
   }
-  const charged = {
+  const charged = previewRates ? {
+    input: previewRates.input,
+    output: previewRates.output,
+    cached: previewRates.cached,
+    cacheWrite: previewRates.cache_write,
+  } : {
     input: draft.inputPrice ? Number(draft.inputPrice) : null,
     output: draft.outputPrice ? Number(draft.outputPrice) : null,
     cached: draft.cacheReadPrice ? Number(draft.cacheReadPrice) : null,

@@ -928,9 +928,6 @@ class LedgerSyncService:
                 r_id = str(r_row["id"]).strip().lower()
                 token = f"router:{r_id}"
                 users_for_router: set[str] = set()
-                creator = str(r_row.get("created_by") or "").strip()
-                if creator:
-                    users_for_router.add(creator)
                 if callable(list_assignees):
                     for assignee in list_assignees(UUID(str(r_row["id"]))):
                         if str(assignee).strip():

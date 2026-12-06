@@ -305,8 +305,9 @@ def test_program_refresh_adopts_the_current_model_assignment_denial(tier: str) -
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+@pytest.mark.parametrize("personal_router", [False, True])
 def test_program_refresh_adopts_scoped_user_gateway_authorization(
-    monkeypatch: pytest.MonkeyPatch, tier: str,
+    monkeypatch: pytest.MonkeyPatch, tier: str, personal_router: bool,
 ) -> None:
     from turnstile_core.integrations.apim_model_availability import compose_availability_parent
     from turnstile_core.integrations.apim_onboarding_policy import _render_onboarding_parent
@@ -328,9 +329,18 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
         plan.request, configuration, template,
         self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
     )
+    canonical_base = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+    if personal_router:
+        installed = compile_fixed_route_program(
+            _render_onboarding_parent(plan.request, configuration, canonical_base),
+            installed.binding.model_copy(update={"observer_key_named_value": "unit-observer-key"}),
+            canonical_parent=canonical_base,
+        )
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     canonical = compose_gateway_user_policy(
-        compose_availability_parent(onboarding_canonical_parent(template, plan.request.api_id)),
+        canonical_base,
         issuer="https://platform.example.com",
         gateway_profile_id=UUID(installed.binding.scope.target_id),
         public_keys=[gateway_verification_key(private_key, "unit-user-signer")],
@@ -373,7 +383,22 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
     assert repeated.operation_policies == refreshed.operation_policies
     from turnstile_core.integrations import apim_storage_routes as routes
 
-    assert len(refreshed.parent_policy.encode()) <= routes.PLATFORM_POLICY_BYTES
+    assert fresh.binding.personal_router_enabled is personal_router
+    assert refreshed.binding.personal_router_enabled is personal_router
+    assert all(
+        len(policy.encode()) <= routes.MAX_POLICY_BYTES
+        for program in (fresh, refreshed, repeated)
+        for policy in (program.parent_policy, *dict(program.operation_policies).values())
+    )
+    with monkeypatch.context() as reserved:
+        reserved.setattr(routes, "MAX_POLICY_BYTES", len(refreshed.parent_policy.encode()) - 1)
+        retained = upgrade_fixed_pool_program(refreshed.parent_policy, refreshed.binding)
+        assert retained.parent_policy == refreshed.parent_policy
+        with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
+            compile_fixed_route_program(
+                _render_onboarding_parent(plan.request, configuration, canonical),
+                installed.binding, canonical_parent=canonical,
+            )
     with monkeypatch.context() as limited:
         limited.setattr(routes, "PLATFORM_POLICY_BYTES", len(refreshed.parent_policy.encode()) - 1)
         with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):

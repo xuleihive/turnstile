@@ -142,6 +142,7 @@ def installation_record(
         image_limits=binding.image_limits,
         pool_enabled=binding.pool_enabled,
         router_enabled=binding.router_enabled,
+        personal_router_enabled=binding.personal_router_enabled,
         oauth_enabled=binding.oauth_enabled,
         decision_enabled=binding.decision_enabled,
         model_additions_enabled=binding.model_additions_enabled,

@@ -1,5 +1,5 @@
 import { Check, LoaderCircle, RefreshCw, Search } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 
 import { dataSource } from "../../data-sources/apim/api"
 import type { PricePreviewRequest, PricePreviewResponse } from "../../data-sources/apim/types"
@@ -19,11 +19,12 @@ export function emptyPricingDraft(): PricingDraft {
   }
 }
 
-export function PublicModelPricing({ request, draft, onChange, busy }: {
+export function PublicModelPricing({ request, draft, onChange, busy, renderPricing }: {
   request: PricePreviewRequest
   draft: PricingDraft
   onChange: (updater: (value: PricingDraft) => PricingDraft) => void
   busy: boolean
+  renderPricing: (preview: PricePreviewResponse | null) => ReactNode
 }) {
   const [preview, setPreview] = useState<PricePreviewResponse | null>(null)
   const [pendingContext, setPendingContext] = useState<number | null>(null)
@@ -40,14 +41,6 @@ export function PublicModelPricing({ request, draft, onChange, busy }: {
     price_discount_percent: draft.discountPercent.trim() ? Number(draft.discountPercent) : null,
     refresh: action.refresh, rematch: action.rematch && !action.reference,
   })
-  const rates = preview?.status === "matched" ? preview.effective_prices : null
-  const image = request.operation === "image_generation"
-  const rows: Array<[string, string, number | null]> = rates ? [
-    ["input", image ? "文字输入单价" : "输入", rates.input],
-    ["output", image ? "图像输出单价" : "输出", rates.output],
-    ["cached", image ? "缓存文字单价" : "缓存读取", rates.cached],
-    ...(!image ? [["cache_write", "缓存写入", rates.cache_write] as [string, string, number | null]] : []),
-  ] : []
 
   useEffect(() => {
     const token = ++generation.current
@@ -107,14 +100,14 @@ export function PublicModelPricing({ request, draft, onChange, busy }: {
 
   return <div className="model-price-follow" aria-busy={loading}>
     <div className="public-price-actions">
-      <Button type="button" size="sm" variant="secondary" title="重新同步定价"
+      <Button type="button" size="sm" variant="ghost" title="重新同步定价"
         disabled={busy || loading} onClick={() => setAction(current => ({
           sequence: current.sequence + 1, refresh: true, rematch: false, reference: "",
         }))}>
         {loading ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
         {loading ? "正在同步" : "同步定价"}
       </Button>
-      <Button type="button" size="icon" variant="ghost" title="重新匹配模型"
+      <Button type="button" size="icon-sm" variant="ghost" title="重新匹配模型"
         aria-label="重新匹配模型" disabled={busy || loading}
         onClick={() => setAction(current => ({
           sequence: current.sequence + 1, refresh: true, rematch: true, reference: "",
@@ -125,16 +118,7 @@ export function PublicModelPricing({ request, draft, onChange, busy }: {
       <small data-no-localize>{preview.match.provider_id} / {preview.match.model_id}</small>
       <small>{preview.match.method === "ai" ? "默认模型辅助匹配" : "目录匹配"}</small>
     </div>}
-    {rates && !request.model_id && <div className="public-price-readout">
-      <span className="model-editor-unit" data-no-localize>USD / 1M Tokens</span>
-      <dl className="public-price-rates" aria-label="实际单价">
-      {rows.map(([bucket, label, value]) => <div key={bucket} data-price-bucket={bucket}>
-        <dt>{label}</dt>
-        <dd data-no-localize data-value={value ?? ""}>{value === null ? "\u2014"
-          : value.toLocaleString("en-US", { maximumFractionDigits: 8 })}</dd>
-      </div>)}
-      </dl>
-    </div>}
+    {renderPricing(preview)}
     {pendingContext !== null && pendingContext.toString() !== draft.contextWindow && (
       <div className="public-price-context">
         <span>目录上下文 <b data-no-localize>{pendingContext.toLocaleString()}</b></span>

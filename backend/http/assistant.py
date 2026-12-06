@@ -96,13 +96,13 @@ def confirm_assistant_router_proposal(
         validation = router_service.validate_definition(
             write.definition,
             available_model_ids=set(
-                router_service.catalog(identity.email, identity.role).model_ids
+                router_service.catalog(identity.effective_user_id, identity.role).model_ids
             ),
         )
         existing = next(
             (
                 router
-                for router in router_service.list(owner_id).items
+                for router in router_service.list(owner_id, owned_only=True).items
                 if router.status == "draft"
                 and router.name.casefold() == write.name.casefold()
                 and router.description == write.description
