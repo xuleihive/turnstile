@@ -191,7 +191,9 @@ def application_access_service(repository: Repository) -> ApplicationAccessServi
             ]
             return service.project_application_model_access(policies)
 
-    def read_execution_budget(application_id: UUID, period_start: date) -> dict[str, Any] | None:
+    def read_execution_budget(
+        application_id: UUID, period_start: date, include_counts: bool,
+    ) -> dict[str, Any] | None:
         if (not isinstance(repository, BudgetStatusRepository)
             or not isinstance(repository, BudgetScopeRepository)
             or not settings.ledger_table_endpoint):
@@ -207,7 +209,7 @@ def application_access_service(repository: Repository) -> ApplicationAccessServi
         with AtomicTableLedger(
             settings.ledger_table_endpoint, settings.ledger_table_name, timeout=2,
         ) as store:
-            return execution_budget_view(repository, store, scope)
+            return execution_budget_view(repository, store, scope, include_counts=include_counts)
     key_settings_available = all(
         (
             settings.azure_subscription_id,

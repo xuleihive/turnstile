@@ -84,7 +84,7 @@ class ApplicationAccessService:
         key_client_resolver: ApimSubscriptionKeyClientResolver | None = None,
         default_token_limit: int = 100_000,
         default_tokens_per_minute: int = 100_000,
-        read_execution_budget: Callable[[UUID, date], Mapping[str, Any] | None] | None = None,
+        read_execution_budget: Callable[[UUID, date, bool], Mapping[str, Any] | None] | None = None,
         project_rate_limit: Callable[[UUID], int | None] | None = None,
         read_rate_limit: Callable[[UUID], int | None] | None = None,
         project_organization: Callable[[UUID], int] | None = None,
@@ -207,7 +207,7 @@ class ApplicationAccessService:
             raise ControlPlaneNotFoundError("Application not found")
         summary = self._summaries([row], period_start, period_end)[0]
         if summary.budget is not None and self._read_execution_budget is not None:
-            execution = self._read_execution_budget(application_id, period_start)
+            execution = self._read_execution_budget(application_id, period_start, True)
             if execution is not None:
                 updated_budget = GatewayApplicationBudget.model_validate({
                     **summary.budget.model_dump(), **execution,
@@ -476,7 +476,7 @@ class ApplicationAccessService:
             else request.budget_mode
         )
         if request.budget_mode == "usd" or switching_mode:
-            execution = (self._read_execution_budget(application_id, period_start)
+            execution = (self._read_execution_budget(application_id, period_start, False)
                          if self._read_execution_budget is not None else None)
             if request.budget_mode == "usd" and (
                 execution is None or execution.get("ledger_status") != "current"

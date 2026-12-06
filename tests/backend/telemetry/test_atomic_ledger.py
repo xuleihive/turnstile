@@ -27,6 +27,7 @@ from turnstile_core.domain.ledger import (
     BudgetReservationResolutionWrite,
     LedgerAdmissionDenied,
     LedgerAdmissionReceipt,
+    LedgerAttempt,
     LedgerAttemptIdentity,
     LedgerCharge,
     LedgerPolicyUpdate,
@@ -899,6 +900,229 @@ def test_execution_balance_does_not_fall_back_to_legacy_for_wrong_epoch() -> Non
     result = execution_budget_view(repository, ledger, SCOPE)
     assert result is not None
     assert result["ledger_status"] == "unavailable" and result["available_tokens"] is None
+
+
+@pytest.mark.parametrize("mode", ["tokens", "usd"])
+@pytest.mark.parametrize("inventory", ["empty", "attempts", "unavailable", "foreign"])
+def test_execution_budget_counts_use_actual_attempts_and_preserve_verified_balances(
+    mode: Literal["tokens", "usd"], inventory: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scope = LedgerScope(
+        scope_type="application", scope_id=str(UUID(int=80)), period_start=SCOPE.period_start,
+    )
+    current = summary(
+        budget_mode=mode, usd_limit=Decimal("1") if mode == "usd" else None, scope=scope,
+        active_reserved_tokens=3 if mode == "tokens" and inventory == "attempts" else 0,
+        upper_bound_tokens=1 if mode == "tokens" and inventory == "attempts" else 0,
+    )
+    rows = [{"PartitionKey": scope.partition, "RowKey": "S", "Document": current.model_dump_json()}]
+    model_id = UUID(int=81)
+    price = BudgetPriceProjection.create(model_id, ModelPrice(
+        input_price_per_million=0, cached_price_per_million=0,
+        cache_write_price_per_million=0, output_price_per_million=0,
+    ), NOW)
+    if inventory in {"attempts", "foreign"}:
+        for index, state in enumerate(
+            ("reserved", "dispatching", "uncertain", "upper_bound", "cancelled", "settled"),
+        ):
+            attempt = LedgerAttempt.model_validate({
+                "identity": identity(str(index), scope=scope, model_id=str(model_id)),
+                "epoch": TARGET if inventory == "foreign" else EPOCH,
+                "state": state, "reserved_tokens": 1, "updated_at": NOW,
+                **({"budget_mode": "usd", "reserved_usd": Decimal(0), "price_snapshot": price}
+                   if mode == "usd" else {}),
+                **({"actual_tokens": 0, "evidence_revision": 1, "evidence_key": "unit",
+                    **({"actual_usd": Decimal(0)} if mode == "usd" else {})}
+                   if state == "settled" else {}),
+            })
+            rows.append({"PartitionKey": scope.partition, "RowKey": attempt.identity.row_key,
+                         "Document": attempt.model_dump_json()})
+        request = identity("released", scope=scope, model_id=str(model_id))
+        reserved_usd = Decimal(0) if mode == "usd" else None
+        price_snapshot = price if mode == "usd" else None
+        reserved_summary, reserved = reserve_ledger(
+            current, request, 1, NOW, reserved_usd=reserved_usd, price_snapshot=price_snapshot,
+        )
+        approval = BudgetReservationResolution(
+            id=UUID(int=82), receipt=LedgerAdmissionReceipt(
+                identity=request, epoch=EPOCH, reserved_tokens=1, budget_mode=mode,
+                reserved_usd=reserved_usd, price_snapshot=price_snapshot,
+            ), actor="unit-owner", reason="provider_result_unavailable",
+            evidence_sha256="a" * 64, approved_at=NOW,
+        )
+        _, released = resolve_ledger(
+            reserved_summary, reserved, approval.model_dump(mode="json"), NOW,
+        )
+        rows.append({"RowKey": released.identity.row_key, "Document": released.model_dump_json()})
+    attempt_rows = sorted(
+        (row for row in rows if row["RowKey"].startswith("A|")), key=lambda row: row["RowKey"],
+    )
+
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.method == "GET"
+        if "RowKey='S'" in str(request.url):
+            return httpx.Response(
+                200, headers={"ETag": '"summary"'}, json={"Document": current.model_dump_json()},
+            )
+        assert request.url.params["$filter"] == (
+            f"PartitionKey eq '{scope.partition}' and RowKey ge 'A|' and RowKey lt 'B'"
+        )
+        assert request.url.params["$select"] == "RowKey,Document"
+        if inventory == "unavailable":
+            return httpx.Response(503)
+        offset = 2 if request.url.params.get("NextPartitionKey") else 0
+        return httpx.Response(
+            200, json={"value": attempt_rows[offset:] if offset else attempt_rows[:2]},
+            headers={"x-ms-continuation-NextPartitionKey": scope.partition,
+                     "x-ms-continuation-NextRowKey": "next"}
+            if len(attempt_rows) > 2 and not offset else {},
+        )
+
+    repository = Mock()
+    repository.budget_execution_status.return_value = {
+        "state": "active", "epoch": EPOCH, "policy_revision": 0,
+    }
+    token = Mock()
+    token.token.return_value = "unit-only"
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        store = AtomicTableLedger("https://ledger.example", "Unit", token, client)
+        result = execution_budget_view(repository, store, scope)
+    assert result is not None and result["ledger_status"] == "current"
+    balance_field = "available_tokens" if mode == "tokens" else "remaining_usd"
+    expected_balance = 996 if inventory == "attempts" else 1000
+    assert result[balance_field] == (expected_balance if mode == "tokens" else Decimal("1"))
+    expected = (
+        (0, 0) if inventory == "empty" else (3, 1) if inventory == "attempts" else (None, None)
+    )
+    assert (result["pending_reservation_count"], result["finalized_upper_bound_count"]) == expected
+    if inventory in {"unavailable", "foreign"}:
+        assert "Execution reservation counts read failed" in caplog.text
+    if mode == "usd":
+        assert result["pending_reserved_usd"] == result["finalized_upper_bound_usd"] == 0
+    assert len(requests) == (4 if inventory == "attempts" else 3 if inventory == "empty" else 2)
+
+
+def test_execution_balance_read_can_skip_diagnostic_counts() -> None:
+    repository, store = Mock(), Mock(spec=AtomicTableLedger)
+    repository.budget_execution_status.return_value = {
+        "state": "active", "epoch": EPOCH, "policy_revision": 0,
+    }
+    store.read_summary.return_value = summary()
+    result = execution_budget_view(repository, store, SCOPE, include_counts=False)
+    assert result is not None and result["available_tokens"] == 1000
+    assert result["pending_reservation_count"] is None
+    store.read_reservation_counts.assert_not_called()
+    store.read_summary.assert_called_once_with(SCOPE)
+
+
+@pytest.mark.parametrize("mode", ["tokens", "usd"])
+@pytest.mark.parametrize("change", ["reserve", "settle", "epoch", "unavailable"])
+def test_execution_counts_reject_a_changed_or_unreadable_summary(
+    mode: Literal["tokens", "usd"], change: str, caplog: pytest.LogCaptureFixture,
+) -> None:
+    model_id = UUID(int=83)
+    request = identity(model_id=str(model_id))
+    price = BudgetPriceProjection.create(model_id, ModelPrice(
+        input_price_per_million=1, cached_price_per_million=1,
+        cache_write_price_per_million=1, output_price_per_million=1,
+    ), NOW) if mode == "usd" else None
+    initial = summary(budget_mode=mode, usd_limit=Decimal("1") if mode == "usd" else None)
+    reserved, attempt = reserve_ledger(
+        initial, request, 1, NOW, reserved_usd=Decimal("0.01") if mode == "usd" else None,
+        price_snapshot=price,
+    )
+    before, after = initial, reserved
+    if change == "settle":
+        before = reserved
+        after, _ = settle_ledger(reserved, attempt, charge(
+            1, identity=request, budget_mode=mode, price_snapshot=price,
+            actual_usd=Decimal("0.005") if mode == "usd" else None,
+        ), NOW)
+    elif change == "epoch":
+        after = initial.model_copy(update={"epoch": TARGET})
+
+    repository, store = Mock(), Mock(spec=AtomicTableLedger)
+    repository.budget_execution_status.return_value = {
+        "state": "active", "epoch": EPOCH, "policy_revision": 0,
+    }
+    store.read_summary.side_effect = [
+        before, LedgerUnavailable("Summary read failed") if change == "unavailable" else after,
+    ]
+    store.read_reservation_counts.return_value = (0, 0) if change == "settle" else (1, 0)
+    result = execution_budget_view(repository, store, SCOPE)
+
+    assert result is not None and result["ledger_status"] == "current"
+    assert result["ledger_version"] == before.version
+    assert result["pending_reservation_count"] is None
+    assert result["finalized_upper_bound_count"] is None
+    if mode == "tokens":
+        assert result["pending_reserved_tokens"] == (1 if change == "settle" else 0)
+        assert result["available_tokens"] == (999 if change == "settle" else 1000)
+    else:
+        assert result["pending_reserved_usd"] == (Decimal("0.01") if change == "settle" else 0)
+        assert result["remaining_usd"] == (Decimal("0.99") if change == "settle" else Decimal("1"))
+    assert "Execution reservation counts read failed" in caplog.text
+    assert store.read_summary.call_count == 2
+    store.read_reservation_counts.assert_called_once_with(SCOPE, EPOCH)
+
+
+def test_reservation_counts_complete_a_large_terminal_history_without_inventory_limit() -> None:
+    _, reserved = reserve_ledger(summary(), identity(), 1, NOW)
+    rows = sorted([
+        {"RowKey": identity(str(index)).row_key, "Document": reserved.model_copy(update={
+            "identity": identity(str(index)), "state": "cancelled",
+        }).model_dump_json()} for index in range(2001)
+    ], key=lambda row: row["RowKey"])
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        assert request.method == "GET"
+        assert request.url.params["$filter"] == (
+            f"PartitionKey eq '{SCOPE.partition}' and RowKey ge 'A|' and RowKey lt 'B'"
+        )
+        assert request.url.params["$select"] == "RowKey,Document"
+        offset = int(request.url.params.get("NextRowKey", "0"))
+        page = rows[offset:offset + 1000]
+        return httpx.Response(
+            200, json={"value": page},
+            headers={"x-ms-continuation-NextPartitionKey": SCOPE.partition,
+                     "x-ms-continuation-NextRowKey": str(offset + 1000)}
+            if offset + len(page) < len(rows) else {},
+        )
+
+    token = Mock()
+    token.token.return_value = "unit-only"
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        store = AtomicTableLedger("https://ledger.example", "Unit", token, client)
+        assert store.read_reservation_counts(SCOPE, EPOCH) == (0, 0)
+    assert len(calls) == 3
+
+
+def test_reservation_counts_omit_an_absent_continuation_row_key() -> None:
+    _, attempt = reserve_ledger(summary(), identity(), 1, NOW)
+    calls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        assert "NextRowKey" not in request.url.params
+        if len(calls) == 1:
+            return httpx.Response(200, json={"value": []},
+                                  headers={"x-ms-continuation-NextPartitionKey": SCOPE.partition})
+        assert request.url.params["NextPartitionKey"] == SCOPE.partition
+        return httpx.Response(200, json={"value": [{
+            "RowKey": attempt.identity.row_key, "Document": attempt.model_dump_json(),
+        }]})
+
+    token = Mock()
+    token.token.return_value = "unit-only"
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        store = AtomicTableLedger("https://ledger.example", "Unit", token, client)
+        assert store.read_reservation_counts(SCOPE, EPOCH) == (1, 0)
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("budget_mode", ["tokens", "usd"])

@@ -52,9 +52,14 @@ runInNewContext(publicationCode, { exports: publicationExports, require: name =>
   ? frontendRequire(name) : new Proxy({}, { get: (_target, key) => key }) })
 const diagnosticCode = await compile("../../../frontend/src/components/model-management/runtime-diagnostic-dialog.tsx")
 const connectionCode = await compile("../../../frontend/src/components/model-management/connection-dialog.tsx")
-const applicationCode = await compile("../../../frontend/src/pages/applications-page.tsx", ["ApplicationOrganizationDialog", "ApplicationBudgetDialog"])
+const applicationCode = await compile("../../../frontend/src/pages/applications-page.tsx", ["ApplicationOrganizationDialog", "ApplicationBudgetDialog", "ApplicationDetailView"])
 const traceCode = await compile("../../../frontend/src/data-sources/apim/pages/dashboard-page.tsx")
 const invocationCode = await compile("../../../frontend/src/data-sources/apim/pages/dashboard-invocation.tsx")
+const imageCode = await compile("../../../frontend/src/data-sources/apim/pages/image-generation-result.tsx")
+const sharedCode = await compile("../../../frontend/src/data-sources/apim/pages/dashboard-shared.tsx")
+const sharedExports = {}
+runInNewContext(sharedCode, { exports: sharedExports, require: name => name === "../../../locales/index"
+  ? { getIntlLocale: () => "en-US" } : new Proxy({}, { get: (_target, key) => key }) })
 const mobileCode = await compile("../../../frontend/src/hooks/use-mobile.ts")
 const bootstrapCode = await compile("../../../frontend/src/lib/gateway-bootstrap.ts")
 const vendorCode = await compile("../../../frontend/src/components/model-management/model-vendor-select.tsx")
@@ -483,6 +488,60 @@ test("invocation waits for person permissions in every mode and surfaces permiss
   }
 })
 
+test("invocation costs match Trace rounding and retain unpriced results", async () => {
+  const entities = { organizations: [{ id: "org" }], departments: [{ id: "dept" }],
+    projects: [{ id: "project", parent_id: "dept" }], agents: [{ id: "agent", parent_id: "project" }],
+    users: [{ id: "owner@example.test" }] }
+  for (const [amount, expected] of [[0.0000874, "$0.000087"], [0.0000875, "$0.000088"], [0.0000876, "$0.000088"], [0, "$0.00"], [null, "未计价"]]) {
+    const response = { estimated_cost: amount, model: "Unit model", runtime: "Unit runtime", gateway: "apim",
+      latency_ms: 100, content: "Unit response", size: "1024x1024", output_format: "png", usage: null }
+    const costCell = view => view.find(node => node.type === "div" && node.props.children?.[0]?.type === "dt"
+      && node.props.children[0].props.children === "估算成本").props.children[1].props.children
+    for (const mode of ["chat", "decision"]) {
+      const model = { id: mode, runtime_id: "runtime", model_key: mode, enabled: true,
+        assignment_required: false, is_default: true, capabilities: [mode] }
+      const view = componentHarness("AgentInvocation", { entities }, { code: invocationCode,
+        queryData: { registry: { models: [model], runtimes: [], gateways: [], decision_supported: true } },
+        api: { invokeModel: async () => response, invokeDecision: async () => ({ ...response, answers: {} }) } })
+      if (mode === "decision") {
+        view.find(node => node.type === "button" && node.props.children?.[1] === "Decision").props.onClick()
+        view.find(node => node.type === "Select").props.onValueChange("model:decision")
+      }
+      const submit = view.find(node => node.type === "button" && node.props.className === "primary-button")
+      assert.equal(submit.props.disabled, false)
+      submit.props.onClick()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(costCell(view), expected)
+    }
+    const image = componentHarness("ImageGenerationResult", { result: response, pending: false, available: true }, { code: imageCode })
+    assert.equal(costCell(image), expected)
+    if (amount !== null) {
+      const trace = componentHarness("TraceRow", { item: { estimated_cost: amount, total_tokens: 1, status_code: 200,
+        usage_available: true, timestamp: "2026-12-05T00:00:00Z", model_name: "Unit model" },
+        costAvailable: true, onClick() {} }, { code: traceCode })
+      assert.ok(trace.find(node => node.props?.children === expected))
+    }
+  }
+})
+
+test("subscription settlement-window text requires a measured stale reservation count", () => {
+  const application = { id: "application", display_name: "Test", slug: "test", status: "active",
+    allowed_model_ids: [], users: [], subscriptions: [], audit: [], user_count: 0,
+    usage: { total_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, request_count: 0 },
+    budget: { pending_reservation_count: 1, used_tokens: 0, usage_percent: 0 } }
+  for (const stale of [null, 0, 1]) {
+    const view = componentHarness("ApplicationDetailView", {
+      application: { ...application, budget: { ...application.budget, stale_reservation_count: stale } },
+      loading: false, refreshing: false, refreshError: false, modelNames: new Map(),
+      canManage: false, models: [],
+    }, { code: applicationCode })
+    const inWindow = view.find(node => node.type === "span" && Array.isArray(node.props.children)
+      && node.props.children.includes("预留均在结算窗口内"))
+    assert.equal(Boolean(inWindow), stale === 0)
+    assert.equal(Boolean(view.find(node => node.type === "b" && node.props.children === 1)), stale === 1)
+  }
+})
+
 test("Gateway inventory uses Chinese UI labels while preserving resource identities", () => {
   const target = topology({ kind: "self_hosted", native_gateway_id: "unit-edge", display_name: "Customer Gateway", hosting_mode: "docker" })
   const entry = { ...target.deployments[0], target, configuration_endpoint: "https://unit-service.configuration.azure-api.net" }
@@ -642,6 +701,7 @@ function componentHarness(exportName, props, { operation = null, queryData = {},
       finopsQueries: { registry: () => ({ queryKey: ["registry"] }),
         assignedModelRouters: id => ({ queryKey: ["routers", id] }),
         apimTargetTopologies: () => ({ queryKey: ["topology"] }) },
+      invalidateFinOps: async () => {},
     },
     "../../../providers/auth-provider": { useAuth: () => ({ user: { role, email: "owner@example.test" } }) },
     "./model-publication-connections": publicationConnections,
@@ -656,9 +716,10 @@ function componentHarness(exportName, props, { operation = null, queryData = {},
     "../locales": { getIntlLocale: () => locale },
     "./dashboard-shared": {
       queryError: error => error.message,
+      formatLatency: sharedExports.formatLatency,
       compact: new Intl.NumberFormat("en-US"),
       currency: new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }),
-      requestCost: new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 }),
+      requestCost: sharedExports.requestCost,
     },
     "../lib/model-inventory-filters": modelFilters,
     "../hooks/use-mobile": { useIsMobile: () => false },
@@ -677,6 +738,7 @@ function componentHarness(exportName, props, { operation = null, queryData = {},
     } },
     "../../locales": { useLocale: () => ({ locale }), translateForLocale: async value => value },
     "../../providers/timezone-provider": { useTimezone: () => ({ timezone: "UTC" }) },
+    "../providers/timezone-provider": { useTimezone: () => ({ timezone: "UTC" }) },
     "../components/brand-logos": new Proxy({ providerBrandFromIdentity: () => "generic", gatewayBrandFromIdentity: () => "generic" }, { get: (target, name) => target[name] ?? name }),
     "../components/model-management/apim-gateway-workspace": { MODEL_MANAGEMENT_TABS: ["models", "connections", "gateways", "apim"] },
     "../components/model-management/model-publication-dialog": {

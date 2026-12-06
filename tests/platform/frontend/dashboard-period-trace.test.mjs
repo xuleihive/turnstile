@@ -273,7 +273,7 @@ for (const [locale, tokenValue, requestValue] of [
   ["zh-CN", "46.23亿", "2.70万"],
   ["en-US", "4.62B", "27.00K"],
 ]) {
-  test(`Overview KPI values retain two decimal places in ${locale}`, () => {
+  test(`Overview compact count KPIs retain two decimal places in ${locale}`, () => {
     const view = harness({ page: "finops-overview", intlLocale: locale, overviewTotals: {
       total_tokens: 4_623_456_789, total_requests: 27_000,
       estimated_cost: 4145.3403, average_latency_ms: 9100, error_rate: 1,
@@ -286,6 +286,34 @@ for (const [locale, tokenValue, requestValue] of [
     assert.ok(text(view.control(node => node.props?.label === "平均延迟")).includes("-70.10%"))
   })
 }
+
+test("Overview count KPIs render small counts and zero without decimal padding", () => {
+  for (const [tokens, requests] of [[351, 10], [0, 0]]) {
+    const view = harness({ page: "finops-overview", overviewTotals: {
+      total_tokens: tokens, total_requests: requests, estimated_cost: 0,
+      average_latency_ms: 0, error_rate: 0,
+    } })
+    assert.equal(view.control(node => node.props?.label === "总 Token").props.value, String(tokens))
+    assert.equal(view.control(node => node.props?.label === "总调用次数").props.value, String(requests))
+    assert.equal(view.control(node => node.props?.label === "错误率").props.value, "0.00%")
+    assert.equal(view.control(node => node.props?.label === "估算成本").props.value, "$0.00")
+  }
+})
+
+test("Overview count precision follows each locale's compact-unit boundary", () => {
+  for (const [locale, count, expected] of [
+    ["en-US", 999, "999"], ["en-US", 1000, "1.00K"],
+    ["zh-CN", 1000, "1000"], ["zh-CN", 10000, "1.00万"],
+  ]) {
+    const view = harness({ page: "finops-overview", intlLocale: locale, overviewTotals: {
+      total_tokens: count, total_requests: count, estimated_cost: 0,
+      average_latency_ms: 0, error_rate: 0,
+    } })
+    for (const label of ["总 Token", "总调用次数"]) {
+      assert.equal(view.control(node => node.props?.label === label).props.value, expected)
+    }
+  }
+})
 
 for (const [latency, expected] of [
   [0, "0.00 ms"], [999.125, "999.13 ms"], [1000, "1.00 s"],

@@ -704,7 +704,7 @@ function ApplicationDetailView({
               <span>{budget.ledger_status === "unavailable" ? "执行账本暂不可用，余额未知" : budget.ledger_status === "prepared" ? "执行账本尚未启用" : budget.ledger_status === "current" && budget.ledger_read_at ? <>执行账本 <time>{formatTimestamp(budget.ledger_read_at, timezone)}</time></> : budget.ledger_snapshot_at ? <>账本快照 <time>{formatTimestamp(budget.ledger_snapshot_at, timezone)}</time></> : "等待账本快照"}</span>
               {budget.policy_pending ? <span>预算修改等待应用</span> : null}
               {budget.ledger_balance_tokens != null && budget.ledger_balance_tokens < 0 ? <span>已超额占用 <b>{formatFullCount(-budget.ledger_balance_tokens)}</b> Tokens</span> : null}
-              {budget.pending_reservation_count ? <span>{budget.stale_reservation_count ? <><b>{budget.stale_reservation_count}</b> 条等待恢复</> : "预留均在结算窗口内"}{budget.oldest_reservation_at ? <> · 最早 <time>{formatTimestamp(budget.oldest_reservation_at, timezone)}</time></> : null}</span> : budget.pending_reservation_count === 0 && budget.ledger_snapshot_at ? <span>无待结算预留</span> : null}
+              {budget.pending_reservation_count ? <span>{budget.stale_reservation_count ? <><b>{budget.stale_reservation_count}</b> 条等待恢复</> : budget.stale_reservation_count === 0 ? "预留均在结算窗口内" : null}{budget.oldest_reservation_at ? <> · 最早 <time>{formatTimestamp(budget.oldest_reservation_at, timezone)}</time></> : null}</span> : budget.pending_reservation_count === 0 && budget.ledger_snapshot_at ? <span>无待结算预留</span> : null}
               {budget.finalized_upper_bound_count ? <span><b>{budget.finalized_upper_bound_count}</b> 条无完整遥测，继续按请求上界计费</span> : null}
             </div>
           </div> : <div className="application-card-empty"><WalletCards size={18} />未配置本月额度</div>}

@@ -5,7 +5,7 @@ import { Button } from "../../../components/ui/button"
 import { Input } from "../../../components/ui/input"
 import { generatedImageBlob, imageDownloadFilename } from "../image-generation"
 import type { ImageGenerationOptions, ImageInvocationResponse } from "../types"
-import { compact, formatLatency, PanelTitle } from "./dashboard-shared"
+import { compact, formatLatency, PanelTitle, requestCost } from "./dashboard-shared"
 import "./image-generation.css"
 
 // Microsoft Foundry's documented values; other provider values can still be typed.
@@ -91,7 +91,7 @@ export function ImageGenerationResult({ result, pending, available }: {
       <div><dt>文字输入 Token</dt><dd>{result.usage ? compact.format(result.usage.input_tokens + result.usage.cached_tokens) : "未测量"}</dd></div>
       <div><dt>缓存文字 Token</dt><dd>{result.usage ? compact.format(result.usage.cached_tokens) : "未测量"}</dd></div>
       <div><dt>图像输出 Token</dt><dd>{result.usage ? compact.format(result.usage.output_tokens) : "未测量"}</dd></div>
-      <div><dt>估算成本</dt><dd>{result.estimated_cost == null ? "未计价" : `$${result.estimated_cost.toFixed(6)}`}</dd></div>
+      <div><dt>估算成本</dt><dd>{result.estimated_cost == null ? "未计价" : requestCost.format(result.estimated_cost)}</dd></div>
     </dl>
     <dl className="invoke-result-ids">
       <div><dt>Request ID</dt><dd>{result.request_id}</dd></div>

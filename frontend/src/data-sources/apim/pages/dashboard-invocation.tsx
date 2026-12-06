@@ -35,6 +35,7 @@ import {
   LoadingState,
   PanelTitle,
   queryError,
+  requestCost,
 } from "./dashboard-shared"
 
 const DEFAULT_MODEL_OPTION = "__default__"
@@ -577,7 +578,7 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
                 <dd>
                   {result.estimated_cost == null
                     ? "未计价"
-                    : `$${result.estimated_cost.toFixed(6)}`}
+                    : requestCost.format(result.estimated_cost)}
                 </dd>
               </div>
             </dl>

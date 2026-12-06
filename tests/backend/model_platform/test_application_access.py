@@ -693,10 +693,11 @@ def test_application_budget_save_projects_tpm_without_resetting_monthly_budget(
 
 def test_application_usd_budget_uses_exact_priced_usage_and_fails_closed_unpriced() -> None:
     repository = InMemoryRepository()
+    reader = Mock(return_value={"ledger_status": "current"})
     service = ApplicationAccessService(
         repository,
         sync_available=True,
-        read_execution_budget=lambda *_: {"ledger_status": "current"},
+        read_execution_budget=reader,
     )
     moment = datetime.now(UTC)
     application = service.sync_discovery(
@@ -724,6 +725,7 @@ def test_application_usd_budget_uses_exact_priced_usage_and_fails_closed_unprice
         ),
         "owner",
     )
+    assert [call.args[2] for call in reader.call_args_list] == [False, True]
     repository.write_token_usage(
         _usage_record("usd-priced", "Foundry", 100).model_copy(
             update={"ts": moment, "usd_cost": Decimal("1.23456789012345")}
@@ -868,7 +870,7 @@ def test_application_execution_read_rejects_retired_or_foreign_scope(condition: 
         service = application_access_service(repository)
         assert service._read_execution_budget is not None
         month = datetime.now(UTC).date().replace(day=1)
-        assert service._read_execution_budget(UUID(int=100), month) is None
+        assert service._read_execution_budget(UUID(int=100), month, True) is None
         table.assert_not_called()
 
 
@@ -1637,7 +1639,7 @@ def test_application_detail_uses_execution_balance_without_false_legacy_fallback
     service.sync_discovery(_discovery("unit-execution", discovered_at=now), "unit-worker")
     application_id = application_id_for(APIM_ID, "unit-execution")
     detail = service.application(application_id)
-    reader.assert_called_once_with(application_id, now.date().replace(day=1))
+    reader.assert_called_once_with(application_id, now.date().replace(day=1), True)
     assert detail.budget is not None
     if state == "legacy":
         assert detail.budget.used_tokens == 0
