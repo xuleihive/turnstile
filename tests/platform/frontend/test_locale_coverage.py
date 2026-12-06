@@ -264,6 +264,7 @@ assert.equal(translate("编辑部门"), "Edit Department")
 assert.equal(translate("编辑团队"), "Edit Team")
 assert.equal(translate("编辑人员"), "Edit Person")
 assert.equal(translate("预算使用率"), "Budget utilization")
+assert.equal(translate("加载中"), "Loading")
 assert.equal(translate("发现 1 个配置问题。"), "1 configuration issue found.")
 assert.equal(translate("发现 3 个配置问题。"), "3 configuration issues found.")
 assert.equal(translate("A model still uses it；Detach it first"),
@@ -407,6 +408,7 @@ def test_standalone_labels_have_exact_catalog_entries() -> None:
         "Router 决策",
         "耗时",
         "正在读取",
+        "加载中",
         "模型负载均衡",
         "打开模型负载均衡列表",
         "负载均衡配置",

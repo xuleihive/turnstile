@@ -554,6 +554,7 @@ export const ENGLISH_CORE_PHRASES: Record<string, string> = {
   "无法载入历史对话。": "Chat history could not be loaded.",
   "无法打开该对话": "That chat could not be opened",
   "正在载入…": "Loading…",
+  "加载中": "Loading",
   "停靠到右侧": "Dock to the right",
   "恢复浮动": "Float",
   "最小化": "Minimize",
