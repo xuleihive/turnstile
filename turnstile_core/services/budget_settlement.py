@@ -8,6 +8,8 @@ from decimal import Decimal
 from typing import Any, Protocol, cast, runtime_checkable
 from uuid import UUID
 
+import httpx
+
 from ..domain.budget_completion import rejection_completion, validate_terminal_observation
 from ..domain.ledger import (
     BudgetPriceProjection,
@@ -27,7 +29,7 @@ from ..domain.ledger import (
     LedgerSummary,
 )
 from ..domain.models import ModelPrice, ReservationTerminalEvidence
-from ..integrations.atomic_ledger import AtomicTableLedger
+from ..integrations.atomic_ledger import AtomicTableLedger, LedgerUnavailable
 from ..integrations.ledger import (
     RESERVATION_RECOVERY_LAG,
     ROLL_FORWARD_ACTOR,
@@ -150,6 +152,8 @@ def execution_budget_view(
     repository: BudgetStatusRepository,
     store: AtomicTableLedger,
     scope: LedgerScope,
+    *,
+    include_counts: bool = True,
 ) -> dict[str, Any] | None:
     unknown: dict[str, Any] = {
         "ledger_source": "execution",
@@ -177,9 +181,30 @@ def execution_budget_view(
         summary = store.read_summary(scope)
         if summary.epoch != status["epoch"]:
             raise ValueError("Execution ledger epoch does not match the registered scope")
+        pending_count = upper_bound_count = None
+        if include_counts:
+            try:
+                candidate_counts = store.read_reservation_counts(
+                    scope, summary.epoch,
+                )
+                current = store.read_summary(scope)
+                if (current.epoch, current.version) != (summary.epoch, summary.version):
+                    raise LedgerProtocolConflict("Reservation count snapshot changed during read")
+                pending_count, upper_bound_count = candidate_counts
+            except (
+                httpx.HTTPError, ValueError, LedgerUnavailable, LedgerProtocolConflict,
+            ) as error:
+                logger.warning(
+                    "Execution reservation counts read failed error_type=%s", type(error).__name__,
+                )
+        counts = {
+            "pending_reservation_count": pending_count,
+            "finalized_upper_bound_count": upper_bound_count,
+        }
         if summary.budget_mode == "usd":
             return {
                 **unknown,
+                **counts,
                 "ledger_status": "current",
                 "ledger_read_at": datetime.now(UTC),
                 "ledger_snapshot_at": summary.updated_at,
@@ -203,6 +228,7 @@ def execution_budget_view(
             }
         return {
             **unknown,
+            **counts,
             "ledger_status": "current",
             "ledger_read_at": datetime.now(UTC),
             "ledger_snapshot_at": summary.updated_at,

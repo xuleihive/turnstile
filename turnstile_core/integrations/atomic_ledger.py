@@ -98,6 +98,59 @@ class AtomicTableLedger(TableStorageLedger):
             raise LedgerProtocolConflict("Ledger summary belongs to a different scope")
         return summary
 
+    def read_reservation_counts(self, scope: LedgerScope, epoch: UUID) -> tuple[int, int]:
+        pending = upper_bound = 0
+        partition = scope.partition.replace("'", "''")
+        params = {
+            "$filter": f"PartitionKey eq '{partition}' and RowKey ge 'A|' and RowKey lt 'B'",
+            "$select": "RowKey,Document",
+            "$top": "1000",
+        }
+        continuations: set[tuple[str, str]] = set()
+        previous_row = ""
+        while True:
+            response = self._request(
+                "GET", f"{self._endpoint}/{self._table}()",
+                {"Cache-Control": "no-cache"}, params=params,
+            )
+            response.raise_for_status()
+            if len(response.content) > 2_097_152:
+                raise LedgerUnavailable("Reservation inventory response exceeds its limit")
+            payload = response.json()
+            rows = payload.get("value") if isinstance(payload, dict) else None
+            if not isinstance(rows, list) or len(rows) > 1000:
+                raise LedgerUnavailable("Reservation inventory page is malformed")
+            for row in rows:
+                if (
+                    not isinstance(row, dict) or not isinstance(row.get("RowKey"), str)
+                    or not row["RowKey"].startswith("A|") or row["RowKey"] <= previous_row
+                    or not isinstance(row.get("Document"), str)
+                ):
+                    raise LedgerUnavailable("Reservation inventory identity is invalid or repeated")
+                attempt = LedgerAttempt.model_validate_json(row["Document"])
+                if (
+                    attempt.identity.scope != scope or attempt.epoch != epoch
+                    or attempt.identity.row_key != row["RowKey"]
+                ):
+                    raise LedgerProtocolConflict("Reservation inventory belongs to another scope")
+                previous_row = row["RowKey"]
+                pending += attempt.state in {"reserved", "dispatching", "uncertain"}
+                upper_bound += attempt.state == "upper_bound"
+            continuation = (
+                response.headers.get("x-ms-continuation-NextPartitionKey", ""),
+                response.headers.get("x-ms-continuation-NextRowKey", ""),
+            )
+            if not any(continuation):
+                return pending, upper_bound
+            if continuation in continuations:
+                raise LedgerUnavailable("Reservation inventory continuation did not advance")
+            continuations.add(continuation)
+            params["NextPartitionKey"] = continuation[0]
+            if continuation[1]:
+                params["NextRowKey"] = continuation[1]
+            else:
+                params.pop("NextRowKey", None)
+
     @staticmethod
     def _price_partition(model_id: UUID) -> str:
         return PRICE_PARTITION_PREFIX + str(model_id)
