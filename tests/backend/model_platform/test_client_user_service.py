@@ -1500,6 +1500,10 @@ def test_personal_catalog_includes_only_its_authorized_native_routers(access: st
     repo.user_model_policies[identity.effective_user_id] = {
         "user_id": identity.effective_user_id, "model_ids": [],
     }
+    repo.gateway_publications[0]["resource_manifest"] = {"fixed_route_program": {
+        "router_enabled": True, "personal_router_enabled": True,
+        "program": {"scope": {"target_id": selected["gateway_id"]}},
+    }}
     if access == "revoked":
         repo.set_model_router_assignment(router_id, identity.effective_user_id, False, "fixture")
     elif access == "disabled":
@@ -1513,13 +1517,14 @@ def test_personal_catalog_includes_only_its_authorized_native_routers(access: st
     service.settings.client_gateway_enabled = True
     data = service.catalog({"id": uuid4(), "selection": selected}, identity, fresh=True)
     if access == "assigned":
-        assert set(data["models"]) == {router["name"]}
-        exported = data["models"][router["name"]]
+        assert set(data["models"]) == {str(router_id)}
+        exported = data["models"][str(router_id)]
+        assert exported["name"] == router["name"]
         assert exported["provider"]["api"] == selected["base_url"]
         assert exported["provider"]["npm"] == "@ai-sdk/openai-compatible"
         assert exported["cost"] is None
         assert exported["limit"]["context"] > 0
-        assert data["aliases"][router["name"]] == router["name"]
+        assert data["aliases"][str(router_id)] == str(router_id)
     else:
         assert data["models"] == {}
     gateway = gateway_identity().model_copy(update={
@@ -1543,7 +1548,7 @@ def test_personal_catalog_includes_only_its_authorized_native_routers(access: st
             "gateway_profile_id": gateway.gateway_profile_id,
             "authorization_kind": "platform_default",
         }, repo, Settings(database_url="postgresql:///isolated"))
-    assert (router["name"] in projected.role_allowed_models) is (access == "assigned")
+    assert (str(router_id) in projected.router_allowed_models) is (access == "assigned")
 
 
 def test_platform_secondary_and_configured_gateway_key_take_precedence() -> None:

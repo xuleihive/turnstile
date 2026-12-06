@@ -105,7 +105,7 @@ const model = (overrides = {}) => ({
   ...overrides,
 })
 
-test("editing catalog pricing groups all rates and actions inside its quote card", () => {
+test("editing catalog pricing forwards its quote to shared pricing and retains refresh actions", () => {
   const exports = {}
   let state = 0
   runInNewContext(publicPriceComponent, { exports, require: name => name === "react"
@@ -120,17 +120,23 @@ test("editing catalog pricing groups all rates and actions inside its quote card
     : new Proxy({}, { get: (_target, key) => key }) })
   const nodes = value => Array.isArray(value) ? value.flatMap(nodes)
     : value && typeof value === "object" ? [value, ...nodes(value.props?.children)] : []
+  let pricingPreview
   const tree = exports.PublicModelPricing({
     request: { model_id: "model-a" }, draft: createModelEditDraft(model({ price_source: "models_dev" })),
     onChange() {}, busy: false,
+    renderPricing: preview => {
+      pricingPreview = preview
+      return frontendRequire("react/jsx-runtime").jsx("div", { "data-shared-pricing": true })
+    },
   })
-  const card = nodes(tree).find(node => node.props?.className === "public-price-summary")
-  assert.ok(card)
-  assert.equal(nodes(card).filter(node => node.props?.["data-price-bucket"]).length, 4)
-  assert.equal(nodes(card).filter(node => node.props?.className === "public-price-actions").length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(pricingPreview.effective_prices)),
+    { input: 3, output: 15, cached: 0.3, cache_write: 3 })
+  assert.equal(nodes(tree).filter(node => node.props?.["data-shared-pricing"]).length, 1)
+  assert.equal(nodes(tree).filter(node => node.props?.className === "public-price-summary").length, 0)
+  assert.equal(nodes(tree).filter(node => node.props?.className === "public-price-actions").length, 1)
 })
 
-test("catalog edit prices use the quote readout while other sources retain their price fields", () => {
+test("catalog edit prices use shared pricing while other sources retain their price fields", () => {
   for (const price_source of ["models_dev", "manual", "azure_retail", "anthropic"]) {
     const view = editorHarness(model({ price_source }))
     const fields = view.all().filter(node => node.type === "Input" && node.props.id?.startsWith("unit-editor-"))

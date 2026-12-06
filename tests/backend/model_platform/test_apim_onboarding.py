@@ -393,7 +393,7 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
     )
     fresh = compile_fixed_route_program(
         _render_onboarding_parent(plan.request, configuration, canonical), installed.binding,
-        canonical_parent=canonical,
+        canonical_parent=canonical, initial_installation=False,
     )
     unused_base, trust = split_verified_gateway_user_policy(fresh.parent_policy)
     assert trust is not None and trust["gateway_profile_id"] == plan.request.gateway_profile_id
@@ -430,14 +430,23 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
     assert fresh.binding.personal_router_enabled is personal_router
     assert refreshed.binding.personal_router_enabled is personal_router
     assert all(
-        len(policy.encode()) <= routes.MAX_POLICY_BYTES
+        len(policy.encode()) <= routes.PLATFORM_POLICY_BYTES
         for program in (fresh, refreshed, repeated)
         for policy in (program.parent_policy, *dict(program.operation_policies).values())
+    )
+    assert all(
+        len(policy.encode()) <= routes.MAX_POLICY_BYTES
+        for policy in (installed.parent_policy, *dict(installed.operation_policies).values())
     )
     with monkeypatch.context() as reserved:
         reserved.setattr(routes, "MAX_POLICY_BYTES", len(refreshed.parent_policy.encode()) - 1)
         retained = upgrade_fixed_pool_program(refreshed.parent_policy, refreshed.binding)
         assert retained.parent_policy == refreshed.parent_policy
+        reconstructed = compile_fixed_route_program(
+            _render_onboarding_parent(plan.request, configuration, canonical),
+            installed.binding, canonical_parent=canonical, initial_installation=False,
+        )
+        assert reconstructed.parent_policy == fresh.parent_policy
         with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
             compile_fixed_route_program(
                 _render_onboarding_parent(plan.request, configuration, canonical),
@@ -447,6 +456,11 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
         limited.setattr(routes, "PLATFORM_POLICY_BYTES", len(refreshed.parent_policy.encode()) - 1)
         with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
             upgrade_fixed_pool_program(refreshed.parent_policy, refreshed.binding)
+        with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
+            compile_fixed_route_program(
+                _render_onboarding_parent(plan.request, configuration, canonical),
+                installed.binding, canonical_parent=canonical, initial_installation=False,
+            )
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])

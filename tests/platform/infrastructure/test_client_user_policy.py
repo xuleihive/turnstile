@@ -110,80 +110,11 @@ def test_router_entry_reuses_the_verified_parent_user_authentication(mutation: s
     assert serialize_policy(parent) == source
 
 
-def test_user_router_program_upgrade_binds_both_entry_points_to_the_parent_trust() -> None:
-    from tests.backend.model_platform.test_apim_onboarding import (
-        onboarding_configuration,
-        onboarding_plan,
-    )
-    from turnstile_core.domain.gateway_targets import CapabilitySupport
-    from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_fixed_program
-    from turnstile_core.integrations.apim_storage_routes import upgrade_fixed_pool_program
-
-    plan = onboarding_plan(service_tier="StandardV2")
-    program = render_onboarding_fixed_program(
-        plan.request, onboarding_configuration(),
-        (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
-        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
-    )
-    public = gateway_verification_key(
-        rsa.generate_private_key(public_exponent=65537, key_size=2048), "router-parent-key",
-    )
-    source = compose_gateway_user_policy(
-        program.parent_policy, issuer="https://platform.example.com",
-        gateway_profile_id=plan.request.gateway_profile_id, public_keys=[public],
-        ledger_endpoint=program.binding.ledger_table_endpoint,
-        ledger_table=program.binding.ledger_table_name,
-    )
-    upgraded = upgrade_fixed_pool_program(source, program.binding)
-    for operation in ("chat-completions", "models"):
-        root = parse_policy(dict(upgraded.operation_policies)[operation])
-        validator = root.find(".//validate-jwt")
-        assert validator is not None
-        assert validator.findtext("issuers/issuer") == "https://platform.example.com"
-        key = validator.find("issuer-signing-keys/key")
-        assert key is not None and key.get("n") == public["n"]
-        assert root.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None
-    assert upgraded.binding.program_sha256 != program.binding.program_sha256
-    assert split_verified_gateway_user_policy(upgraded.parent_policy)[1] is not None
-
-
 def test_legacy_parent_can_be_verified_but_cannot_silently_enable_budget_execution() -> None:
     source = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.schema1.xml").read_text()
     validate_parent_policy(source, source)
     with pytest.raises(PolicyCompilationError, match="schema-two"):
         compose_budget_execution_parent(source, source, enabled=True)
-
-
-@pytest.mark.parametrize("mutation", ["valid", "gateway", "grant"])
-def test_router_entry_reuses_the_verified_parent_user_authentication(mutation: str) -> None:
-    from tests.platform.infrastructure.test_budget_execution_policy import direct_identity_policy
-    from turnstile_core.integrations.apim_policy_components import serialize_policy
-
-    parent = direct_identity_policy()
-    gateway = parent.findtext(
-        ".//validate-jwt/required-claims/claim[@name='gateway_profile_id']/value", "",
-    )
-    if mutation == "gateway":
-        gateway = str(uuid4())
-    elif mutation == "grant":
-        grant = parent.find(".//set-variable[@name='gatewayUserGrantAllowed']")
-        assert grant is not None
-        grant.set("value", "@(true)")
-    source = serialize_policy(parent)
-    if mutation != "valid":
-        with pytest.raises(ValueError):
-            gateway_user_router_guard(source, gateway)
-        return
-    stage = gateway_user_router_guard(source, gateway)
-    assert stage is not None
-    validator = stage.find(".//validate-jwt")
-    original = parent.find(".//validate-jwt")
-    assert validator is not None and original is not None
-    assert ET.tostring(validator) == ET.tostring(original)
-    assert stage.find(".//send-request[@response-variable-name='gatewayUserGrantRead']") is not None
-    assert stage.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None
-    assert stage.find(".//set-header[@name='Authorization']") is None
-    assert serialize_policy(parent) == source
 
 
 @pytest.mark.parametrize("proof_key_available,decision_upgrade", [
@@ -251,6 +182,9 @@ def test_personal_router_program_upgrade_registers_both_authenticated_entry_poin
     upgraded = upgrade_fixed_pool_program(source, program.binding)
     assert upgraded.binding.personal_router_enabled is proof_key_available
     if not proof_key_available:
+        for operation in ("chat-completions", "models"):
+            root = parse_policy(dict(upgraded.operation_policies)[operation])
+            assert root.find(".//validate-jwt") is None
         return
     installation = upgraded.installation("a" * 64, "https://gateway.example.test/llm")
     assert installation.personal_router_enabled

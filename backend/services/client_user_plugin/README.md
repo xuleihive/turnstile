@@ -161,9 +161,10 @@ User gateway policy version 2 reuses canonical request-model attribution and
 immutable selected-route metadata instead of duplicating a physical-model cache.
 Version 1 authentication is fully verified before its upgrade; the revision
 does not relax JWT, live-grant or model-admission checks.
-New programs reserve 32 KiB within APIM's 512 KiB policy limit. Upgrades of
-existing programs retain the original 512 KiB limit so subsequent features can
-use that reserve. All parent and operation artifacts remain verified.
+Initial-installation compilation reserves 32 KiB within APIM's 512 KiB policy
+limit. Reconstruction and upgrades of existing programs retain the original
+512 KiB limit so subsequent features can use that reserve. All parent and
+operation artifacts remain verified.
 XML/expression compaction preserves executable tokens and string contents;
 refreshing an unchanged program is idempotent.
 With valid cached credentials, blocking access to the Server does not prevent

@@ -3513,6 +3513,7 @@ def compile_fixed_route_program(
     binding: FixedRouteBinding,
     *,
     canonical_parent: str,
+    initial_installation: bool = True,
 ) -> FixedRouteProgram:
     from .apim_budget_execution import eventhub_logger_id, usage_identity_expression
 
@@ -3565,7 +3566,10 @@ def compile_fixed_route_program(
         tuple(operations.items()),
         contracts,
     )
-    validate_fixed_route_program(candidate, baseline, bound, canonical_parent=canonical_parent)
+    validate_fixed_route_program(
+        candidate, baseline, bound, canonical_parent=canonical_parent,
+        initial_installation=initial_installation,
+    )
     return candidate
 
 
@@ -3575,6 +3579,7 @@ def validate_fixed_route_program(
     expected: FixedRouteBinding,
     *,
     canonical_parent: str,
+    initial_installation: bool = True,
 ) -> None:
     from .apim_budget_execution import eventhub_logger_id, usage_identity_expression
 
@@ -3623,8 +3628,9 @@ def validate_fixed_route_program(
             parse_policy(policy), normalize_text_defaults=False
         ) != component_digest(parse_policy(expected_policy), normalize_text_defaults=False):
             raise PolicyCompilationError("Fixed program operation integrity changed")
+    byte_limit = MAX_POLICY_BYTES if initial_installation else PLATFORM_POLICY_BYTES
     for policy in (candidate.parent_policy, *operations.values()):
-        if len(policy.encode()) > MAX_POLICY_BYTES:
+        if len(policy.encode()) > byte_limit:
             raise PolicyCompilationError("Fixed program exceeds the per-policy byte limit")
     if (
         fixed_program_digest(candidate.parent_policy, operations, contracts)
