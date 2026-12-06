@@ -13,7 +13,7 @@
 <p align="center"><strong>Governed AI access, spend, and operations through one self-hosted control plane.</strong></p>
 
 <p align="center">
-   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.2"><img alt="Turnstile release v1.5.2" src="https://img.shields.io/badge/release-v1.5.2-2f6fdd.svg"></a>
+   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.3"><img alt="Turnstile release v1.5.3" src="https://img.shields.io/badge/release-v1.5.3-2f6fdd.svg"></a>
    <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2f6fdd.svg"></a>
    <a href="#prerequisites"><img alt="Python 3.11 or newer" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white"></a>
    <a href="#prerequisites"><img alt="Node.js 20.19.x or 22.12 and newer" src="https://img.shields.io/badge/Node.js-20.19.x%20%7C%2022.12%2B-339933?logo=node.js&amp;logoColor=white"></a>
@@ -32,7 +32,7 @@
 Turnstile is a self-hosted control plane for governed AI model access. It combines an Azure API Management gateway, token and cost telemetry, budgets, application access, model onboarding, release controls, and an operational web console.
 
 > [!NOTE]
-> **Turnstile v1.5.2** fixes the invocation page while model permissions load and returns `404 model_not_found` for unpublished model names at the gateway. Version history and release details are maintained on the [website](https://turn-stile.com/docs) and in [GitHub Releases](https://github.com/xuleihive/turnstile/releases/tag/v1.5.2).
+> **Turnstile v1.5.3** aligns request cost and count displays across the console and shows reservation counts on subscription quota cards. Version history and release details are maintained on the [website](https://turn-stile.com/docs) and in [GitHub Releases](https://github.com/xuleihive/turnstile/releases/tag/v1.5.3).
 
 > [!IMPORTANT]
 > The included infrastructure templates deploy only the Turnstile platform. They do not create an Azure AI Foundry project, deploy provider models, or preload customer connections and models. Operators connect their own Foundry or compatible provider resources after the platform is running.
@@ -44,12 +44,13 @@ Turnstile is a self-hosted control plane for governed AI model access. It combin
 </p>
 <p align="center"><sub>Model management graph across provider connections, models, and gateways.</sub></p>
 
-## What's new in v1.5.2
+## What's new in v1.5.3
 
-Changes since v1.5.1 include:
+Changes since v1.5.2 include:
 
-- The invocation page shows a loading state while a user's model permissions load, instead of an empty model list, and enables Invoke only after the permissions are ready.
-- The APIM gateway returns `404 model_not_found` instead of `503` for model names that are not published, including bare provider deployment names; Publisher model-removal verification accepts the new response.
+- Invocation results and Request Trace format request cost the same way, so a request shows the same USD amount in both places.
+- Executive overview count KPIs, such as total tokens and calls, show whole numbers without `.00`; two decimals are kept only for compact values such as `1.25K`.
+- Subscription quota cards show pending-reservation and upper-bound finalization counts from the execution ledger instead of `—`. If the ledger changes while the counts are read, or the read fails, the counts are shown as unknown and verified balances are unchanged.
 
 ## Core capabilities
 
@@ -184,7 +185,7 @@ In-memory repositories are used only for isolated unit tests. Integration and en
 
 The Bicep templates create Turnstile platform resources such as PostgreSQL, Event Hubs, Storage, Key Vault, Application Insights, Web App, Functions, and APIM integration. The deployment does not create an Azure AI Foundry project or provider model deployment.
 
-For **Turnstile v1.5.2**, choose the matching deployment path:
+For **Turnstile v1.5.3**, choose the matching deployment path:
 
 - **Upgrading an existing installation:** review the [infrastructure and protocol upgrade requirements](docs/deployment.md#prepare-for-v14). Keep the original state, database, ledger, APIM, identities and history; apply pending migrations and the required infrastructure changes as well as the application packages.
 - **Installing from zero:** follow the step-by-step [website deployment guide](https://turn-stile.com/docs/deployment) (repository reference: [fresh-install guide](docs/deployment.md#deploy-v11-from-zero)). Use a unique prefix and new state; a new StandardV2 APIM is the default. Provider models and credentials must already be available separately.
