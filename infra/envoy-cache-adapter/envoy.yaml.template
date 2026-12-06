@@ -156,6 +156,7 @@ static_resources:
                         - { header: x-project-id, on_header_present: { metadata_namespace: turnstile.request, key: project_id, type: STRING }, remove: true }
                         - { header: x-agent-name, on_header_present: { metadata_namespace: turnstile.request, key: agent, type: STRING }, remove: true }
                         - { header: x-agent-id, on_header_present: { metadata_namespace: turnstile.request, key: agent_id, type: STRING }, remove: true }
+                        - { header: x-turnstile-display-metadata-encoding, on_header_present: { metadata_namespace: turnstile.request, key: display_metadata_encoding, type: STRING }, remove: true }
                         - { header: x-user-name, on_header_present: { metadata_namespace: turnstile.request, key: user, type: STRING }, remove: true }
                         - { header: x-user-id, on_header_present: { metadata_namespace: turnstile.request, key: user_id, type: STRING }, remove: true }
                         - { header: x-hive-workflow, on_header_present: { metadata_namespace: turnstile.request, key: workflow, type: STRING }, remove: true }
