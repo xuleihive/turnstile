@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterator
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, get_args
 from unittest.mock import Mock, create_autospec
 from uuid import UUID
 
@@ -24,7 +25,11 @@ from turnstile_core.domain.assistant_models import (
     AssistantRouterProposal,
     AssistantRouterProposalModel,
 )
-from turnstile_core.domain.model_router import ModelRouterCondition, ModelRouterDefinition
+from turnstile_core.domain.model_router import (
+    ModelRouterCondition,
+    ModelRouterConditionOperator,
+    ModelRouterDefinition,
+)
 from turnstile_core.domain.runtime_models import (
     DecisionInvocationRequest,
     DecisionInvocationResponse,
@@ -139,6 +144,41 @@ def valid_definition(model_id: UUID) -> dict[str, Any]:
             {"id": "strategy-output", "source": "strategy", "target": "output"},
         ],
     }
+
+
+def conditioned_definition(
+    model_id: UUID, condition: ModelRouterCondition,
+) -> dict[str, Any]:
+    definition = ModelRouterDefinition.model_validate(
+        valid_definition(model_id)
+    ).model_dump(mode="json")
+    candidates = next(node for node in definition["nodes"] if node["type"] == "candidate_models")
+    strategy = next(node for node in definition["nodes"] if node["type"] == "strategy")
+    definition["nodes"].extend([
+        {
+            "id": "condition", "type": "condition", "label": "Condition",
+            "position": {"x": 180, "y": 160},
+            "condition": condition.model_dump(mode="python"),
+        },
+        {**deepcopy(candidates), "id": "candidates-else"},
+        {**deepcopy(strategy), "id": "strategy-else"},
+    ])
+    definition["edges"] = [
+        {"id": "start-condition", "source": "start", "target": "condition"},
+        {"id": "condition-match", "source": "condition", "target": "candidates", "label": "Match"},
+        {
+            "id": "condition-else", "source": "condition",
+            "target": "candidates-else", "label": "Else",
+        },
+        {"id": "candidates-strategy", "source": "candidates", "target": "strategy"},
+        {"id": "strategy-output", "source": "strategy", "target": "output"},
+        {
+            "id": "candidates-else-strategy-else", "source": "candidates-else",
+            "target": "strategy-else",
+        },
+        {"id": "strategy-else-output", "source": "strategy-else", "target": "output"},
+    ]
+    return definition
 
 
 def fallback_definition(first_model_id: UUID, second_model_id: UUID) -> dict[str, Any]:
@@ -803,6 +843,203 @@ def test_condition_matching_uses_real_prompt_context_case_insensitively() -> Non
     assert context["required_capability"] == "chat"
     assert matched is True
     assert length_matched is True
+
+
+@pytest.mark.parametrize(("field", "value", "allowed"), [
+    ("prompt_length", 100, {
+        "equals", "not_equals", "greater_than", "greater_than_or_equal",
+        "less_than", "less_than_or_equal", "exists",
+    }),
+    ("task_type", "general", {"equals", "not_equals", "contains", "matches_any", "exists"}),
+    ("request_parameter", "debug", {"equals", "not_equals", "contains", "matches_any", "exists"}),
+    ("user_id", "owner@contoso.com", {"equals", "not_equals", "exists"}),
+    ("required_capability", "chat", {"equals", "not_equals", "exists"}),
+])
+def test_builtin_condition_validation_checks_every_field_operator(
+    field: str, value: str | float, allowed: set[str],
+) -> None:
+    model_id = UUID("00000000-0000-4000-8000-000000000924")
+    for operator in get_args(ModelRouterConditionOperator):
+        condition = ModelRouterCondition(
+            field=field, operator=operator, value=None if operator == "exists" else value,
+        )
+        validation = ModelRouterService.validate_definition(
+            ModelRouterDefinition.model_validate(conditioned_definition(model_id, condition))
+        )
+        assert validation.valid is (operator in allowed), (field, operator, validation.issues)
+        assert {issue.code for issue in validation.issues} == (
+            set() if operator in allowed else {"condition_operator_invalid"}
+        )
+
+
+@pytest.mark.parametrize("value", ["", " ", "abc", -1, 0.5, None, True, float("inf"), float("nan")])
+def test_prompt_length_condition_validation_rejects_invalid_numbers(value: Any) -> None:
+    condition = ModelRouterCondition(field="prompt_length", operator="equals", value=value)
+    model_id = UUID("00000000-0000-4000-8000-000000000924")
+    validation = ModelRouterService.validate_definition(
+        ModelRouterDefinition.model_validate(conditioned_definition(model_id, condition))
+    )
+    assert {issue.code for issue in validation.issues} == {"condition_number_invalid"}
+    assert validation.issues[0].node_id == "condition"
+
+
+@pytest.mark.parametrize(("actual", "expected", "matches"), [
+    (0, 0, (True, False, False, True, False, True)),
+    (99, 100, (False, True, False, False, True, True)),
+    (100, 100, (True, False, False, True, False, True)),
+    (101, 100, (False, True, True, True, False, False)),
+])
+def test_typed_prompt_length_conditions_match_equality_and_order_boundaries(
+    actual: int, expected: int, matches: tuple[bool, ...],
+) -> None:
+    operators: tuple[ModelRouterConditionOperator, ...] = (
+        "equals", "not_equals", "greater_than", "greater_than_or_equal",
+        "less_than", "less_than_or_equal",
+    )
+    model_id = UUID("00000000-0000-4000-8000-000000000924")
+    for operator, matched in zip(operators, matches, strict=True):
+        definition = ModelRouterDefinition.model_validate(conditioned_definition(
+            model_id, ModelRouterCondition(
+                field="prompt_length", operator=operator, value=expected,
+            ),
+        ))
+        assert ModelRouterService.validate_definition(definition).valid
+        condition = next(node.condition for node in definition.nodes if node.id == "condition")
+        assert ModelRouterExecutionService._condition_matches(
+            condition, {"prompt_length": actual},
+        ) is matched
+
+
+@pytest.mark.parametrize(("field", "operator", "value", "code"), [
+    ("prompt_length", "equals", "100", "condition_number_legacy"),
+    ("prompt_length", "equals", "", "condition_number_invalid"),
+    ("prompt_length", "equals", -1, "condition_number_invalid"),
+    ("prompt_length", "equals", 0.5, "condition_number_invalid"),
+    ("prompt_length", "equals", 10**400, "condition_number_invalid"),
+    ("user_id", "greater_than", 1, "condition_operator_invalid"),
+    ("prompt_length", "contains", "1", "condition_operator_invalid"),
+    ("required_capability", "equals", "vision", "condition_capability_invalid"),
+    ("required_capability", "equals", True, "condition_capability_invalid"),
+    ("request_parameter", "exists", "hidden", "condition_exists_value"),
+    ("task_type", "equals", 100, "condition_text_invalid"),
+    ("request_parameter", "matches_any", ", ; |", "condition_keywords_empty"),
+])
+def test_invalid_builtin_conditions_remain_readable_but_cannot_publish(
+    router_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]],
+    field: str, operator: ModelRouterConditionOperator, value: Any, code: str,
+) -> None:
+    repository, _ = router_repository
+    model_id = enabled_model_ids(repository)[0]
+    definition = conditioned_definition(
+        model_id, ModelRouterCondition(field=field, operator=operator, value=value),
+    )
+    created = client.post("/api/v1/model-routers", json={
+        "name": "Invalid condition draft", "definition": definition,
+    })
+    assert created.status_code == 201
+    path = f"/api/v1/model-routers/{created.json()['id']}"
+    reloaded = client.get(path)
+    assert reloaded.status_code == 200
+    stored = next(node["condition"] for node in reloaded.json()["definition"]["nodes"]
+                  if node["id"] == "condition")
+    assert stored["value"] == value
+    before = deepcopy(repository.model_routers)
+    validation = client.post(f"{path}/validate")
+    assert validation.status_code == 200
+    assert validation.json()["valid"] is False
+    assert {issue["code"] for issue in validation.json()["issues"]} == {code}
+    assert client.post(f"{path}/publish").status_code == 409
+    assert repository.model_routers == before
+    assert repository.model_router_revisions == []
+
+
+def test_legacy_condition_repair_and_exists_drafts_preserve_published_snapshots(
+    router_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]],
+) -> None:
+    repository, _ = router_repository
+    model_id = enabled_model_ids(repository)[0]
+    definition = conditioned_definition(
+        model_id, ModelRouterCondition(field="prompt_length", operator="equals", value="100"),
+    )
+    created = client.post("/api/v1/model-routers", json={
+        "name": "Legacy condition", "definition": definition,
+    })
+    assert created.status_code == 201
+    router_id = UUID(created.json()["id"])
+    # Seed a pre-fix published revision through the isolated repository.
+    assert repository.publish_model_router(router_id, OWNER_ID, "owner@contoso.com") is not None
+    published = deepcopy(repository.get_published_model_router(router_id))
+    assert published is not None
+    revisions = deepcopy(repository.model_router_revisions)
+    path = f"/api/v1/model-routers/{router_id}"
+    assert client.post(f"{path}/validate").json()["valid"] is False
+    assert client.post(f"{path}/publish").status_code == 409
+    for condition in [
+        ModelRouterCondition(field="prompt_length", operator="equals", value=0),
+        ModelRouterCondition(field="prompt_length", operator="exists", value=None),
+    ]:
+        condition_node = next(node for node in definition["nodes"] if node["id"] == "condition")
+        condition_node["condition"] = condition.model_dump(mode="json")
+        updated = client.put(path, json={"name": "Legacy condition", "definition": definition})
+        assert updated.status_code == 200
+        reloaded = client.get(path)
+        stored = next(node["condition"] for node in reloaded.json()["definition"]["nodes"]
+                      if node["id"] == "condition")
+        assert stored == condition.model_dump(mode="json")
+        if condition.operator != "exists":
+            assert type(stored["value"]) is int
+        assert client.post(f"{path}/validate").json() == {"valid": True, "issues": []}
+        current = repository.get_published_model_router(router_id)
+        assert current is not None
+        for key in ("definition", "version", "published_at", "status"):
+            assert current[key] == published[key]
+        assert repository.model_router_revisions == revisions
+    republished = client.post(f"{path}/publish")
+    assert republished.status_code == 200
+    assert republished.json()["version"] == 2
+    assert repository.model_router_revisions[0] == revisions[0]
+
+
+@pytest.mark.parametrize("value", [0, 100, 9_007_199_254_740_991])
+def test_prompt_length_drafts_preserve_json_integers(
+    router_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]], value: int,
+) -> None:
+    repository, _ = router_repository
+    definition = conditioned_definition(
+        enabled_model_ids(repository)[0],
+        ModelRouterCondition(field="prompt_length", operator="equals", value=value),
+    )
+    created = client.post("/api/v1/model-routers", json={
+        "name": "Integer length", "definition": definition,
+    })
+    assert created.status_code == 201
+    path = f"/api/v1/model-routers/{created.json()['id']}"
+    stored = next(node["condition"] for node in client.get(path).json()["definition"]["nodes"]
+                  if node["id"] == "condition")
+    assert type(stored["value"]) is int
+    assert stored["value"] == value
+    assert client.post(f"{path}/validate").json() == {"valid": True, "issues": []}
+
+
+@pytest.mark.parametrize(("field", "value"), [("custom_score", 0.5), ("custom_flag", False)])
+def test_builtin_condition_rules_preserve_custom_context_drafts(
+    router_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]],
+    field: str, value: float | bool,
+) -> None:
+    repository, _ = router_repository
+    definition = conditioned_definition(
+        enabled_model_ids(repository)[0],
+        ModelRouterCondition(field=field, operator="equals", value=value),
+    )
+    created = client.post("/api/v1/model-routers", json={
+        "name": "Custom context condition", "definition": definition,
+    })
+    assert created.status_code == 201
+    path = f"/api/v1/model-routers/{created.json()['id']}"
+    assert client.post(f"{path}/validate").json() == {"valid": True, "issues": []}
+    stored = next(node["condition"] for node in client.get(path).json()["definition"]["nodes"]
+                  if node["id"] == "condition")
+    assert stored == {"field": field, "operator": "equals", "value": value}
 
 
 def test_owner_confirms_persisted_assistant_router_proposal(

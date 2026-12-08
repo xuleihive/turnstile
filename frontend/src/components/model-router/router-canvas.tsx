@@ -100,6 +100,7 @@ import {
 import { StrategyModelEditor } from "./strategy-model-editor"
 import { DecisionPromptEditor } from "./decision-prompt-editor"
 import { RouterEdge } from "./router-edge"
+import { RouterConditionEditor } from "./router-condition-editor"
 
 
 const NODE_MIME = "application/turnstile-model-router-node"
@@ -750,37 +751,7 @@ function RouterProperties({
     <header><div><Icon size={15} /><b>节点属性</b></div><span>{ROUTER_NODE_LABELS[selected.type]}</span></header>
     <div className="router-properties-body">
       <label className="router-field"><span>名称</span><Input value={selected.label} maxLength={120} onChange={(event) => updateNode({ ...selected, label: event.target.value })} /></label>
-      {selected.type === "condition" && <>
-        <label className="router-field"><span>判断字段</span>
-          <Select value={selected.condition?.field ?? "task_type"} onValueChange={(value) => updateNode({ ...selected, condition: { field: value ?? "task_type", operator: selected.condition?.operator ?? "equals", value: selected.condition?.value ?? "" } })}>
-            <SelectTrigger><SelectValue /></SelectTrigger>
-            <SelectContent align="end">
-              <SelectItem value="task_type">任务类型</SelectItem>
-              <SelectItem value="request_parameter">请求参数</SelectItem>
-              <SelectItem value="prompt_length">问题长度</SelectItem>
-              <SelectItem value="user_id">用户标识</SelectItem>
-              <SelectItem value="required_capability">所需能力</SelectItem>
-            </SelectContent>
-          </Select>
-        </label>
-        <label className="router-field"><span>操作符</span>
-          <Select value={selected.condition?.operator ?? "equals"} onValueChange={(value) => updateNode({ ...selected, condition: { field: selected.condition?.field ?? "task_type", operator: value ?? "equals", value: selected.condition?.value ?? "" } })}>
-            <SelectTrigger><SelectValue /></SelectTrigger>
-            <SelectContent align="end">
-              <SelectItem value="equals">等于</SelectItem>
-              <SelectItem value="not_equals">不等于</SelectItem>
-              <SelectItem value="contains">包含</SelectItem>
-              <SelectItem value="matches_any">包含任一关键词</SelectItem>
-              <SelectItem value="greater_than">大于</SelectItem>
-              <SelectItem value="greater_than_or_equal">大于或等于</SelectItem>
-              <SelectItem value="less_than">小于</SelectItem>
-              <SelectItem value="less_than_or_equal">小于或等于</SelectItem>
-              <SelectItem value="exists">存在</SelectItem>
-            </SelectContent>
-          </Select>
-        </label>
-        {selected.condition?.operator !== "exists" && <label className="router-field"><span>比较值</span><Input placeholder={selected.condition?.operator === "matches_any" ? "多个关键词用逗号分隔，如：证明, 算法, theorem" : undefined} value={String(selected.condition?.value ?? "")} onChange={(event) => updateNode({ ...selected, condition: { field: selected.condition?.field ?? "task_type", operator: selected.condition?.operator ?? "equals", value: event.target.value } })} /></label>}
-      </>}
+      {selected.type === "condition" && <RouterConditionEditor key={selected.id} node={selected} onChange={updateNode} />}
       {selected.type === "candidate_models" && <CandidateEditor node={selected} models={models} displayModels={displayModels} onChange={updateNode} />}
       {selected.type === "strategy" && <>
         <label className="router-field"><span>选择策略</span>

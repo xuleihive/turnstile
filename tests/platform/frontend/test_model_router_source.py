@@ -780,9 +780,13 @@ def test_model_router_canvas_and_regular_mode_share_one_definition() -> None:
         '<SelectTrigger aria-label="常规配置选择 Routing Model"><SelectValue placeholder='
         not in form
     )
-    assert '<SelectItem value="prompt_length">问题长度</SelectItem>' in canvas
-    assert '<SelectItem value="prompt_length">问题长度</SelectItem>' in form
+    assert (
+        '<RouterConditionEditor key={selected.id} node={selected} onChange={updateNode} />'
+        in canvas
+    )
+    assert '<RouterConditionEditor node={node} onChange={update} />' in form
     assert "ConditionConfiguration" in form
+    assert "<RouterConfigForm key={router.id}" in page
     assert "function routerBranches" in form
     assert 'node.type === "candidate_models"' in form
     assert 'nodesById.get(edge.source)?.type === "condition"' in form
@@ -918,8 +922,12 @@ def test_model_router_canvas_and_regular_mode_share_one_definition() -> None:
     assert "质量不足（未支持，请移除）" in form
     assert '<SelectItem value="max_cost">' not in canvas
     assert '<SelectItem value="max_latency">' not in canvas
-    assert '<SelectItem value="matches_any">包含任一关键词</SelectItem>' in canvas
-    assert '<SelectItem value="matches_any">包含任一关键词</SelectItem>' in form
+    condition_editor = (
+        FRONTEND_SOURCE / "components/model-router/router-condition-editor.tsx"
+    ).read_text(encoding="utf-8")
+    assert "多个关键词用逗号分隔，如：证明, 算法, theorem" in condition_editor
+    assert "value: event.target.value" not in canvas
+    assert "value: event.target.value" not in form
     assert '<SelectItem value="region">' not in canvas
     assert (
         'weightedMode && <label className="router-field router-strategy-weight"'

@@ -1528,6 +1528,7 @@ schemas:
       value:
         type:
         - string
+        - integer
         - number
         - boolean
         - 'null'

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 from abc import ABC, abstractmethod
 from collections import Counter
@@ -95,6 +96,18 @@ _SDK_SYSTEM_SUFFIX_START_MARKERS = (
 )
 _CATALOG_PLACEHOLDER = "{catalog}"
 logger = logging.getLogger(__name__)
+
+_EQUALITY_CONDITION_OPERATORS = {"equals", "not_equals", "exists"}
+_TEXT_CONDITION_OPERATORS = _EQUALITY_CONDITION_OPERATORS | {"contains", "matches_any"}
+_BUILTIN_CONDITION_OPERATORS = {
+    "prompt_length": _EQUALITY_CONDITION_OPERATORS | {
+        "greater_than", "greater_than_or_equal", "less_than", "less_than_or_equal",
+    },
+    "task_type": _TEXT_CONDITION_OPERATORS,
+    "request_parameter": _TEXT_CONDITION_OPERATORS,
+    "user_id": _EQUALITY_CONDITION_OPERATORS,
+    "required_capability": _EQUALITY_CONDITION_OPERATORS,
+}
 
 _DECISION_PROMPT_MAX_CHARS = 4_000
 _DECISION_TIMEOUT_MS = 5_000
@@ -3158,6 +3171,58 @@ class ModelRouterExecutionService:
 class ModelRouterService(_ModelRouterLifecycleService):
 
     @staticmethod
+    def _condition_validation_issue(node: ModelRouterNode) -> ModelRouterValidationIssue | None:
+        condition = node.condition
+        if condition is None:
+            return ModelRouterValidationIssue(
+                code="condition_missing", message="请配置判断条件。", node_id=node.id,
+            )
+        operators = _BUILTIN_CONDITION_OPERATORS.get(condition.field)
+        if operators is None:
+            return None
+        code: str | None = None
+        message = ""
+        value = condition.value
+        if condition.operator not in operators:
+            code, message = "condition_operator_invalid", "当前字段不支持此操作符。"
+        elif condition.operator == "exists":
+            if value is not None:
+                code = "condition_exists_value"
+                message = "存在判断的比较值必须为 null，请重新选择存在操作符。"
+        elif condition.field == "prompt_length":
+            valid_number = False
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                try:
+                    valid_number = math.isfinite(value) and (
+                        isinstance(value, int) or value.is_integer()
+                    )
+                except OverflowError:
+                    valid_number = False
+            if not valid_number:
+                code, message = "condition_number_invalid", "问题长度必须为有限的非负整数。"
+                if isinstance(value, str) and value.strip():
+                    try:
+                        number = float(value)
+                    except ValueError:
+                        pass
+                    else:
+                        if math.isfinite(number) and number >= 0 and number.is_integer():
+                            code = "condition_number_legacy"
+                            message = "问题长度仍为数字字符串，请重新输入数字后再发布。"
+        elif condition.field == "required_capability":
+            if value not in {"chat", "tools"}:
+                code, message = "condition_capability_invalid", "请选择 chat 或 tools。"
+        elif not isinstance(value, str) or not value.strip():
+            code, message = "condition_text_invalid", "请输入非空文本比较值。"
+        elif condition.operator == "matches_any" and not any(
+            keyword.strip() for keyword in re.split(r"[,;\n|，；]+", value)
+        ):
+            code, message = "condition_keywords_empty", "请输入至少一个关键词。"
+        return ModelRouterValidationIssue(
+            code=code, message=message, node_id=node.id,
+        ) if code else None
+
+    @staticmethod
     def validate_definition(
         definition: ModelRouterDefinition,
         *,
@@ -3196,12 +3261,10 @@ class ModelRouterService(_ModelRouterLifecycleService):
 
         selected_model_ids: set[UUID] = set()
         for node in definition.nodes:
-            if node.type == "condition" and node.condition is None:
-                issues.append(ModelRouterValidationIssue(
-                    code="condition_missing",
-                    message="Condition 节点缺少判断条件。",
-                    node_id=node.id,
-                ))
+            if node.type == "condition":
+                condition_issue = ModelRouterService._condition_validation_issue(node)
+                if condition_issue:
+                    issues.append(condition_issue)
             if node.type == "candidate_models":
                 if not node.candidates:
                     issues.append(ModelRouterValidationIssue(

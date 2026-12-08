@@ -1633,6 +1633,9 @@ button.model-availability-status { cursor: pointer; }
 .router-condition-heading b { font-size: 11px; line-height: 16px; font-weight: 600; }
 .router-condition-heading small { color: var(--muted-foreground); font-size: 10px; line-height: 14px; }
 .router-condition-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 10px 11px 11px; }
+.router-condition-grid > .router-field-help,
+.router-condition-grid > .router-condition-error { grid-column: 1 / -1; }
+.router-condition-error { display: grid; gap: 4px; color: var(--destructive); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
 .router-branch-tabs { display: flex; gap: 4px; overflow-x: auto; border-bottom: 1px solid var(--border); }
 .router-branch-tabs button { min-width: 0; height: 38px; display: inline-flex; align-items: center; gap: 7px; border: 0; border-bottom: 2px solid transparent; padding: 0 10px; background: transparent; color: var(--muted-foreground); cursor: pointer; }
 .router-branch-tabs button:hover { background: color-mix(in oklch, var(--muted) 35%, transparent); color: var(--foreground); }

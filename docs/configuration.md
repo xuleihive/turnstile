@@ -349,6 +349,14 @@ Model Intelligent Router can use a published Decision model for model-based rout
 
 Router responses carry the Router name in `x-router-name`. Names containing only printable ASCII (`0x20-0x7E`), including spaces and literal `%`, are sent unchanged. If a name contains any other character, the entire name is percent-encoded (UTF-8, RFC 3986); spaces then become `%20` and literal `%` becomes `%25`. ASCII control characters (`0x00-0x1F` and `0x7F`, including CR/LF, TAB, NUL and DEL) are never emitted raw. A `%` alone is not an encoding marker: a printable ASCII name such as `50%20 router` remains literal. Use the JSON `router_name` for the unambiguous original name. Header serialization does not change stored Router names, JSON names or model identities.
 
+### Router conditions
+
+The form and canvas use the same condition editor. `prompt_length` measures the extracted user question in characters and requires a finite, nonnegative whole JSON number. It supports equality, inequality, the four numeric comparisons and `exists`. `task_type` is a client-supplied label; `request_parameter` is the extracted user question text, not an arbitrary JSON parameter. Both support equality, inequality, `contains`, `matches_any` and `exists`. `matches_any` retains its comma-separated keyword format. `user_id` and `required_capability` support only equality, inequality and `exists`; capability comparisons select `chat` or `tools`.
+
+Changing fields preserves only compatible operators and values; incompatible operators become `equals`, and incompatible values are cleared with a message. Selecting `exists` stores `value: null`; returning to a comparison requires a new value. Incomplete drafts can be saved, but invalid built-in conditions block validation and publication. Legacy numeric strings remain readable and unchanged: re-enter them as numbers in the draft before publishing. Loading or validating a draft never rewrites an existing published snapshot or changes its runtime comparison behavior.
+
+Custom context fields retain their original definitions and value types. The condition editor displays them without applying the five built-in field rules or converting their values; their comparison controls are read-only until the user explicitly selects a built-in field. The separate V3 Context Registry and API definition versions are unchanged. These editor and validation fixes need no database migration.
+
 ### Pool conversation affinity
 
 Session affinity is opt-in and off by default. The Registry API advertises `backend_pool_session_affinity_supported`; older backends receive no affinity field. When enabled, APIM uses a model-scoped session cookie to prefer the same eligible Pool member. Clients must retain cookies separately per conversation. This is not physical-region pinning and does not change weights, priorities, circuit breakers or failover.

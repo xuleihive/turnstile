@@ -41,6 +41,7 @@ import {
   normalizeRouterDefinition,
   resolveRouterDisplayModels,
 } from "../components/model-router/router-definition"
+import { validateRouterConditions } from "../components/model-router/router-condition"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -738,7 +739,7 @@ function RouterEditor({
       </div>}
       {nativeFallback && <div className="router-validation-banner-warning">{ROUTER_NATIVE_FALLBACK_NOTICE}</div>}
     </div>}
-    {effectiveMode === "canvas" ? <RouterCanvas key={router.id} definition={value.definition} models={models} displayModels={displayModels} routerName={value.name} routerDescription={value.description} selectedNodeId={selectedNodeId} onSelectedNodeChange={onSelectedNodeChange} onChange={(definition) => onChange({ ...value, definition })} onMetadataChange={(name, description) => onChange({ ...value, name, description })} /> : <RouterConfigForm value={value} models={models} displayModels={displayModels} validation={validation} onChange={onChange} onIssueSelect={(nodeId) => { onSelectedNodeChange(nodeId); onModeChange("canvas") }} />}
+    {effectiveMode === "canvas" ? <RouterCanvas key={router.id} definition={value.definition} models={models} displayModels={displayModels} routerName={value.name} routerDescription={value.description} selectedNodeId={selectedNodeId} onSelectedNodeChange={onSelectedNodeChange} onChange={(definition) => onChange({ ...value, definition })} onMetadataChange={(name, description) => onChange({ ...value, name, description })} /> : <RouterConfigForm key={router.id} value={value} models={models} displayModels={displayModels} validation={validation} onChange={onChange} onIssueSelect={(nodeId) => { onSelectedNodeChange(nodeId); onModeChange("canvas") }} />}
   </section>
 }
 
@@ -932,6 +933,14 @@ export function ModelRouterPage({
     return save.mutateAsync({ id: selectedRouter.id, value: draft })
   }
   const runValidation = async () => {
+    if (draft) {
+      const issues = validateRouterConditions(draft.definition)
+      if (issues.length) {
+        const result = { valid: false, issues }
+        setValidation(result)
+        return result
+      }
+    }
     const saved = await persistDraft()
     if (!saved) return null
     return validate.mutateAsync(saved.id)
