@@ -13,7 +13,7 @@
 <p align="center"><strong>通过一个自托管控制平面统一治理 AI 访问、支出与运营。</strong></p>
 
 <p align="center">
-   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.3"><img alt="Turnstile v1.5.3 版本" src="https://img.shields.io/badge/release-v1.5.3-2f6fdd.svg"></a>
+   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.4"><img alt="Turnstile v1.5.4 版本" src="https://img.shields.io/badge/release-v1.5.4-2f6fdd.svg"></a>
    <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-2f6fdd.svg"></a>
    <a href="#前置条件"><img alt="Python 3.11 或更高版本" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white"></a>
    <a href="#前置条件"><img alt="Node.js 20.19.x 或 22.12 及更高版本" src="https://img.shields.io/badge/Node.js-20.19.x%20%7C%2022.12%2B-339933?logo=node.js&amp;logoColor=white"></a>
@@ -32,7 +32,7 @@
 Turnstile 是一个用于治理 AI 模型访问的自托管控制平面。它整合了 Azure API Management 网关、Token 与成本遥测、预算、应用访问、模型接入、发布控制和运维 Web 控制台。
 
 > [!NOTE]
-> **Turnstile v1.5.3** 统一了控制台中请求成本和计数的显示，并在订阅额度卡片中显示预留计数。版本历史和发行细节见[官网文档](https://turn-stile.com/docs)及 [GitHub Releases](https://github.com/xuleihive/turnstile/releases/tag/v1.5.3)。
+> **Turnstile v1.5.4** 让模型路由器的条件使用同一个编辑器，按字段限定值类型和操作符，并在发布前拦截无效条件。版本历史和发行细节见[官网文档](https://turn-stile.com/docs)及 [GitHub Releases](https://github.com/xuleihive/turnstile/releases/tag/v1.5.4)。
 
 > [!IMPORTANT]
 > 本仓库包含的基础设施模板只部署 Turnstile 平台，不会创建 Azure AI Foundry 项目、部署提供商模型，也不会预置客户连接和模型。平台运行后，运维人员需要连接自己的 Foundry 或其他兼容提供商资源。
@@ -44,13 +44,14 @@ Turnstile 是一个用于治理 AI 模型访问的自托管控制平面。它整
 </p>
 <p align="center"><sub>通过模型管理关系图查看提供商连接、模型与网关。</sub></p>
 
-## v1.5.3 更新
+## v1.5.4 更新
 
-相对 v1.5.2，本版本包含以下更新：
+相对 v1.5.3，本版本包含以下更新：
 
-- 调用结果和 Request Trace 对请求成本使用相同的格式，同一请求在两处显示相同的美元金额。
-- 管理总览中 Token 总数、调用次数等计数 KPI 显示为整数，不再补 `.00`；只有 `1.25K` 这类紧凑数值保留两位小数。
-- 订阅额度卡片显示执行账本中的待定预留数和上界结算数，不再显示 `—`；读取期间账本发生变化或读取失败时显示为未知，已核实的余额不受影响。
+- 模型路由器的表单和画布使用同一个条件编辑器；问题长度保存为 JSON 整数，不再保存为字符串。
+- 每个条件字段只列出它支持的操作符：文本字段提供等于、不等于、包含、包含任一关键词和存在；问题长度另有四种数值比较。
+- 更换条件字段时保留兼容的操作符和值；不兼容的操作符改为等于，不兼容的值会被清除并给出提示。
+- 条件不完整的草稿仍可保存，但无效的内置条件会阻止校验和发布。已有的以数字字符串保存的问题长度值，以及仍带比较值的“存在”条件，需要在草稿中重新填写后再发布；已发布的快照不受影响。
 
 ## 核心能力
 
@@ -182,7 +183,7 @@ git diff --check
 
 Bicep 模板会创建 PostgreSQL、Event Hubs、Storage、Key Vault、Application Insights、Web App、Functions 和 APIM 集成等 Turnstile 平台资源，但不会创建 Azure AI Foundry 项目或提供商模型部署。
 
-对于 **Turnstile v1.5.3**，请先选择对应路径：
+对于 **Turnstile v1.5.4**，请先选择对应路径：
 
 - **升级已有安装：**核对[基础设施与协议升级要求](docs/deployment.md#prepare-for-v14)。保留原部署状态、数据库、账本、APIM、身份和历史；除应用包外，还需应用待执行迁移和必要的基础设施配置。
 - **完全从零安装：**按照官网[部署指南](https://turn-stile.com/docs/deployment)逐步操作（仓库参考：[全新部署指南](docs/deployment.md#deploy-v11-from-zero)）。使用独立前缀和新状态，默认新建 StandardV2 APIM；提供商模型与凭据需要另行准备。
