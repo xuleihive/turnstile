@@ -313,7 +313,7 @@ def test_directory_work_is_keyed_lease_aware_and_stops_for_disabled_connections(
 
 
 @pytest.mark.parametrize("inactive", [None, "revoked", "disabled", "expired"])
-def test_user_gateway_refresh_stops_at_the_actual_issued_token_window(
+def test_user_gateway_refresh_window_preserves_subscription_retirement_work(
     pricing_postgres: tuple[str, Event], monkeypatch: pytest.MonkeyPatch, inactive: str | None,
 ) -> None:
     info, _ = pricing_postgres
@@ -382,7 +382,7 @@ def test_user_gateway_refresh_stops_at_the_actual_issued_token_window(
                     assert db.execute(
                         "SELECT 1 FROM publisher_work_delivery "
                         "WHERE kind='user_gateway' AND work_id=%s", (grant,),
-                    ).fetchone() is None
+                    ).fetchone() == (1,)
                 db.execute(
                     "UPDATE client_gateway_binding SET projection_refresh_until=%s "
                     "WHERE grant_id=%s", (until, grant),
@@ -466,20 +466,6 @@ def test_user_gateway_refresh_stops_at_the_actual_issued_token_window(
                     "SELECT projection_refresh_until FROM client_gateway_binding WHERE grant_id=%s",
                     (grant,),
                 ).fetchone() == (until + timedelta(seconds=1),)
-                store.complete_gateway_revocation(
-                    grant, versions[0], versions[1], versions[2] + 1, versions[3],
-                    refresh_revision + 1,
-                )
-                assert db.execute(
-                    "SELECT projection_refresh_until FROM client_gateway_binding WHERE grant_id=%s",
-                    (grant,),
-                ).fetchone() == (None,)
-                assert db.execute(
-                    "SELECT 1 FROM publisher_work_delivery "
-                    "WHERE kind='user_gateway' AND work_id=%s",
-                    (grant,),
-                ).fetchone() is None
-                store.record_gateway_token_expiry(grant, until)
                 with patch.object(db, "row_factory", dict_row):
                     current = store.gateway_authorization(grant)
                 assert current is not None
@@ -508,11 +494,25 @@ def test_user_gateway_refresh_stops_at_the_actual_issued_token_window(
                 "SET projection_refresh_until=now()-interval '1 second' "
                 "WHERE grant_id=%s", (grant,),
             )
+            db.execute("DELETE FROM publisher_work_delivery WHERE kind='user_gateway'")
             db.execute("SELECT seed_directory_publisher_work()")
             assert db.execute(
-                "SELECT 1 FROM publisher_work_delivery WHERE kind='user_gateway' AND work_id=%s",
+                "SELECT w.available_at=LEAST(g.expires_at,g.refresh_expires_at) "
+                "FROM publisher_work_delivery w JOIN client_user_grant g ON g.id=w.work_id "
+                "WHERE w.kind='user_gateway' AND w.work_id=%s",
                 (grant,),
-            ).fetchone() is None
+            ).fetchone() == (True,)
+            db.execute(
+                "UPDATE client_gateway_binding SET projection_refresh_until=NULL WHERE grant_id=%s",
+                (grant,),
+            )
+            db.execute(
+                "UPDATE directory_control_state SET publisher_user_gateway_enabled=false",
+            )
+            assert db.execute(
+                "SELECT available_at<=clock_timestamp() FROM publisher_work_delivery "
+                "WHERE kind='user_gateway' AND work_id=%s", (grant,),
+            ).fetchone() == (True,)
     finally:
         store.close()
 
@@ -979,7 +979,14 @@ def test_published_model_readback_tracks_initialization_without_unlocking_new_to
             with patch.dict(app.dependency_overrides, {
                 get_repository: lambda: repository, get_auth_store: StubAuthStore,
             }):
-                denied = client.get(path, headers={"Authorization": f"Bearer {MEMBER_SESSION}"})
+                read_only = client.get(path, headers={"Authorization": f"Bearer {MEMBER_SESSION}"})
+                denied = client.put(
+                    f"/api/v1/model-management/models/{third}/availability",
+                    headers={"Authorization": f"Bearer {MEMBER_SESSION}"},
+                    json={"enabled": False, "expected_revision": 1,
+                          "idempotency_key": str(uuid4())},
+                )
+            assert read_only.status_code == 403
             assert denied.status_code == 403
             prepare.assert_not_called()
     finally:

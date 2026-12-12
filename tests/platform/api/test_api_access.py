@@ -43,6 +43,27 @@ from turnstile_core.persistence.in_memory import InMemoryRepository
 pytest_plugins = ("tests.platform.api.api_fixtures",)
 
 
+def test_legacy_member_keeps_existing_read_pages_and_cost_center_requests() -> None:
+    app.dependency_overrides[get_settings] = lambda: Settings(directory_source="legacy")
+    client.cookies.set("turnstile_session", MEMBER_SESSION)
+    try:
+        profile = client.get("/api/v1/auth/me")
+        assert profile.status_code == 200
+        assert {
+            "apim-native-routes", "gateway-releases", "applications", "copilot-unassigned-users",
+        } <= set(profile.json()["menu_permissions"])
+        for path in (
+            "/api/v1/model-management/backend-pools",
+            "/api/v1/model-management/releases",
+            "/api/v1/application-access/applications",
+        ):
+            response = client.get(path)
+            assert response.status_code == 200, (path, response.text)
+        assert client.get("/api/v1/model-management/model-availability").status_code == 403
+    finally:
+        app.dependency_overrides.pop(get_settings, None)
+
+
 def test_budget_history_omits_legacy_noop_audit_events() -> None:
     repository = InMemoryRepository()
     app.dependency_overrides[get_repository] = lambda: repository
@@ -414,8 +435,10 @@ def test_member_can_read_budget_and_anomaly_views_but_cannot_manage_them() -> No
     rules = client.get("/api/v1/anomaly-rules")
 
     assert budget_overview.status_code == 200
-    assert people.status_code == 403
-    assert rules.status_code == 403
+    assert people.status_code == 200
+    assert "items" in people.json()
+    assert rules.status_code == 200
+    assert "items" in rules.json()
 
     budget_write = client.put(
         "/api/v1/budgets/organization/org-contoso-global",

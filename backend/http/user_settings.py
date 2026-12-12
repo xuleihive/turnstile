@@ -79,7 +79,14 @@ PasswordSession = Annotated[SessionIdentity, Depends(password_session)]
 
 
 def digest(request: Request, settings: Config) -> str:
-    return hash_session_token(request.cookies[settings.session_cookie_name])
+    token = request.cookies.get(settings.session_cookie_name)
+    if not token:
+        authorization = request.headers.get("authorization", "")
+        if authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="登录状态已失效，请重新登录。")
+    return hash_session_token(token)
 
 
 def query_parameters(request: Request, allowed: set[str]) -> None:

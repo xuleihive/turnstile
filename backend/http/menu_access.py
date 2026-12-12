@@ -1,5 +1,7 @@
 """Feature entitlements supplement existing authentication and row authorization."""
 
+import re
+
 from fastapi import HTTPException, Request
 
 from ..services.auth_service import SessionIdentity
@@ -48,14 +50,26 @@ def require_menu_access(request: Request, identity: SessionIdentity) -> None:
             }
         ) else ("model-router",)
     elif path.startswith(("/api/v1/directory", "/api/v1/organization-management")):
-        choices = ("organization-management",)
+        choices = ("organization-management", "budgets") if (
+            request.method == "GET" and re.fullmatch(
+                r"/api/v1/(directory|organization-management)/"
+                r"(capabilities|organizations(/[^/]+/units)?|people)/?", path,
+            )
+        ) else ("organization-management",)
     elif path.startswith("/api/v1/budgets"):
         choices = ("budgets", "finops-invoke") if (
             request.method == "GET" and path.rstrip("/") == "/api/v1/budgets"
         ) else ("budgets",)
     elif path.startswith("/api/v1/anomaly-rules"):
         choices = ("finops-governance",)
-    elif path.startswith(("/api/v1/model-gateway/invoke", "/api/v1/model-gateway/images")):
+    elif path.startswith((
+        "/api/v1/model-gateway/invoke", "/api/v1/model-gateway/images",
+        "/api/v1/model-gateway/decision",
+    )) or path.rstrip("/") in {
+        "/api/v1/model-gateway/chat/completions",
+        "/api/v1/model-gateway/v1/chat/completions",
+        "/v1/chat/completions", "/chat/completions",
+    }:
         choices = ("finops-invoke",)
     elif path.startswith("/api/v1/assistant"):
         choices = ("pinned-report",) if "/pinned-charts" in path else ("assistant",)

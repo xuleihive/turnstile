@@ -496,8 +496,11 @@ function ScopeAdministrators({ scope, kind, owner, scopeKey, onSaved }: {
   </div>
 }
 
-export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
+export function OrganizationManagementPage({
+  onToggleSidebar, capabilities, capabilitiesError,
+}: {
   onToggleSidebar: () => void; capabilities: DirectoryCapabilities | undefined
+  capabilitiesError?: Error | null
 }) {
   const { user, refreshProfile } = useAuth()
   const { locale } = useLocale()
@@ -625,7 +628,10 @@ export function OrganizationManagementPage({ onToggleSidebar, capabilities }: {
       <Button variant="ghost" size="icon-sm" className="finops-sidebar-trigger" aria-label="切换导航栏" title="切换导航栏" onClick={onToggleSidebar}><PanelLeft /></Button>
       <span className="finops-header-icon"><FolderTree size={17} aria-hidden="true" /></span><h1>组织管理</h1>
     </div><Button variant="ghost" size="icon-sm" aria-label="刷新组织信息" title="刷新组织信息" onClick={() => void refresh()}><RefreshCw /></Button></header>
-    {capabilities && !canRead ? <Empty>
+    {!capabilities && capabilitiesError ? <Empty>
+      <EmptyTitle>{capabilitiesError.message}</EmptyTitle>
+      <Button variant="outline" onClick={() => void refresh()}>重试</Button>
+    </Empty> : capabilities && !canRead ? <Empty>
       <EmptyTitle>{capabilities.available === false ? "组织目录尚未启用" : "无组织管理权限"}</EmptyTitle>
       {capabilities.available === false && <EmptyContent>
         <p>请部署管理员按安装或升级流程完成数据库目录初始化并启用 <code className="directory-inline-code" data-no-localize>ORGANIZATION_MANAGEMENT_ENABLED</code>，之后使用平台管理员账号接入 Entra ID；不要仅修改开关绕过初始化。</p>

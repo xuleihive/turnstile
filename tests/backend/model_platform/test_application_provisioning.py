@@ -1084,6 +1084,11 @@ def test_user_gateway_subscription_stages_only_on_its_api_and_verified_signer(
             return httpx.Response(404) if current is None else httpx.Response(
                 200, json={"properties": current}, headers={"ETag": '"user-etag"'},
             )
+        if request.method == "DELETE":
+            assert current is not None
+            assert request.headers["If-Match"] == '"user-etag"'
+            current = None
+            return httpx.Response(204)
         assert request.method == "PUT"
         properties = json.loads(request.content)["properties"]
         assert properties["scope"] == base + "/apis/turnstile-llm"
@@ -1122,6 +1127,21 @@ def test_user_gateway_subscription_stages_only_on_its_api_and_verified_signer(
     client.activate_user_gateway_subscription(**arguments)
     assert current["state"] == "active"
     assert sum(request.method == "PUT" for request in requests) == 2
+    owned = dict(current)
+    for field, value in (("displayName", "Other application"), ("scope", base + "/apis/other")):
+        current = {**owned, field: value}
+        with pytest.raises(PolicyCompilationError, match="not owned"):
+            client.retire_user_gateway_subscription(
+                grant_id=grant_id, primary_key="user-primary", secondary_key="user-secondary",
+            )
+        assert all(request.method != "DELETE" for request in requests)
+    current = owned
+    for _ in range(2):
+        client.retire_user_gateway_subscription(
+            grant_id=grant_id, primary_key="user-primary", secondary_key="user-secondary",
+        )
+    assert current is None
+    assert sum(request.method == "DELETE" for request in requests) == 1
     assert all("listSecrets" not in str(request.url) for request in requests)
 
 

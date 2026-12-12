@@ -158,20 +158,21 @@ const reasonLabels: Record<string, string> = {
   model_availability_initialization_failed: "初始启停确认失败，模型发布状态不受影响",
 }
 
-export function ModelAvailabilityDialog({ model, registry, readback, loading, readError, onRefresh, onClose }: {
+export function ModelAvailabilityDialog({ model, registry, readback, loading, readError, readForbidden = false, onRefresh, onClose }: {
   model: ManagedModel
   registry: ModelRegistry
   readback?: ModelAvailabilityReadback
   loading?: boolean
   readError: boolean
+  readForbidden?: boolean
   onRefresh: () => void
   onClose: () => void
 }) {
-  const state = readError ? undefined : readback
+  const state = readError || readForbidden ? undefined : readback
   const action = useModelAvailabilityCommand(model.id, state)
   const { timezone } = useTimezone()
   const runtime = registry.runtimes.find((item) => item.id === model.runtime_id)
-  const reading = loading === true && !state && !readError
+  const reading = loading === true && !state && !readError && !readForbidden
   const missingState = readError ? "状态读取失败" : reading ? "正在读取状态" : "未验证"
   const timestamp = (value: string | null | undefined) => value
     ? new Date(value).toLocaleString(getIntlLocale(), { timeZone: timezone }) : missingState
@@ -195,10 +196,10 @@ export function ModelAvailabilityDialog({ model, registry, readback, loading, re
           <div><dt>连接健康</dt><dd title={runtime ? runtimeHealthDescription(runtime) : undefined}>{runtime ? runtimeHealthLabels[runtimeHealthState(runtime)] : "未验证"}</dd></div>
         </dl>
         {(readError || !state || state.reason) && <RegistryNoticeBanner notice={{
-          text: readError ? "无法读取模型启停状态" : reading ? "正在读取状态" : reasonLabels[state?.reason ?? ""] ?? "网关覆盖尚未验证",
+          text: readForbidden ? "当前账号无权读取模型启停状态" : readError ? "无法读取模型启停状态" : reading ? "正在读取状态" : reasonLabels[state?.reason ?? ""] ?? "网关覆盖尚未验证",
           ok: false,
           pending: reading,
-          actionLabel: "刷新状态",
+          actionLabel: readForbidden ? undefined : "刷新状态",
         }} onAction={onRefresh} />}
         {state?.operation && <>
           <div className="model-availability-operation"><span>操作 ID</span><code data-no-localize>{state.operation.id}</code></div>
@@ -212,10 +213,10 @@ export function ModelAvailabilityDialog({ model, registry, readback, loading, re
         </>}
         {action.error && <div className="registry-error" role="alert">{action.error}</div>}
       </div>
-      <DialogFooter className="registry-editor-footer">
+      {!readForbidden && <DialogFooter className="registry-editor-footer">
         <Button type="button" variant="outline" onClick={onRefresh}><RefreshCw size={14} />刷新状态</Button>
         {action.canRetry && <Button type="button" onClick={action.retry}><RefreshCw size={14} />重试同步</Button>}
-      </DialogFooter>
+      </DialogFooter>}
     </DialogContent>
   </Dialog>
 }

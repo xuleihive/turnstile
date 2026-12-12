@@ -1232,7 +1232,7 @@ class ModelRuntimeService:
                 "backend_path": "/model/{upstream_model_id}/invoke",
                 "auth_strategy": "named_value_bearer",
                 "named_value_name": (
-                    "finops-bedrock-" + hashlib.sha256(scope.encode("utf-8")).hexdigest()[:16]
+                    "turnstile-bedrock-" + hashlib.sha256(scope.encode("utf-8")).hexdigest()[:16]
                 ),
                 "credential_kind": "api_key",
                 "credential_provisioned": False,

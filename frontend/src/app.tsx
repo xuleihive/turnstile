@@ -1002,7 +1002,10 @@ export function App() {
     ...finopsQueries.gatewayReleases(), ...menuQueryOptions,
     enabled: menuQueryOptions.enabled && page === "gateway-releases",
   });
-  const menuApplications = useQuery({ ...finopsQueries.gatewayApplications(), ...menuQueryOptions });
+  const menuApplications = useQuery({
+    ...finopsQueries.gatewayApplications(), ...menuQueryOptions,
+    enabled: menuQueryOptions.enabled && canAccessMenu(user, "applications"),
+  });
   const menuCounts: Partial<Record<Page, { count: number | undefined; failed: boolean }>> = {
     models: hasMenuPermission(user, "models")
       ? { count: menuRegistry.data?.models.length, failed: menuRegistry.isError }
@@ -1635,7 +1638,8 @@ export function App() {
           {page === "client-downloads" && <ClientDownloadsPage key={user?.id} onToggleSidebar={toggleSidebar} />}
           {page === "permission-management" && <PermissionManagementPage onToggleSidebar={toggleSidebar} />}
           {selectedDataSource === "apim" && page === "organization-management" && <OrganizationManagementPage
-            onToggleSidebar={toggleSidebar} capabilities={directoryCapabilities.data} />}
+            onToggleSidebar={toggleSidebar} capabilities={directoryCapabilities.data}
+            capabilitiesError={directoryCapabilities.error} />}
           {selectedDataSource === "apim" && page === "models" && <ModelManagementPage onToggleSidebar={toggleSidebar} />}
           {selectedDataSource === "apim" && page === "apim-native-routes" && <ApimNativeRoutesPage routeDrawerOpen={nativeRouteDrawerOpen} onRouteDrawerOpenChange={setNativeRouteDrawerOpen} addOpen={nativeRouteAddOpen} onAddOpenChange={setNativeRouteAddOpen} />}
           {selectedDataSource === "apim" && page === "gateway-releases" && <GatewayReleasesPage releaseDrawerOpen={gatewayReleaseDrawerOpen} onReleaseDrawerOpenChange={setGatewayReleaseDrawerOpen} />}

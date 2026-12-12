@@ -81,7 +81,7 @@ def test_direct_public_quote_is_operation_checked_and_snapshot_guarded() -> None
         price_source=PriceSource.MODELS_DEV, price_reference=entry.reference,
     )
     with patch.object(publisher._price_catalog, "lookup", return_value=entry):
-        with pytest.raises(ControlPlaneConflictError, match="prices changed"):
+        with pytest.raises(ControlPlaneConflictError, match="Catalog quote changed"):
             publisher._price_model(model, {}, expected_digest="old-quote")
         accepted = publisher._price_model(model, {}, expected_digest=entry.digest)
         assert accepted.input_cost_per_million == 2

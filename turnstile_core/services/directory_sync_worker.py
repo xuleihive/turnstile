@@ -17,6 +17,7 @@ from uuid import UUID, uuid5
 from psycopg.types.json import Jsonb
 
 from ..domain.directory import (
+    SKIPPED_IDENTITY_CONFLICTS,
     DirectoryError,
     DirectoryPrincipal,
     PersonWrite,
@@ -465,6 +466,7 @@ class DirectorySyncWorker:
                    SELECT %s,b.object_id,jsonb_build_object('person_id',b.person_id),'missing'
                    FROM directory_external_binding b
                    WHERE b.connection_id=%s AND b.object_type='user'
+                     AND NOT b.source_disabled
                      AND NOT EXISTS(SELECT 1 FROM directory_sync_source s
                        WHERE s.job_id=%s AND s.object_id=b.object_id)
                    ON CONFLICT DO NOTHING""",
@@ -480,13 +482,27 @@ class DirectorySyncWorker:
             }
             bound = connection.execute(
                 """SELECT count(*) AS n FROM directory_external_binding
-                   WHERE connection_id=%s AND object_type='user'""",
+                   WHERE connection_id=%s AND object_type='user' AND NOT source_disabled""",
                 (saved["id"],),
             ).fetchone()
             summary = {
                 key: counts.get("conflict" if key == "conflicts" else key, 0)
                 for key in ("create", "update", "conflicts", "ignored", "missing")
             }
+            deferred = connection.execute(
+                """SELECT count(*) FILTER (
+                     WHERE conflict_code='department_change_requires_transfer') AS deferred,
+                     count(*) FILTER (WHERE conflict_code=ANY(%s)) AS skipped
+                   FROM directory_sync_stage
+                   WHERE job_id=%s AND decision='conflict'""",
+                (list(SKIPPED_IDENTITY_CONFLICTS), job["id"]),
+            ).fetchone()
+            assert deferred is not None
+            summary["deferred_conflicts"] = deferred["deferred"]
+            summary["skipped_conflicts"] = deferred["skipped"]
+            summary["blocking_conflicts"] = (
+                summary["conflicts"] - deferred["deferred"] - deferred["skipped"]
+            )
             summary["mass_change"] = bool(
                 bound and bound["n"] and summary["missing"] / bound["n"] > 0.2
             )
@@ -520,13 +536,14 @@ class DirectorySyncWorker:
             return "conflict", "incomplete_profile"
         if profile.get("userType") == "Guest" and not saved["include_guests"]:
             bound = connection.execute(
-                """SELECT person_id FROM directory_external_binding WHERE connection_id=%s
+                """SELECT person_id,source_disabled FROM directory_external_binding
+                   WHERE connection_id=%s
                    AND object_type='user' AND object_id=%s""",
                 (saved["id"], UUID(identity)),
             ).fetchone()
             if bound:
                 value["person_id"] = str(bound["person_id"])
-                return "missing", None
+                return ("ignored" if bound["source_disabled"] else "missing"), None
             return "ignored", None
         if not isinstance(profile.get("accountEnabled"), bool) or not profile.get("displayName"):
             return "conflict", "incomplete_profile"
@@ -572,10 +589,7 @@ class DirectorySyncWorker:
                 if len(matches) > 1:
                     return "conflict", "multiple_primary_departments"
                 existing_department = units.get(department_id)
-                if existing_department is not None and (
-                    existing_department["kind"] != "department"
-                    or existing_department["name"].casefold() != department_name.casefold()
-                ):
+                if existing_department is not None and existing_department["kind"] != "department":
                     return "conflict", "source_department_invalid"
                 if department_id not in units:
                     if matches:
@@ -606,6 +620,14 @@ class DirectorySyncWorker:
             return "conflict", "multiple_primary_departments"
         value["department_id"] = next(iter(departments), None)
         value["team_ids"] = sorted(unit for unit in unit_ids if units[unit]["kind"] == "team")
+        login = connection.execute(
+            """SELECT e.app_user_id,l.person_id,
+                 a.enabled AND a.role='member' AS auto_link
+               FROM app_user_external_identity e JOIN app_user a ON a.id=e.app_user_id
+               LEFT JOIN directory_account_link l ON l.app_user_id=e.app_user_id
+               WHERE e.cloud=%s AND e.tenant_id=%s AND e.object_id=%s""",
+            (saved["cloud"], saved["tenant_id"], UUID(identity)),
+        ).fetchone()
         existing = connection.execute(
             """SELECT * FROM directory_external_binding WHERE cloud=%s AND tenant_id=%s
                AND object_type='user' AND object_id=%s""",
@@ -617,7 +639,17 @@ class DirectorySyncWorker:
             person = self.directory._person(connection, existing["person_id"])
             value["person_id"] = str(person["id"])
             value["expected_revision"] = person["revision"]
-            if person["department_id"] != value["department_id"]:
+            if login is not None and (
+                login["auto_link"] and person["app_user_id"] is not None
+                and login["app_user_id"] != person["app_user_id"]
+                or login["person_id"] not in (None, person["id"])
+            ):
+                return "conflict", "login_identity_conflict"
+            if (
+                person["department_id"] is not None
+                and person["department_id"] != value["department_id"]
+            ):
+                value["current_department_id"] = person["department_id"]
                 return "conflict", "department_change_requires_transfer"
             source_teams = {
                 row["unit_id"]
@@ -632,10 +664,13 @@ class DirectorySyncWorker:
                 and person["contact_email"] == email
                 and person["job_title"] == validated.job_title
                 and existing["source_disabled"] == (not profile["accountEnabled"])
+                and person["department_id"] == value["department_id"]
                 and source_teams == set(value["team_ids"])
             ):
                 return "ignored", None
             return "update", None
+        if login is not None and login["person_id"] is not None:
+            return "conflict", "explicit_person_binding_required"
         collision = connection.execute(
             """SELECT id FROM directory_person
                WHERE governance_user_id=%s OR lower(contact_email)=%s

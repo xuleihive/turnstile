@@ -808,7 +808,7 @@ class AssistantService:
             raise HTTPException(status_code=422, detail="Chart is not backed by a known tool")
         write = write.model_copy(update={"chart": _frozen_range(write.chart)})
         if write.report_id is not None:
-            self._managed_pinned(write.report_id, owner_id)
+            self._managed_pinned(write.report_id, owner_id, data_write=True)
             added = self._repository.add_chart_to_pinned_report(
                 report_id=write.report_id,
                 owner_id=owner_id,
@@ -841,10 +841,25 @@ class AssistantService:
             raise HTTPException(status_code=404, detail="Pinned report not found")
         return self._report(row)
 
-    def _managed_pinned(self, report_id: UUID, owner_id: str) -> PinnedReport:
-        report = self.get_pinned(report_id, owner_id)
+    def _managed_pinned(
+        self, report_id: UUID, owner_id: str, *, data_write: bool = False,
+    ) -> PinnedReport:
+        row = self._repository.get_pinned_report(report_id, owner_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Pinned report not found")
+        report = self._report(row)
         if not report.can_manage:
             raise HTTPException(status_code=403, detail="Only the report creator can modify it")
+        if data_write and row.get("directory_scope") is not None:
+            current = (
+                self._data_scope.snapshot() if self._data_scope is not None
+                else list(self._department_ids) if self._department_ids is not None else None
+            )
+            if current is None or set(current) != set(row["directory_scope"]):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Report data scope changed; create a new report for the current scope",
+                )
         return report
 
     def rename_pinned(
@@ -917,7 +932,7 @@ class AssistantService:
         the whole report — one retired tool should not make the other charts unreadable.
         The refresh only fails outright when nothing at all could be rebuilt.
         """
-        report = self._managed_pinned(report_id, owner_id)
+        report = self._managed_pinned(report_id, owner_id, data_write=True)
         rebuilt = 0
         for pinned in report.charts:
             tool = BY_NAME.get(pinned.chart.query.tool)

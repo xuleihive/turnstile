@@ -53,6 +53,10 @@ OWNER_MENUS = (
     "copilot-cost-centers",
     "copilot-unassigned-users",
 )
+LEGACY_MEMBER_MENUS = (
+    *PERSONAL_MENUS, *ANALYSIS_MENUS, "finops-governance", "budgets", "models", "model-router",
+    "apim-native-routes", "gateway-releases", "applications", "copilot-unassigned-users",
+)
 MENU_GROUPS: dict[MenuPermissionGroup, tuple[str, ...]] = {
     "user": PERSONAL_MENUS,
     "team_admin": (*PERSONAL_MENUS, *ANALYSIS_MENUS, "models", "organization-management"),
@@ -128,9 +132,12 @@ def menu_permissions(
     *,
     owner: bool = False,
     policy: dict[str, list[str]] | None = None,
+    legacy: bool = False,
 ) -> tuple[str, ...]:
     if owner:
         return ALL_MENUS
+    if legacy:
+        return tuple(menu for menu in ALL_MENUS if menu in LEGACY_MEMBER_MENUS)
     allowed = {
         menu
         for group in groups

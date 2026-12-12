@@ -54,6 +54,7 @@ from turnstile_core.services.client_gateway_authorization import (
     GatewayUserAuthorizationWorker,
     configured_gateway_user_parent,
     gateway_user_authorization,
+    gateway_user_program_ready,
     resolve_gateway_user_authorization,
 )
 from turnstile_core.services.client_gateway_projection import GatewayUserGrantProjection
@@ -326,41 +327,66 @@ def test_gateway_refresh_propagates_transient_projection_and_revocation_failures
     store.complete_gateway_revocation.assert_not_called()
 
 
-@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("failure", ["none", "projection", "retirement", "stale"])
 @pytest.mark.parametrize("superseded", [False, True])
 def test_gateway_revocation_confirms_its_window_only_after_table_success(
-    fails: bool, superseded: bool,
+    failure: str, superseded: bool,
 ) -> None:
     identity = gateway_identity()
     store, projection, directory = Mock(), Mock(), Mock()
-    projection.revoke.side_effect = RuntimeError("Transient Table failure") if fails else None
+    store.begin_gateway_revocation.return_value = failure != "stale"
+    projection.revoke.side_effect = (
+        RuntimeError("Transient Table failure") if failure == "projection" else None
+    )
     projection.revoke.return_value = not superseded
     directory.principal.return_value.permission_revision = identity.permission_revision
+    cipher = CredentialCipher(Fernet.generate_key())
+    publisher = Mock()
+    if failure == "retirement":
+        publisher.retire_user_gateway_subscription.side_effect = RuntimeError(
+            "Transient subscription retirement failure",
+        )
     grant = {
         "grant_id": identity.grant_id, "gateway_profile_id": identity.gateway_profile_id,
         "user_id": identity.user_id, "email": "unit@example.test", "role": identity.role,
         "grant_revision": identity.grant_revision, "user_revision": identity.user_revision,
         "image_revision": 1, "projection_refresh_revision": 3,
+        "primary_key_cipher": cipher.encrypt("user-primary"),
+        "secondary_key_cipher": cipher.encrypt("user-secondary"),
     }
     worker = GatewayUserAuthorizationWorker(
-        store, Mock(), Settings(database_url="postgresql:///isolated"), projection, Mock(), Mock(),
+        store, Mock(), Settings(database_url="postgresql:///isolated"), projection, cipher,
+        lambda target: publisher,
     )
     with patch(
         "turnstile_core.services.client_gateway_authorization.directory_store",
         return_value=directory,
     ):
-        if fails:
-            with pytest.raises(RuntimeError, match="Transient Table failure"):
+        if failure == "stale":
+            worker._revoke(grant)
+            projection.revoke.assert_not_called()
+            publisher.retire_user_gateway_subscription.assert_not_called()
+            store.complete_gateway_revocation.assert_not_called()
+            return
+        if failure == "projection" or failure == "retirement" and not superseded:
+            with pytest.raises(RuntimeError, match="Transient"):
                 worker._revoke(grant)
             store.complete_gateway_revocation.assert_not_called()
+            if failure == "projection":
+                publisher.retire_user_gateway_subscription.assert_not_called()
         elif superseded:
             worker._revoke(grant)
             store.complete_gateway_revocation.assert_not_called()
+            publisher.retire_user_gateway_subscription.assert_not_called()
         else:
             worker._revoke(grant)
             store.complete_gateway_revocation.assert_called_once_with(
                 identity.grant_id, identity.grant_revision, identity.user_revision,
                 identity.permission_revision, 1, grant["projection_refresh_revision"],
+            )
+            publisher.retire_user_gateway_subscription.assert_called_once_with(
+                grant_id=identity.grant_id, primary_key="user-primary",
+                secondary_key="user-secondary",
             )
     projection.revoke.assert_called_once()
 
@@ -509,6 +535,7 @@ def test_gateway_authorization_projects_model_and_runtime_role_intersection(
 
 @pytest.mark.parametrize("status", [
     "pending", "active", "image", "failed", "foreign_user", "refresh_expiring", "grant_expiring",
+    "template",
 ])
 def test_gateway_credentials_are_control_plane_only_and_release_only_an_active_user_key(
     status: str,
@@ -563,16 +590,20 @@ def test_gateway_credentials_are_control_plane_only_and_release_only_an_active_u
     with (
         patch.object(service, "selected", return_value=selected),
         patch.object(service, "platform_subscription", return_value=selected),
+        patch("backend.services.client_user.gateway_user_program_ready",
+              return_value=status != "template"),
           patch("backend.services.client_user.load_gateway_signer",
               return_value=(private, "unit", {})),
         patch("backend.services.client_user.resolve_gateway_user_authorization",
               return_value=(state, "original-subscription")),
         patch("backend.services.client_user.GatewayUserGrantProjection", return_value=projection),
     ):
-        if status in {"failed", "foreign_user"}:
+        if status in {"failed", "foreign_user", "template"}:
             with pytest.raises(HTTPException):
                 service.gateway_credentials(grant, identity)
             projection.publish.assert_not_called()
+            if status == "template":
+                store.ensure_gateway_binding.assert_not_called()
             return
         result = service.gateway_credentials(grant, identity, image=status == "image")
     if status == "pending":
@@ -601,6 +632,38 @@ def test_gateway_credentials_are_control_plane_only_and_release_only_an_active_u
     else:
         assert claims["exp"] - claims["iat"] == 3600
     projection.verify.assert_called_once_with(state)
+
+
+def test_user_gateway_requires_an_active_registered_fixed_program() -> None:
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_fixed_program
+
+    plan = onboarding_plan()
+    program = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(),
+        (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    repository = Mock()
+    repository.get_gateway_profiles.return_value = [{
+        "id": plan.request.gateway_profile_id, "enabled": True, "implementation": "apim",
+        "config": {},
+    }]
+    publication = {"id": uuid4(), "status": "active", "resource_manifest": {}}
+    repository.effective_gateway_publication.return_value = publication
+    assert not gateway_user_program_ready(repository, plan.request.gateway_profile_id)
+    publication["resource_manifest"] = {
+        "fixed_route_program": program.installation(
+            "a" * 64, "https://gateway.example.com/api",
+        ).model_dump(mode="json"),
+    }
+    assert gateway_user_program_ready(repository, plan.request.gateway_profile_id)
+    publication["status"] = "queued"
+    assert not gateway_user_program_ready(repository, plan.request.gateway_profile_id)
 
 
 def test_gateway_user_token_binds_identity_without_a_per_request_model_or_key() -> None:
@@ -1294,6 +1357,18 @@ def test_only_current_month_own_personal_budget_qualifies(scope: str) -> None:
     # The fixture still has valid application subscriptions; they do not qualify either.
     assert service.default_subscription(identity)["models"]
     assert not service.has_personal_budget(identity)
+
+
+def test_repeated_direct_plugin_downloads_do_not_provision_gateway_subscriptions() -> None:
+    service, _, identity = client_service()
+    service.settings = service.settings.model_copy(update={"client_gateway_enabled": True})
+    with patch.object(
+        service, "gateway_credentials",
+        side_effect=AssertionError("Downloading a ZIP must not provision an APIM subscription"),
+    ) as credentials:
+        assert service.package(identity).startswith(b"PK")
+        assert service.package(identity).startswith(b"PK")
+    credentials.assert_not_called()
 
 
 @pytest.mark.parametrize("name", ["Test", "研发用户"])

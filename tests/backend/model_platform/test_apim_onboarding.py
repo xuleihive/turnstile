@@ -220,7 +220,7 @@ def test_onboarding_fixed_program_scope_matches_apim_tier(
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
-def test_program_refresh_adopts_missing_delegation_metadata_header(tier: str) -> None:
+def test_program_refresh_adopts_missing_internal_header_cleanup(tier: str) -> None:
     from turnstile_core.integrations.apim_model_availability import compose_availability_parent
     from turnstile_core.integrations.apim_policy_components import (
         component_digest,
@@ -240,9 +240,14 @@ def test_program_refresh_adopts_missing_delegation_metadata_header(tier: str) ->
     previous = parse_policy(current.parent_policy)
     inbound = previous.find("inbound")
     assert inbound is not None
-    headers = inbound.findall("set-header[@name='x-turnstile-metadata-encoding']")
-    assert len(headers) == 1
-    inbound.remove(headers[0])
+    for header in (
+        "x-turnstile-client-context", "x-turnstile-delegation-token",
+        "x-turnstile-personal-budget-enforce", "x-turnstile-metadata-encoding",
+    ):
+        headers = inbound.findall(f"set-header[@name='{header}']")
+        assert len(headers) == 1 and headers[0].get("exists-action") == "delete"
+        if header != "x-turnstile-delegation-token":
+            inbound.remove(headers[0])
     canonical = compose_availability_parent(
         onboarding_canonical_parent(template, plan.request.api_id),
     )
@@ -1221,6 +1226,12 @@ def test_initialization_renders_canonical_governance_without_legacy_accounting()
     assert "__GATEWAY_PROFILE_ID__" not in policy
     assert not list(root.iter("set-backend-service"))
     assert "Desktop Client" in policy and "Code Client" in policy and "agent-sdk" in policy
+    for header in (
+        "x-turnstile-client-context", "x-turnstile-delegation-token",
+        "x-turnstile-personal-budget-enforce",
+    ):
+        cleanup = root.findall(f"./inbound/set-header[@name='{header}']")
+        assert len(cleanup) == 1 and cleanup[0].get("exists-action") == "delete"
 
 
 @pytest.mark.parametrize("ledger_mismatch", [False, True])

@@ -155,7 +155,7 @@ paths:
       summary: List typed v3 Routers in the authorized management scope
       description: Requires model-router management permission. Platform Owners have global
         management scope; other authorized managers remain creator-scoped.
-      description: Returns 404 unless the server sets MODEL_ROUTER_V3_ENABLED=true.
+        Returns 404 unless the server sets MODEL_ROUTER_V3_ENABLED=true.
       responses:
         '200':
           description: Typed v3 Routers ordered by most recent edit

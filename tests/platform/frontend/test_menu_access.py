@@ -54,6 +54,12 @@ def test_menu_gates_cover_routes_search_prefetch_and_floating_entry_points() -> 
     assert "Checkbox" not in permission_field
 
 
+def test_subscription_menu_count_query_requires_its_visible_menu_permission() -> None:
+    source = (FRONTEND_SOURCE / "app.tsx").read_text()
+    query = source.split("const menuApplications = useQuery(", 1)[1].split(");", 1)[0]
+    assert 'enabled: menuQueryOptions.enabled && canAccessMenu(user, "applications")' in query
+
+
 def test_scope_admin_configuration_is_present_at_all_levels_without_parent_alias() -> None:
     person = (FRONTEND_SOURCE / "pages/organization-management-page.tsx").read_text()
     administrator_tab = person.split('<TabsPrimitive.Tab value="administrators"', 1)[1].split(

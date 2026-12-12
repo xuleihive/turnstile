@@ -514,7 +514,15 @@ paths:
         to explicitly granted departments and capabilities. Writes enforce revisions;
         create retries use Idempotency-Key. No-store responses and safe errors never
         expose credentials or cursors. Sync does not grant login roles, model access
-        or tenant-wide consent.
+        or tenant-wide consent. Binding requires an Owner and a current reviewed identity
+        conflict. When a source object is already bound to another person, correcting
+        its binding requires selecting the person already linked to the object's console
+        account and first deactivating or archiving the previous person. The previous
+        person's team memberships from this connection are closed; the replacement
+        person becomes source-managed and supplies the gateway governance identity.
+        This does not transfer the login account, credentials, sessions, billing departments
+        or budgets. A cross-person source reassignment is recorded in an Owner-only
+        audit entry.
   /api/v1/organization-management/connections/{connection_id}/validate:
     post:
       tags:
@@ -1723,7 +1731,14 @@ paths:
         to explicitly granted departments and capabilities. Writes enforce revisions;
         create retries use Idempotency-Key. No-store responses and safe errors never
         expose credentials or cursors. Sync does not grant login roles, model access
-        or tenant-wide consent.
+        or tenant-wide consent. Identity ownership and duplicate-identity conflicts
+        are skipped per object and remain visible in the job. The job summary's skipped_conflicts
+        counts unresolved objects; succeeded does not mean those conflicts were resolved.
+        Skipped objects do not change people, memberships, login links or source freshness.
+        Objects already bound to this connection still apply their reviewed source-account
+        enabled/disabled state to those bindings; other binding data is unchanged.
+        Other approved rows still apply. Incomplete profiles and invalid mappings
+        remain blocking conflicts.
   /api/v1/organization-management/sync-jobs/{job_id}/cancel:
     post:
       tags:

@@ -388,7 +388,7 @@ def require_authenticated_session(
     menu_group = "user"
     menu_groups: tuple[str, ...] = ("user",)
     menu_scopes: tuple[MenuAdministratorScope, ...] = ()
-    menus = menu_permissions(owner=role == "owner")
+    menus = menu_permissions(owner=role == "owner", legacy=settings.directory_source == "legacy")
     downloads = download_permissions(owner=role == "owner")
     data_scope = None
     if settings.directory_source == "legacy" and settings.database_url:

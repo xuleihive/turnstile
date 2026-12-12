@@ -30,6 +30,10 @@ function nodes(value) {
   return value && typeof value === "object" ? [value, ...nodes(value.props?.children)] : []
 }
 
+class ApiError extends Error {
+  constructor(status) { super(`HTTP ${status}`); this.status = status }
+}
+
 function harness(user = { id: "me", role: "member" }) {
   const state = { user, queries: [], calls: [], invalidated: [], errors: {}, data: {}, now: Date.parse("2026-11-29T08:00:00Z") }
   const slots = []
@@ -62,7 +66,7 @@ function harness(user = { id: "me", role: "member" }) {
       },
     },
     "../api/user-settings": { userSettingsApi: api },
-    "../data-sources/apim/api": { usageWindow: () => ({}), dataSource: { assignedModelRouters: () => {
+    "../data-sources/apim/api": { ApiError, usageWindow: () => ({}), dataSource: { assignedModelRouters: () => {
       state.calls.push({ name: "routers", args: [] })
       return { items: [] }
     } } },
@@ -71,7 +75,7 @@ function harness(user = { id: "me", role: "member" }) {
       finopsQueries: new Proxy({}, { get: (_target, name) => (...args) => ({ queryKey: ["test", state.user.id, name, args[0]], queryFn: () => undefined }) }),
     },
     "../components/model-management/runtime-diagnostic-dialog": { useRuntimeDiagnostics: () => ({ attempts: [] }) },
-    "../components/model-management/model-availability": { useModelAvailabilityCommand: () => ({}), ModelAvailabilityStatus: "ModelAvailabilityStatus" },
+    "../components/model-management/model-availability": { useModelAvailabilityCommand: () => ({}), ModelAvailabilityStatus: "ModelAvailabilityStatus", ModelAvailabilityDialog: "ModelAvailabilityDialog" },
     "../lib/model-inventory-filters": { modelInventoryFamily: () => "openai" },
     "../components/brand-logos": new Proxy({}, { get: (_target, name) => /From|Label$/.test(name) ? () => "openai" : name }),
     "../components/model-management/model-usage-detail": { modelDetailHref: id => `/?page=models&model=${id}`, openModelDetailLink() {} },
@@ -81,7 +85,7 @@ function harness(user = { id: "me", role: "member" }) {
   }
   const load = (name, extra = {}) => {
     const exports = {}
-    runInNewContext(compiled[name], { exports, URL, Date: class extends Date { static now() { return state.now } },
+    runInNewContext(compiled[name], { exports, URL, Error, Date: class extends Date { static now() { return state.now } },
       window: { location: { href: "http://localhost/?page=models" } }, require: id => extra[id] ?? imports[id] ?? new Proxy({}, { get: (_target, key) => key }) })
     return exports
   }
@@ -149,6 +153,27 @@ test("ordinary users can open their model page without gaining management permis
   assert.equal(ui.access.canAccessMenu({ role: "owner" }, "models"), true)
 })
 
+test("only a non-Owner global availability denial is an explicit unverified permission state", () => {
+  for (const [role, menus, status, forbidden] of [
+    ["member", ["models"], 403, true],
+    ["owner", ["models"], 403, false],
+    ["member", ["models"], 503, false],
+    ["member", [], 403, false],
+  ]) {
+    const ui = harness({ id: "reader", role, menu_permissions: menus })
+    ui.state.data.registry = { models: [{ id: "allowed" }], runtimes: [], providers: [], gateways: [] }
+    ui.state.data.models = { items: [{ id: "allowed" }] }
+    ui.state.errors.modelAvailability = new ApiError(status)
+    let workspace = nodes(ui.renderModels()).find(node => node.type?.name === "ModelWorkspace")
+    assert.equal(workspace.props.availabilityReadError, forbidden ? null : `HTTP ${status}`)
+    assert.equal(workspace.props.availabilityByModel.size, 0)
+    workspace.props.onOpenAvailability("allowed")
+    const dialog = nodes(ui.renderModels()).find(node => node.type === "ModelAvailabilityDialog")
+    assert.equal(dialog.props.readForbidden, forbidden)
+    assert.equal(dialog.props.readError, !forbidden)
+  }
+})
+
 test("ordinary model details use the live self API and select the exact model without mixing usage", () => {
   const ui = harness({ id: "account-a", role: "member", email: "login@example.test",
     governance_user_id: "person-own", menu_permissions: [] })
@@ -208,11 +233,13 @@ test("existing management model statistics keep their configured scope", () => {
 
 test("existing model rows hide management controls for ordinary readers", () => {
   const ui = harness()
-  for (const readOnly of [false, true]) {
-    const tree = nodes(ui.models.ModelRow({ readOnly, model: { id: "allowed", model_key: "test", display_name: "Test", capabilities: [] }, target: { gateways: [] }, publication: null, canRotateCredential: true }))
-    assert.equal(tree.some(node => node.props?.className === "model-edit-action"), !readOnly)
-    assert.equal(tree.some(node => node.props?.className === "model-delete-action"), !readOnly)
-    assert.equal(tree.some(node => node.props?.className === "model-credential-action"), !readOnly)
+  for (const [canManage, readOnly] of [[false, false], [false, true], [true, false], [true, true]]) {
+    let opened = 0
+    const onOpenAvailability = () => { opened++ }
+    const tree = nodes(ui.models.ModelRow({ readOnly, canManage, onOpenAvailability, availabilityLoading: false, model: { id: "allowed", model_key: "test", display_name: "Test", capabilities: [] }, target: { gateways: [] }, publication: null, canRotateCredential: true }))
+    assert.equal(tree.some(node => node.props?.className === "model-edit-action"), canManage && !readOnly)
+    assert.equal(tree.some(node => node.props?.className === "model-delete-action"), canManage && !readOnly)
+    assert.equal(tree.some(node => node.props?.className === "model-credential-action"), canManage && !readOnly)
     assert.equal(tree.some(node => node.props?.className?.split(" ").includes("model-name-link")), true)
     const status = tree.find(node => node.type === "ModelAvailabilityStatus")
     assert.ok(status)
@@ -220,6 +247,9 @@ test("existing model rows hide management controls for ordinary readers", () => 
       assert.equal(status.props.loading, false)
       assert.equal(status.props.readback, undefined)
       assert.equal(status.props.onOpen, undefined)
+    } else {
+      status.props.onOpen()
+      assert.equal(opened, 1)
     }
   }
 })

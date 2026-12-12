@@ -112,12 +112,15 @@ Version 5 performs the same attribution inside APIM from the verified user JWT.
 
 With `CLIENT_GATEWAY_ENABLED=true`, new downloads use bootstrap version 5.
 `CLIENT_GATEWAY_ISSUER` must be the exact trusted HTTPS platform origin. The
-database-backed directory, existing ledger and adopted execution gateway are
+database-backed directory, existing ledger and active, verified fixed execution gateway are
 required; enabling the API setting alone does not publish an authorization policy.
 The normal runtime release derives this origin from `CLIENT_PLATFORM_ORIGIN` and
 mirrors it to the API and Publisher. It enables direct mode for an already enabled,
 database-backed personal client unless `CLIENT_GATEWAY_ENABLED` was explicitly
 set; an explicit `false` is preserved.
+Disabling direct mode retires its grants and subscriptions. Version 5 does not fall back to
+the proxy: download a fresh version-4 package after disabling the flag. Sign in again after
+reenabling direct mode.
 
 The Server handles login, device approval, catalog updates and credential refresh.
 Model and image bodies and response streams go directly from Magpie to APIM and
@@ -162,13 +165,18 @@ immutable selected-route metadata instead of duplicating a physical-model cache.
 Version 1 authentication is fully verified before its upgrade; the revision
 does not relax JWT, live-grant or model-admission checks.
 Initial-installation compilation reserves 32 KiB within APIM's 512 KiB policy
-limit. Reconstruction and upgrades of existing programs retain the original
-512 KiB limit so subsequent features can use that reserve. All parent and
+limit. Controlled upgrades of existing programs allow up to the platform's
+512 KiB limit, including final predecessor metadata. Recompilation defaults
+to the 480 KiB installation limit; it does not implicitly infer an upgrade.
+All parent and
 operation artifacts remain verified.
 XML/expression compaction preserves executable tokens and string contents;
 refreshing an unchanged program is idempotent.
 With valid cached credentials, blocking access to the Server does not prevent
 dispatch; an expired credential still needs the ordinary control-plane refresh.
+An APIM 401 or 403 invalidates only the rejected account's matching gateway JWT.
+The next request obtains current credentials without waiting for scheduled renewal.
+The failed inference is never automatically replayed.
 
 The control endpoints issue RS256 user JWTs for at most one hour and an
 independent, API-scoped consumer Key for the approved installation grant. Both

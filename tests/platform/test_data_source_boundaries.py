@@ -42,6 +42,7 @@ def test_frontend_copilot_owns_its_api_queries_types_and_pages() -> None:
         "client-downloads.ts",
         "client.ts",
         "permissions.ts",
+        "registration.ts",
         "user-settings.ts",
     ]
 

@@ -112,7 +112,9 @@ def _issue(
     menu_group: MenuPermissionGroup = "user"
     menu_groups: tuple[MenuPermissionGroup, ...] = ("user",)
     menu_scopes: tuple[MenuAdministratorScope, ...] = ()
-    menus = menu_permissions(owner=user["role"] == "owner")
+    menus = menu_permissions(
+        owner=user["role"] == "owner", legacy=settings.directory_source == "legacy",
+    )
     downloads = download_permissions(owner=user["role"] == "owner")
     if settings.directory_source == "database" and settings.database_url:
         directory = directory_store(settings.database_url)

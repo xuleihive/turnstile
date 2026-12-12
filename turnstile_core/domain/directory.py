@@ -22,6 +22,12 @@ AdministratorScopeKind = Literal["organization", "department", "team"]
 DirectoryCapability = Literal["directory.read", "directory.edit_people", "directory.edit_teams"]
 Cloud = Literal["public", "usgov", "china"]
 DIRECTORY_PROTOCOL_VERSION = 1
+SKIPPED_IDENTITY_CONFLICTS = (
+    "explicit_person_binding_required",
+    "login_identity_conflict",
+    "identity_owned_by_another_connection",
+    "duplicate_governance_identity",
+)
 
 
 class DirectoryError(ValueError):

@@ -6,6 +6,57 @@ Turnstile infrastructure includes PostgreSQL, Event Hubs, Storage, Key Vault, Ap
 
 The API, telemetry and control-plane Functions, observer, and budget ledger require public service endpoints for package deployment or runtime traffic. They explicitly enable public network access and carry the resource-level `SecurityControl=Ignore` tag so an organization-level network Modify policy does not silently disable them. The exemption is not applied at resource-group scope; platform Storage and Key Vault resources designed for private-link access remain private.
 
+## Directory and user gateway compatibility
+
+### Compatible Runtime Updates
+
+Keep the existing private deployment state, directory authority and matched API, Control-plane
+and Telemetry packages. Existing installations must use a reviewed directory upgrade to change
+from `legacy` to `database`; fresh directory initialization is never a runtime-update shortcut.
+Apply new numbered migrations without editing applied checksums or resetting usage and budgets.
+Migration `053_preserve_legacy_manual_prices` records existing unconfigured prices as manual,
+`054_password_client_revocation` revokes desktop authorizations on password changes and resets,
+and `055_user_gateway_retirement` retains cleanup work until native subscriptions are retired.
+
+Legacy installations retain their existing member analysis, budget, invocation, Router,
+load-balancing, release-history and subscription read pages, plus the unassigned-user
+cost-center request form. Model-availability management reads remain Owner-only in legacy mode.
+Database-directory installations continue to use their configured menu grants and row scopes.
+Budget navigation may read its scoped directory without the organization-management menu; it
+does not acquire directory mutation, connection or audit permissions.
+
+Direct user credentials require an active, verified fixed program. Downloading a ZIP does not
+provision a native subscription. The first credential binding queues existing Publisher work;
+that worker performs the program refresh before staging and activating its subscription.
+Revocation and expiration delete only the grant-owned native subscription.
+Cleanup continues when direct authorization is disabled. Authentication already installed
+in the fixed program is retained so disabling a feature cannot prevent future program updates.
+Before enabling direct user credentials on an existing target, separately review and apply the
+target-scoped Publisher role with `userGatewayRetirementEnabled=true` in
+`infra/modules/control-plane-apim-rbac.bicep`. It adds only
+`Microsoft.ApiManagement/service/subscriptions/delete` to the existing APIM-scoped role, without
+granting service, API or Gateway deletion. Keep this permission until pending retirements finish;
+an application feature flag does not authorize or perform an Azure role change.
+This module replaces the shared custom-role definition rather than appending one action.
+Reuse the target's existing APIM, Publisher identity and probe-subscription parameters, and
+explicitly preserve `databricksOAuthEnabled=true` if Databricks OAuth is enabled. Its default
+`false` would remove the six existing `authorizationProviders/*` actions. Review the complete
+role diff before applying; do not update this shared role with only the retirement flag.
+
+Activation is **forward-only relative to v1.5.4**: its strict fixed-program reader cannot parse
+the persisted `personal_router_enabled` capability. Do not roll back only application packages
+after activation. A return to older software requires a separately reviewed, drained compatibility
+transition; switching the feature flag off does not provide that transition.
+
+Fresh fixed-program policies must remain below 480 KiB, retaining at least 32 KiB below APIM's
+512 KiB document limit.
+
+`platform-network.bicep` owns the complete platform subnet collection for new and existing APIM
+installation shapes. Standard v2 retains `snet-apim-outbound`; Developer retains
+`snet-apim-injection`. Before deploying a network change, review an authorized Azure what-if,
+especially for partially installed or hotfixed networks. Never remove an in-use or customer-added
+subnet to make a template match.
+
 ## Prepare for v1.4
 
 Turnstile v1.4 is the current public release. Upgrading an existing installation requires
@@ -160,7 +211,7 @@ roles or private connectivity require a separate infrastructure review, not a fe
   Confirm five Telemetry functions are indexed and the real worker can run, not just that its site
   reports Running. Preserve the existing always-on policy.
 3. Prepare an explicit epoch, model counting contracts and disabled scope seeds. Use
-  `uv run python scripts/prepare_budget_execution.py --help` for offline candidate rendering; this
+  `uv run python -m scripts.prepare_budget_execution --help` for offline candidate rendering; this
   tool writes local artifacts only and refuses to generate an active cutover.
 4. Fence old admissions across every reachable revision, drain in-flight requests and telemetry,
   and compare exact old confirmed balances. Outstanding or conservatively charged legacy
@@ -178,6 +229,16 @@ Publication snapshots bind epoch, model identity, route digest and counting cont
 publication cannot upgrade an incompatible parent, and rollback cannot reinstate a legacy parent
 under an execution fence. Returning to old admission requires its own drained, financially verified
 transition; switching a flag off is not a rollback procedure.
+
+The maintained operator entry points are `scripts/prepare_budget_execution.py`,
+`scripts/budget_execution_upgrade.py` and `scripts/install_budget_execution.py`. Inspect each
+command before preparing an approved cutover:
+
+```bash
+uv run python -m scripts.prepare_budget_execution --help
+uv run python -m scripts.budget_execution_upgrade --help
+uv run python -m scripts.install_budget_execution --help
+```
 
 Claude Code validation requires an already registered native Messages model and the actual gateway
 subscription header. Set the published alias through `ANTHROPIC_MODEL`, preserve normal client

@@ -65,7 +65,7 @@ def test_personal_budget_renders_usd_and_preserves_unknown_cost() -> None:
     for field in ("usd_limit", "used_usd", "remaining_usd", "forecast_usd"):
         assert f"money(budget.{field})" in page
     assert 'cost(value == null ? null : Number(value))' in page
-    assert 'unverified: "未核实"' in page
+    assert "部分用量尚未计价" in page
     assert 'budget.usd_cost_available ? money(budget.used_usd) : "--"' in page
     assert 'usd && !budget.usd_cost_available' in page
     assert 'limit != null && budget.usage_percent != null' in page

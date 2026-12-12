@@ -142,7 +142,7 @@ export type DirectoryGroupMapping = {
 export type DirectorySyncJob = {
   id: string; connection_id: string; connection_revision: number; directory_version: number
   mode: "full" | "delta"; status: "queued" | "running" | "awaiting_review" | "applying" | "succeeded" | "failed" | "cancelled" | "conflicted"
-  summary: { create?: number; update?: number; conflicts?: number; ignored?: number; missing?: number; mass_change?: boolean }
+  summary: { create?: number; update?: number; conflicts?: number; blocking_conflicts?: number; deferred_conflicts?: number; skipped_conflicts?: number; ignored?: number; missing?: number; mass_change?: boolean }
   error_code: string | null; created_at: string; completed_at: string | null
 }
 export type DirectorySyncChange = {

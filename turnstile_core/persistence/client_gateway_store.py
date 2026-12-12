@@ -73,25 +73,57 @@ class ClientGatewayStore(AuthStore):
             connection.execute(
                 "UPDATE client_gateway_binding SET projection_refresh_until=GREATEST("
                 "projection_refresh_until,%s),"
-                "projection_refresh_revision=projection_refresh_revision+1 WHERE grant_id=%s",
+                "projection_refresh_revision=projection_refresh_revision+1 WHERE grant_id=%s "
+                "AND status<>'revoked'",
                 (expires_at, grant_id),
             )
 
     def complete_gateway_revocation(
         self, grant_id: UUID, grant_revision: int, user_revision: int,
         permission_revision: int, image_revision: int, refresh_revision: int,
-    ) -> None:
+    ) -> bool:
         with self._connection() as connection:
-            connection.execute(
-                "UPDATE client_gateway_binding b SET projection_refresh_until=NULL "
+            changed: int = connection.execute(
+                "UPDATE client_gateway_binding b SET projection_refresh_until=NULL,"
+                "status='revoked',lease_owner=NULL,lease_expires_at=NULL,updated_at=now() "
                 "FROM client_user_grant g,app_user u,directory_control_state d "
                 "WHERE b.grant_id=%s AND g.id=b.grant_id AND u.id=g.user_id "
+                "AND b.status='retiring' "
                 "AND g.gateway_revision=%s AND u.client_authorization_revision=%s "
                 "AND d.permission_revision=%s AND g.image_revision=%s "
                 "AND b.projection_refresh_revision=%s",
                 (grant_id, grant_revision, user_revision, permission_revision,
                  image_revision, refresh_revision),
-            )
+            ).rowcount
+        return changed == 1
+
+    def begin_gateway_revocation(
+        self, grant_id: UUID, grant_revision: int, user_revision: int,
+        permission_revision: int, image_revision: int,
+    ) -> bool:
+        versions = (grant_id, grant_revision, user_revision, permission_revision, image_revision)
+        with self._connection() as connection, connection.transaction():
+            changed: int = connection.execute(
+                "UPDATE client_gateway_binding b SET status='retiring',lease_owner=NULL,"
+                "lease_expires_at=NULL,updated_at=now() "
+                "FROM client_user_grant g,app_user u,directory_control_state d "
+                "WHERE b.grant_id=%s AND b.status NOT IN ('retiring','revoked') "
+                "AND g.id=b.grant_id AND u.id=g.user_id "
+                "AND g.gateway_revision=%s AND u.client_authorization_revision=%s "
+                "AND d.permission_revision=%s AND g.image_revision=%s",
+                versions,
+            ).rowcount
+            if changed == 1:
+                return True
+            current = connection.execute(
+                "SELECT b.grant_id FROM client_gateway_binding b "
+                "JOIN client_user_grant g ON g.id=b.grant_id JOIN app_user u ON u.id=g.user_id "
+                "CROSS JOIN directory_control_state d WHERE b.grant_id=%s AND b.status='retiring' "
+                "AND g.gateway_revision=%s AND u.client_authorization_revision=%s "
+                "AND d.permission_revision=%s AND g.image_revision=%s FOR UPDATE OF b",
+                versions,
+            ).fetchone()
+        return current is not None
 
     def complete_gateway_binding(
         self, grant_id: UUID, worker_id: str, grant_revision: int, user_revision: int,

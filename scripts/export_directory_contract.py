@@ -51,6 +51,29 @@ def export() -> dict[str, Any]:
                 "expose credentials or cursors. "
                 "Sync does not grant login roles, model access or tenant-wide consent."
             )
+            if path == PREFIX + "connections/{connection_id}/users/{object_id}/binding":
+                operation["description"] += (
+                    " Binding requires an Owner and a current reviewed identity conflict."
+                    " When a source object is already bound to another person, correcting"
+                    " its binding requires selecting the person already linked to the object's"
+                    " console account and first deactivating or archiving the previous person."
+                    " The previous person's team memberships from this connection are closed;"
+                    " the replacement person becomes source-managed and supplies the gateway"
+                    " governance identity. This does not transfer the login account, credentials,"
+                    " sessions, billing departments or budgets. A cross-person source"
+                    " reassignment is recorded in an Owner-only audit entry."
+                )
+            if path == PREFIX + "sync-jobs/{job_id}/apply":
+                operation["description"] += (
+                    " Identity ownership and duplicate-identity conflicts are skipped per object"
+                    " and remain visible in the job. The job summary's"
+                    " skipped_conflicts counts unresolved objects; succeeded does not mean those"
+                    " conflicts were resolved. Skipped objects do not change people, memberships,"
+                    " login links or source freshness. Objects already bound to this connection"
+                    " still apply their reviewed source-account enabled/disabled state to those"
+                    " bindings; other binding data is unchanged. Other approved rows still apply."
+                    " Incomplete profiles and invalid mappings remain blocking conflicts."
+                )
             for status in ("401", "403", "404", "409", "422", "503", "default"):
                 operation["responses"][status] = {"$ref": ERROR}
             prepared[method] = operation

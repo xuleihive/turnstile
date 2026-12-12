@@ -33,10 +33,10 @@ def save_permission_configuration(
     identity: OwnerSession,
     settings: Config,
 ) -> dict[str, Any]:
-    if not settings.database_url:
-        raise HTTPException(status_code=503, detail="Persistent directory is not configured")
     if write.download_groups is not None and settings.directory_source != "database":
         raise HTTPException(409, "下载权限管理需要启用数据库目录。")
+    if not settings.database_url:
+        raise HTTPException(status_code=503, detail="Persistent directory is not configured")
     store = directory_store(settings.database_url)
     result = PermissionService(store).save(
         store.principal(UUID(identity.id), identity.email, identity.role),

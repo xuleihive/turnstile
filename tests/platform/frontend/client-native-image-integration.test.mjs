@@ -107,8 +107,8 @@ test(`${kind}${direct ? " direct" : ""}: native images, prices, historical repri
   await once(platform, "listening");
   cleanup.push(async () => { platform.closeAllConnections(); await new Promise(resolve => platform.close(resolve)); });
   const origin = `${kind === "subscription" || direct ? "https" : "http"}://127.0.0.1:${platform.address().port}`;
-  if (direct) catalog.selection = { gateway_id: "fixture-gateway", application_id: "fixture-application",
-    gateway_url: origin + "/llm" };
+  if (kind === "user") catalog.selection = { gateway_id: "fixture-gateway", application_id: "fixture-application",
+    subscription_id: "fixture-subscription", ...(direct ? { gateway_url: origin + "/llm" } : {}) };
   for (const file of ["index.mjs", "images.mjs", "native-images.mjs", "helpers.mjs", "quota.mjs"])
     await copyFile(new URL(file, source), join(spec, file));
   await copyFile(new URL("../../../backend/services/client_plugin/pricing.mjs", import.meta.url), join(spec, "pricing.mjs"));

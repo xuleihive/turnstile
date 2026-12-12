@@ -380,7 +380,8 @@ class DirectoryConnectionService:
                    JOIN directory_sync_job j ON j.id=s.job_id
                    WHERE s.job_id=%s AND s.object_id=%s AND j.connection_id=%s
                      AND j.status='awaiting_review' AND j.connection_revision=%s
-                     AND s.conflict_code='explicit_person_binding_required'""",
+                     AND s.conflict_code IN (
+                       'explicit_person_binding_required','login_identity_conflict')""",
                 (write.job_id, object_id, connection_id, saved["revision"]),
             ).fetchone()
             if stage is None or person["organization_id"] != saved["organization_id"]:
@@ -388,21 +389,76 @@ class DirectoryConnectionService:
                     "binding_candidate_required",
                     "Select a current scoped synchronization conflict",
                 )
-            connection.execute(
-                """INSERT INTO directory_external_binding(
-                     connection_id,cloud,tenant_id,object_type,object_id,person_id,
-                     source_fields,source_disabled)
-                   VALUES (%s,%s,%s,'user',%s,%s,%s,%s)""",
-                (
-                    connection_id,
-                    saved["cloud"],
-                    saved["tenant_id"],
-                    object_id,
-                    write.person_id,
-                    Jsonb(stage["payload"]),
-                    not stage["payload"]["profile"]["accountEnabled"],
-                ),
+            object_binding = connection.execute(
+                """SELECT * FROM directory_external_binding
+                   WHERE cloud=%s AND tenant_id=%s AND object_type='user' AND object_id=%s
+                   FOR UPDATE""", (saved["cloud"], saved["tenant_id"], object_id),
+            ).fetchone()
+            if object_binding is not None and object_binding["connection_id"] != connection_id:
+                raise DirectoryError(
+                    "identity_owned_by_another_connection",
+                    "Identity is already managed by another connection",
+                )
+            previous_bindings = connection.execute(
+                """SELECT * FROM directory_external_binding
+                   WHERE person_id=%s AND object_type='user' FOR UPDATE""",
+                (write.person_id,),
+            ).fetchall()
+            if any(row["connection_id"] != connection_id for row in previous_bindings):
+                raise DirectoryError(
+                    "identity_owned_by_another_connection",
+                    "Person is already managed by another connection",
+                )
+            previous_objects = [row["object_id"] for row in previous_bindings
+                                if row["object_id"] != object_id]
+            if connection.execute(
+                """SELECT 1 FROM directory_sync_source WHERE job_id=%s AND object_id=ANY(%s)
+                   AND payload->'profile'->'accountEnabled'='true'::jsonb LIMIT 1""",
+                (write.job_id, previous_objects),
+            ).fetchone():
+                raise DirectoryError(
+                    "external_identity_in_use",
+                    "The person's existing source identity is still active; "
+                    "select a different person",
+                )
+            login = connection.execute(
+                """SELECT e.app_user_id,a.role,a.enabled,
+                     a.password_hash IS NOT NULL AS has_password,l.person_id AS linked_person,
+                     (SELECT count(*) FROM app_user_external_identity other
+                       WHERE other.app_user_id=a.id) AS identity_count
+                   FROM app_user_external_identity e JOIN app_user a ON a.id=e.app_user_id
+                   LEFT JOIN directory_account_link l ON l.app_user_id=a.id
+                   WHERE e.cloud=%s AND e.tenant_id=%s AND e.object_id=%s FOR UPDATE OF e,a""",
+                (saved["cloud"], saved["tenant_id"], object_id),
+            ).fetchone()
+            reassigned = object_binding is not None and (
+                object_binding["person_id"] != write.person_id
             )
+            if reassigned and (login is None or login["linked_person"] != write.person_id):
+                raise DirectoryError(
+                    "login_identity_conflict",
+                    "Select the person already linked to this console account "
+                    "to correct the source binding without transferring the login account",
+                )
+            if reassigned and object_binding is not None:
+                previous_person = self.directory._person(connection, object_binding["person_id"])
+                if previous_person["status"] == "active" and not previous_person["manual_disabled"]:
+                    raise DirectoryError(
+                        "source_person_retirement_required",
+                        "Deactivate or archive the original person in Person Status "
+                        "before reassigning this source identity",
+                    )
+            conflicting_login = login is not None and (
+                person["app_user_id"] is not None
+                and str(login["app_user_id"]) != str(person["app_user_id"])
+                or login["linked_person"] not in (None, write.person_id)
+            )
+            if conflicting_login and not write.bind_login_identity:
+                raise DirectoryError(
+                    "login_identity_conflict",
+                    "This identity already has a console account. Select Bind login identity "
+                    "to review and transfer an unlinked, single-identity member account",
+                )
             if write.bind_login_identity:
                 if saved["cloud"] != "public":
                     raise DirectoryError(
@@ -414,11 +470,87 @@ class DirectoryConnectionService:
                         "account_link_required",
                         "Link an existing account before authorizing sign-in",
                     )
+                if conflicting_login and login is not None and (
+                    login["linked_person"] is not None or login["role"] != "member"
+                    or not login["enabled"] or login["has_password"] or login["identity_count"] != 1
+                ):
+                    raise DirectoryError(
+                        "login_identity_conflict",
+                        "The console account is linked, disabled, or has other credentials; "
+                        "select its existing person or resolve account ownership first",
+                    )
+            retired_logins = connection.execute(
+                """DELETE FROM app_user_external_identity
+                   WHERE cloud=%s AND tenant_id=%s AND object_id=ANY(%s) AND app_user_id=%s
+                   RETURNING *""",
+                (saved["cloud"], saved["tenant_id"], previous_objects, person["app_user_id"]),
+            ).fetchall()
+            if retired_logins:
+                if not write.bind_login_identity:
+                    raise DirectoryError(
+                        "login_identity_binding_required",
+                        "Select Bind login identity when replacing an existing console identity",
+                    )
+                connection.execute(
+                    "DELETE FROM user_session WHERE user_id=%s", (person["app_user_id"],),
+                )
+            connection.execute(
+                """DELETE FROM directory_external_binding
+                   WHERE person_id=%s AND connection_id=%s AND object_type='user'""",
+                (write.person_id, connection_id),
+            )
+            connection.execute(
+                """INSERT INTO directory_external_binding(
+                     connection_id,cloud,tenant_id,object_type,object_id,person_id,
+                     source_fields,source_disabled)
+                   VALUES (%s,%s,%s,'user',%s,%s,%s,%s)
+                   ON CONFLICT(cloud,tenant_id,object_type,object_id) DO UPDATE SET
+                     person_id=EXCLUDED.person_id,source_fields=EXCLUDED.source_fields,
+                     source_disabled=EXCLUDED.source_disabled,last_seen_at=EXCLUDED.last_seen_at""",
+                (
+                    connection_id,
+                    saved["cloud"],
+                    saved["tenant_id"],
+                    object_id,
+                    write.person_id,
+                    Jsonb(stage["payload"]),
+                    not stage["payload"]["profile"]["accountEnabled"],
+                ),
+            )
+            if reassigned and object_binding is not None:
+                closed_teams = connection.execute(
+                    """UPDATE directory_membership SET valid_to=clock_timestamp(),
+                         revision=revision+1 WHERE person_id=%s AND membership_kind='team'
+                         AND source_key=%s AND valid_to IS NULL""",
+                    (object_binding["person_id"], f"entra:{connection_id}"),
+                ).rowcount
+                self.directory._update(
+                    connection, "directory_person", object_binding["person_id"],
+                    {"updated_by": principal.email},
+                )
+                # Cross-person ownership details must remain outside department audit scopes.
+                self.directory._audit(
+                    connection, principal, "person", str(object_binding["person_id"]),
+                    "external_identity_reassigned",
+                    before=json_value(dict(object_binding)),
+                    after={"person_id": str(write.person_id), "object_id": str(object_id),
+                           "source_team_memberships_closed": closed_teams},
+                    organization_id=saved["organization_id"], reason=write.reason,
+                )
+            if write.bind_login_identity:
                 connection.execute(
                     """INSERT INTO app_user_external_identity(cloud,tenant_id,object_id,app_user_id)
-                       VALUES (%s,%s,%s,%s)""",
+                       VALUES (%s,%s,%s,%s) ON CONFLICT(cloud,tenant_id,object_id)
+                       DO UPDATE SET app_user_id=EXCLUDED.app_user_id""",
                     (saved["cloud"], saved["tenant_id"], object_id, person["app_user_id"]),
                 )
+                if conflicting_login and login is not None:
+                    connection.execute(
+                        "UPDATE app_user SET enabled=false WHERE id=%s", (login["app_user_id"],),
+                    )
+                    connection.execute(
+                        "DELETE FROM user_session WHERE user_id=%s", (login["app_user_id"],),
+                    )
             connection.execute(
                 """UPDATE directory_sync_job SET status='cancelled',completed_at=now()
                    WHERE id=%s""",
@@ -436,6 +568,13 @@ class DirectoryConnectionService:
                 "person",
                 str(write.person_id),
                 "external_identity_bound",
+                before={
+                    "bindings": [json_value(dict(row)) for row in previous_bindings],
+                    "login_identities": [json_value(dict(row)) for row in retired_logins],
+                    "replaced_login_account": (
+                        str(login["app_user_id"]) if conflicting_login and login else None
+                    ),
+                },
                 after={
                     "cloud": saved["cloud"],
                     "tenant_id": str(saved["tenant_id"]),
@@ -610,7 +749,7 @@ class DirectoryConnectionService:
                 raise DirectoryError(
                     "sync_not_reviewable", "Synchronization is not awaiting review"
                 )
-            if job["summary"].get("conflicts"):
+            if job["summary"].get("blocking_conflicts", job["summary"].get("conflicts", 0)):
                 raise DirectoryError(
                     "sync_conflicts", "Resolve synchronization conflicts before applying"
                 )

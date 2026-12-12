@@ -37,19 +37,24 @@ paths:
         '401':
           description: Authentication required
         '403':
-          description: Owner session required
+          description: Owner session required in legacy mode; database mode requires models read access
         '503':
           description: Model availability storage is unavailable
       security:
       - sessionCookie: []
-      description: Owner-only consistent state and latest operation snapshot. Unknown or stale target
-        coverage never becomes verified success.
+      description: Owners can read consistent state and the latest operation snapshot. In database
+        directory mode, non-Owner readers with models access receive state without command readiness
+        or operation details. Legacy mode remains Owner-only. Unknown or stale target coverage never
+        becomes verified success.
       tags:
       - Model Control Plane
   /api/v1/model-management/models/{item_id}/availability:
     get:
       summary: Read one model's desired and verified state
       operationId: getModelAvailability
+      description: Owners can read state and the latest operation snapshot. In database directory
+        mode, non-Owner readers with models access receive state without command readiness or
+        operation details. Legacy mode remains Owner-only.
       parameters:
       - name: item_id
         in: path
@@ -79,7 +84,7 @@ paths:
         '401':
           description: Authentication required
         '403':
-          description: Owner session required
+          description: Owner session required in legacy mode; database mode requires models read access
         '404':
           description: Unknown model availability identity
         '503':

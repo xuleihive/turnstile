@@ -36,7 +36,7 @@ test("linked personal invocation does not require management projects or fabrica
     departments: [{ id: "department-unit", name: "Unit department", parent_id: "org-unit" }],
     projects: [], agents: [], users: [], invocation_testers: [] }
   const states = [], exports = {}, requests = []
-  let cursor = 0
+  let cursor = 0, policiesReady = true
   let user = { email: "member@example.test", name: "Member", role: "member", governance_user_id: "stable-person-unit" }
   const queries = { registry: () => ({ kind: "registry" }), assignedModelRouters: () => ({ kind: "routers" }),
     apimTargetTopologies: () => ({ kind: "topology" }) }
@@ -48,7 +48,7 @@ test("linked personal invocation does not require management projects or fabrica
     } }
     if (name === "react/jsx-runtime") return require(name)
     if (name === "@tanstack/react-query") return { useQueryClient: () => ({}), useQuery(options) {
-      return { isLoading: false, data: options.kind === "registry" ? registry : options.kind === "routers" ? { items: [] }
+      return { isLoading: false, isSuccess: policiesReady, data: options.kind === "registry" ? registry : options.kind === "routers" ? { items: [] }
         : options.kind === "topology" ? undefined : { items: [{ scope_type: "user", scope_id: user.governance_user_id ?? user.email,
           model_policy_configured: true, allowed_model_ids: [model.id] }] } }
     } }
@@ -78,6 +78,11 @@ test("linked personal invocation does not require management projects or fabrica
   assert.equal(requests[0].metadata.user_id, "stable-person-unit")
   assert.equal(requests[0].metadata.project_id, "unattributed")
   assert.equal(requests[0].metadata.agent_id, "unattributed")
+  states.length = 0
+  policiesReady = false
+  assert.equal(submit().props.disabled, true)
+  assert.equal(requests.length, 1)
+  policiesReady = true
   states.length = 0
   user = { email: "member@example.test", name: "Member", role: "member" }
   assert.equal(submit().props.disabled, true)

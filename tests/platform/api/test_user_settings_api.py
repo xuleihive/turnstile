@@ -119,6 +119,17 @@ def test_name_is_self_service_for_both_roles(store: PersonalStore, role: str) ->
     )
 
 
+def test_password_profile_write_accepts_a_bearer_session(store: PersonalStore) -> None:
+    client.cookies.clear()
+    response = client.patch(
+        "/api/v1/user-settings/me/profile",
+        headers={"Authorization": "Bearer personal-session"},
+        json={"display_name": "Bearer user"},
+    )
+    assert response.status_code == 200
+    assert store.name == "Bearer user"
+
+
 @pytest.mark.parametrize(
     "body",
     [

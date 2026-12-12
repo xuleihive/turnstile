@@ -36,9 +36,10 @@ const decisionNames: Record<string, string> = {
 const syncColumnMinWidths = [180, 100, 160, 180] as const
 const conflictNames: Record<string, string> = {
   explicit_person_binding_required: "需要明确关联人员",
+  login_identity_conflict: "登录账号归属冲突，需要明确关联人员",
   multiple_primary_departments: "存在多个主部门",
   governance_identity_missing: "缺少有效人员标识",
-  department_change_requires_transfer: "需要先完成计划调岗",
+  department_change_requires_transfer: "保留现有主计费部门，需另行处理",
   identity_owned_by_another_connection: "身份已属于其他连接",
   incomplete_profile: "来源资料不完整",
   inactive_mapping: "映射单位已停用",
@@ -333,6 +334,7 @@ function BindingDialog({ connection, job, change, onSaved, onClose }: {
     <DialogContent className="directory-dialog"><DialogHeader><DialogTitle>关联来源人员</DialogTitle>
       <DialogDescription data-no-localize>{change.payload.profile?.displayName ?? change.object_id}</DialogDescription></DialogHeader>
       <FieldGroup>
+        <p>跨人员改绑前，请先在“人员状态”归档原人员，再选择登录账号已关联的人员。账号、预算和主计费部门不会转移。</p>
         <Field><FieldLabel htmlFor="sync-person-search">搜索人员</FieldLabel><Input id="sync-person-search" value={query}
           maxLength={200} onChange={(event) => { setQuery(event.target.value); setPersonId(""); setLogin(false) }} /></Field>
         <Field><FieldLabel>本地人员</FieldLabel><DirectorySelect label="本地人员" value={personId}
@@ -340,6 +342,7 @@ function BindingDialog({ connection, job, change, onSaved, onClose }: {
           onChange={(id) => { setPersonId(id); setLogin(false) }} /></Field>
         <label className="directory-checkbox-line"><Checkbox checked={login} disabled={!person?.app_user_id}
           onCheckedChange={setLogin} />同时授权此 Entra 身份登录已关联账号</label>
+        {login && <p>已有未关联、仅持有此身份的成员登录账号将被停用，其会话将失效；人员原有账号和计费标识保持不变。</p>}
       </FieldGroup>
       {(save.error || people.error) && <Alert><AlertDescription>{(save.error || people.error)?.message}</AlertDescription></Alert>}
       <DialogFooter><Button variant="outline" disabled={save.isPending} onClick={onClose}>取消</Button>
@@ -367,7 +370,8 @@ function SyncReview({ connection, job, capabilities, units, onSaved }: {
       : directoryApi.cancelSync(job.id),
     onSuccess: onSaved,
   })
-  const canApply = job.status === "awaiting_review" && !job.summary.conflicts
+  const canApply = job.status === "awaiting_review"
+    && !(job.summary.blocking_conflicts ?? job.summary.conflicts)
     && (!job.summary.missing || approveMissing) && (!job.summary.mass_change || approveMass)
   return <section className="directory-sync-section directory-sync-review">
     <header className="directory-sync-head"><h3>同步差异</h3><Badge>{jobNames[job.status]}</Badge></header>
@@ -375,6 +379,12 @@ function SyncReview({ connection, job, capabilities, units, onSaved }: {
       {(["create", "update", "conflicts", "ignored", "missing"] as const).map((key) =>
         <span key={key}><small>{decisionNames[key === "conflicts" ? "conflict" : key]}</small><strong>{job.summary[key] ?? 0}</strong></span>)}
     </div>
+    {Boolean(job.summary.deferred_conflicts) && <Alert><AlertDescription>
+      主计费部门冲突将保留，不修改现有归属或预算；其他已审核差异及来源停用仍可应用。
+    </AlertDescription></Alert>}
+    {Boolean(job.summary.skipped_conflicts) && <Alert><AlertDescription>
+      身份冲突条目将跳过；本连接已绑定条目仍会更新来源停用状态，其他已审核变更仍可应用。跳过不代表身份冲突已解决。
+    </AlertDescription></Alert>}
     {job.error_code && <Alert><AlertDescription>
       {job.error_code === "managed_identity_unavailable"
         ? "同步身份不可用。请按托管身份设置步骤启用 API 和 Publisher 的系统分配身份，再重新预览。"
@@ -393,7 +403,7 @@ function SyncReview({ connection, job, capabilities, units, onSaved }: {
         <td>{decisionNames[change.decision] ?? change.decision}</td>
         <td data-no-localize>{change.payload.department_name ?? units.find((unit) => unit.id === change.payload.department_id)?.name ?? change.payload.department_id ?? "--"}</td>
         <td>{change.conflict_code ? conflictNames[change.conflict_code] ?? change.conflict_code : "--"}
-          {change.conflict_code === "explicit_person_binding_required" && job.status === "awaiting_review" &&
+          {["explicit_person_binding_required", "login_identity_conflict"].includes(change.conflict_code ?? "") && job.status === "awaiting_review" &&
             <Button size="sm" variant="outline" onClick={() => setBinding(change)}><Link2 data-icon="inline-start" />关联人员</Button>}</td>
       </tr>)}</tbody>
     </ResizableTable></div>

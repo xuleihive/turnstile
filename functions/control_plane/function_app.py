@@ -76,6 +76,7 @@ from turnstile_core.services.client_gateway_authorization import (
     GatewayUserAuthorizationWorker,
     UserGatewayPublisher,
     configured_gateway_user_parent,
+    gateway_user_program_ready,
 )
 from turnstile_core.services.client_gateway_projection import GatewayUserGrantProjection
 from turnstile_core.services.gateway_publication_worker import GatewayPublicationWorker
@@ -138,7 +139,7 @@ def _process_directory_work(work: PublisherWork, settings: Settings) -> None:
     enabled = {
         "directory_sync": settings.directory_sync_enabled,
         "directory_projection": settings.directory_identity_projection_enabled,
-        "user_gateway": settings.control_plane_enabled and settings.client_gateway_enabled,
+        "user_gateway": settings.control_plane_enabled,
     }
     if not enabled[work.kind]:
         return
@@ -468,7 +469,8 @@ def _parent_policy_overrides(
             overrides[target] = onboarding_canonical_parent(source, request.api_id)
     if getattr(settings, "client_gateway_enabled", False):
         for target, parent in list(overrides.items()):
-            overrides[target] = configured_gateway_user_parent(parent, target, settings)
+            if repository is not None and gateway_user_program_ready(repository, target):
+                overrides[target] = configured_gateway_user_parent(parent, target, settings)
     return overrides
 
 
@@ -689,7 +691,7 @@ def synchronize_directory(connection_id: UUID) -> None:
 
 def process_user_gateway_authorizations(grant_id: UUID) -> None:
     settings = get_settings()
-    if not (settings.control_plane_enabled and settings.client_gateway_enabled):
+    if not settings.control_plane_enabled:
         return
     if not settings.database_url or not settings.ledger_table_endpoint:
         raise RuntimeError("User gateway authorization requires its database and ledger")
@@ -698,9 +700,8 @@ def process_user_gateway_authorizations(grant_id: UUID) -> None:
         with ExitStack() as resources:
             store = ClientGatewayStore(settings.database_url, pool_min_size=0, pool_max_size=2)
             resources.callback(store.close)
-            clients = AzureApimPublisherClientResolver(
-                apim_target_client_config_resolver(repository, settings),
-            )
+            configurations = apim_target_client_config_resolver(repository, settings)
+            clients = AzureApimPublisherClientResolver(configurations)
             resources.callback(clients.close)
             projection = GatewayUserGrantProjection(
                 settings.ledger_table_endpoint, settings.ledger_table_name, timeout=2,
@@ -716,7 +717,16 @@ def process_user_gateway_authorizations(grant_id: UUID) -> None:
                 store, repository, settings, projection, CredentialCipher.from_settings(settings),
                 publisher,
             )
-            worker.refresh_authorizations(grant_id=grant_id)
+            authorized = worker.refresh_authorizations(grant_id=grant_id)
+            grant = store.gateway_authorization(grant_id) if authorized else None
+            if grant is not None and grant["status"] in {"pending", "provisioning"}:
+                initialization = importlib.import_module("bootstrap_storage_route")
+                target = configurations.resolve(
+                    grant["gateway_profile_id"], include_probe_credentials=True,
+                )
+                initialization.configure_budget_delegation(
+                    repository, target.settings, grant["gateway_profile_id"],
+                )
             for _ in range(8):
                 result = worker.run_once(_worker_id(), grant_id=grant_id)
                 if result is None:

@@ -141,6 +141,15 @@ export function gatewayCredentialCache({ cfg, directory, installation, call, sco
     cached = undefined;
     await persist(undefined, generation);
   };
+  credentials.invalidate = async (access, rejectedToken) => {
+    await load();
+    if (activeAuthorization !== hash(access) || cached?.access_token !== rejectedToken) return;
+    generation += 1;
+    cached = undefined;
+    clearTimeout(timer);
+    timer = undefined;
+    await persist(undefined, generation);
+  };
   return credentials;
 }
 

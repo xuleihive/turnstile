@@ -54,6 +54,7 @@ from .apim_policy_components import (
     validate_parent_policy,
     validate_policy_upload,
 )
+from .budget_delegation_headers import DELEGATION_INTERNAL_HEADERS
 
 
 class FixedProgramReader(Protocol):
@@ -2565,7 +2566,10 @@ def upgrade_fixed_program_parent(
     source, installed_user_configuration = split_verified_gateway_user_policy(source)
     canonical_parent, user_configuration = split_verified_gateway_user_policy(canonical_parent)
     if installed_user_configuration is not None and user_configuration is None:
-        raise PolicyCompilationError("A fixed program upgrade cannot remove user gateway authentication")
+        user_configuration = installed_user_configuration
+        expected_canonical = compose_gateway_user_policy(
+            canonical_parent, **installed_user_configuration,
+        )
     root = _baseline_root(source)
     inbound = root.find("inbound")
     assert inbound is not None
@@ -2708,6 +2712,21 @@ def upgrade_fixed_program_parent(
         inbound.insert(position + 1, ET.Element("set-header", {
             "name": "x-turnstile-metadata-encoding", "exists-action": "delete",
         }))
+    expected_inbound = outcome_template.find("inbound")
+    assert expected_inbound is not None
+    for index, node in enumerate(expected_inbound):
+        if (node.tag != "set-header" or node.get("name") not in DELEGATION_INTERNAL_HEADERS
+                or inbound.find(f"set-header[@name='{node.get('name')}']") is not None):
+            continue
+        following = next((
+            actual for sibling in list(expected_inbound)[index + 1:]
+            if sibling.tag == "set-header" for actual in inbound
+            if actual.tag == sibling.tag and actual.attrib == sibling.attrib
+        ), None)
+        inbound.insert(
+            list(inbound).index(following) if following is not None else len(inbound),
+            deepcopy(node),
+        )
     candidate = serialize_policy(root)
     validate_parent_policy(candidate, canonical_parent, image_program_profiles(binding))
     if user_configuration is not None:

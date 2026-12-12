@@ -90,6 +90,7 @@ from ..integrations.apim_policy_components import (
 )
 from ..integrations.apim_publisher_client import AzureApimPublisherClient
 from ..integrations.apim_storage_routes import (
+    PLATFORM_POLICY_BYTES,
     ROUTE_DISPATCH_READY,
     fixed_operation_contracts,
     fixed_policy_digest,
@@ -482,6 +483,13 @@ def register_verified_program_upgrade(
 
     installed = upgrade.installation
     target_id = UUID(installed.program.scope.target_id)
+    policies = (
+        *((parent_policy,) if parent_policy is not None else ()),
+        *(operation_policies or {}).values(),
+    )
+    if any(len(encode_policy_xml(parse_policy(policy)).encode()) > PLATFORM_POLICY_BYTES
+           for policy in policies):
+        raise PolicyCompilationError("Fixed program upgrade exceeds the per-policy byte limit")
     if ((parent_policy is None) != (expected_parent_etag is None)
             or expected_parent_etag is not None
             and re.fullmatch(r'"[A-Za-z0-9+/=]{1,160}"', expected_parent_etag) is None

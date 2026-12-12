@@ -155,7 +155,8 @@ GATEWAY_USER_GRANT_ALLOWED = """@{
         foreach (var field in fields) {
             var expected = identity[field];
             if (expected?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string)expected)
-                || ((string)expected).Length > 255 || ((string)expected).Any(char.IsControl)
+                || ((string)expected).Length > 255
+                || ((string)expected).Any(character => char.IsControl(character))
                 || (string)expected != token.Claims.GetValueOrDefault(field, "")) { return false; }
         }
         if ((string)identity["role"] != "owner" && (string)identity["role"] != "member") {
@@ -403,6 +404,14 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
     if (inbound is None or len(markers) != 1 or markers[0] not in list(inbound)
         or markers[0].get("value") not in {"@(1)", "@(2)"}):
         raise ValueError("User gateway policy marker changed")
+    grants = root.findall(".//set-variable[@name='gatewayUserGrantAllowed']")
+    if len(grants) != 1:
+        raise ValueError("User gateway revocation guard is incomplete")
+    legacy_allowed = GATEWAY_USER_GRANT_ALLOWED.replace(
+        "character => char.IsControl(character)", "char.IsControl",
+    )
+    if expression_tokens(grants[0].get("value", "")) == expression_tokens(legacy_allowed):
+        grants[0].set("value", GATEWAY_USER_GRANT_ALLOWED)
     digest = component_digest(root)
     position = list(inbound).index(markers[0])
     nodes = list(inbound)[position:position + 3]
@@ -432,9 +441,6 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
         "gateway_profile_id": UUID(audience[len(audience_prefix):]), "public_keys": keys,
         "ledger_endpoint": location[1], "ledger_table": location[2],
     }
-    grants = root.findall(".//set-variable[@name='gatewayUserGrantAllowed']")
-    if len(grants) != 1:
-        raise ValueError("User gateway revocation guard is incomplete")
     parents = {child: parent for parent in root.iter() for child in parent}
     grant_guard = parents[parents[grants[0]]]
     parents[grant_guard].remove(grant_guard)

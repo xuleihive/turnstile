@@ -828,8 +828,7 @@ class InMemoryRepository(
         totals["cache_read_tokens"] = corrected
         totals["total_tokens"] = max(int(totals["total_tokens"]) + corrected - database_cache, 0)
 
-    @staticmethod
-    def _matches(record: TokenUsageRecord, filters: UsageFilters) -> bool:
+    def _matches(self, record: TokenUsageRecord, filters: UsageFilters) -> bool:
         if (
             filters.allowed_department_ids is not None
             and record.department_id not in filters.allowed_department_ids
@@ -852,6 +851,15 @@ class InMemoryRepository(
         if filters.directory_scope is not None and filters.directory_scope.status(
             record.organization_id, record.department_id, record.user_id,
         ) not in filters.directory_scope.statuses:
+            return False
+        gateway = self.usage_gateway_attributions.get(record.id) or {}
+        if any(
+            value is not None and gateway.get(field) != value
+            for field, value in (
+                ("apim_target_id", filters.apim_target_id),
+                ("gateway_deployment_id", filters.gateway_deployment_id),
+            )
+        ):
             return False
         for field, value in (
             ("organization_id", filters.organization_id),

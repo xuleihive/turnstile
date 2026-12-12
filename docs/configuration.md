@@ -44,11 +44,58 @@ returns an unavailable response; it does not select an implicit local database.
 shared core. Update all three packages and the digest together during a coordinated maintenance
 window. Do not remove the check to publish one incompatible package.
 
+Entra synchronization preserves an existing primary billing department, including manually
+assigned membership. A changed or cleared source department remains a visible, deferred conflict;
+applying the other reviewed changes does not move budgets or override the existing department.
+Source-account disablement still applies to a deferred row, and unrelated profile updates and
+approved missing-account changes continue. Identity ownership and duplicate-identity conflicts
+are skipped per object and stay visible in the reviewed job.
+`summary.skipped_conflicts` reports these unresolved objects; `succeeded` does not mean they were
+resolved. Skipped objects do not create or update people, memberships, login links or source
+freshness. An object already bound to this connection still applies its reviewed source-account
+enabled/disabled state to that binding; other binding data remains unchanged.
+Other valid changes, including new people and approved missing-person
+disablement, can still apply. Incomplete profiles and invalid mappings continue to block approval.
+No retired transfer endpoint is required, and no product workflow changes an existing primary
+billing department.
+
+When replacing a departed person's source identity, explicitly authorize console sign-in if that
+person already has a verified login identity. This retires the obsolete login identity and ends
+all sessions of its linked account in the same transaction. Only login identities attached to
+the replaced source bindings are retired; other verified identities on the account are retained.
+If the replacement identity signed in first, an ordinary source binding reports the account
+conflict. Select **Authorize This Entra Identity to Sign In to the Linked Account** only after reviewing
+the person and account: an unlinked, enabled member account with exactly that identity and no
+password can be transferred to the person's existing account. The temporary account is disabled
+and its sessions end; linked accounts, Owners and accounts with other credentials are never
+automatically taken over. The person's governance identity and budgets remain unchanged.
+
+If an existing source object and its console account point to different people, an Owner can
+first archive the original person through **Person Status**, then select the person already
+linked to that console account in **Link Source Person**, leaving the sign-in checkbox unchecked.
+Source disablement alone is insufficient: moving the disabled binding must never reactivate the
+original person. If the login account is unlinked, associate it with the replacement person after
+archiving the original person. Account linking rejects identities owned by another active person.
+Reassignment closes only the original person's team memberships from this connection, preserving
+manual memberships, both people's primary billing departments, budgets and historical usage.
+The replacement person becomes source-managed; later reviewed changes can update that person's
+source profile, and the gateway identity uses the replacement governance ID. The archived person
+remains archived. The login account, credentials and sessions are not transferred by a source-only
+reassignment. The cross-person reassignment audit is Owner-only. An unlinked Owner login does
+not trigger member-account auto-linking or block unrelated reviewed source changes.
+
 Personal client authorization additionally requires `CLIENT_USER_ENABLED`,
 `CLIENT_GATEWAY_ENABLED`, a trusted HTTPS `CLIENT_GATEWAY_ISSUER`, the existing ledger and an
-approved Gateway program. Gateway tokens remain short-lived; authorization projection freshness
-is not extended to avoid work. Persistent queue scheduling refreshes only issued-token windows
-and stops when those windows expire. Directory synchronization and identity projection use their
+approved fixed Gateway program. Gateway tokens remain short-lived; authorization projection
+freshness is not extended to avoid work. Projection polling stops when issued-token windows expire,
+while durable work remains scheduled for grant expiration and native-subscription retirement.
+The retirement worker requires the separately reviewed, APIM-scoped subscription-delete permission.
+Disabling `CLIENT_GATEWAY_ENABLED` retires the bindings and native subscriptions. An installed
+version-5 plugin has no inference-proxy fallback: download a new version-4 package after disabling
+direct mode. Reenabling direct mode requires a new sign-in. While direct mode is disabled, retained
+APIM authentication keeps its last issuer and public keys; do not rotate those keys expecting
+the disabled direct-mode refresh to publish them.
+Directory synchronization and identity projection use their
 durable connection and instance identities. The Control-plane Function App has no timer triggers.
 
 ## APIM and control plane
@@ -385,6 +432,14 @@ Publish a Decision model such as Decision-1 on an existing Microsoft Foundry Con
 Model Intelligent Router can use a published Decision model for model-based routing: select it as the Router's decision model and publish a new Router version. The gateway sends the routing question to its own Decision operation with the caller's subscription, routes to the candidate the Decision model chooses and records the returned probabilities in Request Trace. The Decision call and the candidate call are each metered and charged once. Publish a Decision model with a price: the publication dialog searches the Azure list price (`Microsoft Decision 1`) by default, and a manual price needs both input and output rates.
 
 Router responses carry the Router name in `x-router-name`. Names containing only printable ASCII (`0x20-0x7E`), including spaces and literal `%`, are sent unchanged. If a name contains any other character, the entire name is percent-encoded (UTF-8, RFC 3986); spaces then become `%20` and literal `%` becomes `%25`. ASCII control characters (`0x00-0x1F` and `0x7F`, including CR/LF, TAB, NUL and DEL) are never emitted raw. A `%` alone is not an encoding marker: a printable ASCII name such as `50%20 router` remains literal. Use the JSON `router_name` for the unambiguous original name. Header serialization does not change stored Router names, JSON names or model identities.
+
+### Router conditions
+
+The form and canvas use the same condition editor. `prompt_length` measures the extracted user question in characters and requires a finite, nonnegative whole JSON number. It supports equality, inequality, the four numeric comparisons and `exists`. `task_type` is a client-supplied label; `request_parameter` is the extracted user question text, not an arbitrary JSON parameter. Both support equality, inequality, `contains`, `matches_any` and `exists`. `matches_any` retains its comma-separated keyword format. `user_id` and `required_capability` support only equality, inequality and `exists`; capability comparisons select `chat` or `tools`.
+
+Changing fields preserves only compatible operators and values; incompatible operators become `equals`, and incompatible values are cleared with a message. Selecting `exists` stores `value: null`; returning to a comparison requires a new value. Incomplete drafts can be saved, but invalid built-in conditions block validation and publication. Legacy numeric strings remain readable and unchanged: re-enter them as numbers in the draft before publishing. Loading or validating a draft never rewrites an existing published snapshot or changes its runtime comparison behavior.
+
+Custom context fields retain their original definitions and value types. The condition editor displays them without applying the five built-in field rules or converting their values; their comparison controls are read-only until the user explicitly selects a built-in field. The separate V3 Context Registry and API definition versions are unchanged. These editor and validation fixes need no database migration.
 
 ### Pool conversation affinity
 

@@ -48,7 +48,7 @@ export default async function AIGatewayUserPlugin(input) {
   try { installation = JSON.parse(await readFile(installPath, "utf8")).id; }
   catch (error) {
     if (error.code !== "ENOENT") throw new Error("User plugin installation state cannot be read");
-    installation = bootstrapped ? cfg.installationId : randomUUID();
+    installation = cfg.authorization ? cfg.installationId : randomUUID();
     try {
       const f = await open(installPath, "wx", 0o600);
       try { await f.writeFile(JSON.stringify({ id: installation })); } finally { await f.close(); }
@@ -427,8 +427,9 @@ export default async function AIGatewayUserPlugin(input) {
             "x-hive-organization", "x-hive-department", "x-turnstile-metadata-encoding",
             "x-turnstile-client-context", "x-turnstile-delegation-token"])
             headers.delete(k);
+          let credential;
           if (direct) {
-            const credential = await readGatewayCredentials(current.access, cached.selection ?? cfg.selection);
+            credential = await readGatewayCredentials(current.access, cached.selection ?? cfg.selection);
             headers.set("Authorization", "Bearer " + credential.access_token);
             headers.set("Ocp-Apim-Subscription-Key", credential.subscription_key);
             headers.set("x-turnstile-personal-budget-enforce", String(await localQuotaControl(directory, cfg)));
@@ -437,6 +438,8 @@ export default async function AIGatewayUserPlugin(input) {
           try { model = input instanceof Request ? (await input.clone().json()).model : JSON.parse(init.body).model; } catch { /* Discovery has no body. */ }
           const request = input instanceof Request ? new Request(url, input) : url;
           const response = await fetch(request, { ...init, headers, redirect: "manual" });
+          if (credential && (response.status === 401 || response.status === 403))
+            await readGatewayCredentials.invalidate(current.access, credential.access_token);
           return adaptModelResponse(response, model, cached.aliases?.[model]);
         } };
       },

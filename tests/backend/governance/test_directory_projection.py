@@ -164,6 +164,49 @@ def test_projection_checkpoints_multiple_batches(
     assert {item.governance_user_id for item in writer.items} == {person["governance_user_id"]}
 
 
+def test_conflicting_object_is_disabled_without_blocking_other_identity_projection(
+    directory: tuple[DirectoryService, DirectoryPrincipal],
+) -> None:
+    service, owner = directory
+    original = mapped_person(service, owner)
+    other = service.create_person(owner, PersonCreate(
+        governance_user_id="other@example.com", display_name="Other",
+        department_id=original["department_id"],
+    ))
+    connection_id, healthy_object = uuid4(), uuid4()
+    with service.store.connection() as connection:
+        connection.execute(
+            """INSERT INTO directory_connection(id,name,organization_id,tenant_id,updated_by)
+               VALUES (%s,'Historical conflict',%s,%s,%s)""",
+            (connection_id, original["organization_id"], TENANT, owner.email),
+        )
+        connection.execute(
+            """INSERT INTO directory_external_binding(
+                 connection_id,cloud,tenant_id,object_type,object_id,person_id)
+               VALUES (%s,'public',%s,'user',%s,%s)""",
+            (connection_id, TENANT, OBJECT, other["id"]),
+        )
+        connection.execute(
+            """INSERT INTO app_user_external_identity(cloud,tenant_id,object_id,app_user_id)
+               VALUES ('public',%s,%s,%s)""", (TENANT, healthy_object, owner.account_id),
+        )
+    writer = MemoryIdentityWriter()
+    projected = DirectoryProjectionWorker(service.store, writer).run_once(worker_id="test")
+    assert projected and projected["status"] == "completed"
+    identities = {row.object_id: row for row in writer.items}
+    assert len(identities) == 2
+    assert identities[OBJECT].disabled and identities[OBJECT].governance_user_id == "unattributed"
+    assert not identities[healthy_object].disabled
+    assert identities[healthy_object].governance_user_id == owner.email
+    assert service.store.state()["projected_version"] == service.store.state()["active_version"]
+    with service.store.connection() as connection:
+        audit = connection.execute(
+            """SELECT after_value FROM directory_change_audit
+               WHERE action='identity_projection_conflict'""",
+        ).fetchone()
+    assert audit and set(audit["after_value"]["person_ids"]) == {original["id"], other["id"]}
+
+
 class Tokens:
     def token(self, resource: str) -> str:
         del resource

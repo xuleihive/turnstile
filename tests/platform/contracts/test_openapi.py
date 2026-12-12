@@ -109,6 +109,19 @@ def _schema_contract(value: object) -> object:
     return result
 
 
+def test_openapi_documents_do_not_have_duplicate_mapping_keys() -> None:
+    for path in (CONTRACT, *sorted((CONTRACT.parent / "openapi").rglob("*.yaml"))):
+        pending = [yaml.compose(path.read_text(encoding="utf-8"))]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, yaml.nodes.MappingNode):
+                keys = [key.value for key, _ in node.value]
+                assert len(keys) == len(set(keys)), (path, node.start_mark.line + 1, keys)
+                pending.extend(value for _, value in node.value)
+            elif isinstance(node, yaml.nodes.SequenceNode):
+                pending.extend(node.value)
+
+
 def test_execution_event_has_bounded_receipts_and_default_off_completion() -> None:
     schema = _documented_schemas()["UsageEvent"]
     properties = cast(dict[str, dict[str, object]], schema["properties"])

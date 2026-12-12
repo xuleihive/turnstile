@@ -351,7 +351,9 @@ def test_anomaly_rules_support_owner_crud_and_validation() -> None:
 
         client.cookies.set("turnstile_session", MEMBER_SESSION)
         member_listed = client.get("/api/v1/anomaly-rules")
-        assert member_listed.status_code == 403
+        assert member_listed.status_code == 200
+        assert len(member_listed.json()["items"]) == 5
+        assert rule["id"] in {item["id"] for item in member_listed.json()["items"]}
         client.cookies.set("turnstile_session", OWNER_SESSION)
 
         removed = client.delete(

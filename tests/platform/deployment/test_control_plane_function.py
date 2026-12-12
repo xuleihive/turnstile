@@ -151,12 +151,15 @@ def test_publisher_has_no_periodic_triggers() -> None:
     ("user_gateway", "process_user_gateway_authorizations", 20),
 ])
 @pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("client_enabled", [False, True])
 def test_directory_queue_work_uses_exact_identity_and_persistent_rescheduling(
     monkeypatch: pytest.MonkeyPatch, kind: str, handler: str, delay: int, fails: bool,
+    client_enabled: bool,
 ) -> None:
     subject = UUID(int=6181)
     settings = Settings.model_construct(
-        control_plane_enabled=True, client_gateway_enabled=True, directory_sync_enabled=True,
+        control_plane_enabled=True, client_gateway_enabled=client_enabled,
+        directory_sync_enabled=True,
         directory_identity_projection_enabled=True, database_url="unit-db",
     )
     monkeypatch.setattr(function_app, "get_settings", lambda: settings)
@@ -571,8 +574,11 @@ def test_disabled_directory_timers_do_not_build_dependencies(monkeypatch: Any) -
 
 
 @pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("binding_status", [
+    "pending", "active", "unauthorized_pending",
+])
 def test_user_gateway_timer_uses_scoped_clients_and_closes_its_resources(
-    monkeypatch: pytest.MonkeyPatch, fails: bool,
+    monkeypatch: pytest.MonkeyPatch, fails: bool, binding_status: str,
 ) -> None:
     settings = Settings.model_construct(
         control_plane_enabled=True, client_gateway_enabled=True,
@@ -581,8 +587,20 @@ def test_user_gateway_timer_uses_scoped_clients_and_closes_its_resources(
     repository, store, clients, worker, cipher = Mock(), Mock(), Mock(), Mock(), Mock()
     projection = MagicMock()
     target_id = UUID(int=456)
+    store.gateway_authorization.return_value = {
+        "status": "pending" if binding_status.endswith("_pending") else binding_status,
+        "gateway_profile_id": target_id,
+    }
+    configurations, initialization, importer = Mock(), Mock(), Mock()
+    importer.import_module.return_value = initialization
     clients.resolve.return_value.client = Mock()
-    worker.run_once.side_effect = [{"grant_id": UUID(int=457), "status": "active"}, None]
+    worker.refresh_authorizations.return_value = (
+        0 if binding_status == "unauthorized_pending" else 1
+    )
+    worker.run_once.side_effect = (
+        [{"grant_id": UUID(int=457), "status": "active"}, None]
+        if binding_status in {"pending", "active"} else [None]
+    )
     worker_factory = Mock(return_value=worker)
     if fails:
         worker.refresh_authorizations.side_effect = RuntimeError("Projection unavailable")
@@ -592,7 +610,10 @@ def test_user_gateway_timer_uses_scoped_clients_and_closes_its_resources(
     monkeypatch.setattr(
         function_app, "AzureApimPublisherClientResolver", Mock(return_value=clients),
     )
-    monkeypatch.setattr(function_app, "apim_target_client_config_resolver", Mock())
+    monkeypatch.setattr(
+        function_app, "apim_target_client_config_resolver", Mock(return_value=configurations),
+    )
+    monkeypatch.setattr(function_app, "importlib", importer)
     monkeypatch.setattr(function_app, "GatewayUserGrantProjection", Mock(return_value=projection))
     monkeypatch.setattr(function_app, "GatewayUserAuthorizationWorker", worker_factory)
     monkeypatch.setattr(CredentialCipher, "from_settings", lambda _: cipher)
@@ -604,11 +625,77 @@ def test_user_gateway_timer_uses_scoped_clients_and_closes_its_resources(
         publish = worker_factory.call_args.args[-1]
         assert publish(target_id) is clients.resolve.return_value.client
         clients.resolve.assert_called_once_with(target_id, include_probe_credentials=False)
-        assert worker.run_once.call_count == 2
+        assert worker.run_once.call_count == (2 if binding_status in {"pending", "active"} else 1)
     repository.close.assert_called_once()
     clients.close.assert_called_once()
     store.close.assert_called_once()
     projection.__exit__.assert_called_once()
+    if binding_status == "pending" and not fails:
+        initialization.configure_budget_delegation.assert_called_once_with(
+            repository, configurations.resolve.return_value.settings, target_id,
+        )
+    else:
+        initialization.configure_budget_delegation.assert_not_called()
+    worker.refresh_authorizations.assert_called_once_with(grant_id=UUID(int=457))
+
+
+def test_disabled_user_gateway_queue_retires_through_the_real_authorization_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from tests.backend.model_platform.test_client_user_service import gateway_identity
+
+    identity = gateway_identity()
+    cipher = CredentialCipher(Fernet.generate_key())
+    store, repository, clients, publisher, directory = (Mock() for _ in range(5))
+    projection, connection = MagicMock(), MagicMock()
+    projection.revoke.return_value = True
+    directory.principal.return_value.permission_revision = identity.permission_revision
+    clients.resolve.return_value.client = publisher
+    store.gateway_authorization.return_value = {
+        "grant_id": identity.grant_id, "gateway_profile_id": identity.gateway_profile_id,
+        "user_id": identity.user_id, "email": "member@example.test", "role": identity.role,
+        "grant_revision": identity.grant_revision, "user_revision": identity.user_revision,
+        "image_revision": 1, "projection_refresh_revision": 1,
+        "primary_key_cipher": cipher.encrypt("user-primary"),
+        "secondary_key_cipher": cipher.encrypt("user-secondary"),
+    }
+    store.begin_gateway_revocation.return_value = True
+    store.complete_gateway_revocation.return_value = True
+    store.claim_gateway_binding.return_value = None
+    settings = Settings.model_construct(
+        control_plane_enabled=True, client_gateway_enabled=False,
+        database_url="postgresql:///isolated", ledger_table_endpoint="https://ledger.example.test",
+    )
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    monkeypatch.setattr(function_app, "create_repository", Mock(return_value=repository))
+    monkeypatch.setattr(function_app, "ClientGatewayStore", Mock(return_value=store))
+    monkeypatch.setattr(function_app, "apim_target_client_config_resolver", Mock())
+    monkeypatch.setattr(
+        function_app, "AzureApimPublisherClientResolver", Mock(return_value=clients),
+    )
+    monkeypatch.setattr(
+        function_app, "GatewayUserGrantProjection", Mock(return_value=projection),
+    )
+    monkeypatch.setattr(
+        "turnstile_core.services.client_gateway_authorization.directory_store",
+        Mock(return_value=directory),
+    )
+    monkeypatch.setattr(CredentialCipher, "from_settings", lambda _: cipher)
+    monkeypatch.setattr(psycopg, "connect", Mock(return_value=connection))
+    function_app.process_publisher_work(QueueMessage(body=json.dumps({
+        "kind": "user_gateway", "work_id": str(identity.grant_id),
+    })))
+    projection.revoke.assert_called_once()
+    publisher.retire_user_gateway_subscription.assert_called_once_with(
+        grant_id=identity.grant_id, primary_key="user-primary", secondary_key="user-secondary",
+    )
+    store.complete_gateway_revocation.assert_called_once()
+    connection.__enter__.return_value.execute.assert_called_once_with(
+        "SELECT schedule_directory_publisher_work(%s,%s,%s)",
+        ("user_gateway", identity.grant_id, 20),
+    )
 
 
 def test_disabled_publication_timer_does_not_build_dependencies(monkeypatch: Any) -> None:
@@ -825,6 +912,33 @@ def test_budget_fence_uses_resolved_target_settings(monkeypatch: pytest.MonkeyPa
     partition = "budget-protocol|" + hashlib.sha256(b"target-service").hexdigest() + "|target-api"
     ledger.read_entity.assert_called_once_with(partition, "F")
     ledger.upsert.assert_not_called()
+
+
+def test_template_parent_ignores_stale_user_gateway_bindings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = InMemoryRepository()
+    gateway = repository.gateways[0]["id"]
+    publication_id = UUID(int=752)
+    repository.gateway_publications.append({
+        "id": publication_id, "status": "active", "resource_manifest": {},
+    })
+    repository.effective_gateway_releases[gateway] = publication_id
+    settings = Settings.model_construct(
+        budget_execution_enabled=True, budget_execution_target_ids=[gateway],
+        client_gateway_enabled=True, database_url="postgresql:///not-accessed",
+    )
+    composer = Mock(side_effect=AssertionError(
+        "A template parent must never gain user gateway auth",
+    ))
+    monkeypatch.setattr(function_app, "get_settings", lambda: settings)
+    monkeypatch.setattr(function_app, "configured_gateway_user_parent", composer)
+    parents = function_app._parent_policy_overrides(
+        REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml", repository,
+    )
+    assert gateway in parents
+    assert "gatewayUserPolicyVersion" not in parents[gateway]
+    composer.assert_not_called()
 
 
 def test_initialized_parent_matches_the_public_rendered_policy(

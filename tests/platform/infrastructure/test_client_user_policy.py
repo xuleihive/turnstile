@@ -244,6 +244,34 @@ def test_personal_router_program_upgrade_registers_both_authenticated_entry_poin
         )
 
 
+@pytest.mark.parametrize("tampered", [False, True])
+def test_original_gateway_delegate_remains_verifiable_only_with_its_full_guard(
+    tampered: bool,
+) -> None:
+    from tests.platform.infrastructure.test_budget_execution_policy import direct_identity_policy
+    from turnstile_core.integrations.apim_policy_components import serialize_policy
+
+    root = direct_identity_policy()
+    original, _ = split_verified_gateway_user_policy(serialize_policy(root))
+    guard = root.find(".//set-variable[@name='gatewayUserGrantAllowed']")
+    assert guard is not None
+    guard.set(
+        "value",
+        "@(true)" if tampered else guard.attrib["value"].replace(
+            "character => char.IsControl(character)", "char.IsControl",
+        ),
+    )
+    source = serialize_policy(root)
+    if tampered:
+        with pytest.raises(ValueError, match="integrity"):
+            split_verified_gateway_user_policy(source)
+        return
+    restored, configuration = split_verified_gateway_user_policy(source)
+    assert configuration is not None
+    assert component_digest(parse_policy(restored)) == component_digest(parse_policy(original))
+    assert gateway_user_router_guard(source, str(configuration["gateway_profile_id"])) is not None
+
+
 def test_legacy_personal_parent_is_verifiable_without_advertising_router_support() -> None:
     from tests.platform.infrastructure.test_budget_execution_policy import direct_identity_policy
     from turnstile_core.integrations.apim_policy_components import serialize_policy

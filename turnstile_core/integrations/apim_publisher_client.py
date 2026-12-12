@@ -3729,6 +3729,26 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
             activate=True,
         )
 
+    def retire_user_gateway_subscription(
+        self, *, grant_id: UUID, primary_key: str, secondary_key: str,
+    ) -> None:
+        path = f"/subscriptions/turnstile-user-{grant_id.hex}"
+        response = self._request("GET", path, allow_not_found=True)
+        if response.status_code == 404:
+            return
+        properties = response.json().get("properties") or {}
+        marker = self._application_pending_name(primary_key, secondary_key).rsplit(" ", 1)[-1]
+        scope = self._resource_id_base + f"/apis/{quote(self._settings.apim_api_id, safe='')}"
+        if (properties.get("displayName") != f"Turnstile user {grant_id.hex} {marker}"
+            or str(properties.get("scope", "")).casefold() != scope.casefold()):
+            raise PolicyCompilationError("User gateway subscription is not owned by this grant")
+        etag = response.headers.get("ETag")
+        if not etag:
+            raise RetryablePublicationError("User gateway subscription ETag is unavailable")
+        self._request("DELETE", path, extra_headers={"If-Match": etag}, allow_not_found=True)
+        if self._request("GET", path, allow_not_found=True).status_code != 404:
+            raise RetryablePublicationError("User gateway subscription retirement is pending")
+
     def _user_gateway_subscription(
         self, gateway_profile_id: UUID, grant_id: UUID, signing_key_id: UUID,
         primary_key: str, secondary_key: str, *, activate: bool,

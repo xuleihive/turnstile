@@ -5,8 +5,12 @@ param controlPlanePrincipalId string
 @description('Existing system probe subscription. Omit only before automatic initialization creates it, then apply again with the actual ID. Never substitute a Dashboard subscription.')
 param probeSubscriptionId string = ''
 param databricksOAuthEnabled bool = false
+param userGatewayRetirementEnabled bool = false
 
 var roleNameSuffix = uniqueString(resourceGroup().id)
+var userGatewayActions = userGatewayRetirementEnabled ? [
+  'Microsoft.ApiManagement/service/subscriptions/delete'
+] : []
 var oauthActions = databricksOAuthEnabled ? [
   'Microsoft.ApiManagement/service/authorizationProviders/read'
   'Microsoft.ApiManagement/service/authorizationProviders/write'
@@ -59,7 +63,7 @@ resource publisherRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
           'Microsoft.ApiManagement/service/read'
           'Microsoft.ApiManagement/service/subscriptions/read'
           'Microsoft.ApiManagement/service/subscriptions/write'
-        ], oauthActions)
+        ], oauthActions, userGatewayActions)
         notActions: []
         dataActions: []
         notDataActions: []

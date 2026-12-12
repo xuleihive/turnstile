@@ -52,7 +52,7 @@ class ModelRouterCondition(StrictModel):
         ),
     )
     operator: ModelRouterConditionOperator
-    value: str | float | bool | None = None
+    value: str | bool | int | float | None = None
 
 
 class ModelRouterCandidate(StrictModel):

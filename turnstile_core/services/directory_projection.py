@@ -62,25 +62,43 @@ class DirectoryProjectionWorker:
                 ).fetchone()
                 assert run is not None
                 # One snapshot includes all verified identities, even people without budgets.
-                connection.execute(
-                    """INSERT INTO directory_projection_stage(
-                         run_id,cloud,tenant_id,object_id,payload)
-                       WITH identities AS (
+                identity_owners = (
+                    """WITH projection_identity_owners AS (
+                       SELECT cloud,tenant_id,object_id,
+                         array_agg(DISTINCT person_id ORDER BY person_id) AS person_ids
+                       FROM (
                          SELECT cloud,tenant_id,object_id,person_id
                          FROM directory_external_binding WHERE object_type='user'
                          UNION
                          SELECT e.cloud,e.tenant_id,e.object_id,l.person_id
                          FROM app_user_external_identity e
                          JOIN directory_account_link l ON l.app_user_id=e.app_user_id
-                       )
+                       ) identities GROUP BY cloud,tenant_id,object_id) """
+                )
+                conflicts = connection.execute(
+                    identity_owners + """SELECT * FROM projection_identity_owners
+                       WHERE cardinality(person_ids)<>1 ORDER BY cloud,tenant_id,object_id""",
+                ).fetchall()
+                for conflict in conflicts:
+                    DirectoryService._audit(
+                        connection, DirectoryPrincipal(email=worker_id, role="system"),
+                        "projection", str(run["id"]), "identity_projection_conflict",
+                        source="projection", after=dict(conflict),
+                        reason="Ambiguous external identity projected disabled",
+                    )
+                connection.execute(
+                    identity_owners + """INSERT INTO directory_projection_stage(
+                         run_id,cloud,tenant_id,object_id,payload)
                        SELECT %s,e.cloud,e.tenant_id,e.object_id,jsonb_build_object(
                          'cloud',e.cloud,'tenant_id',e.tenant_id,'object_id',e.object_id,
-                         'governance_user_id',p.governance_user_id,'display_name',p.display_name,
+                         'governance_user_id',COALESCE(p.governance_user_id,'unattributed'),
+                         'display_name',COALESCE(p.display_name,'unattributed'),
                          'organization_id',COALESCE(o.id,'unattributed'),
                          'organization_name',COALESCE(o.name,'unattributed'),
                          'department_id',COALESCE(u.id,'unattributed'),
                          'department_name',COALESCE(u.name,'unattributed'),
-                         'disabled',p.status<>'active' OR p.manual_disabled
+                         'disabled',cardinality(e.person_ids)<>1 OR p.status<>'active'
+                           OR p.manual_disabled
                            OR COALESCE(u.status<>'active',TRUE) OR COALESCE(o.status<>'active',TRUE)
                            OR COALESCE(NOT a.enabled,FALSE)
                            OR EXISTS(SELECT 1 FROM directory_external_binding b
@@ -97,7 +115,8 @@ class DirectoryProjectionWorker:
                             WHERE b.person_id=p.id AND b.object_type='user')
                          )
                        )
-                       FROM identities e JOIN directory_person p ON p.id=e.person_id
+                       FROM projection_identity_owners e LEFT JOIN directory_person p
+                         ON cardinality(e.person_ids)=1 AND p.id=e.person_ids[1]
                        LEFT JOIN directory_membership m ON m.person_id=p.id
                          AND m.membership_kind='primary_department' AND m.valid_from<=now()
                          AND (m.valid_to IS NULL OR m.valid_to>now())

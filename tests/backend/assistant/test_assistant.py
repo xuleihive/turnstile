@@ -21,6 +21,7 @@ from turnstile_core.domain.assistant_models import (
     PinnedChartWrite,
     PinnedReportLayout,
 )
+from turnstile_core.domain.data_access import DataAccessScope
 from turnstile_core.domain.models import TokenUsageRecord
 from turnstile_core.domain.runtime_models import InvocationApiFormat
 from turnstile_core.integrations.gateway import GatewayRouter
@@ -683,6 +684,33 @@ def test_a_pinned_chart_refreshes_by_replaying_its_own_query() -> None:
     assert refreshed.id == pinned.id
     assert refreshed.charts[0].chart.rows[0]["total_tokens"] == 1_140
     assert service.list_pinned(USER)[0].charts[0].chart.rows[0]["total_tokens"] == 1_140
+
+
+@pytest.mark.parametrize("scope_kind", ["departments", "data_scope"])
+def test_report_data_cannot_expand_after_its_creator_is_promoted(scope_kind: str) -> None:
+    service, repository, _ = _service([])
+    arguments: dict[str, Any] = (
+        {"data_scope": DataAccessScope(department_ids=("department-platform",), user_ids=(USER,))}
+        if scope_kind == "data_scope" else {"department_ids": ("department-platform",)}
+    )
+    creator = AssistantService(repository, service._runtime, Settings(), **arguments)
+    pinned = creator.pin(
+        PinnedChartWrite(title="Scoped", original_question="Scoped", chart=_any_chart()), USER,
+    )
+    creator.set_pinned_visibility(pinned.id, USER, "public")
+    original = repository.get_pinned_report(pinned.id, USER)
+    with pytest.raises(HTTPException) as refresh:
+        service.refresh_pinned(pinned.id, USER, "UTC")
+    assert refresh.value.status_code == 409
+    with pytest.raises(HTTPException) as append:
+        service.pin(
+            PinnedChartWrite(
+                report_id=pinned.id, original_question="Expanded", chart=_any_chart(),
+            ), USER,
+        )
+    assert append.value.status_code == 409
+    assert repository.get_pinned_report(pinned.id, USER) == original
+    assert creator.get_pinned(pinned.id, "scoped-reader@example.com").charts[0].chart.rows == []
 
 
 def test_a_report_holds_many_charts_and_refreshes_every_one() -> None:

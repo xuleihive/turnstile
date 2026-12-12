@@ -2,17 +2,44 @@ targetScope = 'resourceGroup'
 
 param location string
 param virtualNetworkName string
+param provisionApimNetwork bool = false
 @allowed(['Developer', 'StandardV2'])
 param apimSkuName string
-param apimNetworkSecurityGroupName string
+param resourcePrefix string
+param suffix string
 
-resource apimNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
-  name: apimNetworkSecurityGroupName
+var apimOutboundIntegration = provisionApimNetwork && apimSkuName == 'StandardV2'
+var apimVirtualNetworkInjection = provisionApimNetwork && apimSkuName == 'Developer'
+
+resource apimOutboundSecurityGroup 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (apimOutboundIntegration) {
+  name: 'nsg-${resourcePrefix}-apim-outbound-${suffix}'
   location: location
   properties: {
-    securityRules: apimSkuName == 'Developer' ? [
+    securityRules: [
       {
-        name: 'apim-public-gateway'
+        name: 'allow-key-vault-outbound'
+        properties: {
+          priority: 100
+          direction: 'Outbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'VirtualNetwork'
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'AzureKeyVault'
+          destinationPortRange: '443'
+        }
+      }
+    ]
+  }
+}
+
+resource apimInjectionSecurityGroup 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (apimVirtualNetworkInjection) {
+  name: 'nsg-${resourcePrefix}-apim-injection-${suffix}'
+  location: location
+  properties: {
+    securityRules: [
+      {
+        name: 'allow-gateway-https-inbound'
         properties: {
           priority: 100
           direction: 'Inbound'
@@ -20,12 +47,12 @@ resource apimNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           protocol: 'Tcp'
           sourceAddressPrefix: 'Internet'
           sourcePortRange: '*'
-          destinationAddressPrefix: 'VirtualNetwork'
-          destinationPortRanges: ['80', '443']
+          destinationAddressPrefix: '10.42.4.0/27'
+          destinationPortRange: '443'
         }
       }
       {
-        name: 'apim-control-plane'
+        name: 'allow-apim-management-inbound'
         properties: {
           priority: 110
           direction: 'Inbound'
@@ -33,11 +60,24 @@ resource apimNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           protocol: 'Tcp'
           sourceAddressPrefix: 'ApiManagement'
           sourcePortRange: '*'
-          destinationAddressPrefix: 'VirtualNetwork'
+          destinationAddressPrefix: '10.42.4.0/27'
           destinationPortRange: '3443'
         }
       }
-    ] : []
+      {
+        name: 'allow-load-balancer-inbound'
+        properties: {
+          priority: 120
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'AzureLoadBalancer'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '10.42.4.0/27'
+          destinationPortRange: '6390'
+        }
+      }
+    ]
   }
 }
 
@@ -47,7 +87,7 @@ resource network 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   location: location
   properties: {
     addressSpace: { addressPrefixes: ['10.42.0.0/16'] }
-    subnets: [
+    subnets: concat([
       {
         name: 'snet-flex-telemetry'
         properties: {
@@ -73,18 +113,31 @@ resource network 'Microsoft.Network/virtualNetworks@2024-05-01' = {
           delegations: [{ name: 'app-service-delegation', properties: { serviceName: 'Microsoft.Web/serverFarms' } }]
         }
       }
+    ], apimOutboundIntegration ? [
       {
-        name: 'snet-apim-ledger'
+        name: 'snet-apim-outbound'
         properties: {
-          addressPrefix: '10.42.4.0/24'
-          networkSecurityGroup: { id: apimNsg.id }
-          delegations: apimSkuName == 'StandardV2' ? [
+          addressPrefix: '10.42.3.96/27'
+          networkSecurityGroup: { id: apimOutboundSecurityGroup!.id }
+          delegations: [
             { name: 'apim-outbound-delegation', properties: { serviceName: 'Microsoft.Web/serverFarms' } }
-          ] : []
+          ]
         }
       }
-    ]
+    ] : [], apimVirtualNetworkInjection ? [
+      {
+        name: 'snet-apim-injection'
+        properties: {
+          addressPrefix: '10.42.4.0/27'
+          networkSecurityGroup: { id: apimInjectionSecurityGroup!.id }
+        }
+      }
+    ] : [])
   }
 }
 
-output apimSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', network.name, 'snet-apim-ledger')
+output apimSubnetId string = provisionApimNetwork ? resourceId(
+  'Microsoft.Network/virtualNetworks/subnets', network.name,
+  apimSkuName == 'Developer' ? 'snet-apim-injection' : 'snet-apim-outbound'
+) : ''
+output virtualNetworkName string = network.name

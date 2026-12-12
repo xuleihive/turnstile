@@ -1,15 +1,10 @@
 targetScope = 'resourceGroup'
 
 param location string
-param provisionApimOutboundNetwork bool = false
-@allowed([
-  'Developer'
-  'StandardV2'
-])
-param apimSkuName string
 param postgresLocation string
 param resourcePrefix string
 param suffix string
+param virtualNetworkName string
 param postgresAdministratorLogin string
 @secure()
 param postgresAdministratorPassword string
@@ -61,13 +56,9 @@ var planName = 'plan-${resourcePrefix}-${suffix}'
 var telemetryPlanName = 'plan-${resourcePrefix}-telemetry-${suffix}'
 var apiName = 'api-${resourcePrefix}-${suffix}'
 var functionName = 'func-${resourcePrefix}-telemetry-${suffix}'
-var virtualNetworkName = 'vnet-${resourcePrefix}-${suffix}'
 var telemetryFunctionSubnetName = 'snet-flex-telemetry'
 var privateEndpointSubnetName = 'snet-private-endpoints'
 var apiSubnetName = 'snet-api'
-// Developer has no outbound integration; classic External injection gives its gateway line of sight to the private ledger.
-var apimOutboundIntegration = provisionApimOutboundNetwork && apimSkuName == 'StandardV2'
-var apimVirtualNetworkInjection = provisionApimOutboundNetwork && apimSkuName == 'Developer'
 var telemetryDeploymentContainerName = 'deploy-telemetry'
 var blobPrivateDnsZoneName = 'privatelink.blob.${environment().suffixes.storage}'
 var queuePrivateDnsZoneName = 'privatelink.queue.${environment().suffixes.storage}'
@@ -350,112 +341,6 @@ resource privateEndpointSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-0
 resource apiSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' existing = {
   parent: virtualNetwork
   name: apiSubnetName
-}
-
-resource apimOutboundSecurityGroup 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (apimOutboundIntegration) {
-  name: 'nsg-${resourcePrefix}-apim-outbound-${suffix}'
-  location: location
-  properties: {
-    securityRules: [
-      {
-        name: 'allow-key-vault-outbound'
-        properties: {
-          priority: 100
-          direction: 'Outbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: 'VirtualNetwork'
-          sourcePortRange: '*'
-          destinationAddressPrefix: 'AzureKeyVault'
-          destinationPortRange: '443'
-        }
-      }
-    ]
-  }
-}
-
-resource apimOutboundSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' = if (apimOutboundIntegration) {
-  parent: virtualNetwork
-  name: 'snet-apim-outbound'
-  properties: {
-    addressPrefix: '10.42.3.96/27'
-    networkSecurityGroup: {
-      id: apimOutboundSecurityGroup!.id
-    }
-    delegations: [
-      {
-        name: 'apim-outbound-delegation'
-        properties: {
-          serviceName: 'Microsoft.Web/serverFarms'
-        }
-      }
-    ]
-  }
-  dependsOn: [
-    apiSubnet
-  ]
-}
-
-resource apimInjectionSecurityGroup 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (apimVirtualNetworkInjection) {
-  name: 'nsg-${resourcePrefix}-apim-injection-${suffix}'
-  location: location
-  properties: {
-    securityRules: [
-      {
-        name: 'allow-gateway-https-inbound'
-        properties: {
-          priority: 100
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: 'Internet'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '10.42.4.0/27'
-          destinationPortRange: '443'
-        }
-      }
-      {
-        name: 'allow-apim-management-inbound'
-        properties: {
-          priority: 110
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: 'ApiManagement'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '10.42.4.0/27'
-          destinationPortRange: '3443'
-        }
-      }
-      {
-        name: 'allow-load-balancer-inbound'
-        properties: {
-          priority: 120
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: 'AzureLoadBalancer'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '10.42.4.0/27'
-          destinationPortRange: '6390'
-        }
-      }
-    ]
-  }
-}
-
-resource apimInjectionSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' = if (apimVirtualNetworkInjection) {
-  parent: virtualNetwork
-  name: 'snet-apim-injection'
-  properties: {
-    addressPrefix: '10.42.4.0/27'
-    networkSecurityGroup: {
-      id: apimInjectionSecurityGroup!.id
-    }
-  }
-  dependsOn: [
-    apiSubnet
-  ]
 }
 
 resource blobPrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = {
@@ -1148,7 +1033,6 @@ output eventHubName string = usageEventHub.name
 output applicationInsightsName string = appInsights.name
 output applicationInsightsConnectionString string = appInsights.properties.ConnectionString
 output ledgerStorageName string = ledgerStorage.name
-output apimOutboundSubnetId string = apimVirtualNetworkInjection ? apimInjectionSubnet!.id : apimOutboundIntegration ? apimOutboundSubnet!.id : ''
 output ledgerTableEndpoint string = ledgerTableEndpoint
 output ledgerTableResourceId string = ledgerTable.id
 output routeTableResourceId string = routeTable.id

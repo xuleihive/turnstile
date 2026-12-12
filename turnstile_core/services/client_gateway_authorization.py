@@ -10,6 +10,7 @@ from ..config import Settings
 from ..domain.client_gateway import GatewayUserGrantState, GatewayUserIdentity
 from ..domain.directory import DirectoryPrincipal
 from ..domain.models import EnterpriseEntityCatalog
+from ..domain.storage_routes import FixedProgramInstallation, canonical_document
 from ..integrations.apim_control_plane_contract import (
     PolicyCompilationError,
     RetryablePublicationError,
@@ -24,12 +25,39 @@ from ..integrations.router_table_projection import (
 )
 from ..persistence.client_gateway_store import ClientGatewayStore, GatewayBindingError
 from ..persistence.repository import QueryRepository
+from ..persistence.repository_support import (
+    _managed_program_publication,
+    _registered_program_installation,
+)
 from ..security import CredentialCipher
 from .client_gateway_projection import GatewayUserGrantProjection
 from .directory_catalog import catalog_for, directory_store
 
 GATEWAY_AUTHORIZATION_FRESHNESS = timedelta(seconds=90)
 logger = logging.getLogger(__name__)
+
+
+def gateway_user_program_ready(repository: QueryRepository, target_id: UUID) -> bool:
+    gateways = repository.get_gateway_profiles([target_id])
+    if len(gateways) != 1 or not gateways[0]["enabled"] or (
+        gateways[0]["implementation"] != "apim"
+    ):
+        return False
+    config = gateways[0].get("config") or {}
+    publication = _managed_program_publication(
+        repository.effective_gateway_publication(target_id),
+        {**config, "fixed_route_program_upgrade_history": []},
+    )
+    if publication is None or publication["status"] != "active":
+        return False
+    descriptor = publication["resource_manifest"].get("fixed_route_program")
+    if descriptor is None:
+        return False
+    installation = FixedProgramInstallation.model_validate_json(canonical_document(descriptor))
+    approved: FixedProgramInstallation = _registered_program_installation(
+        str(publication["id"]), installation, config,
+    )
+    return approved.program.scope.target_id == str(target_id)
 
 
 def configured_gateway_user_parent(source: str, target_id: UUID, settings: Settings) -> str:
@@ -63,6 +91,10 @@ class UserGatewayPublisher(Protocol):
     def activate_user_gateway_subscription(
         self, *, gateway_profile_id: UUID, grant_id: UUID, signing_key_id: UUID,
         primary_key: str, secondary_key: str,
+    ) -> None: ...
+
+    def retire_user_gateway_subscription(
+        self, *, grant_id: UUID, primary_key: str, secondary_key: str,
     ) -> None: ...
 
 
@@ -202,6 +234,10 @@ class GatewayUserAuthorizationWorker:
         self.projection, self.cipher, self.publisher = projection, cipher, publisher
 
     def _authorization(self, grant: dict[str, Any]) -> tuple[GatewayUserGrantState, str]:
+        if not self.settings.client_gateway_enabled or not gateway_user_program_ready(
+            self.repository, grant["gateway_profile_id"],
+        ):
+            raise GatewayBindingError(409, "A verified fixed user gateway program is required")
         return resolve_gateway_user_authorization(grant, self.repository, self.settings)
 
     def _revoke(self, grant: dict[str, Any]) -> None:
@@ -209,6 +245,11 @@ class GatewayUserAuthorizationWorker:
         principal = directory_store(self.settings.database_url).principal(
             grant["user_id"], grant["email"], grant["role"],
         )
+        if not self.store.begin_gateway_revocation(
+            grant["grant_id"], grant["grant_revision"], grant["user_revision"],
+            principal.permission_revision, grant["image_revision"],
+        ):
+            return
         revoked = self.projection.revoke(
             grant["grant_id"], grant["gateway_profile_id"],
             grant_revision=grant["grant_revision"], user_revision=grant["user_revision"],
@@ -216,11 +257,23 @@ class GatewayUserAuthorizationWorker:
             image_revision=grant["image_revision"],
         )
         if revoked:
-            self.store.complete_gateway_revocation(
+            primary = self.cipher.decrypt(grant["primary_key_cipher"])
+            secondary = self.cipher.decrypt(grant["secondary_key_cipher"])
+            if not primary or not secondary:
+                raise PolicyCompilationError("User gateway consumer credentials are unavailable")
+            self.publisher(grant["gateway_profile_id"]).retire_user_gateway_subscription(
+                grant_id=grant["grant_id"], primary_key=primary, secondary_key=secondary,
+            )
+            completed = self.store.complete_gateway_revocation(
                 grant["grant_id"], grant["grant_revision"], grant["user_revision"],
                 principal.permission_revision, grant["image_revision"],
                 grant["projection_refresh_revision"],
             )
+            if completed:
+                logger.info(
+                    "Retired user gateway binding grant=%s gateway=%s grant_revision=%s",
+                    grant["grant_id"], grant["gateway_profile_id"], grant["grant_revision"],
+                )
 
     def refresh_authorizations(self, *, grant_id: UUID | None = None) -> int:
         refreshed = 0

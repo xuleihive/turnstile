@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..domain.directory import DirectoryError
+from ..domain.directory import SKIPPED_IDENTITY_CONFLICTS, DirectoryError
 from ..persistence.directory_account_link import link_verified_entra_accounts
 from ..persistence.directory_store import DirectoryConnection
 
@@ -17,12 +17,17 @@ def apply_staged_directory(
     source_key = f"entra:{saved['id']}"
     connection.execute(
         """CREATE TEMP TABLE sync_apply ON COMMIT DROP AS
-           SELECT s.object_id,s.payload,s.decision,
+           SELECT s.object_id,s.payload,s.conflict_code,
+             CASE WHEN s.decision='conflict'
+                 AND s.conflict_code='department_change_requires_transfer'
+               THEN 'deferred' ELSE s.decision END AS decision,
              COALESCE((s.payload->>'person_id')::uuid,gen_random_uuid()) AS person_id,
              s.payload->>'department_id' AS department_id,
-             COALESCE((s.payload->>'observed_at')::timestamptz,%s) AS observed_at
-           FROM directory_sync_stage s WHERE s.job_id=%s""",
-        (job["previewed_at"], job["id"]),
+             COALESCE((s.payload->>'observed_at')::timestamptz,%s) AS observed_at,
+             clock_timestamp() AS applied_at
+           FROM directory_sync_stage s WHERE s.job_id=%s
+             AND NOT (s.decision='conflict' AND COALESCE(s.conflict_code=ANY(%s),FALSE))""",
+        (job["previewed_at"], job["id"], list(SKIPPED_IDENTITY_CONFLICTS)),
     )
     connection.execute(
         """CREATE UNIQUE INDEX ON sync_apply(object_id);
@@ -61,7 +66,7 @@ def apply_staged_directory(
            LEFT JOIN directory_person p ON p.id=s.person_id
            LEFT JOIN directory_unit u ON u.id=s.department_id
            LEFT JOIN directory_organization o ON o.id=%s
-           WHERE s.decision NOT IN ('create','update','ignored','missing')
+           WHERE s.decision NOT IN ('create','update','ignored','missing','deferred')
              OR (s.decision IN ('create','update') AND (
                o.status IS DISTINCT FROM 'active'
                OR (s.department_id IS NULL AND NOT %s)
@@ -81,6 +86,30 @@ def apply_staged_directory(
     if invalid:
         raise DirectoryError("preview_stale", "Reviewed directory changes are no longer valid")
     connection.execute(
+        """WITH changed AS (
+             UPDATE directory_external_binding b
+             SET source_disabled=NOT (s.payload->'profile'->>'accountEnabled')::boolean
+             FROM directory_sync_stage s
+             WHERE s.job_id=%s AND s.decision='conflict' AND s.conflict_code=ANY(%s)
+               AND b.connection_id=%s AND b.object_type='user' AND b.object_id=s.object_id
+               AND b.source_disabled IS DISTINCT FROM
+                 (NOT (s.payload->'profile'->>'accountEnabled')::boolean)
+             RETURNING b.person_id,b.source_disabled
+           )
+           INSERT INTO directory_change_audit(entity_type,entity_id,organization_id,department_id,
+             action,actor_label,source,before_value,after_value,reason,job_id)
+           SELECT 'person',c.person_id::text,%s,m.unit_id,'sync_update',
+             'entra-directory-worker','entra',
+             jsonb_build_object('source_disabled',NOT c.source_disabled),
+             jsonb_build_object('source_disabled',c.source_disabled),%s,%s
+           FROM changed c LEFT JOIN directory_membership m ON m.person_id=c.person_id
+             AND m.membership_kind='primary_department' AND m.valid_to IS NULL""",
+        (
+            job["id"], list(SKIPPED_IDENTITY_CONFLICTS), saved["id"], saved["organization_id"],
+            f"Reviewed by {job['summary'].get('approved_label', '')}", job["id"],
+        ),
+    )
+    connection.execute(
         """SELECT p.id FROM directory_person p JOIN sync_apply s ON s.person_id=p.id
            ORDER BY p.id FOR UPDATE OF p""",
     ).fetchall()
@@ -89,7 +118,7 @@ def apply_staged_directory(
            SELECT s.object_id,to_jsonb(p) AS person,b.source_disabled
            FROM sync_apply s LEFT JOIN directory_person p ON p.id=s.person_id
            LEFT JOIN directory_external_binding b ON b.person_id=s.person_id
-             AND b.connection_id=%s AND b.object_type='user'""",
+             AND b.connection_id=%s AND b.object_type='user' AND b.object_id=s.object_id""",
         (saved["id"],),
     )
     connection.execute("CREATE UNIQUE INDEX ON sync_before(object_id)")
@@ -114,6 +143,17 @@ def apply_staged_directory(
              membership_kind,source_key)
            SELECT person_id,department_id,%s,'primary_department',%s
            FROM sync_apply WHERE decision='create' AND department_id IS NOT NULL""",
+        (saved["organization_id"], source_key),
+    )
+    connection.execute(
+        """INSERT INTO directory_membership(person_id,unit_id,organization_id,
+             membership_kind,source_key,valid_from)
+           SELECT s.person_id,s.department_id,%s,'primary_department',%s,s.applied_at
+           FROM sync_apply s WHERE s.decision='update' AND s.department_id IS NOT NULL
+             AND NOT EXISTS(SELECT 1 FROM directory_membership m
+               WHERE m.person_id=s.person_id AND m.membership_kind='primary_department'
+                 AND m.valid_from<=s.applied_at
+                 AND (m.valid_to IS NULL OR m.valid_to>s.applied_at))""",
         (saved["organization_id"], source_key),
     )
     connection.execute(
@@ -160,11 +200,14 @@ def apply_staged_directory(
     connection.execute(
         """INSERT INTO directory_change_audit(entity_type,entity_id,organization_id,department_id,
              action,actor_label,source,before_value,after_value,reason,job_id)
-           SELECT 'person',s.person_id::text,%s,COALESCE(s.department_id,m.unit_id),
+           SELECT 'person',s.person_id::text,%s,
+             CASE WHEN s.decision='deferred' THEN m.unit_id
+               ELSE COALESCE(s.department_id,m.unit_id) END,
              'sync_'||s.decision,'entra-directory-worker','entra',
              jsonb_build_object('person',old.person,'source_disabled',old.source_disabled,
                'memberships',old.memberships),
              jsonb_build_object('person',to_jsonb(p),'source_disabled',b.source_disabled,
+               'conflict_code',s.conflict_code,
                'memberships',(SELECT jsonb_agg(to_jsonb(team) ORDER BY team.unit_id,team.source_key)
                  FROM directory_membership team WHERE team.person_id=p.id
                    AND team.valid_to IS NULL)),

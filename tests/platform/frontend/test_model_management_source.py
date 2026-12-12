@@ -49,6 +49,10 @@ def test_connection_metadata_actions_use_the_owner_connection_endpoint() -> None
 
 def test_registry_add_action_is_offered_only_to_owners() -> None:
     source = (FRONTEND_SOURCE / "pages/model-management-page.tsx").read_text(encoding="utf-8")
+    assert 'const canManage = user?.role === "owner"' in source
+    assert "canManage={canManage}" in source
+    assert "const canEdit = canManage && !readOnly" in source
+    assert "canManage={canEdit}" in source
     assert 'onAdd={user?.role === "owner" ? (kind) => {' in source
     assert "} : undefined}" in source
     assert "onAdd?: (kind: RegistryKind) => void" in source
@@ -136,7 +140,10 @@ def test_runtime_diagnostic_progress_is_not_owned_by_the_modal() -> None:
 
 def test_topology_and_models_share_one_inventory_query() -> None:
     source = (FRONTEND_SOURCE / "pages/model-management-page.tsx").read_text(encoding="utf-8")
-    assert "const targetTopologies = useQuery(finopsQueries.apimTargetTopologies())" in source
+    assert (
+        "const targetTopologies = useQuery({ ...finopsQueries.apimTargetTopologies(), "
+        "enabled: !readOnly })"
+    ) in source
     queries = (FRONTEND_SOURCE / "data-sources/apim/queries.ts").read_text(encoding="utf-8")
     assert "registry: registryQuery," in queries
     topology = queries.split("apimTargetTopologies: () => queryOptions({", 1)[1].split("}),", 1)[0]
@@ -895,9 +902,12 @@ def test_publication_selects_instance_then_gateway_with_target_scoped_connection
     assert "deployment-scope-mode" not in publication
     assert "Serving Gateway scope" not in publication
     assert "scopeMode" not in publication
-    assert "const targetTopologies = useQuery(finopsQueries.apimTargetTopologies())" in page
+    assert (
+        "const targetTopologies = useQuery({ ...finopsQueries.apimTargetTopologies(), "
+        "enabled: !readOnly })"
+    ) in page
     assert "topologyAvailable={data.apim_target_topology_available === true}" in page
-    assert "const tabs = topologyAvailable" in page
+    assert 'const tabs = readOnly ? ["models"] as const : topologyAvailable' in page
     assert 'topology?.total ?? "—"' in page
     assert ".then(normalizeApimTargetTopologies)" in apim_api
     assert "resource_lifecycle_available" in apim_api
@@ -1222,7 +1232,7 @@ def test_model_counts_include_failed_publication_rows() -> None:
     page = (FRONTEND_SOURCE / "pages/model-management-page.tsx").read_text(encoding="utf-8")
 
     assert "const modelTotal = registry.models.length + pendingModelPublications.length" in page
-    assert "<h1>模型管理</h1><span>{modelTotal}</span>" in page
+    assert '<h1>{readOnly ? "模型" : "模型管理"}</h1><span>{modelTotal}</span>' in page
     assert ": gatewayCount : modelTotal}</span>" in page
 
 

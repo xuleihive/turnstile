@@ -84,6 +84,7 @@ from turnstile_core.domain.model_availability import (
     ModelAvailabilityRetry,
     ModelAvailabilityUnavailable,
 )
+from turnstile_core.domain.models import EnterpriseEntity
 from turnstile_core.domain.runtime_models import (
     ChatCompletionsRequest,
     ChatCompletionsResponse,
@@ -480,8 +481,10 @@ def _availability_for_reader(
     )
 
 
-def model_availability_reader(identity: CurrentSession) -> SessionIdentity:
-    if identity.role != "owner" and "models" not in identity.menu_permissions:
+def model_availability_reader(identity: CurrentSession, settings: Config) -> SessionIdentity:
+    if identity.role != "owner" and (
+        settings.directory_source == "legacy" or "models" not in identity.menu_permissions
+    ):
         raise HTTPException(status_code=403, detail="Model management read access is not granted")
     return identity
 
@@ -2039,7 +2042,6 @@ def chat_completions(
     settings: Config,
 ) -> ChatCompletionsResponse:
     catalog = catalog_for(repository, settings)
-    organization = catalog.organizations[0]
     requested_user = (
         str(
             http_request.headers.get("x-user-id")
@@ -2053,44 +2055,58 @@ def chat_completions(
         (u for u in catalog.users if u.id.casefold() == requested_user.casefold()),
         None,
     )
-    default_dept_id = (
-        user_entry.parent_id
-        if user_entry and user_entry.parent_id
-        else catalog.departments[0].id
-    )
-    dept_id = str(
-        http_request.headers.get("x-department-id")
-        or request.router_context.get("department_id")
-        or default_dept_id
-    )
-    department = next(
-        (d for d in catalog.departments if d.id == dept_id),
-        catalog.departments[0],
-    )
-    dept_projects = [
-        p for p in catalog.projects if p.parent_id == department.id
-    ] or list(catalog.projects)
-    proj_id = str(
-        http_request.headers.get("x-project-id")
-        or request.router_context.get("project_id")
-        or dept_projects[0].id
-    )
-    project = next(
-        (p for p in catalog.projects if p.id == proj_id),
-        dept_projects[0],
-    )
-    proj_agents = [
-        a for a in catalog.agents if a.parent_id == project.id
-    ] or list(catalog.agents)
-    agent_id = str(
-        http_request.headers.get("x-agent-id")
-        or request.router_context.get("agent_id")
-        or proj_agents[0].id
-    )
-    agent = next(
-        (a for a in catalog.agents if a.id == agent_id),
-        proj_agents[0],
-    )
+    if settings.directory_source == "database":
+        organization = department = EnterpriseEntity(id="unattributed", name="unattributed")
+        proj_id = str(
+            http_request.headers.get("x-project-id")
+            or request.router_context.get("project_id") or "unattributed"
+        )
+        project = next(
+            (p for p in catalog.projects if p.id == proj_id),
+            EnterpriseEntity(id=proj_id, name="unattributed"),
+        )
+        agent_id = str(
+            http_request.headers.get("x-agent-id")
+            or request.router_context.get("agent_id") or "unattributed"
+        )
+        agent = next(
+            (a for a in catalog.agents if a.id == agent_id),
+            EnterpriseEntity(id=agent_id, name="unattributed"),
+        )
+    else:
+        organization = catalog.organizations[0]
+        default_dept_id = (
+            user_entry.parent_id
+            if user_entry and user_entry.parent_id
+            else catalog.departments[0].id
+        )
+        dept_id = str(
+            http_request.headers.get("x-department-id")
+            or request.router_context.get("department_id")
+            or default_dept_id
+        )
+        department = next(
+            (d for d in catalog.departments if d.id == dept_id),
+            catalog.departments[0],
+        )
+        dept_projects = [
+            p for p in catalog.projects if p.parent_id == department.id
+        ] or list(catalog.projects)
+        proj_id = str(
+            http_request.headers.get("x-project-id")
+            or request.router_context.get("project_id")
+            or dept_projects[0].id
+        )
+        project = next((p for p in catalog.projects if p.id == proj_id), dept_projects[0])
+        proj_agents = [
+            a for a in catalog.agents if a.parent_id == project.id
+        ] or list(catalog.agents)
+        agent_id = str(
+            http_request.headers.get("x-agent-id")
+            or request.router_context.get("agent_id")
+            or proj_agents[0].id
+        )
+        agent = next((a for a in catalog.agents if a.id == agent_id), proj_agents[0])
     interaction_id = (
         str(
             http_request.headers.get("x-interaction-id")
@@ -2183,6 +2199,8 @@ def chat_completions(
         response_format=normalized_format,
         stream=request.stream,
     )
+    if settings.directory_source == "database":
+        invocation = _bind_invocation_identity(invocation, identity, repository, settings)
     allowed_models = (
         set(identity.allowed_model_ids)
         if identity.allowed_model_ids is not None
@@ -2388,6 +2406,16 @@ def _bind_invocation_identity(
     }
     if diagnostic_user or diagnostic_source:
         raise HTTPException(status_code=403, detail="Reserved runtime diagnostic identity")
+    if isinstance(request, ModelInvocationRequest):
+        request = request.model_copy(
+            update={
+                "router_context": {
+                    key: value
+                    for key, value in request.router_context.items()
+                    if not key.startswith("_") and key != "subscription_key_authenticated"
+                }
+            }
+        )
     if settings.directory_source == "database":
         catalog = catalog_for(repository, settings)
         requested = request.metadata.user_id.casefold()
@@ -2453,6 +2481,15 @@ def _bind_invocation_identity(
                 status_code=422,
                 detail="Project is outside the effective department",
             )
+        agent = next(
+            (row for row in catalog.agents if row.id == request.metadata.agent_id), None,
+        )
+        if request.metadata.agent_id != "unattributed" and (
+            agent is None or project is None or agent.parent_id != project.id
+        ):
+            raise HTTPException(
+                status_code=422, detail="Agent is outside the effective project",
+            )
         return request.model_copy(
             update={
                 "metadata": request.metadata.model_copy(
@@ -2463,6 +2500,8 @@ def _bind_invocation_identity(
                         "department": department.name,
                         "organization_id": organization.id,
                         "organization": organization.name,
+                        "project": project.name if project is not None else "unattributed",
+                        "agent": agent.name if agent is not None else "unattributed",
                     }
                 )
             }
@@ -2501,20 +2540,6 @@ def _bind_invocation_identity(
                 "metadata": request.metadata.model_copy(
                     update={"user_id": effective_user_id, "user": effective_user_name}
                 )
-            }
-        )
-    if isinstance(request, ModelInvocationRequest) and any(
-        key.startswith("_") or key == "subscription_key_authenticated"
-        for key in request.router_context
-    ):
-        request = request.model_copy(
-            update={
-                "router_context": {
-                    key: value
-                    for key, value in request.router_context.items()
-                    if not key.startswith("_")
-                    and key != "subscription_key_authenticated"
-                }
             }
         )
     return request

@@ -1025,7 +1025,7 @@ test("Foundry model-router and Decision use their existing official icons withou
     const original = JSON.stringify(model)
     const availability = { model_id: model.id, desired_enabled: true, command_ready: true }
     const runtime = runtimeKind ? { runtime_kind: runtimeKind } : undefined
-    const row = components.ModelRow({ model, runtime,
+    const row = components.ModelRow({ canManage: true, model, runtime,
       availability, busy: false, removing: false, publication: null, canRotateCredential: false,
       deleteDisabledReason: null })
     const icon = row.props.children[0].props.children[0]
@@ -2249,7 +2249,7 @@ test("personal model rows retain status evidence and errors without exposing man
     desired_revision: 2, effective_revision: 2, verified_at: "2026-12-02T00:00:00Z",
     status: "succeeded", command_ready: false, operation: null }
   for (const availabilityReadError of [null, "Status read failed"]) {
-    const row = components.ModelRow({ readOnly: true, model, availability,
+    const row = components.ModelRow({ readOnly: true, canManage: false, model, availability,
       availabilityLoading: true, availabilityReadError, busy: false, removing: false, publication: null })
     const status = row.props.children[4].props.children
     assert.equal(status.type, "ModelAvailabilityStatus")
@@ -2675,6 +2675,7 @@ test("diagnostic mutation refuses unsupported execution and a server-recorded pe
 
 test("connection row shows checking without old timestamps and locks only its own metadata", () => {
   const render = checking => modelPageComponents.ConnectionRow({
+    canManage: true,
     runtime: healthRuntime({ name: "Connection A", diagnostic: { runtime_id: "connection-a",
       status: "available", outcome: "passed", checked_at: "2026-09-24T00:59:00Z" }, config: {} }),
     models: [{ id: "model-a", enabled: true }], profiles: [], topology: null, busy: false, checking,

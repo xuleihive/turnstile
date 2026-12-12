@@ -140,7 +140,10 @@ export async function pictureBridge(statePath, readyPath) {
     if ((state.kind === "subscription") !== subscription) throw new Error("Picture authorization mode changed");
     const credential = state.directGateway
       ? await readGatewayCredentials(state.capability, state.gatewaySelection) : null;
-    return generatePicture(state, body, signal, credential);
+    const response = await generatePicture(state, body, signal, credential);
+    if (credential && (response.status === 401 || response.status === 403))
+      await readGatewayCredentials.invalidate(state.capability, credential.access_token);
+    return response;
   };
   const checkQuota = state => subscription || state.directGateway ? null : quotaGuard(state);
   localMagpieURL(initial.magpieAddress);

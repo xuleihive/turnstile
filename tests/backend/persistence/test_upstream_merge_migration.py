@@ -33,6 +33,10 @@ POST_MERGE_EXTENSIONS = {
     "048_client_gateway_authorization.up.sql", "049_client_gateway_credentials.up.sql",
     "050_client_gateway_image_authorization.up.sql",
     "051_directory_publisher_work.up.sql",
+    "052_user_invitations.up.sql",
+    "053_preserve_legacy_manual_prices.up.sql",
+    "054_password_client_revocation.up.sql",
+    "055_user_gateway_retirement.up.sql",
 }
 FORK_EXTENSIONS = {
     "035_assistant_api_format.up.sql", "036_models_dev_pricing.up.sql",
@@ -98,10 +102,10 @@ def test_combined_migrations_preserve_fork_history_and_are_repeatable(
         shutil.copy2(path, directory / path.name)
     applied = runner.migrate()
     assert len(applied) == {
-        "fresh": 51, "fork": 31, "legacy-fork": 33, "upstream": 17, "pr34": 7,
+        "fresh": 55, "fork": 35, "legacy-fork": 37, "upstream": 21, "pr34": 11,
     }[installation]
     complete = ledger(local_postgres)
-    assert len(complete) == 51
+    assert len(complete) == 55
     for row in complete:
         if row[0] in old_ledger:
             assert row == old_ledger[row[0]]
@@ -119,6 +123,144 @@ def test_combined_migrations_preserve_fork_history_and_are_repeatable(
         ModelRuntimeService(repository, settings).registry()
     finally:
         repository.close()
+
+
+def test_legacy_price_backfill_preserves_rates_and_future_public_defaults(
+    local_postgres: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from decimal import Decimal
+
+    from turnstile_core.domain.runtime_models import ManagedModelWrite
+
+    directory = tmp_path / "before-price-preservation"
+    directory.mkdir()
+    for file in runner.migration_files(MIGRATIONS):
+        if file.name < "053_":
+            shutil.copy2(file, directory / file.name)
+    monkeypatch.setattr(runner, "get_settings", lambda: Settings(
+        database_url=local_postgres, migrations_dir=directory,
+    ))
+    runner.migrate()
+    provider, runtime, legacy, explicit = (uuid4() for _ in range(4))
+    with psycopg.connect(local_postgres) as database:
+        database.execute(
+            "INSERT INTO model_provider(id,name,provider_kind) "
+            "VALUES(%s,'Legacy','openai_compatible')",
+            (provider,),
+        )
+        database.execute(
+            "INSERT INTO model_runtime(id,provider_id,name,runtime_kind) "
+            "VALUES(%s,%s,'Legacy','openai_compatible')", (runtime, provider),
+        )
+        database.execute(
+            "INSERT INTO model_runtime_price(runtime_id,price_discount_percent) VALUES(%s,90)",
+            (runtime,),
+        )
+        for model in (legacy, explicit):
+            database.execute(
+                "INSERT INTO managed_model(id,provider_id,runtime_id,model_key,display_name,"
+                "input_cost_per_million,output_cost_per_million) "
+                "VALUES(%s,%s,%s,%s,'Legacy',1.25,5)",
+                (model, provider, runtime, str(model)),
+            )
+        database.execute(
+            "INSERT INTO managed_model_price(model_id,price_source) VALUES(%s,'models_dev')",
+            (explicit,),
+        )
+    for file in runner.migration_files(MIGRATIONS):
+        if file.name >= "053_":
+            shutil.copy2(file, directory / file.name)
+    expected = [
+        path.name.removesuffix(".up.sql") for path in runner.migration_files(directory)
+        if path.name >= "053_"
+    ]
+    assert runner.migrate() == expected
+    repository = PostgreSqlOpsDbProxy(local_postgres)
+    try:
+        models = {row["id"]: row for row in repository.registry()["models"]}
+        assert models[legacy]["price_source"] == "manual"
+        assert models[legacy]["input_cost_per_million"] == Decimal("1.25")
+        assert models[legacy]["output_cost_per_million"] == Decimal("5")
+        assert models[legacy]["effective_discount_percent"] is None
+        assert models[explicit]["price_source"] == "models_dev"
+        created = repository.create_registry_item("model", ManagedModelWrite(
+            provider_id=provider, runtime_id=runtime, model_key="new-public-default",
+            display_name="New public default",
+        ).model_dump(mode="python"))
+        modern = next(row for row in repository.registry()["models"] if row["id"] == created["id"])
+        assert modern["price_source"] == "models_dev"
+        assert runner.migrate() == []
+    finally:
+        repository.close()
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_password_changes_and_resets_revoke_desktop_grants_and_pending_devices(
+    local_postgres: str, monkeypatch: pytest.MonkeyPatch, reset: bool,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi import HTTPException
+
+    from backend.services.auth_service import hash_password, hash_session_token, verify_password
+    from backend.services.client_user_store import ClientUserStore
+    from turnstile_core.persistence.auth_store import AuthStore
+
+    monkeypatch.setattr(runner, "get_settings", lambda: Settings(database_url=local_postgres))
+    runner.migrate()
+    auth, desktop = AuthStore(local_postgres), ClientUserStore(local_postgres)
+    try:
+        user = auth.create_password_user(
+            "password-test@example.com", "Password test", hash_password("old-password"), "owner",
+        )
+        token = hash_session_token("password-session")
+        assert auth.create_session(
+            user_id=user["id"], token_sha256=token, method="password",
+            authenticated_at=datetime.now(UTC), expires_at=datetime.now(UTC) + timedelta(hours=1),
+            expected_password_hash=user["password_hash"],
+        )
+        grant_id, installation = uuid4(), uuid4()
+        desktop.issue_download(
+            str(user["id"]), installation, "password",
+            {"application_id": str(uuid4()), "subscription_id": str(uuid4()),
+             "gateway_id": str(uuid4())},
+            "password-access", "password-refresh", grant_id,
+        )
+        desktop.activate(grant_id)
+        original = desktop.grant("password-access")
+        desktop.create_device(
+            str(user["id"]), uuid4(), "login", "pending-password-device", "PASS-WORD",
+        )
+        if reset:
+            auth.create_password_user(
+                user["email"], "Password test", hash_password("new-password"), "owner",
+            )
+        else:
+            auth.change_password(
+                user["id"], token, "old-password", "new-password", verify_password, hash_password,
+            )
+        with pytest.raises(HTTPException) as revoked:
+            desktop.grant("password-access")
+        assert revoked.value.status_code == 401
+        with pytest.raises(HTTPException) as refresh:
+            desktop.rotate(
+                "password-refresh", "password-replay", "ignored", "ignored", b"ignored",
+            )
+        assert refresh.value.status_code == 400
+        assert refresh.value.detail == "invalid_grant"
+        with desktop._connection() as database:
+            saved = database.execute(
+                "SELECT revoked,gateway_revision FROM client_user_grant WHERE id=%s", (grant_id,),
+            ).fetchone()
+            device = database.execute(
+                "SELECT state FROM client_device_authorization WHERE user_id=%s", (user["id"],),
+            ).fetchone()
+        assert saved and saved["revoked"]
+        assert saved["gateway_revision"] == original["gateway_revision"] + 1
+        assert device and device["state"] == "denied"
+    finally:
+        desktop.close()
+        auth.close()
 
 
 def seed_directory_history(local_postgres: str) -> None:
@@ -192,7 +334,7 @@ def test_queue_upgrade_preserves_only_the_remaining_legacy_token_window(
     directory = tmp_path / "migrations"
     directory.mkdir()
     for path in runner.migration_files(MIGRATIONS):
-        if not path.name.startswith("051_"):
+        if path.name < "051_":
             shutil.copy2(path, directory / path.name)
     monkeypatch.setattr(runner, "get_settings", lambda: Settings(
         database_url=local_postgres, migrations_dir=directory,

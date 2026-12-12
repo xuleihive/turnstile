@@ -626,15 +626,11 @@ class DirectoryService:
     def _teams(
         self,
         connection: DirectoryConnection,
+        principal: DirectoryPrincipal,
         person_id: UUID,
         department: dict[str, Any],
         team_ids: list[str],
     ) -> None:
-        for team_id in set(team_ids):
-            team = self._entity(connection, "unit", team_id)
-            self._active(team)
-            if team["kind"] != "team" or team["organization_id"] != department["organization_id"]:
-                raise DirectoryError("invalid_team", "Team is outside the organization")
         current = connection.execute(
             """SELECT unit_id FROM directory_membership WHERE person_id=%s
                AND membership_kind='team' AND source_key='manual' AND valid_to IS NULL""",
@@ -650,6 +646,18 @@ class DirectoryService:
                 (person_id,),
             ).fetchall()
         }
+        changed = (old - wanted) | (wanted - old - external)
+        for team_id in sorted(old | wanted):
+            team = self._entity(connection, "unit", team_id)
+            if team_id in changed:
+                principal.require("directory.edit_people", self._department_id(team))
+            if team_id in wanted:
+                self._active(team)
+                if (
+                    team["kind"] != "team"
+                    or team["organization_id"] != department["organization_id"]
+                ):
+                    raise DirectoryError("invalid_team", "Team is outside the organization")
         for team_id in old - wanted:
             connection.execute(
                 """UPDATE directory_membership SET valid_to=clock_timestamp(), revision=revision+1
@@ -728,7 +736,7 @@ class DirectoryService:
                    VALUES (%s,%s,%s,'primary_department')""",
                 (row["id"], department["id"], department["organization_id"]),
             )
-            self._teams(connection, row["id"], department, write.team_ids)
+            self._teams(connection, principal, row["id"], department, write.team_ids)
             result = self._person(connection, row["id"])
             self._audit(
                 connection,
@@ -827,6 +835,10 @@ class DirectoryService:
                 self._active(self._entity(connection, "unit", unit["parent_unit_id"]))
             for person_id in sorted(set(write.person_ids)):
                 person = self._person(connection, person_id)
+                if principal.data_scope is not None and (
+                    person["governance_user_id"] not in principal.data_scope.user_ids
+                ):
+                    raise DirectoryError("person_not_found", "Person not found", 404)
                 if person["organization_id"] != unit["organization_id"]:
                     raise DirectoryError("invalid_member", "Member is outside this organization")
                 if (
@@ -963,7 +975,7 @@ class DirectoryService:
             principal.require("directory.edit_people", before["department_id"])
             self._revision(before, write)
             department = {"organization_id": before["organization_id"]}
-            self._teams(connection, person_id, department, write.team_ids)
+            self._teams(connection, principal, person_id, department, write.team_ids)
             self._update(connection, "directory_person", person_id, {"updated_by": principal.email})
             result = self._person(connection, person_id)
             self._audit(
@@ -1006,6 +1018,21 @@ class DirectoryService:
             if existing and existing["app_user_id"] != write.app_user_id:
                 raise DirectoryError(
                     "account_already_linked", "Person is already linked to an account"
+                )
+            if connection.execute(
+                """SELECT 1 FROM app_user_external_identity e
+                   JOIN directory_external_binding b ON b.cloud=e.cloud
+                     AND b.tenant_id=e.tenant_id AND b.object_type='user'
+                     AND b.object_id=e.object_id
+                   JOIN directory_person previous ON previous.id=b.person_id
+                     AND previous.status='active' AND NOT previous.manual_disabled
+                   WHERE e.app_user_id=%s AND b.person_id<>%s LIMIT 1""",
+                (write.app_user_id, person_id),
+            ).fetchone():
+                raise DirectoryError(
+                    "account_identity_conflict",
+                    "This account has a source identity bound to another active person; "
+                    "deactivate or archive that person before reviewing a replacement",
                 )
             connection.execute(
                 """INSERT INTO directory_account_link(person_id,app_user_id,verified_by)

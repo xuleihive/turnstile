@@ -1133,9 +1133,9 @@ def test_initial_fixed_program_binds_compiled_policies_before_registration(
     parameters = apply.call_args.args[3]["parameters"]
     operations = parameters["fixedOperations"]["value"]
     # APIM rejects API policies above 512 KiB; keep a 32 KiB margin on every tier.
-    assert all(len(policy.encode()) <= 512 * 1024 - 32 * 1024 for policy in (
-        parameters["parentPolicy"]["value"], *(item["policy"] for item in operations),
-    ))
+    parent_bytes = len(parameters["parentPolicy"]["value"].encode())
+    assert 512 * 1024 - parent_bytes >= 32 * 1024, (sku, parent_bytes)
+    assert all(len(item["policy"].encode()) <= 480 * 1024 for item in operations)
     assert operations[0]["name"] == "anthropic-models"
     assert operations[0]["method"] == "POST"
     assert {item["name"]: fixed_policy_digest(item["policy"]) for item in operations} == (
@@ -1151,6 +1151,12 @@ def test_initial_fixed_program_binds_compiled_policies_before_registration(
     assert descriptor.api_name == "control-test"
     assert descriptor.expected_server == "unit-server.postgres.database.azure.com"
     parent = parse_policy(parameters["parentPolicy"]["value"])
+    for header in (
+        "x-turnstile-client-context", "x-turnstile-delegation-token",
+        "x-turnstile-personal-budget-enforce",
+    ):
+        cleanup = parent.findall(f"./inbound/set-header[@name='{header}']")
+        assert len(cleanup) == 1 and cleanup[0].get("exists-action") == "delete"
     token_limit = next(
         node for node in parent.iter("llm-token-limit")
         if "finops:subscription:" in node.get("counter-key", "")
@@ -1507,12 +1513,12 @@ def test_existing_program_delegation_uses_guarded_cutover(
 
 
 @pytest.mark.parametrize("native_state", [
-    "old", "candidate", "normalized", "foreign", "interrupted", "proof_written", "proof_expired",
-    "entry_interrupted", "entry_normalized", "entry_proof_written", "entry_proof_expired",
+    "old", "candidate", "foreign", "interrupted", "proof_written", "proof_expired",
+    "entry_interrupted", "entry_proof_written", "entry_proof_expired",
     "entry_missing_checkpoint", "entry_changed_trust", "entry_changed_publication",
     "entry_changed_target", "entry_changed_revision", "entry_changed_source",
     "entry_changed_candidate", "entry_foreign",
-    "deployment_normalized", "deployment_candidate", "deployment_foreign", "deployment_source",
+    "deployment_candidate", "deployment_foreign", "deployment_source",
     "deployment_source_target", "deployment_revision", "deployment_operation",
     "deployment_contract", "deployment_approval", "deployment_etag", "deployment_write_failure",
     "deployment_missing_source", "deployment_unreadable_source", "deployment_redacted_source",
@@ -1845,7 +1851,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     }
     current: dict[str, Any] = {"parent": candidate if already_written else
                ET.tostring(ET.fromstring(candidate), encoding="unicode")
-               if native_state == "normalized" or deployment else
+               if deployment else
                '<policies><inbound><return-response /></inbound></policies>'
                if native_state == "foreign" else old_parent,
                "etag": '"old"', "proof": proof}
@@ -2223,7 +2229,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
                 assert len(recorded) == (
                     native_state in {"deployment_unknown", "deployment_mismatch"}
                 )
-                assert len(writes) == (native_state != "deployment_etag")
+                assert not writes
                 completion.assert_not_called()
                 assert all(call.args != ("Turnstile deployment completed.",)
                            for call in printed.call_args_list)
@@ -2241,7 +2247,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
             return
         assert deployment_events == ["packages", "started", "indexing", "cutover", "healthy"]
         assert len(recorded) == len(cutover_inputs) == 1
-        assert len(writes) == (native_state != "deployment_candidate")
+        assert not writes
         assert recovery is not None
         assert cutover_inputs[0] == recovery[0].model_dump(mode="json")
         assert fixed_policy_digest(current["parent"]) == upgrade.installation.parent_policy_sha256
@@ -2281,10 +2287,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         assert checkpoint["candidate_parent_policy_sha256"] == (
             upgrade.installation.parent_policy_sha256
         )
-        if native_state == "entry_normalized":
-            current["parent"] = ET.tostring(ET.fromstring(candidate), encoding="unicode")
-            current["etag"] = '"normalized"'
-        elif native_state == "entry_proof_expired":
+        if native_state == "entry_proof_expired":
             current["proof"] = current["proof"].model_copy(update={
                 "issued_epoch": 900, "expires_epoch": 1020,
             })
@@ -2334,7 +2337,7 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         } else
         len(operations) + 2 if native_state in {"pool_partial", "trace_partial"} else
         2 * len(operations) + 1 if native_state in {"pool_written", "trace_written"} else
-        0 if already_written else 2 if native_state == "entry_normalized" else 1
+        0 if already_written else 1
     )
     if native_state.startswith("pool_"):
         assert upgrade.installation.pool_enabled is True

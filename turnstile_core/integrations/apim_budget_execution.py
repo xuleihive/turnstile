@@ -23,6 +23,7 @@ from .apim_policy_components import (
 )
 from .budget_delegation_headers import (
     DELEGATION_ENCODING_HEADER,
+    DELEGATION_INTERNAL_HEADERS,
     DELEGATION_METADATA_HEADERS,
     DELEGATION_METADATA_SNAPSHOTS,
     delegation_metadata_variable,
@@ -1640,11 +1641,6 @@ def pre_dispatch_denial_event(
         "budget_admission": 'v.GetValueOrDefault<string>("budgetAdmission", "unattributed")',
         "error_message": '""',
         "provider": 'v.GetValueOrDefault<string>("providerName", "unattributed")',
-        "model": 'v.GetValueOrDefault<string>("telemetryModel", "unattributed")',
-        "model_id": 'v.GetValueOrDefault<string>("telemetryModelId", "unattributed")',
-        "user": 'v.GetValueOrDefault<string>("telemetryUser", "unattributed")',
-        "user_id": 'v.GetValueOrDefault<string>("telemetryUserId", "unattributed")',
-        "runtime": 'v.GetValueOrDefault<string>("telemetryRuntime", "unattributed")',
     }
     values.update(fields)
     event = ET.Element("log-to-eventhub", {
@@ -1656,12 +1652,13 @@ def pre_dispatch_denial_event(
       bool known = v.ContainsKey("telemetryUsageId");
       var id = v.GetValueOrDefault<string>("telemetryUsageId", context.RequestId.ToString());
       var status = __DENIAL_STATUS__;
-      var e = new JObject(__DENIAL_FIELDS__);
-      var fields = new[] { "organization", "organization_id", "department", "department_id", "project", "project_id", "agent", "agent_id", "workflow", "run_id", "request_source" };
-      var variables = new[] { "telemetryOrganization", "telemetryOrganizationId", "telemetryDepartment", "telemetryDepartmentId", "telemetryProject", "telemetryProjectId", "telemetryAgent", "telemetryAgentId", "telemetryWorkflow", "telemetryRunId", "telemetryRequestSource" };
+      var e = new JObject();
+      var fields = new[] { "organization", "organization_id", "department", "department_id", "project", "project_id", "agent", "agent_id", "workflow", "run_id", "request_source", "model", "model_id", "user", "user_id", "runtime" };
+      var variables = new[] { "telemetryOrganization", "telemetryOrganizationId", "telemetryDepartment", "telemetryDepartmentId", "telemetryProject", "telemetryProjectId", "telemetryAgent", "telemetryAgentId", "telemetryWorkflow", "telemetryRunId", "telemetryRequestSource", "telemetryModel", "telemetryModelId", "telemetryUser", "telemetryUserId", "telemetryRuntime" };
       for (int i = 0; i < fields.Length; i++) {
         e[fields[i]] = v.GetValueOrDefault<string>(variables[i], "unattributed");
       }
+      __DENIAL_FIELDS__
       __DENIAL_SOURCE__
       e["team"] = e["department"];
       if (known) {
@@ -1685,8 +1682,8 @@ def pre_dispatch_denial_event(
     ).replace("__GATEWAY_PROFILE_ID__", gateway_profile_id).replace(
       "__DENIAL_STATUS__", status,
     ).replace(
-        "__DENIAL_FIELDS__", ",\n        ".join(
-            f"new JProperty({json.dumps(name)}, {value})" for name, value in values.items()
+        "__DENIAL_FIELDS__", "\n      ".join(
+            f"e[{json.dumps(name)}] = {value};" for name, value in values.items()
         ),
     )
     return event
@@ -2482,14 +2479,8 @@ def _delegation(inbound: ET.Element, trust: BudgetDelegationTrust | None) -> Non
             {"condition": '@(!(bool)context.Variables["budgetDelegatedPerson"])'},
         ).append(employee_limiter)
         limiter_parent.insert(position, normal_limit)
-    inbound.append(
-        ET.Element(
-            "set-header", {"name": "x-turnstile-delegation-token", "exists-action": "delete"}
-        )
-    )
-    inbound.append(ET.Element(
-        "set-header", {"name": DELEGATION_ENCODING_HEADER, "exists-action": "delete"},
-    ))
+    for name in DELEGATION_INTERNAL_HEADERS:
+        inbound.append(ET.Element("set-header", {"name": name, "exists-action": "delete"}))
     _delegation_metadata_snapshots(inbound)
 
 

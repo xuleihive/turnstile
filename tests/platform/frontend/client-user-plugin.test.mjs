@@ -56,7 +56,7 @@ test("direct user inference keeps valid gateway credentials working while the se
     const plugin = await factory({ directory: folder, project: { id: "magpie" } });
     const auth = { type: "oauth", access: "private-control-access", expires: Date.now() + 900_000 };
     const calls = [];
-    let blocked = false, rotations = 0, expiredGatewayRequests = 0, releaseQuota, quotaStarted;
+    let blocked = false, denyGateway = false, rotations = 0, expiredGatewayRequests = 0, releaseQuota, quotaStarted;
     const pendingQuota = new Promise(resolve => { releaseQuota = resolve; });
     const quotaReady = new Promise(resolve => { quotaStarted = resolve; });
     globalThis.fetch = async (input, init) => {
@@ -90,6 +90,10 @@ test("direct user inference keeps valid gateway credentials working while the se
       assert.equal(init.headers.get("ocp-apim-subscription-key"), "independent-user-key");
       assert.equal(init.headers.get("x-user-id"), null);
       assert.equal(init.headers.get("x-turnstile-delegation-token"), null);
+      if (denyGateway) {
+        denyGateway = false;
+        return Response.json({ error: "User gateway authorization is unavailable" }, { status: 403 });
+      }
       return new Response('data: {"delta":"ok"}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } });
     };
     const loader = await plugin.auth.loader(async () => auth);
@@ -119,10 +123,32 @@ test("direct user inference keeps valid gateway credentials working while the se
     assert.equal(auth.access, "rotated-access-2");
     await waitForCache(() => calls.filter(call => call.url.endsWith("/gateway-credentials")).length === 3);
     assert.match(await (await loader.fetch(loader.baseURL + "/responses", request)).text(), /\[DONE\]/);
+    const beforeDenial = calls.filter(call => call.url === loader.baseURL + "/responses").length;
+    denyGateway = true;
+    assert.equal((await loader.fetch(loader.baseURL + "/responses", request)).status, 403);
+    assert.equal(calls.filter(call => call.url === loader.baseURL + "/responses").length, beforeDenial + 1,
+      "A denied inference must not be replayed automatically");
+    assert.match(await (await loader.fetch(loader.baseURL + "/responses", request)).text(), /\[DONE\]/);
+    assert.equal(calls.filter(call => call.url.endsWith("/gateway-credentials")).length, 4,
+      "The next inference must replace the rejected gateway JWT immediately");
     await rm(state, { recursive: true, force: true });
     globalThis.fetch = async () => new Response(null, { status: 503 });
     assert.equal((await loader.fetch(loader.baseURL + "/responses", request)).status, 503);
   } finally { globalThis.fetch = previous; await rm(folder, { recursive: true, force: true }); }
+});
+
+for (const scope of ["model", "image"]) test(`${scope} gateway rejection invalidates only its matching account and JWT`, async context => {
+  const fixture = await gatewayCacheFixture(context, { scope });
+  let issued = 0;
+  fixture.call = async () => fixture.issue("token-" + ++issued);
+  const first = await fixture.credentials("account", fixture.selection);
+  await fixture.credentials.invalidate("another-account", first.access_token);
+  assert.equal((await fixture.credentials("account", fixture.selection)).access_token, first.access_token);
+  await fixture.credentials.invalidate("account", "already-replaced-token");
+  assert.equal((await fixture.credentials("account", fixture.selection)).access_token, first.access_token);
+  await fixture.credentials.invalidate("account", first.access_token);
+  assert.equal((await fixture.credentials("account", fixture.selection)).access_token, "token-2");
+  assert.equal(issued, 2);
 });
 
 async function catalogLifecycleFixture(context, version = 5) {
@@ -313,6 +339,22 @@ test("catalog lifecycle: authenticated bootstrap without a catalog replaces a st
   const reloaded = await f.load();
   assert.deepEqual(Object.keys(await reloaded.provider.models({}, { auth: f.auth })), ["mini", "luna"]);
   assert.deepEqual(f.calls, ["/api/v1/client-runtime/catalog"]);
+});
+
+test("a loader that loses the first import keeps the downloaded installation", async context => {
+  const f = await catalogLifecycleFixture(context);
+  const cfgPath = join(f.folder, "aigateway-user.config.json");
+  const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
+  // Another process has marked the import but not yet written installation.json.
+  await rm(join(f.state, "installation.json"));
+  await writeFile(join(f.state, "bootstrap-imported.json"), "{}");
+  await writeFile(cfgPath, JSON.stringify({
+    ...cfg, installationId: "downloaded", authorization: {
+      ...f.auth, access: "tsca_fixture", refresh: "tscr_fixture", installationId: "downloaded",
+    },
+  }));
+  await f.load();
+  assert.equal(JSON.parse(await readFile(join(f.state, "installation.json"), "utf8")).id, "downloaded");
 });
 
 for (const invalidField of ["user", "binding"]) {

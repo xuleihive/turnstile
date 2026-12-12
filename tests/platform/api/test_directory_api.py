@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 from backend.api import app, get_entra_verifier
 from backend.http.dependencies import get_repository
 from backend.http.model_platform import _bind_invocation_identity
+from backend.http.service_dependencies import model_router_execution_service, runtime_service
 from backend.http.session import get_auth_store
 from backend.services.auth_service import (
     AuthError,
@@ -20,7 +22,13 @@ from backend.services.auth_service import (
     hash_session_token,
 )
 from tests.backend.governance.test_directory_service import directory as directory
-from tests.backend.governance.test_directory_sync_worker import TENANT, USER, approve, setup_sync
+from tests.backend.governance.test_directory_sync_worker import (
+    GROUP,
+    TENANT,
+    USER,
+    approve,
+    setup_sync,
+)
 from tests.backend.persistence.test_directory_migration import (
     directory_database as directory_database,
 )
@@ -32,9 +40,13 @@ from turnstile_core.config import Settings, get_settings
 from turnstile_core.domain.directory import (
     AccountLinkWrite,
     AdministratorsWrite,
+    ConnectionWrite,
     DirectoryPrincipal,
+    GroupMapping,
+    GroupMappingsWrite,
     OrganizationWrite,
     PersonCreate,
+    PersonStatusWrite,
     SyncJobWrite,
     TeamsWrite,
     UnitWrite,
@@ -43,6 +55,7 @@ from turnstile_core.domain.runtime_models import (
     ChatMessage,
     InvocationMetadata,
     ModelInvocationRequest,
+    ModelInvocationResponse,
 )
 from turnstile_core.persistence.auth_store import AuthStore
 from turnstile_core.persistence.repository import PostgreSqlOpsDbProxy, UsageFilters
@@ -60,7 +73,7 @@ def entra_http(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[TestClient, dict[str, Any]]]:
     service, owner = directory
-    connections, worker, _, saved, department_id = setup_sync(service, owner)
+    connections, worker, graph, saved, department_id = setup_sync(service, owner)
     job = connections.create_job(owner, UUID(saved["id"]), SyncJobWrite(), "http-sign-in")
     worker.run_once(worker_id="test")
     approve(connections, owner, service, job)
@@ -129,6 +142,7 @@ def entra_http(
             "service": service, "owner": owner, "person": person, "peers": peers,
             "organization": saved["organization_id"], "department": department_id,
             "team": team["id"], "settings": settings,
+            "connections": connections, "worker": worker, "graph": graph, "connection": saved,
         }
     finally:
         client.close()
@@ -466,6 +480,73 @@ def test_directory_api_authentication_and_department_scope(
     assert client.get("/api/v1/organization-management/people").status_code == 401
 
 
+def test_deferred_department_audit_is_visible_only_to_the_current_department(
+    entra_http: tuple[TestClient, dict[str, Any]],
+) -> None:
+    client, data = entra_http
+    service, owner = data["service"], data["owner"]
+    connections, worker, saved = data["connections"], data["worker"], data["connection"]
+    auth = app.dependency_overrides[get_auth_store]()
+    now = datetime.now(UTC)
+    password = hash_password("local-deferred-audit-password")
+    tokens = {}
+    for label in ("department", "other_department"):
+        person = data["peers"][label]
+        account = auth.create_password_user(f"audit-{label}@example.com", label, password)
+        service.link_account(owner, UUID(person["id"]), AccountLinkWrite(
+            expected_revision=person["revision"], app_user_id=account["id"],
+        ))
+        department = next(unit for unit in service.units(owner, data["organization"]) if (
+            unit["id"] == person["department_id"]
+        ))
+        service.set_administrators(owner, department["id"], AdministratorsWrite(
+            expected_revision=department["revision"], account_ids=[account["id"]],
+        ))
+        tokens[label] = f"audit-{label}-session"
+        assert auth.create_session(
+            account["id"], hash_session_token(tokens[label]), "password",
+            now, now + timedelta(hours=1), expected_password_hash=password,
+        )
+    proposed_department = data["peers"]["other_department"]["department_id"]
+    saved = connections.set_mappings(owner, UUID(saved["id"]), GroupMappingsWrite(
+        expected_revision=saved["revision"],
+        items=[GroupMapping(group_id=GROUP, unit_id=proposed_department)],
+    ))
+    connections.validate(owner, UUID(saved["id"]))
+    saved = connections.update(owner, UUID(saved["id"]), ConnectionWrite(
+        name=saved["name"], organization_id=data["organization"],
+        tenant_id=TENANT, expected_revision=saved["revision"], enabled=True,
+    ))
+    job = connections.create_job(owner, UUID(saved["id"]), SyncJobWrite(), "deferred-audit")
+    preview = worker.run_once(worker_id="test")
+    assert preview and preview["summary"]["deferred_conflicts"] == 1
+    approve(connections, owner, service, job)
+    applied = worker.run_once(worker_id="test")
+    assert applied and applied["status"] == "succeeded"
+    person = next(row for row in service.people(owner).items if row["id"] == data["person"]["id"])
+    assert person["department_id"] == data["department"]
+    client.cookies.clear()
+    client.cookies.set(data["settings"].session_cookie_name, tokens["other_department"])
+    person_url = f"/api/v1/organization-management/people/{person['id']}"
+    assert client.get(person_url).status_code == 404
+    outside_audit = client.get("/api/v1/organization-management/audit")
+    assert outside_audit.status_code == 200
+    assert person["governance_user_id"] not in outside_audit.text
+    assert not any(row["entity_id"] == person["id"] for row in outside_audit.json())
+    client.cookies.set(data["settings"].session_cookie_name, tokens["department"])
+    assert client.get(person_url).status_code == 200
+    current_audit = client.get("/api/v1/organization-management/audit")
+    assert current_audit.status_code == 200
+    deferred = [row for row in current_audit.json() if (
+        row["entity_id"] == person["id"] and row["action"] == "sync_deferred"
+    )]
+    assert len(deferred) == 1
+    assert deferred[0]["department_id"] == data["department"]
+    assert deferred[0]["after_value"]["person"]["governance_user_id"] == (
+        person["governance_user_id"]
+    )
+
+
 def test_menu_group_profile_and_password_login_do_not_change_data_authorization(
     directory_http: tuple[TestClient, dict[str, Any]],
 ) -> None:
@@ -719,6 +800,10 @@ def test_personal_directory_scope_allows_self_budget_and_invocation_only(
         runtime_id=uuid4(), model_id=uuid4(),
         messages=[ChatMessage(role="user", content="test")],
         metadata=InvocationMetadata.model_validate(metadata),
+        router_context={
+            "_router_authorized_id": str(uuid4()), "subscription_key_authenticated": True,
+            "task_type": "code",
+        },
     )
     repository = app.dependency_overrides[get_repository]()
     bound = _bind_invocation_identity(request, identity, repository, data["settings"])
@@ -726,6 +811,7 @@ def test_personal_directory_scope_allows_self_budget_and_invocation_only(
     assert bound.metadata.department_id == data["first"]["id"]
     assert bound.metadata.organization_id == data["organization"]["id"]
     assert bound.metadata.project_id == "unattributed"
+    assert bound.router_context == {"task_type": "code"}
     with pytest.raises(HTTPException) as denied:
         _bind_invocation_identity(
             request.model_copy(update={"metadata": request.metadata.model_copy(
@@ -751,6 +837,176 @@ def test_personal_directory_scope_allows_self_budget_and_invocation_only(
     assert client.get("/api/v1/budgets", params={
         "period": datetime.now(UTC).strftime("%Y-%m"),
     }).status_code == 403
+
+
+def test_database_invocation_cannot_forge_an_assigned_router_to_bypass_model_policy(
+    directory_http: tuple[TestClient, dict[str, Any]],
+) -> None:
+    from backend.services.runtime_service import ModelRuntimeService
+    from tests.platform.api.test_model_router_api import valid_definition
+    from turnstile_core.persistence.in_memory import InMemoryRepository
+
+    client, data = directory_http
+    owner = client.get("/api/v1/auth/me").json()
+    repository = InMemoryRepository()
+    repository.gateways[0]["base_url"] = "https://gateway.example.test/llm"
+    models = [model for model in repository.models if model["enabled"]]
+    allowed, denied = models[:2]
+    person = data["person"]["governance_user_id"]
+    router = repository.create_model_router(UUID(owner["id"]), owner["email"], {
+        "name": "Assigned router with protected conditions", "description": "",
+        "definition": valid_definition(denied["id"]), "updated_by": owner["email"],
+    })
+    assert router is not None
+    assert repository.publish_model_router(router["id"], UUID(owner["id"]), owner["email"])
+    repository.user_model_router_access[person] = {router["id"]}
+    repository.user_model_policies[person] = {
+        "user_id": person, "model_ids": [allowed["id"]],
+        "updated_at": datetime.now(UTC), "updated_by": owner["email"],
+    }
+    metadata = {field: "unattributed" for field in (
+        "organization_id", "organization", "department_id", "department", "project_id", "project",
+        "agent_id", "agent", "user_id", "user", "workflow", "model_id", "model", "runtime",
+        "request_source", "run_id",
+    )}
+    metadata["user_id"] = person
+    request = ModelInvocationRequest(
+        runtime_id=denied["runtime_id"], model_id=denied["id"],
+        messages=[ChatMessage(role="user", content="Must follow the assigned Router")],
+        metadata=InvocationMetadata.model_validate(metadata),
+        router_context={
+            "_router_authorized_id": str(router["id"]), "subscription_key_authenticated": True,
+        },
+    )
+    runtime = ModelRuntimeService(repository, data["settings"])
+    assert runtime._verified_router_authorization(
+        request, {"model_id": denied["id"]},
+    ) == str(router["id"])
+    app.dependency_overrides[get_repository] = lambda: repository
+    client.cookies.set("turnstile_session", "directory-member")
+    response = client.post(
+        "/api/v1/model-gateway/invoke", json=request.model_dump(mode="json"),
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "model_not_assigned"
+
+
+def test_budget_directory_reads_do_not_require_the_organization_management_menu(
+    directory_http: tuple[TestClient, dict[str, Any]],
+) -> None:
+    client, data = directory_http
+    policy = client.get("/api/v1/permission-management").json()
+    policy["groups"]["department_admin"].remove("organization-management")
+    saved = client.put("/api/v1/permission-management", json={
+        "groups": policy["groups"], "expected_revision": policy["revision"],
+    })
+    assert saved.status_code == 200
+    client.cookies.set("turnstile_session", "directory-member")
+    capabilities = client.get("/api/v1/organization-management/capabilities")
+    assert capabilities.status_code == 200
+    assert capabilities.json()["can_read"]
+    organizations = client.get("/api/v1/organization-management/organizations")
+    assert organizations.status_code == 200
+    units = client.get(
+        f"/api/v1/organization-management/organizations/{data['organization']['id']}/units",
+    )
+    assert units.status_code == 200
+    assert data["first"]["id"] in {row["id"] for row in units.json()}
+    assert data["second"]["id"] not in {row["id"] for row in units.json()}
+    assert client.get("/api/v1/organization-management/people").status_code == 200
+    assert client.get("/api/v1/organization-management/audit").status_code == 403
+    assert client.get("/api/v1/organization-management/connections").status_code == 403
+
+
+@pytest.mark.parametrize("path", [
+    "/api/v1/model-gateway/chat/completions",
+    "/api/v1/model-gateway/v1/chat/completions",
+    "/v1/chat/completions",
+    "/chat/completions",
+])
+@pytest.mark.parametrize("restriction", ["archived", "source_disabled", "menu_revoked", None])
+def test_database_chat_uses_current_person_and_invocation_entitlements(
+    directory_http: tuple[TestClient, dict[str, Any]], path: str, restriction: str | None,
+) -> None:
+    client, data = directory_http
+    owner_profile = client.get("/api/v1/auth/me").json()
+    store = directory_store(data["settings"].database_url)
+    service = DirectoryService(store)
+    owner = DirectoryPrincipal(
+        account_id=UUID(owner_profile["id"]), email=owner_profile["email"], role="owner",
+    )
+    if restriction == "archived":
+        person = next(row for row in service.people(owner).items if (
+            row["id"] == data["person"]["id"]
+        ))
+        service.set_status(owner, UUID(person["id"]), PersonStatusWrite(
+            expected_revision=person["revision"], status="archived", disable_account=False,
+        ))
+    elif restriction == "source_disabled":
+        with store.connection() as connection:
+            connection_id, tenant_id = uuid4(), uuid4()
+            connection.execute(
+                """INSERT INTO directory_connection(id,name,organization_id,tenant_id,updated_by)
+                   VALUES (%s,'Disabled source',%s,%s,%s)""",
+                (connection_id, data["organization"]["id"], tenant_id, owner.email),
+            )
+            connection.execute(
+                """INSERT INTO directory_external_binding(
+                     connection_id,cloud,tenant_id,object_type,object_id,person_id,source_disabled)
+                   VALUES (%s,'public',%s,'user',%s,%s,true)""",
+                (connection_id, tenant_id, uuid4(), data["person"]["id"]),
+            )
+    elif restriction == "menu_revoked":
+        policy = client.get("/api/v1/permission-management").json()
+        for menus in policy["groups"].values():
+            if "finops-invoke" in menus:
+                menus.remove("finops-invoke")
+        saved = client.put("/api/v1/permission-management", json={
+            "groups": policy["groups"], "expected_revision": policy["revision"],
+        })
+        assert saved.status_code == 200
+    runtime = Mock()
+    runtime.invoke.return_value = ModelInvocationResponse(
+        request_id="local-chat", content="ok", provider="test", runtime="test",
+        model="local-model", gateway="test", latency_ms=0, usage=None,
+    )
+    router = Mock()
+    router.resolve_invocation_target.side_effect = lambda request: request.model_copy(
+        update={"model_id": uuid4()},
+    )
+    app.dependency_overrides[runtime_service] = lambda: runtime
+    app.dependency_overrides[model_router_execution_service] = lambda: router
+    client.cookies.set("turnstile_session", "directory-member")
+    response = client.post(path, json={
+        "model": "local-model", "messages": [{"role": "user", "content": "hello"}],
+        "router_context": {
+            "_router_authorized_id": str(uuid4()), "subscription_key_authenticated": True,
+            "task_type": "local-test",
+        },
+    }, headers={
+        "x-user-id": data["outsider"]["governance_user_id"],
+        "x-department-id": data["second"]["id"],
+    })
+    if restriction is not None:
+        expected_status = 403 if restriction == "menu_revoked" else 409
+        assert response.status_code == expected_status, response.text
+        runtime.invoke.assert_not_called()
+        router.resolve_invocation_target.assert_not_called()
+    else:
+        assert response.status_code == 200, response.text
+        invocation = runtime.invoke.call_args.args[0]
+        assert invocation.metadata.user_id == data["person"]["governance_user_id"]
+        assert invocation.metadata.department_id == data["first"]["id"]
+        assert invocation.metadata.organization_id == data["organization"]["id"]
+        assert invocation.metadata.project_id == invocation.metadata.agent_id == "unattributed"
+        assert invocation.router_context == {"task_type": "local-test"}
+        for header in ("x-project-id", "x-agent-id"):
+            runtime.reset_mock()
+            invalid = client.post(path, json={
+                "model": "local-model", "messages": [{"role": "user", "content": "hello"}],
+            }, headers={header: "outside-directory"})
+            assert invalid.status_code == 422, invalid.text
+            runtime.invoke.assert_not_called()
 
 
 def test_historical_query_catalog_retains_unknown_ids_and_original_scope(

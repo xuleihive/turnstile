@@ -78,6 +78,9 @@ def test_migration_chain_preserves_clean_install_and_adds_attempt_identity() -> 
         "050_client_gateway_image_authorization.up.sql",
         "051_directory_publisher_work.up.sql",
         "052_user_invitations.up.sql",
+        "053_preserve_legacy_manual_prices.up.sql",
+        "054_password_client_revocation.up.sql",
+        "055_user_gateway_retirement.up.sql",
     ]
     assert not list(MIGRATIONS.glob("*.down.sql"))
 

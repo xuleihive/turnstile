@@ -6,6 +6,10 @@ from collections.abc import Mapping
 from urllib.parse import quote
 
 DELEGATION_ENCODING_HEADER = "x-turnstile-metadata-encoding"
+DELEGATION_INTERNAL_HEADERS = (
+    "x-turnstile-client-context", "x-turnstile-delegation-token",
+    "x-turnstile-personal-budget-enforce", DELEGATION_ENCODING_HEADER,
+)
 DELEGATION_METADATA_HEADERS = (
     "x-user-id", "x-user-name", "x-org-id", "x-org-name",
     "x-department-id", "x-department-name", "x-project-id", "x-project-name",

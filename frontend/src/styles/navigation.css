@@ -64,6 +64,7 @@
 }
 .sidebar-menu-button > svg { width: 16px; height: 16px; flex: 0 0 16px; }
 .sidebar-menu-button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-locale="en"] .sidebar-search-menu .sidebar-menu-button,
 [data-locale="en"] .sidebar-content .sidebar-menu-button { font-size: 13px; }
 .sidebar-menu-button:hover { background: color-mix(in oklch, var(--sidebar-accent) 70%, transparent); color: var(--sidebar-accent-foreground); }
 .sidebar-menu-button.active { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); font-weight: 500; }

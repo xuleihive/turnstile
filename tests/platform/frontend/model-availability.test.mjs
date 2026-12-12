@@ -170,6 +170,25 @@ test("availability detail read failures hide stale evidence and preserve genuine
   assert.equal(facts[4].props.children, "\u672a\u9a8c\u8bc1")
 })
 
+test("a forbidden availability dialog explains access without stale state or a retry loop", () => {
+  const ui = componentHarness()
+  const rendered = ui.nodes(ui.render("ModelAvailabilityDialog", {
+    model: { id: "unit-model", enabled: true, display_name: "Unit model" },
+    registry: { runtimes: [], gateways: [] },
+    readback: { ...ready(), operation: { id: "cached-operation", targets: [] } },
+    readError: false, readForbidden: true, onRefresh() {}, onClose() {},
+  }))
+  const facts = rendered.filter(node => node.type === "dd")
+  assert.equal(facts[1].props.children, "--")
+  assert.equal(facts[2].props.children, "未验证")
+  assert.equal(rendered.some(node => node.type === "code" && node.props.children === "cached-operation"), false)
+  assert.equal(rendered.find(node => node.type === "Switch").props.disabled, true)
+  const notice = rendered.find(node => node.type === "RegistryNoticeBanner").props.notice
+  assert.equal(notice.text, "当前账号无权读取模型启停状态")
+  assert.equal(notice.actionLabel, undefined)
+  assert.equal(rendered.some(node => node.type === "Button" && node.props.children?.includes?.("刷新状态")), false)
+})
+
 function readback(patch = {}) {
   return {
     model_id: "unit-model", desired_enabled: false, desired_revision: 2,
@@ -260,6 +279,11 @@ test("model management owning queries do not refresh on focus or reconnect", () 
   assert.equal(personal.refetchInterval({ state: { data: { items: [readback()] } } }), 2000)
   assert.equal(availability.refetchInterval({ state: { data: { items: [ready()] } } }), false)
   assert.equal(availability.refetchInterval({ state: { data: { items: [readback()] } } }), 2000)
+  for (const options of [availability, personal]) {
+    assert.equal(options.refetchInterval({
+      state: { data: { items: [readback()] }, error: new ApiError(503) },
+    }), 15000)
+  }
   const publications = queries.gatewayPublications()
   const publication = queries.gatewayPublication("unit-publication")
   for (const status of ["active", "failed", "awaiting_authorization", "rolled_back", "superseded"]) {

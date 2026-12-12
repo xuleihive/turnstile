@@ -558,7 +558,7 @@ def test_forward_invitation_migration_preserves_existing_history(
     migrations = tmp_path / "migrations"
     migrations.mkdir()
     for path in migration_runner.migration_files(REPOSITORY_ROOT / "migrations"):
-        if path.name != target:
+        if path.name < target:
             shutil.copy2(path, migrations / path.name)
     settings = Settings(database_url=local_postgres, migrations_dir=migrations)
     monkeypatch.setattr(migration_runner, "get_settings", lambda: settings)

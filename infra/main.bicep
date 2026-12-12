@@ -230,16 +230,17 @@ resource platformResourceGroup 'Microsoft.Resources/resourceGroups@2024-11-01' =
 }
 
 var effectiveApimResourceGroupName = provisionApimService ? platformResourceGroup.name : existingApimResourceGroupName
-var provisionApimOutboundNetwork = provisionApimService
 
-module platformNetwork 'modules/platform-network.bicep' = if (provisionApimService) {
+module platformNetwork 'modules/platform-network.bicep' = {
   name: 'turnstile-platform-network'
   scope: platformResourceGroup
   params: {
     location: location
     virtualNetworkName: 'vnet-${resourcePrefix}-${suffix}'
+    provisionApimNetwork: provisionApimService
     apimSkuName: apimSkuName
-    apimNetworkSecurityGroupName: 'nsg-${resourcePrefix}-apim-${suffix}'
+    resourcePrefix: resourcePrefix
+    suffix: suffix
   }
 }
 
@@ -253,7 +254,7 @@ module apim 'modules/apim-service.bicep' = if (provisionApimService) {
     publisherName: apimPublisherName
     skuName: apimSkuName
     capacity: apimCapacity
-    outboundSubnetResourceId: platformNetwork!.outputs.apimSubnetId
+    outboundSubnetResourceId: platformNetwork.outputs.apimSubnetId
   }
 }
 
@@ -267,8 +268,7 @@ module dataPlane 'modules/data-plane.bicep' = {
   scope: platformResourceGroup
   params: {
     location: location
-    provisionApimOutboundNetwork: provisionApimOutboundNetwork
-    apimSkuName: apimSkuName
+    virtualNetworkName: platformNetwork.outputs.virtualNetworkName
     postgresLocation: postgresLocation
     resourcePrefix: resourcePrefix
     suffix: suffix
@@ -302,26 +302,9 @@ module dataPlane 'modules/data-plane.bicep' = {
   }
 }
 
-module apimOutboundNetwork 'modules/apim-service.bicep' = if (provisionApimOutboundNetwork) {
-  name: 'turnstile-apim-outbound-network'
-  scope: platformResourceGroup
-  params: {
-    name: effectiveApimName
-    location: location
-    publisherEmail: apimPublisherEmail
-    publisherName: apimPublisherName
-    skuName: apimSkuName
-    capacity: apimCapacity
-    outboundSubnetResourceId: dataPlane.outputs.apimOutboundSubnetId
-  }
-}
-
 module apimIntegration 'modules/apim-integration.bicep' = if (deployApimBootstrap) {
   name: 'turnstile-apim-integration-${take(suffix, 13)}'
   scope: resourceGroup(effectiveApimResourceGroupName)
-  dependsOn: [
-    apimOutboundNetwork
-  ]
   params: {
     apimName: effectiveApimName
     apiId: apimApiId
@@ -414,6 +397,7 @@ module controlPlaneApimRbac 'modules/control-plane-apim-rbac.bicep' = if (provis
     apimName: effectiveApimName
     controlPlanePrincipalId: controlPlane!.outputs.principalId
     databricksOAuthEnabled: databricksOAuthEnabled
+    userGatewayRetirementEnabled: directoryEmptyInitializationAllowed
   }
 }
 

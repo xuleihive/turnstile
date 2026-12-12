@@ -57,10 +57,23 @@ def test_owner_policy_atomic_save_conflict_and_existing_session_revocation(
     client.cookies.set(data["settings"].session_cookie_name, "directory-member")
     assert client.get("/api/v1/permission-management").status_code == 403
     assert client.put("/api/v1/permission-management", json=write).status_code == 403
-    assert client.get("/api/v1/organization-management/people").status_code == 403
+    people = client.get("/api/v1/organization-management/people")
+    assert people.status_code == 200
+    assert data["outsider"]["id"] not in {row["id"] for row in people.json()["items"]}
+    assert client.get("/api/v1/organization-management/audit").status_code == 403
     profile = client.get("/api/v1/auth/me").json()
     assert "organization-management" not in profile["menu_permissions"]
     assert "permission-management" not in profile["menu_permissions"]
+    assert "budgets" in profile["menu_permissions"]
+    client.cookies.set(data["settings"].session_cookie_name, "directory-owner")
+    current = client.get("/api/v1/permission-management").json()
+    current["groups"]["department_admin"].remove("budgets")
+    assert client.put("/api/v1/permission-management", json={
+        "groups": current["groups"], "expected_revision": current["revision"],
+    }).status_code == 200
+    client.cookies.set(data["settings"].session_cookie_name, "directory-member")
+    assert client.get("/api/v1/organization-management/people").status_code == 403
+    assert "budgets" not in client.get("/api/v1/auth/me").json()["menu_permissions"]
     assert client.get("/api/v1/user-settings/me/account").status_code == 200
     assert client.post("/api/v1/auth/logout").status_code == 204
 

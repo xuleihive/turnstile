@@ -67,31 +67,16 @@ def test_new_apim_defaults_to_standard_v2() -> None:
     assert PARAMETERS["apimSkuName"]["value"] == "StandardV2"
 
 
-def test_fresh_standard_v2_private_egress_is_bound_after_the_data_plane() -> None:
-    assert "var provisionApimOutboundNetwork = provisionApimService\n" in MAIN
-    data_plane = MAIN.split("module dataPlane ", 1)[1].split("module apimOutboundNetwork ", 1)[0]
-    assert "apimSkuName: apimSkuName" in data_plane
-    assert (
-        "var apimOutboundIntegration = provisionApimOutboundNetwork && apimSkuName == 'StandardV2'"
-        in DATA_PLANE
-    )
-    assert (
-        "output apimOutboundSubnetId string = apimVirtualNetworkInjection ? "
-        "apimInjectionSubnet!.id : apimOutboundIntegration ? apimOutboundSubnet!.id : ''"
-    ) in DATA_PLANE
+def test_fresh_apim_private_egress_is_bound_once_before_the_data_plane() -> None:
+    data_plane = MAIN.split("module dataPlane ", 1)[1].split("module apimIntegration ", 1)[0]
     initial = MAIN.split("module apim 'modules/apim-service.bicep'", 1)[1].split(
         "var effectiveApimName", 1,
     )[0]
     assert "if (provisionApimService)" in initial
     assert "dataPlane.outputs" not in initial
-    binding = MAIN.split("module apimOutboundNetwork ", 1)[1].split(
-        "module apimIntegration ", 1,
-    )[0]
-    assert "if (provisionApimOutboundNetwork)" in binding
-    assert "name: effectiveApimName" in binding
-    assert "outboundSubnetResourceId: dataPlane.outputs.apimOutboundSubnetId" in binding
-    integration = MAIN.split("module apimIntegration ", 1)[1].split("module controlPlane ", 1)[0]
-    assert "apimOutboundNetwork" in integration.split("dependsOn: [", 1)[1].split("]", 1)[0]
+    assert "outboundSubnetResourceId: platformNetwork.outputs.apimSubnetId" in initial
+    assert "module apimOutboundNetwork " not in MAIN
+    assert "virtualNetworkName: platformNetwork.outputs.virtualNetworkName" in data_plane
     assert "virtualNetworkType: 'External'" in APIM_SERVICE
     assert "subnetResourceId: outboundSubnetResourceId" in APIM_SERVICE
     assert "empty(outboundSubnetResourceId) ? {}" in APIM_SERVICE
@@ -101,22 +86,19 @@ def test_apim_outbound_subnet_preserves_private_dns_and_storage_restrictions() -
     import re
     from ipaddress import ip_network
 
-    subnet = DATA_PLANE.split("resource apimOutboundSubnet ", 1)[1].split(
-        "resource apimInjectionSecurityGroup ", 1,
+    subnet = NETWORK.split("], apimOutboundIntegration ? [", 1)[1].split(
+        "] : [], apimVirtualNetworkInjection", 1,
     )[0]
-    assert "if (apimOutboundIntegration)" in subnet
-    assert "parent: virtualNetwork" in subnet
     assert "name: 'snet-apim-outbound'" in subnet
     assert "addressPrefix: '10.42.3.96/27'" in subnet
     assert "serviceName: 'Microsoft.Web/serverFarms'" in subnet
     assert "id: apimOutboundSecurityGroup!.id" in subnet
-    assert "apiSubnet" in subnet.split("dependsOn: [", 1)[1].split("]", 1)[0]
     network = ip_network("10.42.3.96/27")
-    for prefix in re.findall(r"addressPrefix: '([^']+)'", DATA_PLANE):
+    for prefix in re.findall(r"addressPrefix: '([^']+)'", NETWORK):
         if prefix != str(network):
             assert not network.overlaps(ip_network(prefix))
-    nsg = DATA_PLANE.split("resource apimOutboundSecurityGroup ", 1)[1].split(
-        "resource apimOutboundSubnet ", 1,
+    nsg = NETWORK.split("resource apimOutboundSecurityGroup ", 1)[1].split(
+        "resource apimInjectionSecurityGroup ", 1,
     )[0]
     assert "if (apimOutboundIntegration)" in nsg
     assert nsg.count("name: '") == 2
@@ -142,12 +124,8 @@ def test_developer_apim_is_injected_into_an_undelegated_platform_subnet() -> Non
 
     assert "'BasicV2'" not in MAIN
     assert "'BasicV2'" not in APIM_SERVICE
-    assert (
-        "var apimVirtualNetworkInjection = "
-        "provisionApimOutboundNetwork && apimSkuName == 'Developer'"
-    ) in DATA_PLANE
-    nsg = DATA_PLANE.split("resource apimInjectionSecurityGroup ", 1)[1].split(
-        "resource apimInjectionSubnet ", 1,
+    nsg = NETWORK.split("resource apimInjectionSecurityGroup ", 1)[1].split(
+        "// One owner", 1,
     )[0]
     assert "if (apimVirtualNetworkInjection)" in nsg
     assert re.findall(
@@ -161,18 +139,13 @@ def test_developer_apim_is_injected_into_an_undelegated_platform_subnet() -> Non
         ("Inbound", "Allow", "Tcp", "AzureLoadBalancer", "10.42.4.0/27", "6390"),
     ]
     assert nsg.count("direction: ") == 3
-    subnet = DATA_PLANE.split("resource apimInjectionSubnet ", 1)[1].split(
-        "resource blobPrivateDnsZone ", 1,
-    )[0]
-    assert "if (apimVirtualNetworkInjection)" in subnet
-    assert "parent: virtualNetwork" in subnet
+    subnet = NETWORK.split("] : [], apimVirtualNetworkInjection ? [", 1)[1]
     assert "addressPrefix: '10.42.4.0/27'" in subnet
     assert "id: apimInjectionSecurityGroup!.id" in subnet
     assert "delegations" not in subnet
-    assert "apiSubnet" in subnet.split("dependsOn: [", 1)[1].split("]", 1)[0]
     network = IPv4Network("10.42.4.0/27")
     assert network.subnet_of(IPv4Network("10.42.0.0/16"))
-    for prefix in re.findall(r"addressPrefix: '([^']+)'", DATA_PLANE):
+    for prefix in re.findall(r"addressPrefix: '([^']+)'", NETWORK):
         if prefix != str(network):
             assert not network.overlaps(ip_network(prefix))
     assert "virtualNetworkType: 'External'" in APIM_SERVICE
@@ -439,11 +412,15 @@ def test_new_directory_installation_binds_personal_client_to_its_own_api() -> No
 
 def test_vnet_subnets_have_one_owner_before_apim_and_runtime_creation() -> None:
     assert "module platformNetwork 'modules/platform-network.bicep'" in MAIN
-    assert "outboundSubnetResourceId: platformNetwork!.outputs.apimSubnetId" in MAIN
-    assert "subnets: [" in NETWORK
+    network_module = MAIN.split("module platformNetwork ", 1)[1].split("module apim ", 1)[0]
+    assert " = if " not in network_module
+    assert "provisionApimNetwork: provisionApimService" in network_module
+    assert "outboundSubnetResourceId: platformNetwork.outputs.apimSubnetId" in MAIN
+    assert "subnets: concat([" in NETWORK
     for name in ("snet-flex-telemetry", "snet-flex-control", "snet-private-endpoints",
-                 "snet-api", "snet-apim-ledger"):
+                 "snet-api", "snet-apim-outbound", "snet-apim-injection"):
         assert f"name: '{name}'" in NETWORK
+    assert "snet-apim-ledger" not in NETWORK
     assert "virtualNetworkType: 'External'" in APIM_SERVICE
     assert "subnetResourceId: outboundSubnetResourceId" in APIM_SERVICE
     assert "'BasicV2'" not in MAIN + APIM_SERVICE
@@ -451,7 +428,8 @@ def test_vnet_subnets_have_one_owner_before_apim_and_runtime_creation() -> None:
         "virtualNetwork", "telemetryFunctionSubnet", "privateEndpointSubnet", "apiSubnet",
     ):
         declaration = DATA_PLANE.split(f"resource {resource} ", 1)[1].split("\nresource ", 1)[0]
-        assert " existing = {" in declaration
+        assert " existing = " in declaration
+        assert "properties:" not in declaration
 
 
 def test_telemetry_host_storage_is_fully_reachable_over_private_links() -> None:
@@ -678,7 +656,7 @@ def test_databricks_oauth_is_opt_in_for_api_publisher_and_scoped_permissions() -
         for operation in ("read", "write"):
             action = f"Microsoft.ApiManagement/service/authorizationProviders{suffix}/{operation}"
             assert action in oauth
-    assert "], oauthActions)" in CONTROL_PLANE_APIM_RBAC
+    assert "], oauthActions, userGatewayActions)" in CONTROL_PLANE_APIM_RBAC
     assert "Microsoft.ApiManagement/service/apis/operations/write" not in CONTROL_PLANE_APIM_RBAC
 
 
@@ -751,6 +729,13 @@ def test_application_creation_is_gated_and_uses_the_exact_platform_ledger() -> N
     ):
         assert action in CONTROL_PLANE_APIM_RBAC
     assert "listSecrets" not in CONTROL_PLANE_APIM_RBAC
+    assert "param userGatewayRetirementEnabled bool = false" in CONTROL_PLANE_APIM_RBAC
+    retirement = CONTROL_PLANE_APIM_RBAC.split(
+        "var userGatewayActions = userGatewayRetirementEnabled ? [", 1,
+    )[1].split("] : []", 1)[0]
+    assert retirement.strip() == "'Microsoft.ApiManagement/service/subscriptions/delete'"
+    assert "], oauthActions, userGatewayActions)" in CONTROL_PLANE_APIM_RBAC
+    assert "userGatewayRetirementEnabled: directoryEmptyInitializationAllowed" in MAIN
 
 
 def test_control_plane_initialization_roles_do_not_depend_on_worker_activation() -> None:

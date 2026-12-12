@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import Mock, patch
 from uuid import UUID
 
@@ -30,7 +30,7 @@ from tests.backend.model_platform.control_plane_support import (
 from tests.backend.model_platform.test_gateway_targets import TARGET, target
 from tests.backend.model_platform.test_image_publication import image_publication
 from tests.platform.api.api_support import MEMBER_SESSION, OWNER_SESSION, StubAuthStore
-from turnstile_core.config import Settings
+from turnstile_core.config import Settings, get_settings
 from turnstile_core.domain.control_plane import (
     GatewayPublication,
     GatewayPublicationCreate,
@@ -196,8 +196,10 @@ def test_availability_endpoints_reject_unentitled_sessions_before_service_calls(
 
 
 @pytest.mark.parametrize("listing", [True, False])
+@pytest.mark.parametrize("directory_source", ["legacy", "database"])
 def test_model_readers_receive_availability_without_management_details(
     publication_api: InMemoryRepository, listing: bool,
+    directory_source: Literal["legacy", "database"],
 ) -> None:
     model_id, operation_id = UUID(int=20), UUID(int=21)
     now = datetime.now(UTC)
@@ -223,11 +225,16 @@ def test_model_readers_receive_availability_without_management_details(
     with patch.dict(app.dependency_overrides, {
         require_authenticated_session: lambda: reader,
         model_availability_service: lambda: service,
+        get_settings: lambda: Settings(directory_source=directory_source),
     }):
         path = "/api/v1/model-management/model-availability" if listing else (
             f"/api/v1/model-management/models/{model_id}/availability"
         )
         response = client.get(path)
+    if directory_source == "legacy":
+        assert response.status_code == 403
+        assert service.method_calls == []
+        return
     assert response.status_code == 200
     assert response.headers["Cache-Control"] == "no-store"
     payload = response.json()["items"][0] if listing else response.json()

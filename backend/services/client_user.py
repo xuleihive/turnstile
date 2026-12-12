@@ -56,7 +56,10 @@ from turnstile_core.services.budget_settlement import (
     BudgetStatusRepository,
     execution_budget_view,
 )
-from turnstile_core.services.client_gateway_authorization import resolve_gateway_user_authorization
+from turnstile_core.services.client_gateway_authorization import (
+    gateway_user_program_ready,
+    resolve_gateway_user_authorization,
+)
 from turnstile_core.services.client_gateway_projection import GatewayUserGrantProjection
 from turnstile_core.services.directory_catalog import catalog_for, directory_store
 
@@ -165,8 +168,6 @@ class ClientUserService:
             identity.id, installation, identity.method, selection, access, refresh, grant_id
         )
         catalog = self.catalog({"id": grant_id, "selection": selection}, identity)
-        if self.settings.client_gateway_enabled:
-            self.gateway_credentials(self.store.grant(access), identity)
         provider_id = plugin_namespace(
             "user", identity.name or identity.email, self.origin, str(UUID(identity.id))
         )
@@ -391,7 +392,9 @@ class ClientUserService:
             role=role,
             method=grant["method"],
             session_expires_at=grant["expires_at"],
-            menu_permissions=menu_permissions(owner=role == "owner"),
+            menu_permissions=menu_permissions(
+                owner=role == "owner", legacy=self.settings.directory_source == "legacy",
+            ),
         )
         if self.settings.directory_source == "database":
             assert self.settings.database_url
@@ -828,9 +831,9 @@ class ClientUserService:
         if (not self.settings.budget_execution_enabled or (
             target_id not in self.settings.budget_execution_target_ids
             and target_id not in initialized_apim_targets(self.repository)
-        )):
+        ) or not gateway_user_program_ready(self.repository, target_id)):
             raise HTTPException(
-                409, "Direct user authorization requires an adopted execution gateway",
+                409, "Direct user authorization requires a verified fixed execution gateway",
             )
         private, key_id, unused_public = load_gateway_signer(self.store, self.cipher)
         kind: ClientGatewayAccessKind = (

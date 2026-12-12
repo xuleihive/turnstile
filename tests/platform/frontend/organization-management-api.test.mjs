@@ -8,6 +8,71 @@ import { runInNewContext } from "node:vm"
 const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
 const { rolldown } = await import(pathToFileURL(frontendRequire.resolve("rolldown")).href)
 
+test("sync review applies deferred department rows without bypassing blocking conflicts", async () => {
+  const source = readFileSync(new URL("../../../frontend/src/pages/directory-sync-panel.tsx", import.meta.url), "utf8")
+  const { parse } = await import(pathToFileURL(frontendRequire.resolve("rolldown/utils")).href)
+  const { program } = await parse("directory-sync-panel.tsx", source)
+  const declarations = program.body.filter(node =>
+    node.type === "FunctionDeclaration" && node.id.name === "SyncReview"
+    || node.type === "VariableDeclaration" && ["jobNames", "decisionNames", "conflictNames", "syncColumnMinWidths"].includes(node.declarations[0].id.name))
+  const input = "\0sync-review.tsx"
+  const bundle = await rolldown({
+    input, external: name => name === "react/jsx-runtime",
+    transform: { jsx: { runtime: "automatic" } },
+    plugins: [{
+      name: "actual-sync-review",
+      resolveId: name => name === input ? input : null,
+      load: name => name === input
+        ? declarations.map(node => source.slice(node.start, node.end)).join("\n") + "\nexport { SyncReview }"
+        : null,
+    }],
+  })
+  let code
+  try { code = (await bundle.generate({ format: "cjs" })).output[0].code }
+  finally { await bundle.close() }
+  for (const [summary, status, allowed] of [
+    [{ conflicts: 1, deferred_conflicts: 1, blocking_conflicts: 0 }, "awaiting_review", true],
+    [{ conflicts: 2, deferred_conflicts: 1, blocking_conflicts: 1 }, "awaiting_review", false],
+    [{ conflicts: 1 }, "awaiting_review", false],
+    [{ conflicts: 1, deferred_conflicts: 1, blocking_conflicts: 0, missing: 1 }, "awaiting_review", false],
+    [{ conflicts: 1, deferred_conflicts: 1, blocking_conflicts: 0 }, "succeeded", false],
+    [{ conflicts: 1, skipped_conflicts: 1, blocking_conflicts: 0 }, "awaiting_review", true],
+    [{ conflicts: 1, skipped_conflicts: 1, blocking_conflicts: 0 }, "succeeded", false],
+  ]) {
+    const calls = [], module = { exports: {} }
+    const components = Object.fromEntries(["Alert", "AlertDescription", "Button", "Badge",
+      "ResizableTable", "Empty", "EmptyTitle", "ChevronLeft", "ChevronRight", "FieldGroup",
+      "Checkbox", "Check", "X"].map(name => [name, name]))
+    runInNewContext(code, {
+      ...components, module, exports: module.exports,
+      require: name => { assert.equal(name, "react/jsx-runtime"); return frontendRequire(name) },
+      useState: initial => [initial, () => {}],
+      useQuery: () => ({ data: { items: [], total: 0 }, isPending: false }),
+      useMutation: options => ({ isPending: false, mutate: action => options.mutationFn(action) }),
+      directoryApi: { applySync: (...args) => { calls.push(args) } },
+    })
+    const tree = module.exports.SyncReview({
+      connection: {}, job: { id: "job", status, summary }, capabilities: { directory_version: 7 },
+      units: [], onSaved() {},
+    })
+    const nodes = value => Array.isArray(value) ? value.flatMap(nodes)
+      : value && typeof value === "object" ? [value, ...nodes(value.props?.children)] : []
+    const elements = nodes(tree)
+    const apply = elements.find(node => node.type === "Button" && node.props.onClick
+      && node.props.children?.at?.(-1) === "应用已审核差异")
+    if (status === "succeeded") assert.equal(apply, undefined)
+    else {
+      assert.equal(apply.props.disabled, !allowed)
+      if (allowed) apply.props.onClick()
+    }
+    assert.deepEqual(calls, allowed ? [["job", 7, false, false]] : [])
+    assert.equal(elements.some(node => node.type === "AlertDescription"
+      && node.props.children.includes("主计费部门冲突")), Boolean(summary.deferred_conflicts))
+    assert.equal(elements.some(node => node.type === "AlertDescription"
+      && node.props.children.includes("跳过不代表身份冲突已解决")), Boolean(summary.skipped_conflicts))
+  }
+})
+
 test("password invitations exclude Entra personnel before batch selection", async () => {
   const source = readFileSync(new URL("../../../frontend/src/pages/user-invitation-dialog.tsx", import.meta.url), "utf8")
   const { parse } = await import(pathToFileURL(frontendRequire.resolve("rolldown/utils")).href)
