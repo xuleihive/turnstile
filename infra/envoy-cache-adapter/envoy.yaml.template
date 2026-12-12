@@ -23,6 +23,7 @@ static_resources:
                           timestamp: "%START_TIME%"
                           request_id: "%DYNAMIC_METADATA(turnstile.request:request_id)%"
                           correlation_id: "%DYNAMIC_METADATA(turnstile.request:correlation_id)%"
+                          display_metadata_encoding: "%DYNAMIC_METADATA(turnstile.request:display_metadata_encoding)%"
                           organization: "%DYNAMIC_METADATA(turnstile.request:organization)%"
                           organization_id: "%DYNAMIC_METADATA(turnstile.request:organization_id)%"
                           department: "%DYNAMIC_METADATA(turnstile.request:department)%"
@@ -145,6 +146,7 @@ static_resources:
                         - { header: x-turnstile-apim-subscription-id, on_header_present: { metadata_namespace: turnstile.request, key: apim_subscription_id, type: STRING }, remove: true }
                         - { header: x-turnstile-application-actor-type, on_header_present: { metadata_namespace: turnstile.request, key: application_actor_type, type: STRING }, remove: true }
                         - { header: x-turnstile-application-actor-id, on_header_present: { metadata_namespace: turnstile.request, key: application_actor_id, type: STRING }, remove: true }
+                        - { header: x-turnstile-display-metadata-encoding, on_header_present: { metadata_namespace: turnstile.request, key: display_metadata_encoding, type: STRING }, remove: true }
                         - { header: x-org-name, on_header_present: { metadata_namespace: turnstile.request, key: organization, type: STRING }, remove: true }
                         - { header: x-org-id, on_header_present: { metadata_namespace: turnstile.request, key: organization_id, type: STRING }, remove: true }
                         - { header: x-department-name, on_header_present: { metadata_namespace: turnstile.request, key: department, type: STRING }, remove: true }

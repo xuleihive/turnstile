@@ -588,6 +588,17 @@ def test_apim_derives_the_model_for_subscription_callers_that_omit_the_header() 
     assert policy.count('<set-header name="x-model-id" exists-action="skip">') == 1
     assert policy.count('<set-header name="x-hive-model" exists-action="skip">') == 1
     assert policy.count('<set-header name="x-request-source" exists-action="skip">') == 1
+    root = ElementTree.fromstring(policy)
+    source = next(node.findtext("value") for node in root.iter("set-header")
+                  if node.get("name") == "x-request-source"
+                  and node.get("exists-action") == "skip")
+    assert source == (
+        '@{\n'
+        '                var value = context.Subscription.Name ?? "apim-subscription";\n'
+        '                return value.Any(character => character < 32 || character > 126) '
+        '? Uri.EscapeDataString(value) : value;\n'
+        '              }'
+    )
 
 
 def test_apim_attributes_mapped_subscriptions_to_trusted_agents() -> None:
@@ -628,6 +639,18 @@ def test_apim_attributes_mapped_subscriptions_to_trusted_agents() -> None:
         '&quot;applicationMapState&quot;])[&quot;applicationSlug&quot;]'
         in policy
     )
+    root = ElementTree.fromstring(policy)
+    agent = next(node.findtext("value") for node in root.iter("set-header")
+                 if node.get("name") == "x-agent-name"
+                 and "applicationMapState" in node.findtext("value", ""))
+    assert agent == (
+        '@{\n'
+        '                var value = (string)((JObject)context.Variables["applicationMapState"])'
+        '["applicationName"];\n'
+        '                return value.Any(character => character < 32 || character > 126) '
+        '? Uri.EscapeDataString(value) : value;\n'
+        '              }'
+    )
 
 
 def test_apim_attributes_admitted_subscriptions_to_their_registered_organization() -> None:
@@ -652,11 +675,23 @@ def test_apim_attributes_admitted_subscriptions_to_their_registered_organization
         ("x-department-name", "departmentName", "DepartmentName"),
     ):
         assert f'state["{field}"] = (string)row["{column}"] ?? "unattributed";' in state
-        assert headers[header] == (
-            '@((bool)context.Variables["hasEmployeeToken"] ? '
-            f'context.Request.Headers.GetValueOrDefault("{header}", "unattributed") : '
-            f'(string)((JObject)context.Variables["applicationMapState"])["{field}"])'
-        )
+        if header.endswith("-id"):
+            expected = (
+                '@((bool)context.Variables["hasEmployeeToken"] ? '
+                f'context.Request.Headers.GetValueOrDefault("{header}", "unattributed") : '
+                f'(string)((JObject)context.Variables["applicationMapState"])["{field}"])'
+            )
+        else:
+            expected = (
+                '@{\n'
+                '                var value = (bool)context.Variables["hasEmployeeToken"] ? '
+                f'context.Request.Headers.GetValueOrDefault("{header}", "unattributed") : '
+                f'(string)((JObject)context.Variables["applicationMapState"])["{field}"];\n'
+                '                return value.Any(character => character < 32 || character > 126) '
+                '? Uri.EscapeDataString(value) : value;\n'
+                '              }'
+            )
+        assert headers[header] == expected
     # Telemetry snapshots these headers later, so a client-supplied value never reaches it.
     assert policy.index('name="applicationLedgerPartition"') < policy.index(
         'name="telemetryOrganizationId"'

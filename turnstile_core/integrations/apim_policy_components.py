@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import quote
 from uuid import UUID
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
@@ -18,6 +19,12 @@ IMAGE_POLICY_VERSION = 2
 IMAGE_CONDITION = '@((bool)context.Variables["isImagesOperation"])'
 TEXT_CONDITION = '@(!(bool)context.Variables["isImagesOperation"])'
 POOL_RUNTIME_HEADER = "x-turnstile-pool-runtime"
+OBSERVER_DISPLAY_ENCODING_HEADER = "x-turnstile-display-metadata-encoding"
+OBSERVER_DISPLAY_HEADERS = frozenset({
+    "x-org-name", "x-department-name", "x-project-name", "x-agent-name",
+    "x-user-name", "x-hive-workflow", "x-hive-model", "x-hive-runtime",
+    "x-request-source",
+})
 _TOKENS = re.compile(
     r'//[^\r\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"|'
     r"'(?:\\.|[^'\\])*'|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[^\s]",
@@ -36,6 +43,14 @@ NATIVE_STREAM_REQUEST = '''@{ try {
     var body = context.Request.Body.As<JObject>(preserveContent: true);
     return body?["stream"]?.Type == JTokenType.Boolean && (bool)body["stream"];
 } catch { return false; } }'''
+
+
+def observer_display_header_value(name: str, value: str) -> str:
+    if name not in OBSERVER_DISPLAY_HEADERS:
+        return value
+    if value.startswith("@(") and value.endswith(")"):
+        return "@(Uri.EscapeDataString(" + value[2:-1] + "))"
+    return quote(value, safe="")
 
 
 def validate_native_stream_policy(source: str, operation_id: str) -> str:
