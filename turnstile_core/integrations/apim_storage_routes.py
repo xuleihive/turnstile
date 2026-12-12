@@ -2657,6 +2657,57 @@ def upgrade_fixed_program_parent(
     for index, node in enumerate(expected_branch):
         if node.tag == "set-header" and node.get("name") in attribution_headers:
             actual_branch.insert(index, deepcopy(node))
+    agent_headers = [
+        [node for node in policy.iter("set-header")
+         if node.get("name") == "x-agent-name" and "applicationName" in node.findtext("value", "")]
+        for policy in (root, outcome_template)
+    ]
+    if [len(nodes) for nodes in agent_headers] != [1, 1]:
+        raise PolicyCompilationError("Fixed program upgrade agent attribution header is ambiguous")
+    actual_value, expected_value = (
+        nodes[0].find("value") for nodes in agent_headers
+    )
+    if actual_value is None or expected_value is None:
+        raise PolicyCompilationError("Fixed program upgrade agent attribution value is missing")
+    actual_value.text = expected_value.text
+    source_headers = [
+        [node for node in policy.iter("set-header")
+         if node.get("name") == "x-request-source" and node.get("exists-action") == "skip"]
+        for policy in (root, outcome_template)
+    ]
+    if [len(nodes) for nodes in source_headers] != [1, 1]:
+        raise PolicyCompilationError("Fixed program upgrade request source header is ambiguous")
+    actual_source, expected_source = (nodes[0].find("value") for nodes in source_headers)
+    if actual_source is None or expected_source is None:
+        raise PolicyCompilationError("Fixed program upgrade request source value is missing")
+    actual_source.text = expected_source.text
+    source_snapshots = [
+        policy.findall(".//set-variable[@name='subscriptionRequestSource']")
+        for policy in (root, outcome_template)
+    ]
+    if len(source_snapshots[1]) != 1 or len(source_snapshots[0]) > 1:
+        raise PolicyCompilationError("Fixed program upgrade subscription source snapshot is ambiguous")
+    if source_snapshots[1][0].get("value") is None:
+        raise PolicyCompilationError("Fixed program upgrade subscription source snapshot is missing")
+    source_parent = parents[source_headers[0][0]]
+    if source_snapshots[0]:
+        source_snapshot = source_snapshots[0][0]
+        if parents[source_snapshot] is not source_parent or source_snapshot.get("value") is None:
+            raise PolicyCompilationError("Fixed program upgrade subscription source snapshot is invalid")
+        source_parent.remove(source_snapshot)
+    source_parent.insert(
+        list(source_parent).index(source_headers[0][0]), deepcopy(source_snapshots[1][0]),
+    )
+    for name in (
+        "telemetryOrganization", "telemetryDepartment", "telemetryAgent", "telemetryRequestSource",
+    ):
+        actual_snapshots = inbound.findall(f"set-variable[@name='{name}']")
+        expected_snapshots = outcome_template.findall(f"./inbound/set-variable[@name='{name}']")
+        if len(actual_snapshots) != 1 or len(expected_snapshots) != 1:
+            raise PolicyCompilationError(f"Fixed program upgrade metadata snapshot is ambiguous: {name}")
+        if actual_snapshots[0].get("value") is None or expected_snapshots[0].get("value") is None:
+            raise PolicyCompilationError(f"Fixed program upgrade metadata snapshot is missing: {name}")
+        actual_snapshots[0].set("value", expected_snapshots[0].attrib["value"])
     for marker, subject in (
         ('"modelAdmission"', "model"), ('"applicationDenialReason"', "application"),
     ):
@@ -2672,6 +2723,23 @@ def upgrade_fixed_program_parent(
         expected_response = expected_denial.find("return-response")
         assert denial_response is not None and expected_response is not None
         actual_denial[list(actual_denial).index(denial_response)] = deepcopy(expected_response)
+        if subject == "application":
+            actual_events = actual_denial.findall("log-to-eventhub")
+            expected_events = expected_denial.findall("log-to-eventhub")
+            if len(actual_events) != 1 or len(expected_events) != 1:
+                raise PolicyCompilationError("Fixed program upgrade application denial event is ambiguous")
+            actual_events[0].text = expected_events[0].text
+    # These employee denial events belong to the verified ledgerState control flow.
+    for marker in ('"model_not_assigned"', '"budgetDenialReason"'):
+        employee_events = [
+            [event for event in policy.findall("./inbound//log-to-eventhub")
+             if marker in expression_tokens(event.text or "")
+             and "JProperty" in expression_tokens(event.text or "")]
+            for policy in (root, outcome_template)
+        ]
+        if [len(events) for events in employee_events] != [1, 1]:
+            raise PolicyCompilationError("Fixed program upgrade employee denial event is ambiguous")
+        employee_events[0][0].text = employee_events[1][0].text
     for node, expected_node in zip(usage_nodes, expected_usage, strict=True):
         node.set("value", expected_node.attrib["value"])
         if "stream_usage_breakdown_unavailable" in node.get("value", ""):

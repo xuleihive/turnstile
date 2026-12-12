@@ -136,6 +136,23 @@ def access_row(**overrides: object) -> dict[str, object]:
     return row
 
 
+@pytest.mark.parametrize("encoded", [False, True])
+def test_observer_display_metadata_decodes_only_marked_utf8(encoded: bool) -> None:
+    names = {
+        field: "研发%20团队" if encoded else "Literal%20Name"
+        for field in ("organization", "department", "project", "agent", "user",
+                      "workflow", "model", "runtime", "request_source")
+    }
+    fields = {field: quote(value, safe="") if encoded else value
+              for field, value in names.items()}
+    if encoded:
+        fields["display_metadata_encoding"] = "percent-v1"
+    event = load_shipper().normalize_access_row(access_row(**fields))
+    assert event is not None
+    assert {field: event[field] for field in names} == names
+    assert event["team"] == names["department"]
+
+
 def execution_row(**overrides: object) -> dict[str, object]:
     receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=2000)
     attempt = receipt.identity

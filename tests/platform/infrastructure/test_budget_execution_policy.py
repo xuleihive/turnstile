@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Event
 from typing import Any, cast
 from unittest.mock import Mock, patch
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from uuid import UUID
 from xml.etree import ElementTree as ET
 
@@ -52,7 +52,7 @@ from turnstile_core.integrations import apim_model_availability as availability
 from turnstile_core.integrations import apim_storage_routes as storage_routes
 from turnstile_core.integrations import budget_completion as completion_client
 from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
-from turnstile_core.integrations.apim_policy_components import parse_policy
+from turnstile_core.integrations.apim_policy_components import expression_token_spans, parse_policy
 from turnstile_core.integrations.client_gateway_policy import (
     GATEWAY_USER_BODY,
     GATEWAY_USER_GRANT_ALLOWED,
@@ -166,7 +166,7 @@ sealed class Request {
     public Uri OriginalUrl = new Uri("https://unit.azure-api.net/turnstile/chat/completions");
 }
 sealed class Operation { public string Id; }
-sealed class Subscription { public string Id; }
+sealed class Subscription { public string Id; public string Name; }
 sealed class Api {
   public string Id = "unit-turnstile"; public string Revision = "candidate";
   public string Path = "turnstile";
@@ -209,7 +209,10 @@ sealed class Context {
             new JProperty("body", (string)source["response"] ?? "{}")));
     Operation = new Operation { Id = (string)source["operation"] ?? "responses" };
     Subscription = (bool?)source["subscription"] == true
-      ? new Subscription { Id = (string)source["subscription_id"] ?? "unit-subscription" } : null;
+      ? new Subscription {
+          Id = (string)source["subscription_id"] ?? "unit-subscription",
+          Name = (string)source["subscription_name"] ?? "Unit subscription"
+        } : null;
     if (source["headers"] is JObject) {
       foreach (var item in ((JObject)source["headers"]).Properties()) {
         Request.Headers[item.Name] = (string)item.Value;
@@ -354,6 +357,93 @@ def application_attribution_expressions() -> dict[str, str]:
         if "applicationMapState" in node.findtext("value", "")
         and node.get("name") in {"x-org-id", "x-org-name", "x-department-id", "x-department-name"}
     }
+
+
+def usage_name_expressions(event: str) -> dict[str, str]:
+    names = {"organization", "department", "team", "agent", "request_source"}
+    spans = expression_token_spans(event)
+    result = {}
+    for index in range(len(spans) - 5):
+        if [token for token, _, _ in spans[index:index + 3]] != ["new", "JProperty", "("]:
+            continue
+        name = spans[index + 3][0].strip('"')
+        if name not in names or spans[index + 4][0] != ",":
+            continue
+        closing, depth = index + 5, 1
+        while closing < len(spans):
+            if spans[closing][0] == "(":
+                depth += 1
+            elif spans[closing][0] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            closing += 1
+        assert depth == 0 and name not in result
+        value = event[spans[index + 5][1]:spans[closing][1]]
+        result[name] = f"@({value})"
+    return result
+
+
+def application_name_expressions() -> dict[str, str]:
+    source = (ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    root = parse_policy(compiler.compose_budget_execution_parent(source, source, enabled=True))
+    result = {
+        node.attrib["name"]: node.findtext("value", "")
+        for node in root.iter("set-header")
+        if "applicationMapState" in node.findtext("value", "")
+        and node.get("name") in {"x-org-name", "x-department-name", "x-agent-name"}
+        or node.get("name") == "x-request-source" and node.get("exists-action") == "skip"
+    }
+    result.update({
+        node.attrib["name"]: node.attrib["value"]
+        for node in root.iter("set-variable")
+        if node.get("name") in {
+            "telemetryOrganization", "telemetryDepartment", "telemetryAgent",
+            "telemetryRequestSource", "subscriptionRequestSource",
+        }
+    })
+    response = next(node for node in root.iter("return-response")
+                    if node.find("set-header[@name='x-application-budget-remaining-tokens']")
+                    is not None)
+    owner = next(node for node in root.iter() if response in list(node))
+    event = owner.find("log-to-eventhub")
+    assert event is not None
+    result.update({f"denial.{name}": value
+                   for name, value in usage_name_expressions(event.text or "").items()})
+    return result
+
+
+def router_decision_name_expressions() -> dict[str, str]:
+    from turnstile_core.integrations.apim_router_global_policy import (
+        build_router_global_service_policy,
+    )
+
+    root = parse_policy(build_router_global_service_policy(
+        "<policies><inbound></inbound><outbound></outbound></policies>",
+        ledger_table_endpoint="https://unitstore.table.core.windows.net",
+        ledger_table_name="Ledger", api_id="unit-turnstile",
+    ))
+    events = [value for node in root.iter() for value in (
+        *node.attrib.values(), node.text or "",
+    ) if 'new JProperty("workflow",' in value and '"model-router-decision"' in value]
+    assert events
+    result = {}
+    for index, event in enumerate(events):
+        fields = usage_name_expressions(event)
+        assert set(fields) == {"organization", "department", "team", "agent", "request_source"}
+        result.update({f"{index}.{name}": value for name, value in fields.items()})
+    return result
+
+
+def observer_name_expressions() -> dict[str, str]:
+    inbound = ET.Element("inbound")
+    storage_routes.observer_headers(inbound)
+    names = {
+        "x-org-name", "x-department-name", "x-project-name", "x-agent-name", "x-user-name",
+        "x-hive-workflow", "x-hive-model", "x-hive-runtime", "x-request-source",
+    }
+    return {node.attrib["name"]: node.findtext("value", "")
+            for node in inbound.findall("set-header") if node.get("name") in names}
 
 
 def native_router_expressions(*, personal: bool = False) -> dict[str, str]:
@@ -2345,6 +2435,9 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     }
     expressions.update(application_tpm_expressions().values())
     expressions.update(application_attribution_expressions().values())
+    expressions.update(application_name_expressions().values())
+    expressions.update(router_decision_name_expressions().values())
+    expressions.update(observer_name_expressions().values())
     expressions.update(native_router_expressions().values())
     expressions.update(native_router_expressions(personal=True).values())
     expressions.update(policy_compaction_expressions())
@@ -3022,6 +3115,123 @@ def test_application_traffic_keeps_validated_person_organization(
     } for expression in expressions.values()])
     assert dict(zip(expressions, values, strict=True)) == (
         person_headers if person else dict(zip(person_headers, registered.values(), strict=True))
+    )
+
+
+@pytest.mark.parametrize("unicode_names", [False, True])
+@pytest.mark.parametrize("scenario", ["execution_snapshot", "application_denial"])
+def test_application_names_keep_utf8_when_admission_is_not_ok(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    unicode_names: bool, scenario: str,
+) -> None:
+    expressions = application_name_expressions()
+    names = (["研发集团", "核心研发部", "代理助手%20", "应用订阅"]
+             if unicode_names else
+             ["Research 50%", "Core ~", "Agent%20literal", "Subscription%20literal"])
+    registered = {
+        "status": "ok", "applicationType": "agent", "applicationName": names[2],
+        "organizationName": names[0], "departmentName": names[1],
+    }
+    variables: dict[str, Any] = {
+        "hasEmployeeToken": False, "applicationAdmission": "ok",
+        "applicationMapState": registered,
+    }
+    case = {"body": "{}", "subscription": True, "subscription_name": names[3]}
+    if "subscriptionRequestSource" in expressions:
+        variables["subscriptionRequestSource"] = run_cases(compiled_expressions, tmp_path, [{
+            **case, "expression": expression_id(expressions["subscriptionRequestSource"]),
+            "headers": {}, "variables": variables,
+        }])[0]
+    expected_headers = dict(zip(
+        ["x-org-name", "x-department-name", "x-agent-name", "x-request-source"],
+        names, strict=True,
+    ))
+    headers = dict(zip(expected_headers, run_cases(compiled_expressions, tmp_path, [{
+        **case, "expression": expression_id(expressions[name]),
+        "headers": {}, "variables": variables,
+    } for name in expected_headers]), strict=True))
+    for name, value in headers.items():
+        assert isinstance(value, str)
+        assert all(32 <= ord(character) <= 126 for character in value), (name, value)
+        if unicode_names:
+            assert unquote(value) == expected_headers[name]
+        else:
+            assert value == expected_headers[name]
+    variables["applicationAdmission"] = (
+        "application_budget_unconfigured" if scenario == "execution_snapshot"
+        else "application_budget_exhausted"
+    )
+    assert variables["applicationAdmission"] != "ok"
+    expected = ({
+        "telemetryOrganization": names[0], "telemetryDepartment": names[1],
+        "telemetryAgent": names[2], "telemetryRequestSource": names[3],
+    } if scenario == "execution_snapshot" else {
+        "denial.organization": names[0], "denial.department": names[1],
+        "denial.team": names[1], "denial.agent": names[2], "denial.request_source": names[3],
+    })
+    actual = run_cases(compiled_expressions, tmp_path, [{
+        **case, "expression": expression_id(expressions[name]),
+        "headers": headers, "variables": variables,
+    } for name in expected])
+    assert dict(zip(expected, actual, strict=True)) == expected
+
+
+def test_router_decision_usage_uses_original_name_snapshots(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    expressions = router_decision_name_expressions()
+    expected = {
+        "organization": "研发集团", "department": "核心研发部", "team": "核心研发部",
+        "agent": "代理助手", "request_source": "应用订阅",
+    }
+    headers = {
+        "x-org-name": "%E7%A0%94%E5%8F%91%E9%9B%86%E5%9B%A2",
+        "x-department-name": "%E6%A0%B8%E5%BF%83%E7%A0%94%E5%8F%91%E9%83%A8",
+        "x-agent-name": "%E4%BB%A3%E7%90%86%E5%8A%A9%E6%89%8B",
+        "x-request-source": "%E5%BA%94%E7%94%A8%E8%AE%A2%E9%98%85",
+    }
+    values = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(expression), "headers": headers,
+        "variables": {
+            "telemetryOrganization": expected["organization"],
+            "telemetryDepartment": expected["department"],
+            "telemetryAgent": expected["agent"],
+            "telemetryRequestSource": expected["request_source"],
+        },
+    } for expression in expressions.values()])
+    assert values == [expected[name.split(".", 1)[1]] for name in expressions]
+
+
+def test_observer_name_headers_transport_raw_snapshots_as_ascii(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    expressions = observer_name_expressions()
+    variables = {
+        "telemetryOrganization": "研发集团%20", "telemetryDepartment": "核心研发部",
+        "telemetryProject": "项目 ~", "telemetryAgent": "代理助手", "telemetryUser": "员工",
+        "telemetryWorkflow": "工作流", "telemetryModel": "模型", "selectedRuntimeName": "运行时",
+        "telemetryRequestSource": "应用订阅",
+    }
+    header_variables = {
+        "x-org-name": "telemetryOrganization", "x-department-name": "telemetryDepartment",
+        "x-project-name": "telemetryProject", "x-agent-name": "telemetryAgent",
+        "x-user-name": "telemetryUser", "x-hive-workflow": "telemetryWorkflow",
+        "x-hive-model": "telemetryModel", "x-hive-runtime": "selectedRuntimeName",
+        "x-request-source": "telemetryRequestSource",
+    }
+    assert set(expressions) == set(header_variables)
+    expected = {header: variables[variable] for header, variable in header_variables.items()}
+    actual = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(expression), "variables": variables,
+    } for expression in expressions.values()])
+    for name, value in zip(expressions, actual, strict=True):
+        assert isinstance(value, str)
+        assert all(32 <= ord(character) <= 126 for character in value), (name, value)
+        assert unquote(value) == expected[name]
+    inbound = ET.Element("inbound")
+    storage_routes.observer_headers(inbound)
+    assert inbound.findtext("set-header[@name='x-turnstile-display-metadata-encoding']/value") == (
+        "percent-v1"
     )
 
 

@@ -616,6 +616,118 @@ def test_program_refresh_adopts_router_header_encoding_from_9f6d772(
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
+    tier: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from turnstile_core.integrations import apim_router_global_policy as router_policy
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_policy_components import component_digest
+    from turnstile_core.integrations.apim_storage_routes import (
+        refresh_fixed_budget_execution_policy,
+        upgrade_fixed_pool_program,
+    )
+
+    plan = onboarding_plan(service_tier=tier)
+    capability = self_hosted_gateway_capability_for_tier(plan.service_tier)
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    legacy = parse_policy(template)
+    for node in legacy.iter("set-header"):
+        name, value = node.get("name"), node.find("value")
+        if value is None:
+            continue
+        if name == "x-request-source" and node.get("exists-action") == "skip":
+            value.text = '@(context.Subscription.Name ?? "apim-subscription")'
+        elif name == "x-agent-name" and "applicationMapState" in (value.text or ""):
+            value.text = (
+                '@((string)((JObject)context.Variables["applicationMapState"])["applicationName"])'
+            )
+        elif name in {"x-org-name", "x-department-name"} and "applicationMapState" in (
+            value.text or ""
+        ):
+            field = "organizationName" if name == "x-org-name" else "departmentName"
+            value.text = (
+                '@((bool)context.Variables["hasEmployeeToken"] ? '
+                f'context.Request.Headers.GetValueOrDefault("{name}", "unattributed") : '
+                f'(string)((JObject)context.Variables["applicationMapState"])["{field}"])'
+            )
+    snapshots = {
+        "telemetryOrganization": "x-org-name", "telemetryDepartment": "x-department-name",
+        "telemetryAgent": "x-agent-name", "telemetryRequestSource": "x-request-source",
+    }
+    for name, header in snapshots.items():
+        base_snapshot = legacy.find(f"./inbound/set-variable[@name='{name}']")
+        assert base_snapshot is not None
+        base_snapshot.set(
+            "value", f'@(context.Request.Headers.GetValueOrDefault("{header}", "unattributed"))',
+        )
+    parents = {child: owner for owner in legacy.iter() for child in owner}
+    for node in list(legacy.iter("set-variable")):
+        if node.get("name") == "subscriptionRequestSource":
+            parents[node].remove(node)
+    fields = {
+        "organization": "x-org-name", "department": "x-department-name",
+        "team": "x-department-name", "agent": "x-agent-name", "request_source": "x-request-source",
+    }
+    for event in legacy.findall("./inbound//log-to-eventhub"):
+        application = "applicationDenialReason" in (event.text or "")
+        lines = []
+        for line in (event.text or "").splitlines():
+            matched = re.match(r'(\s*)new JProperty\("([^"]+)", .+\),$', line)
+            if matched and matched[2] in fields and (
+                application or matched[2] == "request_source"
+            ):
+                line = (matched[1] + f'new JProperty("{matched[2]}", '
+                        f'context.Request.Headers.GetValueOrDefault("{fields[matched[2]]}", '
+                        '"unattributed")),')
+            lines.append(line)
+        event.text = "\n".join(lines)
+    assert component_digest(legacy) == (
+        "b91dad7c8df97c80eb8f84f1b7f6c18def90deda834ec45d935d45766db63c28"
+    )
+    with monkeypatch.context() as previous:
+        engine = router_policy._INBOUND_ROUTER_ENGINE_XML
+        for name, header in fields.items():
+            snapshot = "telemetry" + {
+                "organization": "Organization", "department": "Department",
+                "team": "Department", "agent": "Agent", "request_source": "RequestSource",
+            }[name]
+            engine = engine.replace(
+                'context.Variables.GetValueOrDefault&lt;string&gt;'
+                f'(&quot;{snapshot}&quot;, context.Request.Headers.GetValueOrDefault'
+                f'(&quot;{header}&quot;, &quot;&quot;))',
+                f'context.Request.Headers.GetValueOrDefault(&quot;{header}&quot;, &quot;&quot;)',
+            )
+        previous.setattr(router_policy, "_INBOUND_ROUTER_ENGINE_XML", engine)
+        installed = render_onboarding_fixed_program(
+            plan.request, onboarding_configuration(), serialize_policy(legacy),
+            self_hosted_gateway=capability,
+        )
+    current = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template, self_hosted_gateway=capability,
+    )
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+
+    def refresh(program: FixedRouteProgram) -> FixedRouteProgram:
+        return upgrade_fixed_pool_program(
+            refresh_fixed_budget_execution_policy(
+                program.parent_policy, program.binding, canonical,
+            ), program.binding,
+        )
+
+    refreshed = refresh(installed)
+    again = refresh(refreshed)
+    assert installed.parent_policy != current.parent_policy
+    assert component_digest(parse_policy(refreshed.parent_policy)) == component_digest(
+        parse_policy(current.parent_policy),
+    )
+    assert refreshed.operation_policies == current.operation_policies
+    assert again.parent_policy == refreshed.parent_policy
+    assert again.operation_policies == refreshed.operation_policies
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
 def test_program_refresh_adopts_the_current_responses_cache_write_usage(
     tier: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

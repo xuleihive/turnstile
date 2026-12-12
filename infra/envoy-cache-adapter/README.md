@@ -27,6 +27,10 @@ Event Hub records the deployment that actually served the request without exposi
 internal header upstream.
 The observer handles OpenAI-compatible SSE, native Anthropic Messages SSE, and
 synchronous JSON usage returned by buffered providers such as Bedrock.
+APIM percent-encodes display metadata under
+`x-turnstile-display-metadata-encoding: percent-v1`; the adapter removes this header
+and decodes marked names once before emitting usage. Unmarked legacy metadata is
+preserved. Update the gateway policies and Observer image together for this contract.
 
 The dedicated App Service Plan defaults to one `P0v3` worker. Use
 `appServicePlanSkuName` and `appServicePlanWorkerCount` to select a larger Premium v3
