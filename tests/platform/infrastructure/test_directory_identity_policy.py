@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from xml.etree import ElementTree as ET
+
 import pytest
 
 from tests.support.paths import REPOSITORY_ROOT
@@ -70,6 +72,16 @@ def test_directory_lookup_preserves_base_and_runs_after_signature_before_reserva
     }
     status = block.find(".//set-variable[@name='directoryIdentityStatus']")
     assert status is not None and "ExpiresAt" in status.get("value", "")
+    for header, field in (
+        ("x-user-name", "UserName"), ("x-org-name", "OrganizationName"),
+        ("x-department-name", "DepartmentName"),
+    ):
+        assert block.findtext(f".//set-header[@name='{header}']/value") == (
+            '@{ var value = (string)JObject.Parse((string)context.Variables'
+            f'["directoryIdentityJson"])["{field}"]; '
+            'return value.Any(character => character < 32 || character > 126) '
+            '? Uri.EscapeDataString(value) : value; }'
+        )
 
 
 def test_missing_disabled_and_unavailable_are_fail_closed_without_legacy_fallback() -> None:
@@ -86,8 +98,11 @@ def test_missing_disabled_and_unavailable_are_fail_closed_without_legacy_fallbac
 
 
 @pytest.mark.parametrize("change", ["disabled", "url", "position", "version"])
-def test_identity_policy_drift_is_rejected(change: str) -> None:
+@pytest.mark.parametrize("legacy_names", [False, True])
+def test_identity_policy_drift_is_rejected(change: str, legacy_names: bool) -> None:
     root = parse_policy(composed())
+    if legacy_names:
+        restore_legacy_directory_headers(root)
     if change == "version":
         marker = root.find("./inbound/set-variable[@name='directoryIdentityPolicyVersion']")
         assert marker is not None
@@ -113,6 +128,31 @@ def test_identity_policy_drift_is_rejected(change: str) -> None:
             status.set("value", status.get("value", "").replace('return "disabled"', 'return "ok"'))
     with pytest.raises(PolicyCompilationError):
         validate_parent_policy(serialize_policy(root), BASE)
+
+
+def restore_legacy_directory_headers(root: ET.Element) -> None:
+    for header, field in (
+        ("x-user-name", "UserName"), ("x-org-name", "OrganizationName"),
+        ("x-department-name", "DepartmentName"),
+    ):
+        matches = [
+            node for node in root.findall(f".//set-header[@name='{header}']")
+            if "directoryIdentityJson" in node.findtext("value", "")
+        ]
+        assert len(matches) == 1
+        value = matches[0].find("value")
+        assert value is not None
+        value.text = (
+            '@((string)JObject.Parse((string)context.Variables'
+            f'["directoryIdentityJson"])["{field}"])'
+        )
+
+
+def test_legacy_directory_name_headers_remain_fully_verified() -> None:
+    root = parse_policy(composed())
+    restore_legacy_directory_headers(root)
+    restored = strip_validated_directory_identity_policy(serialize_policy(root))
+    assert component_digest(parse_policy(restored)) == component_digest(parse_policy(BASE))
 
 
 def test_directory_upgrade_requires_exact_existing_ledger_target() -> None:

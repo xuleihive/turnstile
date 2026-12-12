@@ -359,8 +359,9 @@ def application_attribution_expressions() -> dict[str, str]:
     }
 
 
-def usage_name_expressions(event: str) -> dict[str, str]:
-    names = {"organization", "department", "team", "agent", "request_source"}
+def usage_name_expressions(event: str, names: set[str] | None = None) -> dict[str, str]:
+    if names is None:
+        names = {"organization", "department", "team", "agent", "request_source"}
     spans = expression_token_spans(event)
     result = {}
     for index in range(len(spans) - 5):
@@ -2399,6 +2400,118 @@ def delegated_identity_policy() -> ET.Element:
     ))
 
 
+def directory_name_expressions() -> dict[str, str]:
+    from turnstile_core.integrations.apim_directory_policy import compose_directory_identity_policy
+
+    root = parse_policy(compose_directory_identity_policy(
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+        cloud="public", endpoint="__LEDGER_TABLE_ENDPOINT__", table="__LEDGER_TABLE_NAME__",
+    ))
+    names = {"x-user-name": "user", "x-org-name": "organization",
+             "x-department-name": "department"}
+    result = {
+        "header." + names[node.attrib["name"]]: node.findtext("value", "")
+        for node in root.iter("set-header")
+        if node.get("name") in names and "directoryIdentityJson" in node.findtext("value", "")
+    }
+    for name, variable in (
+        ("user", "telemetryUser"), ("organization", "telemetryOrganization"),
+        ("department", "telemetryDepartment"),
+    ):
+        snapshot = root.find(f"./inbound/set-variable[@name='{variable}']")
+        assert snapshot is not None
+        result["snapshot." + name] = snapshot.attrib["value"]
+    employee = root.find("./inbound/choose/when/validate-azure-ad-token/..")
+    assert employee is not None
+    for index, event in enumerate(employee.iter("log-to-eventhub")):
+        for name, value in usage_name_expressions(
+            event.text or "", {"user", "organization", "department", "team"},
+        ).items():
+            result[f"denial{index}.{name}"] = value
+    assert sum(name.startswith("denial") for name in result) == 8
+    return result
+
+
+@pytest.mark.parametrize("unicode_names", [False, True])
+def test_directory_names_keep_utf8_in_snapshots_and_denials(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, unicode_names: bool,
+) -> None:
+    names = ({"user": "张三", "organization": "研发集团%20", "department": "核心研发部"}
+             if unicode_names else
+             {"user": "User%20", "organization": "Org%20", "department": "Dept%20"})
+    names["team"] = names["department"]
+    headers = {
+        header: quote(names[name], safe="") if unicode_names else names[name]
+        for header, name in (
+            ("x-user-name", "user"), ("x-org-name", "organization"),
+            ("x-department-name", "department"),
+        )
+    }
+    expressions = directory_name_expressions()
+    values = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "headers": headers, "variables": {
+            "hasEmployeeToken": True, "directoryIdentityStatus": "ok",
+            "directoryIdentityJson": json.dumps({
+                "UserName": names["user"], "OrganizationName": names["organization"],
+                "DepartmentName": names["department"],
+            }, ensure_ascii=False),
+        }, "expression": expression_id(expression),
+    } for expression in expressions.values()])
+    for key, value in zip(expressions, values, strict=True):
+        expected = names[key.split(".", 1)[1]]
+        if key.startswith("header."):
+            assert isinstance(value, str) and all(32 <= ord(char) <= 126 for char in value)
+            assert value == (quote(expected, safe="") if unicode_names else expected)
+        else:
+            assert value == expected
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_gateway_names_preserve_parent_mapping_without_authorization(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, allowed: bool,
+) -> None:
+    root = direct_identity_policy()
+    claims = {"user_name": "张三", "organization_name": "授权公司", "department_name": "授权部门"}
+    names = {
+        "telemetryUser": "legacy-user%20", "telemetryOrganization": "登记公司%20",
+        "telemetryDepartment": "登记部门",
+    }
+    expressions = {}
+    for name in names:
+        snapshot = root.find(f"./inbound/set-variable[@name='{name}']")
+        assert snapshot is not None
+        expressions[name] = snapshot.attrib["value"]
+    results = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "headers": {
+            "x-user-name": names["telemetryUser"],
+            "x-org-name": quote(names["telemetryOrganization"], safe=""),
+            "x-department-name": quote(names["telemetryDepartment"], safe=""),
+        }, "variables": {
+            "hasEmployeeToken": False, "gatewayUserGrantAllowed": allowed,
+            "budgetDelegationToken": claims, "applicationMapState": {
+                "status": "ok", "organizationName": names["telemetryOrganization"],
+                "departmentName": names["telemetryDepartment"],
+            },
+        }, "expression": expression_id(expression),
+    } for expression in expressions.values()])
+    assert results == (list(claims.values()) if allowed else list(names.values()))
+    if allowed:
+        denials = {name: value for name, value in directory_name_expressions().items()
+                   if name.startswith("denial")}
+        results = run_cases(compiled_expressions, tmp_path, [{
+            "body": "{}", "headers": {
+                "x-user-name": quote(claims["user_name"], safe=""),
+                "x-org-name": quote(claims["organization_name"], safe=""),
+                "x-department-name": quote(claims["department_name"], safe=""),
+            }, "variables": {
+                "gatewayUserGrantAllowed": True, "budgetDelegationToken": claims,
+            }, "expression": expression_id(expression),
+        } for expression in denials.values()])
+        expected = {"user": claims["user_name"], "organization": claims["organization_name"],
+                    "department": claims["department_name"], "team": claims["department_name"]}
+        assert results == [expected[name.split(".", 1)[1]] for name in denials]
+
+
 def observer_identity_policy() -> ET.Element:
     root = ET.Element("inbound")
     storage_routes.observer_headers(root)
@@ -2438,6 +2551,7 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     expressions.update(application_name_expressions().values())
     expressions.update(router_decision_name_expressions().values())
     expressions.update(observer_name_expressions().values())
+    expressions.update(directory_name_expressions().values())
     expressions.update(native_router_expressions().values())
     expressions.update(native_router_expressions(personal=True).values())
     expressions.update(policy_compaction_expressions())

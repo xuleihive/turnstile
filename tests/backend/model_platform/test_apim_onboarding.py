@@ -355,12 +355,17 @@ def test_program_refresh_adopts_the_current_model_assignment_denial(tier: str) -
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
 @pytest.mark.parametrize("personal_router", [False, True])
+@pytest.mark.parametrize("unicode_names", [False, True])
 def test_program_refresh_adopts_scoped_user_gateway_authorization(
-    monkeypatch: pytest.MonkeyPatch, tier: str, personal_router: bool,
+    monkeypatch: pytest.MonkeyPatch, tier: str, personal_router: bool, unicode_names: bool,
 ) -> None:
     from turnstile_core.integrations.apim_model_availability import compose_availability_parent
     from turnstile_core.integrations.apim_onboarding_policy import _render_onboarding_parent
-    from turnstile_core.integrations.apim_policy_components import component_digest
+    from turnstile_core.integrations.apim_policy_components import (
+        component_digest,
+        expression_tokens,
+        serialize_policy,
+    )
     from turnstile_core.integrations.apim_storage_routes import (
         compile_fixed_route_program,
         refresh_fixed_budget_execution_policy,
@@ -373,6 +378,15 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
 
     plan = onboarding_plan(service_tier=tier)
     template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    if unicode_names:
+        root = parse_policy(template)
+        for name in ("telemetryUser", "telemetryOrganization", "telemetryDepartment"):
+            snapshot = root.find(f"./inbound/set-variable[@name='{name}']")
+            assert snapshot is not None
+            snapshot.set("value", snapshot.attrib["value"].replace(
+                '"unattributed"', '"登记中文原名%20"',
+            ))
+        template = serialize_policy(root)
     configuration = onboarding_configuration()
     installed = render_onboarding_fixed_program(
         plan.request, configuration, template,
@@ -400,8 +414,17 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
         _render_onboarding_parent(plan.request, configuration, canonical), installed.binding,
         canonical_parent=canonical, initial_installation=False,
     )
-    unused_base, trust = split_verified_gateway_user_policy(fresh.parent_policy)
+    restored_base, trust = split_verified_gateway_user_policy(fresh.parent_policy)
     assert trust is not None and trust["gateway_profile_id"] == plan.request.gateway_profile_id
+    for name in ("telemetryUser", "telemetryOrganization", "telemetryDepartment"):
+        expected = parse_policy(canonical_base).find(f"./inbound/set-variable[@name='{name}']")
+        restored = parse_policy(restored_base).find(f"./inbound/set-variable[@name='{name}']")
+        assert expected is not None and restored is not None
+        assert expression_tokens(restored.attrib["value"]) == expression_tokens(
+            expected.attrib["value"],
+        )
+        if unicode_names:
+            assert "登记中文原名%20" in restored.attrib["value"]
     compiled = parse_policy(fresh.parent_policy)
     inbound = compiled.find("inbound")
     assert inbound is not None
@@ -651,6 +674,7 @@ def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
                 f'(string)((JObject)context.Variables["applicationMapState"])["{field}"])'
             )
     snapshots = {
+        "telemetryUser": "x-user-name",
         "telemetryOrganization": "x-org-name", "telemetryDepartment": "x-department-name",
         "telemetryAgent": "x-agent-name", "telemetryRequestSource": "x-request-source",
     }
@@ -668,16 +692,14 @@ def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
         "organization": "x-org-name", "department": "x-department-name",
         "team": "x-department-name", "agent": "x-agent-name", "request_source": "x-request-source",
     }
+    event_fields = {**fields, "user": "x-user-name"}
     for event in legacy.findall("./inbound//log-to-eventhub"):
-        application = "applicationDenialReason" in (event.text or "")
         lines = []
         for line in (event.text or "").splitlines():
             matched = re.match(r'(\s*)new JProperty\("([^"]+)", .+\),$', line)
-            if matched and matched[2] in fields and (
-                application or matched[2] == "request_source"
-            ):
+            if matched and matched[2] in event_fields:
                 line = (matched[1] + f'new JProperty("{matched[2]}", '
-                        f'context.Request.Headers.GetValueOrDefault("{fields[matched[2]]}", '
+                        f'context.Request.Headers.GetValueOrDefault("{event_fields[matched[2]]}", '
                         '"unattributed")),')
             lines.append(line)
         event.text = "\n".join(lines)

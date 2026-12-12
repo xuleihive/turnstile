@@ -33,7 +33,7 @@ _NAME_SNAPSHOTS = {
 }
 
 
-def _name_snapshot(header: str, delegated_metadata: bool = False) -> str:
+def _legacy_name_snapshot(header: str, delegated_metadata: bool = False) -> str:
     claim = _IDENTITY_HEADERS[header]
     fallback = f'context.Request.Headers.GetValueOrDefault("{header}", "unattributed")'
     if delegated_metadata:
@@ -42,6 +42,32 @@ def _name_snapshot(header: str, delegated_metadata: bool = False) -> str:
     return ('@(context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false) ? '
             '((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
             f'GetValueOrDefault("{claim}", "") : {fallback})')
+
+
+def _name_snapshot(header: str, parent_value: str) -> str:
+    allowed = 'context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false)'
+    claim = ('((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
+             f'GetValueOrDefault("{_IDENTITY_HEADERS[header]}", "")')
+    if parent_value.startswith("@(") and parent_value.endswith(")"):
+        return f'@({allowed} ? {claim} : (' + parent_value[2:-1] + '))'
+    if parent_value.startswith("@{") and parent_value.endswith("}"):
+        return f'@{{ if ({allowed}) {{ return {claim}; }}' + parent_value[2:-1] + '}'
+    raise ValueError("User gateway name snapshot requires a parent policy expression")
+
+
+def _without_name_snapshot(header: str, value: str) -> str | None:
+    spans = expression_token_spans(value)
+    tokens = tuple(token for token, _, _ in spans)
+    for empty, suffix, opening, closing in (
+        ("@()", (")", ")"), "@(", ")"),
+        ("@{}", ("}",), "@{", "}"),
+    ):
+        prefix = expression_tokens(_name_snapshot(header, empty))[:-len(suffix)]
+        if (len(tokens) > len(prefix) + len(suffix) and tokens[:len(prefix)] == prefix
+            and tokens[-len(suffix):] == suffix):
+            original = value[spans[len(prefix)][1]:spans[-len(suffix)][1]].strip()
+            return opening + original + closing
+    return None
 
 
 GATEWAY_USER_SUBSCRIPTION = (
@@ -362,10 +388,7 @@ def compose_gateway_user_policy(
         if header in _NAME_SNAPSHOTS:
             snapshot = inbound.find(f"set-variable[@name='{_NAME_SNAPSHOTS[header]}']")
             if snapshot is not None:
-                decoded = inbound.find(
-                    f".//set-variable[@name='{delegation_metadata_variable(header)}']",
-                ) is not None
-                snapshot.set("value", _name_snapshot(header, decoded))
+                snapshot.set("value", _name_snapshot(header, snapshot.attrib["value"]))
     _header(branch, "x-request-source", "aigateway-user")
     for header in (
         "Authorization", "x-turnstile-client-context", "x-turnstile-delegation-token",
@@ -452,15 +475,21 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
             "value", _without_application_model_prefix(application_model.attrib["value"]),
         )
     original_snapshots = {}
+    legacy_snapshots = set()
     for header, name in _NAME_SNAPSHOTS.items():
         snapshot = inbound.find(f"set-variable[@name='{name}']")
         if snapshot is not None:
             original_snapshots[name] = snapshot.attrib["value"]
             tokens = expression_tokens(snapshot.attrib["value"])
-            if tokens == expression_tokens(_name_snapshot(header)):
+            parent_value = _without_name_snapshot(header, snapshot.attrib["value"])
+            if parent_value is not None:
+                snapshot.set("value", parent_value)
+            elif tokens == expression_tokens(_legacy_name_snapshot(header)):
+                legacy_snapshots.add(name)
                 snapshot.set("value", '@(context.Request.Headers.GetValueOrDefault('
                              f'"{header}", "unattributed"))')
-            elif tokens == expression_tokens(_name_snapshot(header, True)):
+            elif tokens == expression_tokens(_legacy_name_snapshot(header, True)):
+                legacy_snapshots.add(name)
                 snapshot.set("value", '@(context.Variables.GetValueOrDefault<string>("'
                              + delegation_metadata_variable(header)
                              + '", context.Request.Headers.GetValueOrDefault('
@@ -485,6 +514,13 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
             )
         verified = False
         for candidate in (parse_policy(rebuilt), legacy):
+            if component_digest(candidate) == digest:
+                verified = True
+                break
+            for name in legacy_snapshots:
+                snapshot = candidate.find(f"./inbound/set-variable[@name='{name}']")
+                assert snapshot is not None
+                snapshot.set("value", original_snapshots[name])
             if component_digest(candidate) == digest:
                 verified = True
                 break

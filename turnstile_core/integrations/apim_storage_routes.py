@@ -2699,7 +2699,8 @@ def upgrade_fixed_program_parent(
         list(source_parent).index(source_headers[0][0]), deepcopy(source_snapshots[1][0]),
     )
     for name in (
-        "telemetryOrganization", "telemetryDepartment", "telemetryAgent", "telemetryRequestSource",
+        "telemetryUser", "telemetryOrganization", "telemetryDepartment",
+        "telemetryAgent", "telemetryRequestSource",
     ):
         actual_snapshots = inbound.findall(f"set-variable[@name='{name}']")
         expected_snapshots = outcome_template.findall(f"./inbound/set-variable[@name='{name}']")

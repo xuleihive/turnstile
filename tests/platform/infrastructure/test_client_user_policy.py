@@ -482,8 +482,9 @@ def test_direct_gateway_composition_preserves_old_guards_and_requires_user_key_a
             assert value is not None and snapshot is not None
             value.text = ('@(((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
                           f'GetValueOrDefault("{claim}", ""))')
-            snapshot.set("value", '@(context.Request.Headers.GetValueOrDefault('
-                         f'"{header}", "unattributed"))')
+            original_snapshot = original.find(f"./inbound/set-variable[@name='{name}']")
+            assert original_snapshot is not None
+            snapshot.set("value", original_snapshot.attrib["value"])
         result = ET.tostring(composed, encoding="unicode")
     restored, configuration = split_verified_gateway_user_policy(result)
     assert component_digest(parse_policy(restored)) == component_digest(original)
@@ -550,6 +551,115 @@ def test_direct_gateway_composition_preserves_old_guards_and_requires_user_key_a
     assert user.findtext("set-header[@name='x-request-source']/value") == "aigateway-user"
     removed = user.find("set-header[@name='Authorization']")
     assert removed is not None and removed.get("exists-action") == "delete"
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+@pytest.mark.parametrize("parent_expression", ['@("登记公司%20")', '@{ return "登记公司%20"; }'])
+def test_gateway_name_snapshot_roundtrip_preserves_parent_expression(
+    compacted: bool, parent_expression: str,
+) -> None:
+    template = ApimPolicyCompiler._patch_provider_header_hygiene(
+        (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+    )
+    source = compose_availability_parent(compose_budget_execution_parent(
+        template, template, enabled=True,
+    ))
+    original = parse_policy(source)
+    snapshot = original.find("./inbound/set-variable[@name='telemetryOrganization']")
+    assert snapshot is not None
+    snapshot.set("value", parent_expression)
+    source = ET.tostring(original, encoding="unicode")
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    composed = compose_gateway_user_policy(
+        source, issuer="https://platform.example.com", gateway_profile_id=uuid4(),
+        public_keys=[gateway_verification_key(key, "parent-snapshot-key")],
+        ledger_endpoint="https://ledger.example.com", ledger_table="Ledger",
+    )
+    if compacted:
+        composed = compact_fixed_policy(composed)
+    restored, configuration = split_verified_gateway_user_policy(composed)
+    assert configuration is not None
+    assert component_digest(parse_policy(restored)) == component_digest(original)
+    restored_snapshot = parse_policy(restored).find(
+        "./inbound/set-variable[@name='telemetryOrganization']",
+    )
+    assert restored_snapshot is not None
+    assert expression_tokens(restored_snapshot.attrib["value"]) == expression_tokens(
+        parent_expression,
+    )
+
+
+def test_gateway_snapshot_guard_tampering_is_rejected() -> None:
+    from tests.platform.infrastructure.test_budget_execution_policy import direct_identity_policy
+
+    root = direct_identity_policy()
+    snapshot = root.find("./inbound/set-variable[@name='telemetryOrganization']")
+    assert snapshot is not None
+    snapshot.set("value", snapshot.attrib["value"].replace(
+        '"gatewayUserGrantAllowed", false', '"gatewayUserGrantAllowed", true',
+    ))
+    with pytest.raises(ValueError, match="integrity"):
+        split_verified_gateway_user_policy(ET.tostring(root, encoding="unicode"))
+
+
+@pytest.mark.parametrize("delegated_metadata", [False, True])
+def test_gateway_legacy_encoded_snapshots_keep_complete_verification(
+    delegated_metadata: bool,
+) -> None:
+    template = ApimPolicyCompiler._patch_provider_header_hygiene(
+        (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+    )
+    source = compose_availability_parent(compose_budget_execution_parent(
+        template, template, enabled=True,
+    ))
+    names = {
+        "x-user-name": ("telemetryUser", "user_name"),
+        "x-org-name": ("telemetryOrganization", "organization_name"),
+        "x-department-name": ("telemetryDepartment", "department_name"),
+    }
+    base = parse_policy(source)
+    for header, (name, _) in names.items():
+        snapshot = base.find(f"./inbound/set-variable[@name='{name}']")
+        assert snapshot is not None
+        snapshot.set("value", '@(context.Request.Headers.GetValueOrDefault('
+                     f'"{header}", "unattributed"))')
+    source = ET.tostring(base, encoding="unicode")
+    gateway_id = uuid4()
+    if delegated_metadata:
+        source = bind_budget_delegation(source, BudgetDelegationTrust(
+            tenant_id=uuid4(), audience="api://legacy", client_ids=(uuid4(),),
+            object_ids=(uuid4(),),
+        ), gateway_profile_id=gateway_id)
+    original = parse_policy(source)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    root = parse_policy(compose_gateway_user_policy(
+        source, issuer="https://platform.example.com", gateway_profile_id=gateway_id,
+        public_keys=[gateway_verification_key(key, "legacy-snapshot-key")],
+        ledger_endpoint="https://ledger.example.com", ledger_table="Ledger",
+    ))
+    for header, (name, claim) in names.items():
+        fallback = f'context.Request.Headers.GetValueOrDefault("{header}", "unattributed")'
+        if delegated_metadata:
+            fallback = ('context.Variables.GetValueOrDefault<string>("'
+                        + delegation_metadata_variable(header) + '", ' + fallback + ')')
+        snapshot = root.find(f"./inbound/set-variable[@name='{name}']")
+        assert snapshot is not None
+        snapshot.set("value",
+                     '@(context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false)'
+                     ' ? ((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
+                     f'GetValueOrDefault("{claim}", "") : {fallback})')
+    restored, configuration = split_verified_gateway_user_policy(
+        compact_fixed_policy(ET.tostring(root, encoding="unicode")),
+    )
+    assert configuration is not None
+    assert component_digest(parse_policy(restored)) == component_digest(original)
+    snapshot = root.find("./inbound/set-variable[@name='telemetryOrganization']")
+    assert snapshot is not None
+    snapshot.set("value", snapshot.attrib["value"].replace(
+        '"gatewayUserGrantAllowed", false', '"gatewayUserGrantAllowed", true',
+    ))
+    with pytest.raises(ValueError, match="integrity"):
+        split_verified_gateway_user_policy(ET.tostring(root, encoding="unicode"))
 
 
 @pytest.mark.parametrize("mutation", [
