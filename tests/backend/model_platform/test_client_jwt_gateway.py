@@ -180,7 +180,10 @@ class JwtGatewayArm:
 
     def list_resources(self, path: str, **kwargs: Any) -> list[dict[str, Any]]:
         if path == self.source_path + "/products":
-            return [{"id": self.client._resource_id_base + "/products/unit"}] if (
+            return [{
+                "id": self.client._resource_id_base + self.source_path + "/products/unit",
+                "name": "unit",
+            }] if (
                 self.failure == "product"
             ) else []
         prefix = path.removesuffix("/operations") + "/operations/"
@@ -283,6 +286,36 @@ def test_jwt_only_publisher_verifies_an_immutable_entry_before_authorization(
         ) == (url, digest)
         assert len([call for call in arm.calls if call[0] == "PUT"]) == writes
         assert check_writer.call_count == writes + 2
+
+
+def test_jwt_ingress_inlines_the_default_service_policy_with_optional_empty_error_phase() -> None:
+    arm = JwtGatewayArm()
+    global_policy = (
+        "<policies><inbound/><backend><forward-request/></backend><outbound/></policies>"
+    )
+    with (
+        arm.open() as client,
+        patch.object(client, "_policy_value", side_effect=lambda path: (
+            global_policy if path == "/policies/policy?format=rawxml" else arm.read_policy(path)
+        )),
+    ):
+        def publish() -> tuple[str, str]:
+            return client.ensure_user_gateway_jwt_api(
+                installation=arm.installation, signing_key_id=arm.key_id,
+                public_key=arm.public, publication_guard=lambda _: nullcontext(lambda: None),
+            )
+
+        result = publish()
+        parent = parse_policy(arm.policies[arm.api_for(result[0])])
+        assert parent.find("./backend/forward-request") is not None
+        assert parent.find("./inbound/validate-jwt") is not None
+        assert parent.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None
+        assert parent.find("./on-error") is not None
+        assert parent.find("./on-error/base") is None
+        writes = len([call for call in arm.calls if call[0] == "PUT"])
+        global_policy = global_policy.replace("</policies>", "<on-error/></policies>")
+        assert publish() == result
+        assert len([call for call in arm.calls if call[0] == "PUT"]) == writes
 
 
 def test_two_grants_cannot_restage_the_same_jwt_api_after_activation(

@@ -3778,7 +3778,7 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
             raise PolicyCompilationError("JWT-only source endpoint does not match the verified API")
         global_policy = self._policy_value("/policies/policy?format=rawxml")
         for product in self._list_all(source_path + "/products", max_items=100, max_pages=10):
-            product_path = self._resource_path(product)
+            product_path = "/products/" + quote(self._resource_name(product), safe="")
             policy = self._policy_value(product_path + "/policies/policy?format=rawxml")
             if policy is not None and any(
                 node.tag != "base"

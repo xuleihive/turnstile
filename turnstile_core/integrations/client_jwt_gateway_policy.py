@@ -304,6 +304,9 @@ def compose_jwt_only_parent(
     ]
     if global_policy is not None:
         global_root = parse_policy(global_policy)
+        # APIM's default service policy omits the optional, empty error section.
+        if global_root.find("on-error") is None:
+            ET.SubElement(global_root, "on-error")
         for section in ("inbound", "backend", "outbound", "on-error"):
             parent = root.find(section)
             inherited = global_root.find(section)
