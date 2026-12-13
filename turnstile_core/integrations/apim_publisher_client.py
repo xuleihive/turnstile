@@ -4098,11 +4098,21 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                 and self._settings.ledger_table_name is not None):
             from .apim_router_global_policy import fixed_router_catalog_stage
 
-            router_catalog_digest = component_digest(fixed_router_catalog_stage(
-                self._settings.ledger_table_endpoint, self._settings.ledger_table_name,
-                self._settings.apim_api_id, str(self._settings.apim_gateway_profile_id),
-                "/v1/models",
-            ), normalize_text_defaults=False)
+            parent_policy = self._policy_value(f"{api_path}/policies/policy?format=rawxml")
+            if parent_policy is None:
+                raise PolicyCompilationError(
+                    "Application model catalog parent authentication is unavailable"
+                )
+            try:
+                router_catalog_digest = component_digest(fixed_router_catalog_stage(
+                    self._settings.ledger_table_endpoint, self._settings.ledger_table_name,
+                    self._settings.apim_api_id, str(self._settings.apim_gateway_profile_id),
+                    "/v1/models", user_gateway_policy=parent_policy,
+                ), normalize_text_defaults=False)
+            except (ElementTree.ParseError, ValueError) as error:
+                raise PolicyCompilationError(
+                    "Application model catalog user authentication integrity changed"
+                ) from error
         identity_variables = {
             "availabilitySurfaceDigest", "availabilityTargetId", "availabilityApiId",
             "availabilityApiRevision", "availabilitySurfaceKind", "availabilityCapabilityDigest",
