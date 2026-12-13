@@ -595,7 +595,10 @@ def test_parent_policy_header_hygiene_patch_is_idempotent() -> None:
 
     assert second == first
     assert first.count('name="telemetryWorkflow"') == 1
-    assert first.count('name="telemetryOrganization"') == 1
+    inbound = parse_policy(first).find("inbound")
+    assert inbound is not None
+    assert len(inbound.findall("set-variable[@name='telemetryOrganization']")) == 1
+    assert len(inbound.findall(".//when/set-variable[@name='telemetryOrganization']")) == 1
     assert first.count('name="x-request-id" exists-action="delete"') == 1
     assert first.count('name="x-request-source" exists-action="delete"') == 1
     assert first.count('name="x-hive-organization" exists-action="delete"') == 1
@@ -605,6 +608,38 @@ def test_parent_policy_header_hygiene_patch_is_idempotent() -> None:
     )
     choose_start = first.rfind("<choose>", 0, codex_cleanup)
     assert "isResponsesOperation" in first[choose_start:codex_cleanup]
+
+
+def test_parent_hygiene_cannot_use_an_early_capture_as_a_complete_snapshot_marker() -> None:
+    root = parse_policy((ROOT / "infra/policies/foundry-finops-policy.xml").read_text())
+    inbound = root.find("inbound")
+    assert inbound is not None
+    snapshot = inbound.find("set-variable[@name='telemetryOrganization']")
+    assert snapshot is not None
+    inbound.remove(snapshot)
+    parents = {child: owner for owner in root.iter() for child in owner}
+    for name in ("telemetryDepartment", "telemetryAgent"):
+        for capture in root.findall(f".//when/set-variable[@name='{name}']"):
+            parents[capture].remove(capture)
+    assert len(root.findall(".//set-variable[@name='telemetryOrganization']")) == 1
+    with pytest.raises(PolicyCompilationError):
+        ApimPolicyCompiler._patch_provider_header_hygiene(serialize_policy(root))
+
+
+@pytest.mark.parametrize("alias,qualified,replacement", [
+    ("vars", "context.Variables", "context.Request.Headers"),
+    ("headers", "context.Request.Headers", "context.Response.Headers"),
+])
+def test_parent_hygiene_rejects_rebound_telemetry_aliases(
+    alias: str, qualified: str, replacement: str,
+) -> None:
+    source = (ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    declaration = f"var {alias} = {qualified};"
+    assert source.count(declaration) == 1
+    source = source.replace(declaration, f"var {alias} = {replacement};")
+    with pytest.raises(PolicyCompilationError, match="telemetry alias"):
+        ApimPolicyCompiler._patch_provider_header_hygiene(source)
+
 
 def test_compiled_release_never_contains_a_literal_credential() -> None:
     repository = InMemoryRepository()

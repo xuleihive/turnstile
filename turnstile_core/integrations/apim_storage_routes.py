@@ -2543,16 +2543,12 @@ def upgrade_fixed_program_parent(
         raise PolicyCompilationError("Fixed program upgrade subscription attribution is ambiguous")
     actual_branch = parents[application_states[0]]
     expected_branch = expected_parents[expected_states[0]]
-    attribution_headers = {"x-org-id", "x-org-name", "x-department-id", "x-department-name"}
-    for node in list(actual_branch):
-        if node.tag == "set-header" and node.get("name") in attribution_headers:
-            actual_branch.remove(node)
-    for index, node in enumerate(expected_branch):
-        if node.tag == "set-header" and node.get("name") in attribution_headers:
-            actual_branch.insert(index, deepcopy(node))
     agent_headers = [
         [node for node in policy.iter("set-header")
-         if node.get("name") == "x-agent-name" and "applicationName" in node.findtext("value", "")]
+         if node.get("name") == "x-agent-name" and (
+             "applicationName" in node.findtext("value", "")
+             or "telemetryAgent" in node.findtext("value", "")
+         )]
         for policy in (root, outcome_template)
     ]
     if [len(nodes) for nodes in agent_headers] != [1, 1]:
@@ -2562,6 +2558,41 @@ def upgrade_fixed_program_parent(
     )
     if actual_value is None or expected_value is None:
         raise PolicyCompilationError("Fixed program upgrade agent attribution value is missing")
+    for actual_owner, expected_owner, header, name in (
+        (actual_branch, expected_branch, "x-org-name", "telemetryOrganization"),
+        (actual_branch, expected_branch, "x-department-name", "telemetryDepartment"),
+        (parents[agent_headers[0][0]], expected_parents[agent_headers[1][0]],
+         "x-agent-name", "telemetryAgent"),
+    ):
+        actual_headers = actual_owner.findall(f"set-header[@name='{header}']")
+        expected_headers = expected_owner.findall(f"set-header[@name='{header}']")
+        actual_captures = actual_owner.findall(f"set-variable[@name='{name}']")
+        expected_captures = expected_owner.findall(f"set-variable[@name='{name}']")
+        if (len(actual_headers) != 1 or len(expected_headers) != 1
+            or len(actual_captures) > 1 or len(expected_captures) != 1):
+            raise PolicyCompilationError(f"Fixed program upgrade name capture is ambiguous: {name}")
+        if expected_captures[0].get("value") is None:
+            raise PolicyCompilationError(f"Fixed program upgrade name capture is missing: {name}")
+        if actual_captures:
+            if (actual_captures[0].get("value") is None
+                or list(actual_owner).index(actual_captures[0])
+                >= list(actual_owner).index(actual_headers[0])
+                or expression_tokens(actual_captures[0].attrib["value"])
+                != expression_tokens(expected_captures[0].attrib["value"])):
+                raise PolicyCompilationError(f"Fixed program upgrade name capture is invalid: {name}")
+            actual_owner.remove(actual_captures[0])
+        elif f'"{name}"' in expression_tokens(actual_headers[0].findtext("value", "")):
+            raise PolicyCompilationError(f"Fixed program upgrade name capture is missing: {name}")
+        actual_owner.insert(
+            list(actual_owner).index(actual_headers[0]), deepcopy(expected_captures[0]),
+        )
+    attribution_headers = {"x-org-id", "x-org-name", "x-department-id", "x-department-name"}
+    for node in list(actual_branch):
+        if node.tag == "set-header" and node.get("name") in attribution_headers:
+            actual_branch.remove(node)
+    for index, node in enumerate(expected_branch):
+        if node.tag == "set-header" and node.get("name") in attribution_headers:
+            actual_branch.insert(index, deepcopy(node))
     actual_value.text = expected_value.text
     source_headers = [
         [node for node in policy.iter("set-header")
@@ -2573,6 +2604,9 @@ def upgrade_fixed_program_parent(
     actual_source, expected_source = (nodes[0].find("value") for nodes in source_headers)
     if actual_source is None or expected_source is None:
         raise PolicyCompilationError("Fixed program upgrade request source value is missing")
+    source_requires_capture = '"subscriptionRequestSource"' in expression_tokens(
+        actual_source.text or "",
+    )
     actual_source.text = expected_source.text
     source_snapshots = [
         policy.findall(".//set-variable[@name='subscriptionRequestSource']")
@@ -2580,12 +2614,18 @@ def upgrade_fixed_program_parent(
     ]
     if len(source_snapshots[1]) != 1 or len(source_snapshots[0]) > 1:
         raise PolicyCompilationError("Fixed program upgrade subscription source snapshot is ambiguous")
+    if not source_snapshots[0] and source_requires_capture:
+        raise PolicyCompilationError("Fixed program upgrade subscription source snapshot is missing")
     if source_snapshots[1][0].get("value") is None:
         raise PolicyCompilationError("Fixed program upgrade subscription source snapshot is missing")
     source_parent = parents[source_headers[0][0]]
     if source_snapshots[0]:
         source_snapshot = source_snapshots[0][0]
-        if parents[source_snapshot] is not source_parent or source_snapshot.get("value") is None:
+        if (parents[source_snapshot] is not source_parent or source_snapshot.get("value") is None
+            or list(source_parent).index(source_snapshot)
+            >= list(source_parent).index(source_headers[0][0])
+            or expression_tokens(source_snapshot.attrib["value"])
+            != expression_tokens(source_snapshots[1][0].attrib["value"])):
             raise PolicyCompilationError("Fixed program upgrade subscription source snapshot is invalid")
         source_parent.remove(source_snapshot)
     source_parent.insert(

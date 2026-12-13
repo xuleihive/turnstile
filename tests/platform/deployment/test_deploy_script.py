@@ -579,7 +579,10 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
         assert not (tmp_path / "state.outputs.json").exists()
         return
     if failure_stage == "missing_queue_packages":
-        assert events == ["deploy_resource_group_template", "_write_outputs", "deploy_packages"]
+        assert events == [
+            "deploy_resource_group_template", "_write_outputs", "build_and_start_observer",
+            "deploy_packages",
+        ]
         assert checkpoints == [deployed_outputs]
         assert json.loads((tmp_path / "state.outputs.json").read_text()) == deployed_outputs
         execute.__globals__["load_saved_outputs"].return_value = deployed_outputs
@@ -596,13 +599,11 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
         assert json.loads(outputs_path.read_text()) == checkpoints[-1]
         assert stat.S_IMODE(outputs_path.stat().st_mode) == 0o600
     if failure_stage in {"packages", "observer"}:
-        expected = ["_write_outputs", "deploy_packages"]
-        if failure_stage == "observer":
-            expected.extend(("_write_outputs", "build_and_start_observer"))
+        expected = ["_write_outputs", "_write_outputs", "build_and_start_observer"]
+        if failure_stage == "packages":
+            expected.append("deploy_packages")
         assert events == expected
-        assert checkpoints[-1]["pendingInstallation"] == (
-            "platform" if failure_stage == "packages" else "observer"
-        )
+        assert checkpoints[-1]["pendingInstallation"] == "observer"
         readiness.assert_not_called()
         program_readiness.assert_not_called()
         assert "Turnstile deployment completed." not in capsys.readouterr().out
@@ -619,10 +620,10 @@ def test_deployment_initializes_fixed_program_only_for_a_new_platform(
     if missing_queue:
         expected.extend(("deploy_resource_group_template", "_write_outputs"))
         assert checkpoints[0]["publisherQueueOrigin"] == deployed_outputs["publisherQueueOrigin"]
-    expected.append("deploy_packages")
     if initializes_program:
         expected.append("_write_outputs")
     expected.append("build_and_start_observer")
+    expected.append("deploy_packages")
     if initializes_program:
         expected.append("initialize_fixed_program")
     expected.append("deploy_resource_group_template")
@@ -986,6 +987,58 @@ def test_initial_fixed_program_binds_compiled_policies_before_registration(
     }
     saved = json.loads(inputs.state_path.with_suffix(".outputs.json").read_text())
     assert saved["pendingFixedBootstrap"] == descriptor.model_dump(mode="json")
+
+
+def test_observer_is_ready_before_upgraded_runtime_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import deploy
+
+    outputs = {
+        "resourceGroupName": "turnstile-test", "apiName": "api-test",
+        "apiPrincipalId": "00000000-0000-4000-8000-000000000091",
+        "apimPrincipalId": "00000000-0000-0000-0000-000000000002",
+        "apiUrl": "https://api-test.example.test", "controlPlaneFunctionName": "control-test",
+        "telemetryFunctionName": "telemetry-test",
+        "publisherQueueOrigin": "https://unitstore.queue.core.windows.net/",
+        "webAppUrl": "https://observer-test.example.test", "acrName": "retained-registry",
+    }
+    arguments = build_parser().parse_args([
+        "deploy", "--subscription", "00000000-0000-0000-0000-000000000001",
+        "--parameters", str(_parameters(tmp_path / "parameters.json")),
+        "--state", str(tmp_path / "state.json"), "--yes",
+    ])
+    for name in (
+        "require_prerequisites", "validate_source_snapshot", "gateway_upgrade",
+        "deployment_budget_delegation", "validate_flex_consumption_capabilities",
+        "validate_postgres_capabilities", "_confirm_deployment", "what_if",
+        "what_if_resource_group", "wait_for_health", "verify_frontend_asset", "verify_owner_login",
+        "verify_function_indexing", "verify_telemetry_function_health", "restart_runtime_apps",
+        "deployment_parameters", "runtime_release_parameters", "observer_parameters",
+        "build_packages", "current_app_settings", "publisher_delivery_settings",
+        "deploy_resource_group_template", "_write_outputs",
+    ):
+        monkeypatch.setattr(deploy, name, Mock(return_value={}))
+    monkeypatch.setattr(deploy, "gateway_upgrade", Mock(return_value=None))
+    monkeypatch.setattr(deploy, "load_saved_outputs", Mock(return_value=outputs))
+    monkeypatch.setattr(deploy.ExistingCore, "from_outputs", Mock(return_value=None))
+    monkeypatch.setattr(deploy, "load_or_create_secret_material", Mock(
+        return_value=Mock(owner_password="offline-owner-password"),
+    ))
+    monkeypatch.setattr(deploy, "deployment_outputs", Mock(return_value=outputs))
+    for name in ("source_version", "observer_source_version", "frontend_asset"):
+        monkeypatch.setattr(deploy, name, Mock(return_value="offline-candidate"))
+    events: list[str] = []
+    for name in ("deploy_template", "build_and_start_observer",
+                 "wait_for_observer_health", "deploy_packages"):
+        monkeypatch.setattr(deploy, name, Mock(
+            side_effect=lambda *args, event=name, **kwargs: events.append(event),
+        ))
+    execute(arguments, CommandRunner())
+    assert events == [
+        "deploy_template", "build_and_start_observer", "wait_for_observer_health",
+        "deploy_packages",
+    ]
 
 
 @pytest.mark.parametrize("fault", [

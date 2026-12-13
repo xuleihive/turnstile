@@ -594,9 +594,9 @@ def test_apim_derives_the_model_for_subscription_callers_that_omit_the_header() 
                   and node.get("exists-action") == "skip")
     assert source == (
         '@{\n'
-        '                var value = context.Subscription.Name ?? "apim-subscription";\n'
-        '                return value.Any(character => character < 32 || character > 126) '
-        '? Uri.EscapeDataString(value) : value;\n'
+        '                var n = (string)context.Variables["subscriptionRequestSource"];\n'
+        '                return n.Any(c => c < 32 || c > 126) '
+        '? Uri.EscapeDataString(n) : n;\n'
         '              }'
     )
 
@@ -642,13 +642,12 @@ def test_apim_attributes_mapped_subscriptions_to_trusted_agents() -> None:
     root = ElementTree.fromstring(policy)
     agent = next(node.findtext("value") for node in root.iter("set-header")
                  if node.get("name") == "x-agent-name"
-                 and "applicationMapState" in node.findtext("value", ""))
+                 and "telemetryAgent" in node.findtext("value", ""))
     assert agent == (
         '@{\n'
-        '                var value = (string)((JObject)context.Variables["applicationMapState"])'
-        '["applicationName"];\n'
-        '                return value.Any(character => character < 32 || character > 126) '
-        '? Uri.EscapeDataString(value) : value;\n'
+        '                var n = (string)context.Variables["telemetryAgent"];\n'
+        '                return n.Any(c => c < 32 || c > 126) '
+        '? Uri.EscapeDataString(n) : n;\n'
         '              }'
     )
 
@@ -682,13 +681,12 @@ def test_apim_attributes_admitted_subscriptions_to_their_registered_organization
                 f'(string)((JObject)context.Variables["applicationMapState"])["{field}"])'
             )
         else:
+            name = ("telemetryOrganization" if header == "x-org-name" else "telemetryDepartment")
             expected = (
                 '@{\n'
-                '                var value = (bool)context.Variables["hasEmployeeToken"] ? '
-                f'context.Request.Headers.GetValueOrDefault("{header}", "unattributed") : '
-                f'(string)((JObject)context.Variables["applicationMapState"])["{field}"];\n'
-                '                return value.Any(character => character < 32 || character > 126) '
-                '? Uri.EscapeDataString(value) : value;\n'
+                f'                var n = (string)context.Variables["{name}"];\n'
+                '                return n.Any(c => c < 32 || c > 126) '
+                '? Uri.EscapeDataString(n) : n;\n'
                 '              }'
             )
         assert headers[header] == expected
