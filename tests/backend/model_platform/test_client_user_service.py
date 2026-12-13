@@ -654,7 +654,8 @@ def test_jwt_only_credentials_keep_the_existing_identity_and_never_release_a_key
     signing_id = uuid4()
     service.store = Mock()
     service.store.ensure_gateway_binding.return_value = {
-        "status": "active", "jwt_gateway_url": installation.gateway_endpoint + "-users",
+        "status": "active",
+        "jwt_gateway_url": installation.gateway_endpoint + "-users-" + "b" * 24,
         "jwt_program_digest": "b" * 64, "jwt_source_program_digest": "a" * 64,
         "jwt_signing_key_id": signing_id,
         "primary_key_cipher": None, "secondary_key_cipher": None,
@@ -698,10 +699,15 @@ def test_jwt_only_credentials_keep_the_existing_identity_and_never_release_a_key
         grant["id"], None, None, authorization_kind="platform_default", credential_version=2,
     )
     assert "subscription_key" not in result and result["credential_version"] == 2
-    assert result["generation"] == 2 and result["gateway_url"].endswith("-users")
+    assert result["generation"] == 2
+    assert result["gateway_url"] == (
+        service.store.ensure_gateway_binding.return_value["jwt_gateway_url"]
+    )
     claims = jwt.decode(
         result["access_token"], private.public_key(), algorithms=["RS256"],
-        audience=gateway_token_audience(gateway.gateway_profile_id, jwt_only=True),
+        audience=gateway_token_audience(
+            gateway.gateway_profile_id, jwt_only=True, gateway_url=result["gateway_url"],
+        ),
         issuer=service.origin,
     )
     assert claims["person_id"] == gateway.person_id
@@ -735,7 +741,8 @@ def test_jwt_only_download_has_configuration_but_no_bootstrap_credentials_or_gra
         prefix = service.package_filename(account).removesuffix(".zip") + "/"
         config = json.loads(package.read(prefix + "aigateway-user.config.json"))
         assert config["version"] == 6 and "authorization" not in config
-        assert config["selection"]["gateway_url"] == installation.gateway_endpoint + "-users"
+        assert config["selection"]["gateway_url"] == installation.gateway_endpoint
+        service.store.gateway_binding.assert_not_called()
         for name in package.namelist():
             if name.endswith((".json", ".mjs")):
                 assert b'"access_token":' not in package.read(name)
@@ -775,6 +782,31 @@ def test_user_gateway_requires_an_active_registered_fixed_program() -> None:
     assert not gateway_user_program_ready(repository, plan.request.gateway_profile_id)
 
 
+@pytest.mark.parametrize("binding", ["missing", "foreign", "legacy"])
+def test_active_jwt_catalog_requires_its_prepared_program_endpoint(binding: str) -> None:
+    service, _, identity = client_service()
+    selected = service.default_subscription(identity)
+    service.settings.client_gateway_enabled = True
+    service.settings.client_gateway_jwt_only_enabled = True
+    service.store = Mock()
+    service.store.gateway_binding.return_value = None if binding == "missing" else {
+        "status": "active", "jwt_gateway_url": (
+            "https://foreign.example.com/api-users-" + "b" * 24
+            if binding == "foreign" else selected["base_url"] + "-users"
+        ),
+    }
+    installation = Mock(gateway_endpoint=selected["base_url"])
+    installation.program.scope.gateway_id = "managed"
+    with (
+        patch("backend.services.client_user.gateway_user_installation", return_value=installation),
+        pytest.raises(HTTPException, match="Prepare and verify"),
+    ):
+        service.catalog({
+            "id": uuid4(), "selection": selected, "activated": True, "credential_version": 2,
+        }, identity)
+    service.store.activate.assert_not_called()
+
+
 def test_gateway_user_token_binds_identity_without_a_per_request_model_or_key() -> None:
     identity = gateway_identity()
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -808,6 +840,40 @@ def test_gateway_user_token_binds_identity_without_a_per_request_model_or_key() 
     assert "model" not in claims and "request_id" not in claims
     assert "subscription_key" not in claims
     assert issued.access_token.get_secret_value() not in repr(issued)
+
+
+def test_jwt_only_token_cannot_be_replayed_on_another_program_endpoint() -> None:
+    identity = gateway_identity()
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(UTC)
+    endpoint = "https://gateway.example.com/api-users-" + "a" * 24
+    other_endpoint = "https://gateway.example.com/api-users-" + "b" * 24
+    issued = issue_gateway_user_token(
+        private_key, "test-key", "https://platform.example.com", identity,
+        now=now, session_expires_at=now + timedelta(hours=1),
+        jwt_only=True, gateway_url=endpoint,
+    )
+    token = issued.access_token.get_secret_value()
+    claims = jwt.decode(
+        token, private_key.public_key(),
+        audience=gateway_token_audience(
+            identity.gateway_profile_id, jwt_only=True, gateway_url=endpoint,
+        ), algorithms=["RS256"], issuer="https://platform.example.com",
+    )
+    assert claims["credential_version"] == "2"
+    assert claims["exp"] - claims["iat"] == 900
+    with pytest.raises(jwt.InvalidAudienceError):
+        jwt.decode(
+            token, private_key.public_key(),
+            audience=gateway_token_audience(
+                identity.gateway_profile_id, jwt_only=True, gateway_url=other_endpoint,
+            ), algorithms=["RS256"], issuer="https://platform.example.com",
+        )
+    with pytest.raises(ValueError, match="prepared gateway endpoint"):
+        issue_gateway_user_token(
+            private_key, "test-key", "https://platform.example.com", identity,
+            now=now, session_expires_at=now + timedelta(hours=1), jwt_only=True,
+        )
 
 
 @pytest.mark.parametrize("denial", ["gateway", "issuer", "signature", "algorithm"])
@@ -1167,9 +1233,15 @@ def test_personal_catalog_and_gateway_grant_agree_on_native_router_access(
     installation.gateway_endpoint = selected["base_url"]
     installation.program.scope.gateway_id = "managed"
     installation.program.program_sha256 = "a" * 64
-    with patch("backend.services.client_user.gateway_user_installation", return_value=(
-        None if access == "foreign_gateway" else installation
-    )):
+    bound_endpoint = selected["base_url"] + "-users-" + "b" * 24
+    with (
+        patch("backend.services.client_user.gateway_user_installation", return_value=(
+            None if access == "foreign_gateway" else installation
+        )),
+        patch.object(service.store, "gateway_binding", create=True, return_value={
+            "status": "active", "jwt_gateway_url": bound_endpoint,
+        }),
+    ):
         if jwt_only and access == "foreign_gateway":
             with pytest.raises(HTTPException):
                 service.catalog({
@@ -1186,7 +1258,7 @@ def test_personal_catalog_and_gateway_grant_agree_on_native_router_access(
         assert set(data["models"]) == {str(router_id)}
         exported = data["models"][str(router_id)]
         assert exported["name"] == router["name"]
-        assert exported["provider"]["api"] == selected["base_url"] + ("-users" if jwt_only else "")
+        assert exported["provider"]["api"] == (bound_endpoint if jwt_only else selected["base_url"])
         assert exported["provider"]["npm"] == "@ai-sdk/openai-compatible"
         assert exported["cost"] is None
         assert exported["limit"]["context"] > 0

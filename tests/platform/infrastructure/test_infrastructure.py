@@ -414,6 +414,12 @@ def test_new_directory_installation_binds_personal_client_to_its_own_api() -> No
         "{ name: 'CLIENT_GATEWAY_ISSUER', value: directoryEmptyInitializationAllowed ? "
         "'https://${apiName}.azurewebsites.net' : '' }" in DATA_PLANE
     )
+    assert "param clientGatewayJwtOnlyEnabled bool = false" in MAIN
+    assert "clientGatewayJwtOnlyEnabled: clientGatewayJwtOnlyEnabled" in MAIN
+    assert (
+        "{ name: 'CLIENT_GATEWAY_JWT_ONLY_ENABLED', value: string(clientGatewayJwtOnlyEnabled) }"
+        in DATA_PLANE
+    )
 
 
 def test_vnet_subnets_have_one_owner_before_apim_and_runtime_creation() -> None:

@@ -29,7 +29,7 @@ from turnstile_core.domain.budget_counting import (
     BudgetPublicationContracts,
     verified_budget_operations,
 )
-from turnstile_core.domain.client_gateway import ClientGatewayAccessKind, jwt_only_gateway_url
+from turnstile_core.domain.client_gateway import ClientGatewayAccessKind, is_jwt_only_gateway_url
 from turnstile_core.domain.ledger import LedgerScope
 from turnstile_core.domain.menu_permissions import menu_permissions
 from turnstile_core.domain.models import ModelPrice
@@ -834,19 +834,26 @@ class ClientUserService:
                 raise HTTPException(
                     409, "JWT-only access requires a verified managed fixed gateway",
                 )
-            gateway_url = jwt_only_gateway_url(installation.gateway_endpoint)
-            if activate and not grant.get("activated", False):
+            gateway_url = installation.gateway_endpoint
+            if activate:
                 binding = self.store.gateway_binding(grant["id"])
-                signing = self.store.active_gateway_signing_key()
-                if (binding is None or binding["status"] != "ready"
-                    or binding.get("jwt_gateway_url") != gateway_url
-                    or binding.get("jwt_source_program_digest")
-                    != installation.program.program_sha256
-                    or bool(binding.get("jwt_router_enabled")) != installation.router_enabled
-                    or signing is None or binding.get("jwt_signing_key_id") != signing["id"]):
+                if (binding is None or binding["status"] not in {"ready", "active"}
+                    or not is_jwt_only_gateway_url(
+                        installation.gateway_endpoint, binding.get("jwt_gateway_url"),
+                    )):
                     raise HTTPException(
                         409, "Prepare and verify the JWT-only gateway before activation",
                     )
+                gateway_url = binding["jwt_gateway_url"]
+                if not grant.get("activated", False):
+                    signing = self.store.active_gateway_signing_key()
+                    if (binding.get("jwt_source_program_digest")
+                        != installation.program.program_sha256
+                        or bool(binding.get("jwt_router_enabled")) != installation.router_enabled
+                        or signing is None or binding.get("jwt_signing_key_id") != signing["id"]):
+                        raise HTTPException(
+                            409, "Prepare and verify the JWT-only gateway before activation",
+                        )
         if activate:
             self.store.activate(grant["id"])
         models = {}
@@ -936,8 +943,8 @@ class ClientUserService:
             if jwt_only and binding["status"] == "ready" and not grant.get("activated", True):
                 installation = gateway_user_installation(self.repository, target_id)
                 if (installation is None
-                    or binding.get("jwt_gateway_url") != (
-                        jwt_only_gateway_url(installation.gateway_endpoint)
+                    or not is_jwt_only_gateway_url(
+                        installation.gateway_endpoint, binding.get("jwt_gateway_url"),
                     ) or binding.get("jwt_source_program_digest")
                     != installation.program.program_sha256
                     or bool(binding.get("jwt_router_enabled")) != installation.router_enabled
@@ -961,8 +968,8 @@ class ClientUserService:
             )
             if jwt_only:
                 installation = gateway_user_installation(self.repository, target_id)
-                if (installation is None or binding.get("jwt_gateway_url") != (
-                    jwt_only_gateway_url(installation.gateway_endpoint)
+                if (installation is None or not is_jwt_only_gateway_url(
+                    installation.gateway_endpoint, binding.get("jwt_gateway_url"),
                 ) or not binding.get("jwt_program_digest")
                     or binding.get("jwt_source_program_digest")
                     != installation.program.program_sha256
@@ -989,6 +996,7 @@ class ClientUserService:
             scope="Model.Invoke.Images" if image else "Model.Invoke",
             image_revision=state.image_revision if image else None,
             jwt_only=jwt_only,
+            gateway_url=binding["jwt_gateway_url"] if jwt_only else None,
         )
         self.store.record_gateway_token_expiry(grant["id"], issued.expires_at)
         if jwt_only:

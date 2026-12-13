@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 from threading import Event
 from typing import Any
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -118,9 +119,7 @@ class JwtGatewayArm:
         }
         self.policies: dict[str, str] = {}
         self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
-        self.current: str | None = None
-        self.etags: dict[str, int] = {}
-        self.before_staging: Callable[[], None] | None = None
+        self.before_parent: Callable[[], None] | None = None
         self.before_write: Callable[[str, dict[str, Any]], None] | None = None
         role = (REPOSITORY_ROOT / "infra/modules/control-plane-apim-rbac.bicep").read_text()
         actions = role.split("actions: concat([", 1)[1].split("], oauthActions", 1)[0]
@@ -130,17 +129,18 @@ class JwtGatewayArm:
             )[1].split("] : []", 1)[0]
         self.allowed_actions = set(re.findall(r"'(Microsoft\.[^']+)'", actions))
 
-    def resolve(self, path: str) -> str:
-        if (self.current is not None and path.startswith(self.new_base)
-            and ";rev=" not in path and "/releases/" not in path):
-            return path.replace(self.new_base, self.current, 1)
-        return path
+    def api_for(self, endpoint: str) -> str:
+        return next(
+            path for path, properties in self.resources.items()
+            if properties.get("path") == urlsplit(endpoint).path.strip("/")
+        )
 
     def request(
         self, method: str, path: str, *, json_body: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None, **kwargs: Any,
     ) -> httpx.Response:
         self.calls.append((method, path, json_body))
+        assert "/releases/" not in path, "APIM releases are not a mutable activation CAS"
         resource_types = path.partition("?")[0].strip("/").split("/")[::2]
         action = "Microsoft.ApiManagement/service/" + "/".join(resource_types)
         action += "/write" if method == "PUT" else "/read"
@@ -150,35 +150,20 @@ class JwtGatewayArm:
             assert json_body is not None
             if self.before_write is not None:
                 self.before_write(path, json_body["properties"])
-            headers = extra_headers or {}
-            if (("If-None-Match" in headers and path in self.resources)
-                or ("If-Match" in headers and headers["If-Match"] != str(
-                    self.etags.get(path, 0),
-                ))):
-                return httpx.Response(412, json={"error": {"code": "PreconditionFailed"}})
-            if "/releases/" in path:
-                self.resources[path] = json_body["properties"]
-                self.current = "/apis/" + json_body["properties"]["apiId"].split("/apis/", 1)[1]
-            elif "/policies/" in path:
+            if "/policies/" in path:
                 assert json_body["properties"]["format"] == "xml"
                 value = json_body["properties"]["value"]
                 assert len(value.encode()) <= 512 * 1024
-                if (self.before_staging is not None and "/operations/" not in path
-                    and 'reason="Preparing"' in value):
-                    self.before_staging()
+                if self.before_parent is not None and "/operations/" not in path:
+                    self.before_parent()
                 self.policies[path.split("/policies/", 1)[0]] = value
             else:
                 self.resources[path] = json_body["properties"]
-                if self.current is None and path.startswith(self.new_base + ";rev="):
-                    self.current = path
-            self.etags[path] = self.etags.get(path, 0) + 1
-            return httpx.Response(200, json=json_body, headers={"ETag": str(self.etags[path])})
-        target = self.resolve(path)
-        if target not in self.resources:
+            return httpx.Response(200, json=json_body)
+        if path not in self.resources:
             return httpx.Response(404, json={})
         return httpx.Response(
-            200, json={"properties": self.resources[target]},
-            headers={"ETag": str(self.etags.get(target, 0))},
+            200, json={"properties": self.resources[path]},
         )
 
     def read_policy(self, path: str) -> str | None:
@@ -191,14 +176,14 @@ class JwtGatewayArm:
             )
         if self.failure == "readback":
             return None
-        return self.policies.get(self.resolve(path.split("/policies/", 1)[0]))
+        return self.policies.get(path.split("/policies/", 1)[0])
 
     def list_resources(self, path: str, **kwargs: Any) -> list[dict[str, Any]]:
         if path == self.source_path + "/products":
             return [{"id": self.client._resource_id_base + "/products/unit"}] if (
                 self.failure == "product"
             ) else []
-        prefix = self.resolve(path.removesuffix("/operations")) + "/operations/"
+        prefix = path.removesuffix("/operations") + "/operations/"
         rows = [
             {"name": name.removeprefix(prefix), "properties": properties,
              "id": self.client._resource_id_base + name}
@@ -233,7 +218,7 @@ class JwtGatewayArm:
     ("none", False), ("none", True), ("readback", False), ("operations", False),
     ("product", False), ("source", False), ("permission", False),
 ])
-def test_jwt_only_publisher_verifies_a_separate_revision_before_activation(
+def test_jwt_only_publisher_verifies_an_immutable_entry_before_authorization(
     failure: str, legacy: bool,
 ) -> None:
     arm = JwtGatewayArm(failure=failure, legacy=legacy)
@@ -260,18 +245,19 @@ def test_jwt_only_publisher_verifies_a_separate_revision_before_activation(
             installation=arm.installation, signing_key_id=arm.key_id,
             public_key=arm.public, publication_guard=guard,
         )
-        assert url == arm.endpoint + "-users" and len(digest) == 64
-        assert arm.current is not None
-        assert arm.resources[arm.current]["subscriptionRequired"] is False
+        assert re.fullmatch(re.escape(arm.endpoint) + r"-users-[a-f0-9]{24}", url)
+        assert len(digest) == 64
+        api = arm.api_for(url)
+        assert arm.resources[api]["subscriptionRequired"] is False
         assert arm.resources[arm.source_path]["subscriptionRequired"] is True
         assert not any("/subscriptions/" in path for _, path, _ in arm.calls)
         guard.assert_called_once_with(client._resource_id_base + arm.new_base)
-        parent = parse_policy(arm.policies[arm.current])
+        parent = parse_policy(arm.policies[api])
         assert parent.find(
             ".//set-variable[@name='routePersonalRouterEnabled'][@value='@(true)']",
         ) is not None
         for name in ("chat-completions", "microsoft-decision", "models"):
-            operation = parse_policy(arm.policies[arm.current + "/operations/" + name])
+            operation = parse_policy(arm.policies[api + "/operations/" + name])
             inbound = operation.find("inbound")
             assert inbound is not None
             validator = inbound.find(".//validate-jwt")
@@ -282,6 +268,13 @@ def test_jwt_only_publisher_verifies_a_separate_revision_before_activation(
             assert operation.find(
                 ".//set-header[@name='Ocp-Apim-Subscription-Key'][@exists-action='override']",
             ) is None
+        writes_in_order = [(path, body) for method, path, body in arm.calls if method == "PUT"]
+        assert writes_in_order[0][0] == api
+        assert writes_in_order[1][0] == api + "/policies/policy"
+        assert all(
+            body is not None and 'reason="Preparing"' not in body["properties"].get("value", "")
+            for _, body in writes_in_order
+        )
         writes = len([call for call in arm.calls if call[0] == "PUT"])
         assert check_writer.call_count == writes + 1
         assert client.ensure_user_gateway_jwt_api(
@@ -311,19 +304,19 @@ def test_two_grants_cannot_restage_the_same_jwt_api_after_activation(
         )
         claimed = store.claim_gateway_binding(worker, grant_id=grant_id)
         assert claimed is not None and claimed["lease_owner"] == worker
-    arm.current = arm.new_base + ";rev=previous"
-    arm.resources[arm.current] = {
+    previous = arm.new_base + ";rev=previous"
+    arm.resources[previous] = {
         "description": "Turnstile JWT-only " + arm.installation.program.scope.target_id,
         "path": "llm-users", "apiRevision": "previous", "subscriptionRequired": False,
     }
-    arm.policies[arm.current] = "<previous-live-policy/>"
+    arm.policies[previous] = "<previous-live-policy/>"
     paused, resume = Event(), Event()
 
-    def before_staging() -> None:
+    def before_parent() -> None:
         paused.set()
         assert resume.wait(30)
 
-    arm.before_staging = before_staging
+    arm.before_parent = before_parent
     with (
         arm.open() as client,
         ThreadPoolExecutor(max_workers=1) as workers,
@@ -341,15 +334,16 @@ def test_two_grants_cannot_restage_the_same_jwt_api_after_activation(
             with pytest.raises(GatewayPublicationUnavailable, match="busy"):
                 publish()
             assert len(arm.calls) == calls
-            assert arm.policies[arm.current] == "<previous-live-policy/>"
+            assert arm.policies[previous] == "<previous-live-policy/>"
         finally:
             resume.set()
         result = pending.result(timeout=60)
         writes = len([call for call in arm.calls if call[0] == "PUT"])
         assert publish() == result
         assert len([call for call in arm.calls if call[0] == "PUT"]) == writes
-        assert arm.current != arm.new_base + ";rev=previous"
-        assert arm.resources[arm.current]["subscriptionRequired"] is False
+        assert arm.api_for(result[0]) != previous
+        assert arm.resources[arm.api_for(result[0])]["subscriptionRequired"] is False
+        assert arm.policies[previous] == "<previous-live-policy/>"
         assert all('reason="Preparing"' not in policy for policy in arm.policies.values())
         for grant_id in grant_ids:
             store.revoke(grant_id)
@@ -372,35 +366,19 @@ def test_jwt_api_writer_failure_releases_the_target_for_a_safe_retry(
             method == "PUT" and "/releases/" in path for method, path, _ in arm.calls
         )
         arm.failure = "none"
-        publish()
-        assert arm.current is not None
-        assert arm.resources[arm.current]["subscriptionRequired"] is False
+        result = publish()
+        assert arm.resources[arm.api_for(result[0])]["subscriptionRequired"] is False
 
 
-@pytest.mark.parametrize("boundary,existing_release", [
-    ("api-create", False), ("parent-staging", False), ("operation-staging", False),
-    ("parent-ready", False), ("api-enable", False), ("release", False), ("release", True),
-])
+@pytest.mark.parametrize("boundary", ["api-create", "parent", "operation", "operation-policy"])
+@pytest.mark.parametrize("different_program", [False, True])
 def test_late_write_after_lock_loss_cannot_poison_the_successor(
     desktop_postgres: ClientUserStore,
     boundary: str,
-    existing_release: bool,
+    different_program: bool,
 ) -> None:
     store = desktop_postgres
     arm = JwtGatewayArm()
-    arm.current = arm.new_base + ";rev=previous"
-    arm.resources[arm.current] = {
-        "description": "Turnstile JWT-only " + arm.installation.program.scope.target_id,
-        "path": "llm-users", "apiRevision": "previous", "subscriptionRequired": False,
-    }
-    arm.policies[arm.current] = "<previous-live-policy/>"
-    if existing_release:
-        release_path = arm.new_base + "/releases/turnstile-jwt-users"
-        arm.resources[release_path] = {
-            "apiId": arm.client._resource_id_base + arm.current,
-            "notes": "Turnstile JWT-only " + arm.installation.program.scope.target_id,
-        }
-        arm.etags[release_path] = 1
     connections: list[psycopg.Connection[Any]] = []
     connection = store._connection
 
@@ -421,64 +399,68 @@ def test_late_write_after_lock_loss_cannot_poison_the_successor(
             )
 
         successor: list[tuple[str, str]] = []
-        completed: list[str] = []
+        completed: dict[str, str] = {}
 
         def finish_after_successor(path: str, properties: dict[str, Any]) -> None:
-            stage = 'reason="Preparing"' in properties.get("value", "")
             matches = {
-                "api-create": properties.get("subscriptionRequired") is True,
-                "parent-staging": stage and "/operations/" not in path,
-                "operation-staging": stage and "/operations/" in path,
-                "parent-ready": (
-                    "value" in properties and not stage and "/operations/" not in path
-                ),
-                "api-enable": properties.get("subscriptionRequired") is False,
-                "release": "/releases/" in path,
+                "api-create": properties.get("subscriptionRequired") is False,
+                "parent": "value" in properties and "/operations/" not in path,
+                "operation": "method" in properties,
+                "operation-policy": "value" in properties and "/operations/" in path,
             }
             if not matches[boundary]:
                 return
             arm.before_write = None
             connections[0].close()
-            if boundary == "release":
+            if different_program:
                 arm.key_id = uuid4()
                 arm.public = gateway_verification_key(
                     rsa.generate_private_key(public_exponent=65537, key_size=2048),
                     str(arm.key_id),
                 )
             successor.append(publish())
-            completed.append(str(arm.current))
+            api = arm.api_for(successor[0][0])
+            completed.update({
+                key: value for key, value in arm.policies.items()
+                if key == api or key.startswith(api + "/")
+            })
 
         arm.before_write = finish_after_successor
         with pytest.raises((GatewayPublicationUnavailable, RetryablePublicationError)):
             publish()
         assert len(successor) == 1
-        assert arm.current is not None and arm.current == completed[0]
-        assert arm.resources[arm.current]["subscriptionRequired"] is False
-        assert 'reason="Preparing"' not in arm.policies[arm.current]
+        api = arm.api_for(successor[0][0])
+        assert arm.resources[api]["subscriptionRequired"] is False
+        assert all(arm.policies[path] == policy for path, policy in completed.items())
+        assert 'reason="Preparing"' not in arm.policies[api]
         assert all(
             'reason="Preparing"' not in policy
-            for path, policy in arm.policies.items() if path.startswith(arm.current + "/")
+            for path, policy in arm.policies.items() if path.startswith(api + "/")
         )
-        release_path = arm.new_base + "/releases/turnstile-jwt-users"
-        assert arm.resources[release_path]["apiId"] == arm.client._resource_id_base + arm.current
-        if boundary == "release":
-            releases = [(path, body) for method, path, body in arm.calls
-                        if method == "PUT" and "/releases/" in path]
-            assert len(releases) == 2 and releases[0][0] == releases[1][0]
-            assert releases[0][1] != releases[1][1]
+        assert not any("/releases/" in path for _, path, _ in arm.calls)
+        api_ids = {path for path, row in arm.resources.items()
+                   if row.get("description", "").startswith("Turnstile JWT-only ")}
+        assert len(api_ids) == (2 if different_program else 1)
         writes = len([call for call in arm.calls if call[0] == "PUT"])
         assert publish() == successor[0]
         assert len([call for call in arm.calls if call[0] == "PUT"]) == writes
 
 
-@pytest.mark.parametrize("damaged,legacy_revision", [
-    ("parent", False), ("parent", True), ("operation", True), ("unexpected", False),
-])
-def test_jwt_api_recovers_known_staging_in_a_fresh_revision_without_overwriting_live_policies(
-    damaged: str,
-    legacy_revision: bool,
-) -> None:
+@pytest.mark.parametrize("damaged", ["parent", "operation", "unexpected", "legacy"])
+def test_jwt_api_recovers_only_known_preparing_and_preserves_legacy_revisions(damaged: str) -> None:
     arm = JwtGatewayArm()
+    staging = (
+        '<policies><inbound><return-response><set-status code="503" reason="Preparing"/>'
+        "</return-response></inbound><backend><base/></backend><outbound><base/></outbound>"
+        "<on-error><base/></on-error></policies>"
+    )
+    legacy = arm.new_base + ";rev=jwt-previous"
+    if damaged == "legacy":
+        arm.resources[legacy] = {
+            "description": "Turnstile JWT-only " + arm.installation.program.scope.target_id,
+            "path": "llm-users", "apiRevision": "jwt-previous", "subscriptionRequired": False,
+        }
+        arm.policies[legacy] = staging
     with arm.open() as client:
         def publish() -> tuple[str, str]:
             return client.ensure_user_gateway_jwt_api(
@@ -487,31 +469,13 @@ def test_jwt_api_recovers_known_staging_in_a_fresh_revision_without_overwriting_
             )
 
         result = publish()
-        assert arm.current is not None
-        if legacy_revision:
-            previous = arm.current
-            arm.current = previous.rsplit("-", 1)[0]
-            release_path = arm.new_base + "/releases/turnstile-jwt-users"
-            arm.resources.pop(release_path)
-            arm.etags.pop(release_path)
-            arm.resources[arm.current] = {
-                **arm.resources.pop(previous), "apiRevision": arm.current.split(";rev=", 1)[1],
-            }
-            for path in list(arm.policies):
-                if path == previous or path.startswith(previous + "/"):
-                    arm.policies[path.replace(previous, arm.current, 1)] = arm.policies.pop(path)
-            for path in list(arm.resources):
-                if path.startswith(previous + "/"):
-                    arm.resources[path.replace(previous, arm.current, 1)] = arm.resources.pop(path)
-        damaged_revision = arm.current
-        damaged_path = damaged_revision + (
+        api = arm.api_for(result[0])
+        damaged_path = api + (
             "/operations/chat-completions" if damaged == "operation" else ""
         )
-        staging = next(
-            body["properties"]["value"] for method, path, body in arm.calls
-            if method == "PUT" and path.endswith("/policies/policy") and body is not None
-        )
-        arm.policies[damaged_path] = "<unexpected/>" if damaged == "unexpected" else staging
+        expected = arm.policies[damaged_path]
+        if damaged != "legacy":
+            arm.policies[damaged_path] = "<unexpected/>" if damaged == "unexpected" else staging
         calls = len(arm.calls)
         if damaged == "unexpected":
             with pytest.raises(PolicyCompilationError, match="approved program"):
@@ -519,51 +483,44 @@ def test_jwt_api_recovers_known_staging_in_a_fresh_revision_without_overwriting_
             assert not any(method == "PUT" for method, _, _ in arm.calls[calls:])
             return
         assert publish() == result
-        assert arm.current != damaged_revision
-        assert arm.policies[damaged_path] == staging
-        assert not any(
-            method == "PUT" and (
-                path == damaged_revision or path.startswith(damaged_revision + "/")
-            ) for method, path, _ in arm.calls[calls:]
-        )
-        assert 'reason="Preparing"' not in arm.policies[arm.current]
+        assert arm.policies[damaged_path] == expected
+        if damaged == "legacy":
+            assert arm.policies[legacy] == staging
+            assert not any(
+                method == "PUT" and (path == legacy or path.startswith(legacy + "/"))
+                for method, path, _ in arm.calls
+            )
+        else:
+            assert [path for method, path, _ in arm.calls[calls:] if method == "PUT"] == [
+                damaged_path + "/policies/policy",
+            ]
+        assert 'reason="Preparing"' not in arm.policies[api]
         calls = len(arm.calls)
         assert publish() == result
         assert not any(method == "PUT" for method, _, _ in arm.calls[calls:])
 
 
-@pytest.mark.parametrize("defect", ["owner", "etag"])
-def test_jwt_api_requires_an_owned_concrete_release_version_before_preparation(
-    defect: str,
-) -> None:
+@pytest.mark.parametrize("defect", ["owner", "contract", "parent"])
+def test_jwt_api_rejects_unexpected_owned_artifact_drift_before_writes(defect: str) -> None:
     arm = JwtGatewayArm()
-    release_path = arm.new_base + "/releases/turnstile-jwt-users"
-    arm.resources[release_path] = {
-        "apiId": arm.client._resource_id_base + arm.new_base + ";rev=previous",
-        "notes": "foreign" if defect == "owner" else (
-            "Turnstile JWT-only " + arm.installation.program.scope.target_id
-        ),
-    }
-    request = arm.request
-
-    def read_release_without_version(method: str, path: str, **kwargs: Any) -> httpx.Response:
-        response = request(method, path, **kwargs)
-        if method == "GET" and path == release_path and defect == "etag":
-            del response.headers["ETag"]
-        return response
-
-    with (
-        arm.open() as client,
-        patch.object(client, "_request", side_effect=read_release_without_version),
-        pytest.raises((PolicyCompilationError, RetryablePublicationError)),
-    ):
-        try:
-            client.ensure_user_gateway_jwt_api(
+    with arm.open() as client:
+        def publish() -> tuple[str, str]:
+            return client.ensure_user_gateway_jwt_api(
                 installation=arm.installation, signing_key_id=arm.key_id,
                 public_key=arm.public, publication_guard=lambda _: nullcontext(lambda: None),
             )
-        finally:
-            assert not any(method == "PUT" for method, _, _ in arm.calls)
+        endpoint, _ = publish()
+        api = arm.api_for(endpoint)
+        if defect == "owner":
+            arm.resources[api]["description"] = "foreign"
+        elif defect == "contract":
+            arm.resources[api + "/operations/chat-completions"]["method"] = "DELETE"
+        else:
+            arm.policies.pop(api)
+        calls = len(arm.calls)
+        with pytest.raises(PolicyCompilationError):
+            publish()
+        assert not any(method == "PUT" for method, _, _ in arm.calls[calls:])
 
 
 @pytest.mark.parametrize("delay", [0, 45, 120])
@@ -635,7 +592,7 @@ def test_jwt_preparation_publishes_no_user_authorization_before_grant_activation
         identity=identity, active=False, expires_at=datetime.now(UTC) + timedelta(seconds=60),
     )
     publisher.ensure_user_gateway_jwt_api.return_value = (
-        "https://gateway.example/api-users", "b" * 64,
+        "https://gateway.example/api-users-" + "c" * 24, "b" * 64,
     )
     if busy:
         publisher.ensure_user_gateway_jwt_api.side_effect = GatewayPublicationUnavailable("busy")
@@ -670,7 +627,7 @@ def test_jwt_preparation_publishes_no_user_authorization_before_grant_activation
     projection.publish.assert_not_called()
     projection.publish_application_binding.assert_not_called()
     store.record_jwt_gateway.assert_called_once_with(
-        identity.grant_id, "worker", "https://gateway.example/api-users", "b" * 64,
+        identity.grant_id, "worker", "https://gateway.example/api-users-" + "c" * 24, "b" * 64,
         "a" * 64, signing_id,
         router_enabled=True,
     )

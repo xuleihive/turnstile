@@ -79,6 +79,7 @@ def issue_gateway_user_token(
     scope: Literal["Model.Invoke", "Model.Invoke.Images"] = "Model.Invoke",
     image_revision: int | None = None,
     jwt_only: bool = False,
+    gateway_url: str | None = None,
 ) -> IssuedGatewayToken:
     if now.utcoffset() is None or session_expires_at.utcoffset() is None:
         raise ValueError("Gateway token timestamps must include a timezone")
@@ -91,7 +92,9 @@ def issue_gateway_user_token(
     claims = identity.model_dump(mode="json")
     claims.update({
         "iss": issuer,
-        "aud": gateway_token_audience(identity.gateway_profile_id, jwt_only=jwt_only),
+        "aud": gateway_token_audience(
+            identity.gateway_profile_id, jwt_only=jwt_only, gateway_url=gateway_url,
+        ),
         "sub": str(identity.user_id),
         "sid": str(identity.grant_id),
         "tid": str(identity.gateway_profile_id),

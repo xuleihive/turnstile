@@ -69,7 +69,7 @@ def _adapt_expression(
 
 def adapt_jwt_only_policy(
     source: str, source_api_id: str, gateway_profile_id: UUID,
-    *, source_api_revision: str | None = None,
+    *, gateway_url: str, source_api_revision: str | None = None,
     issuer: str | None = None, public_keys: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     """Adapt only the dedicated ingress; retain the original program and ledger identities."""
@@ -98,6 +98,7 @@ def adapt_jwt_only_policy(
                     )
                 validator, _ = gateway_user_authentication(
                     issuer, gateway_profile_id, public_keys, jwt_only=True,
+                    gateway_url=gateway_url,
                 )
                 parent = parents[node]
                 parent[list(parent).index(node)] = validator
@@ -106,7 +107,9 @@ def adapt_jwt_only_policy(
             required = node.find("required-claims")
             if audience is None or required is None:
                 raise PolicyCompilationError("JWT-only authentication contract is incomplete")
-            audience.text = gateway_token_audience(gateway_profile_id, jwt_only=True)
+            audience.text = gateway_token_audience(
+                gateway_profile_id, jwt_only=True, gateway_url=gateway_url,
+            )
             if required.find("claim[@name='credential_version']") is None:
                 claim = ET.SubElement(
                     required, "claim", {"name": "credential_version", "match": "all"},
@@ -121,6 +124,7 @@ def compile_jwt_only_operations(
     source: str, operations: Mapping[str, tuple[str, str, str]],
     installation: FixedProgramInstallation, *, issuer: str, public_keys: Sequence[dict[str, Any]],
     ledger_endpoint: str, ledger_table: str,
+    gateway_url: str,
 ) -> dict[str, str]:
     from .apim_budget_execution import eventhub_logger_id, usage_identity_expression
     from .apim_router_global_policy import (
@@ -198,7 +202,7 @@ def compile_jwt_only_operations(
         result[name] = adapt_jwt_only_policy(
             serialize_policy(root), api_id, profile,
             source_api_revision=installation.program.api_revision,
-            issuer=issuer, public_keys=public_keys,
+            issuer=issuer, public_keys=public_keys, gateway_url=gateway_url,
         )
     return result
 
@@ -206,10 +210,19 @@ def compile_jwt_only_operations(
 def validate_jwt_only_policy_upload(
     source: str, *, gateway_profile_id: UUID, api_id: str, api_revision: str,
     table_endpoint: str | None, table_name: str | None, operation_id: str | None = None,
+    gateway_url: str,
 ) -> str:
     from .apim_model_availability import BINDING_VALID
 
     root = parse_policy(source)
+    audience = gateway_token_audience(
+        gateway_profile_id, jwt_only=True, gateway_url=gateway_url,
+    )
+    for validator in root.findall(
+        ".//validate-jwt[@output-token-variable-name='budgetDelegationToken']",
+    ):
+        if validator.findtext("audiences/audience") != audience:
+            raise PolicyCompilationError("JWT-only audience differs from its verified endpoint")
     original = BINDING_VALID.replace("__GATEWAY_PROFILE_ID__", str(gateway_profile_id))
     expected = expression_tokens(_adapt_expression(original, api_id, api_revision))
     for node in root.findall(".//set-variable[@name='availabilityBindingValid']"):
@@ -232,6 +245,7 @@ def compose_jwt_only_parent(
     global_policy: str | None = None,
     source_api_revision: str | None = None,
     personal_router_enabled: bool = False,
+    gateway_url: str,
 ) -> str:
     baseline, _ = split_verified_gateway_user_policy(source)
     root = parse_policy(compose_gateway_user_policy(
@@ -278,7 +292,9 @@ def compose_jwt_only_parent(
     prefix = [
         ET.Element("set-variable", {"name": "jwtOnlyApiVersion", "value": "@(2)"}),
         ET.Element("set-variable", {"name": "gatewayUserPresented", "value": "@(true)"}),
-        *gateway_user_authentication(issuer, gateway_profile_id, public_keys, jwt_only=True),
+        *gateway_user_authentication(
+            issuer, gateway_profile_id, public_keys, jwt_only=True, gateway_url=gateway_url,
+        ),
         ET.Element("set-variable", {
             "name": "jwtOnlySubscriptionId",
             "value": '@(((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
@@ -305,5 +321,5 @@ def compose_jwt_only_parent(
     return adapt_jwt_only_policy(
         serialize_policy(root), source_api_id, gateway_profile_id,
         source_api_revision=source_api_revision,
-        issuer=issuer, public_keys=public_keys,
+        issuer=issuer, public_keys=public_keys, gateway_url=gateway_url,
     )

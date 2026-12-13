@@ -521,6 +521,7 @@ def jwt_native_router_expressions(legacy: bool = False) -> dict[str, str]:
         }, installation, issuer="https://platform.example.com", public_keys=[public],
         ledger_endpoint=program.binding.ledger_table_endpoint,
         ledger_table=program.binding.ledger_table_name,
+        gateway_url="https://gateway.example/llm-users-" + "a" * 24,
     )
     chat = parse_policy(policies["chat-completions"])
     models = parse_policy(policies["models"])
@@ -2471,6 +2472,7 @@ def jwt_only_identity_policy() -> ET.Element:
         gateway_profile_id=plan.request.gateway_profile_id, issuer="https://platform.example.com",
         public_keys=[public], ledger_endpoint=program.binding.ledger_table_endpoint,
         ledger_table=program.binding.ledger_table_name,
+        gateway_url="https://gateway.example/llm-users-" + "a" * 24,
     )
     assert "context.Subscription" not in serialize_policy(parse_policy(source))
     return parse_policy(source)
@@ -2491,7 +2493,10 @@ def test_jwt_only_parent_authenticates_and_checks_live_grants_before_inheritance
     assert validator.findtext(
         "required-claims/claim[@name='credential_version']/value",
     ) == "2"
-    assert validator.findtext("audiences/audience", "").endswith(":user:v2")
+    endpoint = "https://gateway.example/llm-users-" + "a" * 24
+    assert validator.findtext("audiences/audience", "").endswith(
+        ":user:v2:" + hashlib.sha256(endpoint.encode()).hexdigest(),
+    )
     grant = next(node for node in inbound if node.find(
         ".//set-variable[@name='gatewayUserGrantAllowed']",
     ) is not None)

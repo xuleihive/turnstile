@@ -39,6 +39,7 @@ param bootstrapOwnerEmail string
 param bootstrapOwnerPasswordHash string
 param directoryEmptyInitializationAllowed bool = false
 param directoryExpectedCoreDigest string = ''
+param clientGatewayJwtOnlyEnabled bool = false
 
 var storageName = 'st${resourcePrefix}${take(suffix, 10)}'
 var ledgerStorageName = 'st${resourcePrefix}ledger${take(suffix, 4)}'
@@ -677,6 +678,7 @@ resource api 'Microsoft.Web/sites@2024-11-01' = {
         { name: 'CLIENT_USER_ENABLED', value: string(directoryEmptyInitializationAllowed) }
         { name: 'CLIENT_PLATFORM_ORIGIN', value: 'https://${apiName}.azurewebsites.net' }
         { name: 'CLIENT_GATEWAY_ENABLED', value: string(directoryEmptyInitializationAllowed) }
+        { name: 'CLIENT_GATEWAY_JWT_ONLY_ENABLED', value: string(clientGatewayJwtOnlyEnabled) }
         { name: 'CLIENT_GATEWAY_ISSUER', value: directoryEmptyInitializationAllowed ? 'https://${apiName}.azurewebsites.net' : '' }
         { name: 'DIRECTORY_SYNC_ENABLED', value: 'false' }
         { name: 'DIRECTORY_IDENTITY_PROJECTION_ENABLED', value: 'false' }
