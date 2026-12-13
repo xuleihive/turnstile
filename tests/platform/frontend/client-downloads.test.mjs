@@ -41,6 +41,11 @@ for (const locale of ["en", "ja", "ko"]) {
       "从客户端官网下载；在新标签页打开", "在客户端官网选择系统和处理器版本；在新标签页打开", "下载客户端",
       "解压安装包，在客户端「插件」页面添加文件夹。", "插件已下载，请解压后在客户端中导入文件夹。",
       "只确认你本人刚从客户端发起的请求。", "这次申请已处理，请回到客户端或重新发起验证。",
+      "使用个人授权和短期 JWT，首次使用需登录。",
+      "首次使用点击「重新登录」完成浏览器授权，入口验证就绪后导入模型。",
+      "用户版下载包仅含个人配置，不含登录令牌或订阅密钥。登录凭据保存在系统安全存储中。",
+      "我已了解首次使用需要完成个人授权",
+      "用户版已下载。首次使用请点击「重新登录」完成授权；模型调用使用短期 JWT。",
       "验证已完成，请回到客户端。插件将自动接收结果。"]) {
       assert.ok(phrases[label], label)
       assert.notEqual(phrases[label], label)
@@ -65,8 +70,9 @@ function api(disposition) {
   return { downloads: exported.clientDownloadsApi, calls }
 }
 
-for (const [userMode, prefix, label] of [
-  [true, "aigateway-proxy-user", "Edwin"], [false, "aigateway-proxy", "Edwin-Agent"],
+for (const [userMode, prefix, label, jwtOnly = false] of [
+  [true, "aigateway-proxy-user", "Edwin"], [true, "aigateway-proxy-user", "Edwin", true],
+  [false, "aigateway-proxy", "Edwin-Agent"],
 ]) {
   const filename = `${prefix}-${label}.zip`
   test(`${prefix} API preserves the display-name header and authenticated POST`, async () => {
@@ -87,7 +93,7 @@ for (const [userMode, prefix, label] of [
         gateway_id: item.gateway_id, key_kind: "secondary" })
   })
 
-  test(`${prefix} page saves the API filename instead of any internal ID`, async () => {
+  test(`${prefix}${jwtOnly ? " JWT-only" : ""} page saves the API filename instead of any internal ID`, async () => {
     const view = api(`attachment; filename="${filename}"`)
     const anchors = [], revoked = [], states = []
     let stateIndex = 0
@@ -103,7 +109,7 @@ for (const [userMode, prefix, label] of [
       if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "fragment" }
       if (name === "@tanstack/react-query") return { useQuery: options => ({ data:
         options.queryKey[0] === "client-downloads" ? { items: [item], key_management_available: true }
-          : { enabled: true, budget_configured: true, user_name: "Edwin" },
+          : { enabled: true, budget_configured: true, user_name: "Edwin", jwt_only: jwtOnly },
       }) }
       if (name === "../api/client-downloads") return { clientDownloadsApi: view.downloads }
       if (name === "../api/auth") return authHelpers
@@ -134,6 +140,12 @@ for (const [userMode, prefix, label] of [
     assert.equal(nodes.some(node => node.type === "h2" && node.props.children === "AIGateway-Proxy"), false)
     assert.ok(nodes.some(node => node.type === "dl" && node.props.className === "client-downloads-facts"))
     assert.equal(nodes.filter(node => node.props?.className === "client-downloads-footer").length, 2)
+    if (jwtOnly) {
+      assert.ok(nodes.some(node => node.type === "li" && node.props.children ===
+        "首次使用点击「重新登录」完成浏览器授权，入口验证就绪后导入模型。"))
+      assert.equal(nodes.some(node => node.type === "p" && node.props.children ===
+        "用户版下载包包含个人登录凭据，不包含 APIM 密钥。请勿分享、上传或提交到仓库。"), false)
+    }
     if (userMode) {
       nodes.find(node => node.type === "button" && Array.isArray(node.props.children)
         && node.props.children.includes("下载用户版插件")).props.onClick()
@@ -145,7 +157,8 @@ for (const [userMode, prefix, label] of [
     assert.equal(anchors[0].download, filename)
     assert.deepEqual(revoked, ["blob:zip"])
     assert.equal(states[6], userMode
-      ? "用户版已下载。安装后自动导入授权和默认订阅；需要更新模型时点击「刷新模型」。"
+      ? jwtOnly ? "用户版已下载。首次使用请点击「重新登录」完成授权；模型调用使用短期 JWT。"
+        : "用户版已下载。安装后自动导入授权和默认订阅；需要更新模型时点击「刷新模型」。"
       : "插件已下载，请解压后在客户端中导入文件夹。")
   })
 }

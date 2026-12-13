@@ -707,10 +707,12 @@ def process_user_gateway_authorizations(grant_id: UUID) -> None:
                 settings.ledger_table_endpoint, settings.ledger_table_name, timeout=2,
             )
             resources.enter_context(projection)
+            binding = store.gateway_authorization(grant_id)
+            jwt_only = binding is not None and binding.get("credential_version", 1) == 2
 
             def publisher(target_id: UUID) -> UserGatewayPublisher:
                 return cast(UserGatewayPublisher, clients.resolve(
-                    target_id, include_probe_credentials=False,
+                    target_id, include_probe_credentials=jwt_only,
                 ).client)
 
             worker = GatewayUserAuthorizationWorker(

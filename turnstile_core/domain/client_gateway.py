@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field
@@ -43,5 +44,14 @@ class GatewayUserGrantState(StrictModel):
     )
 
 
-def gateway_token_audience(gateway_profile_id: UUID) -> str:
-    return f"urn:turnstile:gateway:{gateway_profile_id}"
+def gateway_token_audience(gateway_profile_id: UUID, *, jwt_only: bool = False) -> str:
+    return f"urn:turnstile:gateway:{gateway_profile_id}" + (":user:v2" if jwt_only else "")
+
+
+def jwt_only_gateway_url(source: str) -> str:
+    address = urlsplit(source)
+    if (address.scheme != "https" or not address.hostname or address.username or address.password
+        or address.query or address.fragment or not address.path.strip("/")
+        or source.endswith("/") or "%" in address.path or ";" in address.path):
+        raise ValueError("JWT-only access requires the verified HTTPS API endpoint")
+    return source + "-users"

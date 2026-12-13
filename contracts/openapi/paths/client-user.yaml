@@ -1,4 +1,66 @@
 paths:
+  /api/v1/client-auth/session-state:
+    get:
+      tags: [Client User]
+      summary: Current installation authorization
+      operationId: session_state_api_v1_client_auth_session_state_get
+      security: [{clientBearer: []}]
+      description: Returns the active grant and installation generation. Never activates a grant.
+      responses:
+        '200':
+          description: Active installation identity; no credentials.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant_id, user_id, installation_id, generation]
+                properties:
+                  grant_id: {type: string, format: uuid}
+                  user_id: {type: string, format: uuid}
+                  installation_id: {type: string, format: uuid}
+                  generation: {type: integer, minimum: 1}
+        '401':
+          description: Expired, revoked or replaced installation.
+  /api/v1/client-auth/jwt-credentials:
+    post:
+      tags: [Client User]
+      summary: JWT-only model credentials
+      operationId: jwt_credentials_api_v1_client_auth_jwt_credentials_post
+      security: [{clientBearer: []}]
+      description: Requires a version-two grant and verified independent user API. No subscription key is returned.
+      responses:
+        '200':
+          description: Verified preactivation readiness without credentials, or an active short-lived model JWT.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        '202':
+          description: Publication is pending; no usable credentials.
+          headers:
+            Retry-After:
+              schema: {type: integer, const: 20}
+        '401': {description: Unauthorized.}
+        '409': {description: Reauthorization or gateway publication required.}
+  /api/v1/client-auth/image-jwt-credentials:
+    post:
+      tags: [Client User]
+      summary: JWT-only image credentials
+      operationId: image_jwt_credentials_api_v1_client_auth_image_jwt_credentials_post
+      security: [{clientBearer: []}]
+      description: Requires an image-only capability. Returns no OAuth refresh token or subscription key.
+      responses:
+        '200':
+          description: Short-lived image-operation JWT and its verified binding.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        '202':
+          description: Publication is pending; no usable credentials.
+          headers:
+            Retry-After:
+              schema: {type: integer, const: 20}
+        '401': {description: Unauthorized.}
+        '409': {description: Reauthorization or gateway publication required.}
   /api/v1/client-downloads/user-options:
     get:
       tags:

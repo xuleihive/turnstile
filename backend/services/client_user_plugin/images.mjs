@@ -15,8 +15,12 @@ export function localMagpieURL(address = "127.0.0.1:3425") {
 
 export async function ownLogin(settingsDirectory, providerId, userId) {
   const auth = JSON.parse(await readFile(join(settingsDirectory, "plugin-auth.json"), "utf8"));
-  return Object.entries(auth).some(([id, value]) => (id === providerId || id.startsWith(providerId + "#"))
-    && value?.type === "oauth" && value.uid === userId && value.access);
+  if (Object.entries(auth).some(([id, value]) => (id === providerId || id.startsWith(providerId + "#"))
+      && value?.type === "oauth" && value.uid === userId && value.access)) return true;
+  if (!Object.entries(auth).some(([id, value]) => (id === providerId || id.startsWith(providerId + "#"))
+    && value?.access?.startsWith("tslocal2_"))) return false;
+  const { readHostAuthorization } = await import("./secure-auth.mjs");
+  return Boolean(await readHostAuthorization(settingsDirectory, { providerId, userId }));
 }
 
 async function subscriptionAccount(state) {
@@ -81,7 +85,8 @@ async function descriptor(path) {
   }
   if (data.kind !== undefined) throw new Error("Invalid picture authorization mode");
   if (!/^aigateway-user-[\p{L}\p{N}-]+$/u.test(data.providerId) || !Array.isArray(data.images)
-      || !data.capability?.startsWith("tsci_") || !data.nonce || !data.settingsDirectory)
+      || (data.secure ? !data.accountReference?.startsWith("tslocal2_") || data.capability !== undefined
+        : !data.capability?.startsWith("tsci_")) || !data.nonce || !data.settingsDirectory)
     throw new Error("Invalid private picture bridge state");
   const origin = new URL(data.platformOrigin);
   if (origin.protocol !== "https:" && !(origin.protocol === "http:" && ["localhost", "127.0.0.1"].includes(origin.hostname)))
@@ -89,7 +94,8 @@ async function descriptor(path) {
   const bootstrap = JSON.parse(await readFile(join(data.spec, "aigateway-user.config.json"), "utf8"));
   if (bootstrap.platformOrigin !== data.platformOrigin || bootstrap.providerId !== data.providerId || bootstrap.userId !== data.userId)
     throw new Error("Picture quota origin must match the installed user plugin");
-  if (Boolean(data.directGateway) !== (bootstrap.version === 5))
+  if (Boolean(data.directGateway) !== (bootstrap.version >= 5)
+      || Boolean(data.secure) !== (bootstrap.version === 6))
     throw new Error("Picture authorization mode must match the installed user plugin");
   return data;
 }
@@ -108,7 +114,7 @@ export async function generatePicture(state, body, signal, credential) {
     method: "POST", redirect: "manual", signal,
     headers: { "Content-Type": "application/json", ...(direct ? {
       Authorization: "Bearer " + credential.access_token,
-      "Ocp-Apim-Subscription-Key": credential.subscription_key,
+      ...(!state.secure ? { "Ocp-Apim-Subscription-Key": credential.subscription_key } : {}),
       "x-turnstile-personal-budget-enforce": String(await localQuotaControl(
         join(state.settingsDirectory, "aigateway-proxy-user", state.providerId), state,
       )),
@@ -123,7 +129,7 @@ export async function pictureBridge(statePath, readyPath) {
   const initial = await descriptor(statePath);
   const subscription = initial.kind === "subscription";
   const readGatewayCredentials = initial.directGateway ? gatewayCredentialCache({
-    cfg: { platformOrigin: initial.platformOrigin, userId: initial.userId },
+    cfg: { platformOrigin: initial.platformOrigin, userId: initial.userId, version: initial.secure ? 6 : 5 },
     directory: join(initial.settingsDirectory, "aigateway-proxy-user", initial.providerId),
     installation: initial.installationId, scope: "image",
     call: async (path, body, access) => {
@@ -138,11 +144,16 @@ export async function pictureBridge(statePath, readyPath) {
   }) : null;
   const generate = async (state, body, signal) => {
     if ((state.kind === "subscription") !== subscription) throw new Error("Picture authorization mode changed");
+    const capability = state.secure
+      ? (await (await import("./secure-auth.mjs")).readSecureImageAuthorization(state)).capability
+      : state.capability;
     const credential = state.directGateway
-      ? await readGatewayCredentials(state.capability, state.gatewaySelection) : null;
+      ? await readGatewayCredentials(capability, state.gatewaySelection) : null;
+    if (state.secure && (await (await import("./secure-auth.mjs")).readSecureImageAuthorization(state)).capability !== capability)
+      throw new Error("Image authorization changed during credential renewal");
     const response = await generatePicture(state, body, signal, credential);
     if (credential && (response.status === 401 || response.status === 403))
-      await readGatewayCredentials.invalidate(state.capability, credential.access_token);
+      await readGatewayCredentials.invalidate(capability, credential.access_token);
     return response;
   };
   const checkQuota = state => subscription || state.directGateway ? null : quotaGuard(state);
@@ -159,7 +170,7 @@ export async function pictureBridge(statePath, readyPath) {
         return Response.json({ error: "Unauthorized" }, { status: 401 });
       const path = new URL(request.url).pathname;
       if (path === "/health") return Response.json({ providerId: initial.providerId,
-        bridgeVersion: initial.directGateway ? 5 : 4, pid: process.pid });
+        bridgeVersion: initial.secure ? 6 : initial.directGateway ? 5 : 4, pid: process.pid });
       let state;
       try { state = await descriptor(statePath); if (!await imagePluginEnabled(state)) throw new Error(); }
       catch { return Response.json({ error: "The user plugin is disabled or signed out" }, { status: 403 }); }
@@ -203,7 +214,10 @@ export async function pictureBridge(statePath, readyPath) {
     let state;
     try { state = await descriptor(statePath); } catch { state = initial; }
     try { if (!subscription) {
-      await fetch(state.platformOrigin + "/api/v1/client-auth/revoke", { method: "POST", headers: { Authorization: "Bearer " + state.capability }, signal: AbortSignal.timeout(2000) });
+      const capability = state.secure
+        ? (await (await import("./secure-auth.mjs")).readSecureImageAuthorization(state)).capability
+        : state.capability;
+      await fetch(state.platformOrigin + "/api/v1/client-auth/revoke", { method: "POST", headers: { Authorization: "Bearer " + capability }, signal: AbortSignal.timeout(2000) });
     } } catch { /* Never log private bridge state or credentials. */ }
     await removeNativeImages({ directory: state.settingsDirectory, project: { id: "magpie" } }, state,
       { resolveExecutable: () => resolveNativeMagpie(state.nativeCli) }).catch(() => {});

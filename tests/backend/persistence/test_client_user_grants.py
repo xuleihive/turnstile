@@ -20,7 +20,10 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from backend.services.client_user_store import ClientUserStore, digest
-from turnstile_core.persistence.client_gateway_store import GatewayBindingError
+from turnstile_core.persistence.client_gateway_store import (
+    GatewayBindingError,
+    GatewayPublicationUnavailable,
+)
 from turnstile_core.persistence.repository_applications import PostgreSqlApplicationRepositoryMixin
 
 
@@ -63,6 +66,7 @@ def desktop_postgres() -> Iterator[ClientUserStore]:
                     "048_client_gateway_authorization.up.sql",
                     "049_client_gateway_credentials.up.sql",
                     "050_client_gateway_image_authorization.up.sql",
+                    "056_client_jwt_only.up.sql",
                 ):
                     connection.execute((root / "migrations" / migration).read_text())
             store = ClientUserStore(scoped, pool_min_size=0, pool_max_size=2)
@@ -128,6 +132,7 @@ def desktop_postgres() -> Iterator[ClientUserStore]:
                 c.execute((root / "migrations/049_client_gateway_credentials.up.sql").read_text())
                 c.execute((root / "migrations" / "050_client_gateway_image_authorization.up.sql")
                           .read_text())
+                c.execute((root / "migrations/056_client_jwt_only.up.sql").read_text())
             store = ClientUserStore(dsn, pool_min_size=0, pool_max_size=2)
             yield store
         finally:
@@ -142,6 +147,7 @@ def desktop_postgres() -> Iterator[ClientUserStore]:
 def prepared(
     store: ClientUserStore, *, installation: str | None = None, user: str | None = None,
     selection: dict[str, str] | None = None,
+    credential_version: int = 1,
 ) -> tuple[str, str, str]:
     uid = user or str(uuid4())
     install = installation or str(uuid4())
@@ -157,6 +163,7 @@ def prepared(
         "import",
         device,
         code,
+        credential_version=credential_version,
     )
     row = store.device(code, uid)
     store.decide(
@@ -198,6 +205,61 @@ def test_device_is_user_bound_and_only_approved_once(desktop_postgres: ClientUse
         ).fetchone()
         assert raw["device_digest"] == digest("secret-device")
         assert "secret-device" not in json.dumps(raw, default=str)
+
+
+def test_jwt_only_activation_atomically_replaces_the_same_installation_without_new_app_identity(
+    desktop_postgres: ClientUserStore,
+) -> None:
+    store = desktop_postgres
+    installation = str(uuid4())
+    selection = {name: str(uuid4()) for name in ("application_id", "subscription_id", "gateway_id")}
+    access, old_refresh, uid = prepared(store, installation=installation, selection=selection)
+    old = store.grant(access)
+    store.activate(old["id"])
+    old_binding = store.ensure_gateway_binding(old["id"], b"primary", b"secondary")
+    device, code = str(uuid4()), str(uuid4())
+    store.create_device(uid, UUID(installation), "reauth", device, code, credential_version=2)
+    row = store.device(code, uid)
+    store.decide(code, uid, True, selection, "password", datetime.now(UTC))
+    new_id = uuid4()
+    assert store.issue(row["id"], "tsca_new", "tscr_new", b"result", new_id)
+    with pytest.raises(HTTPException):
+        store.installation_state(new_id)
+    with pytest.raises(HTTPException, match="Prepare and verify"):
+        store.activate(new_id)
+    staged = store.ensure_gateway_binding(
+        new_id, None, None, credential_version=2, allow_unactivated=True,
+    )
+    assert staged["status"] == "pending"
+    assert store.installation_state(old["id"])["generation"] == 1
+    with store._connection() as connection:
+        connection.execute(
+            "UPDATE client_gateway_binding SET status='ready',jwt_gateway_url=%s,"
+            "jwt_program_digest=%s,jwt_source_program_digest=%s,jwt_signing_key_id=%s "
+            "WHERE grant_id=%s",
+            ("https://gateway.example/api-users", "a" * 64, "b" * 64, uuid4(), new_id),
+        )
+    activated = store.activate(new_id)
+    assert activated["credential_version"] == 2
+    state = store.installation_state(new_id)
+    assert state["grant_id"] == str(new_id) and state["generation"] == 2
+    with pytest.raises(HTTPException):
+        store.grant(access)
+    with pytest.raises(HTTPException):
+        store.rotate(old_refresh, str(uuid4()), "unused", "unused", b"unused")
+    binding = store.ensure_gateway_binding(new_id, None, None, credential_version=2)
+    assert binding["application_id"] == old_binding["application_id"]
+    assert binding["source_subscription_id"] == old_binding["source_subscription_id"]
+    assert binding["primary_key_cipher"] is None and binding["secondary_key_cipher"] is None
+    with pytest.raises(GatewayBindingError, match="credential contract"):
+        store.ensure_gateway_binding(new_id, b"key", b"key")
+    current = store.gateway_authorization(new_id)
+    assert current is not None and current["active_grant"] == new_id
+    assert current["installation_generation"] == 2
+    assert state["retired_grant_ids"] == [str(old["id"])]
+    with pytest.raises(HTTPException, match="JWT-only-compatible"):
+        store.create_device(uid, UUID(installation), "reauth", "old-client", "old-code")
+    store.revoke(new_id)
 
 
 def test_gateway_revision_tracks_activation_and_revocation_without_changing_credentials(
@@ -321,6 +383,28 @@ def test_gateway_binding_worker_lease_excludes_other_workers_and_requires_fresh_
     assert retained is not None and retained["status"] == "provisioning"
 
 
+def test_gateway_publication_guard_serializes_only_the_same_api_and_releases_on_failure(
+    desktop_postgres: ClientUserStore,
+) -> None:
+    store = desktop_postgres
+    target = "/subscriptions/unit/service/unit/apis/" + uuid4().hex
+    with (
+        pytest.raises(RuntimeError, match="publication interrupted"),
+        store.gateway_publication_guard(target) as check_writer,
+    ):
+        check_writer()
+        with (
+            pytest.raises(GatewayPublicationUnavailable, match="busy"),
+            store.gateway_publication_guard(target.upper()),
+        ):
+            pytest.fail("A different grant must not acquire the same API writer")
+        with store.gateway_publication_guard(target + "-other") as other_writer:
+            other_writer()
+        raise RuntimeError("publication interrupted")
+    with store.gateway_publication_guard(target) as retry_writer:
+        retry_writer()
+
+
 def test_gateway_binding_worker_completes_only_its_live_lease(
     desktop_postgres: ClientUserStore,
 ) -> None:
@@ -367,6 +451,7 @@ def test_gateway_projection_snapshot_includes_revoked_grants_and_latest_account_
     projected = next(
         row for row in store.gateway_authorizations() if row["grant_id"] == grant["id"]
     )
+    assert projected.pop("authorization_observed_at") >= current.pop("authorization_observed_at")
     assert projected == current
 
 

@@ -85,6 +85,7 @@ class DeviceRequest(StrictModel):
     binding: str = Field(min_length=64, max_length=64)
     installation_id: UUID
     purpose: Literal["login", "import", "reauth"] = "login"
+    credential_version: Literal[1, 2] = 1
 
 
 class TokenRequest(StrictModel):
@@ -133,12 +134,17 @@ def user_options(identity: CurrentSession, response: Response, service: Service)
         "name": "AIGateway-Proxy 用户版",
         "user_name": identity.name or identity.email,
         "budget_configured": service.has_personal_budget(identity),
+        "jwt_only": service.settings.client_gateway_jwt_only_enabled,
     }
     if not result["budget_configured"]:
         result.update(enabled=False, unavailable_reason=PERSONAL_BUDGET_REQUIRED)
     elif result["enabled"]:
         try:
-            selected = service.default_subscription(identity)
+            selected = service.default_subscription(
+                identity, **(
+                    {"jwt_only": True} if service.settings.client_gateway_jwt_only_enabled else {}
+                ),
+            )
             result["default_subscription"] = {
                 k: v for k, v in selected.items() if k not in {"base_url", "apim_subscription_id"}
             }
@@ -164,7 +170,10 @@ def download(body: UserDownload, identity: CurrentSession, service: Service) -> 
 @router.post("/api/v1/client-auth/device-authorizations")
 def device(body: DeviceRequest, service: Service) -> JSONResponse:
     return JSONResponse(
-        service.create_device(str(body.user_id), body.binding, body.installation_id, body.purpose),
+        service.create_device(
+            str(body.user_id), body.binding, body.installation_id, body.purpose,
+            **({"credential_version": 2} if body.credential_version == 2 else {}),
+        ),
         headers=PRIVATE,
     )
 
@@ -186,7 +195,9 @@ def verification(
             "expires_at": row["expires_at"].isoformat(),
             "reauth_required": row["purpose"] == "reauth"
             and (not owner or owner.get("created_at", row["created_at"]) < row["created_at"]),
-            "subscription": service.default_subscription(identity),
+            "subscription": service.default_subscription(
+                identity, **({"jwt_only": True} if row.get("credential_version", 1) == 2 else {}),
+            ),
         },
         headers=PRIVATE,
     )
@@ -197,10 +208,12 @@ def decision(
     body: Decision, identity: CurrentSession, service: Service, request: Request, store: Store
 ) -> JSONResponse:
     service.require_enabled()
-    service.store.device(body.user_code, identity.id)
+    row = service.store.device(body.user_code, identity.id)
     selection = None
     if body.approve:
-        chosen = service.default_subscription(identity)
+        chosen = service.default_subscription(
+            identity, **({"jwt_only": True} if row.get("credential_version", 1) == 2 else {}),
+        )
         selection = {k: chosen[k] for k in ("application_id", "subscription_id", "gateway_id")}
         if any(
             getattr(body, k) is not None and str(getattr(body, k)) != selection[k]
@@ -255,6 +268,42 @@ def gateway_credentials(request: Request, service: Service) -> JSONResponse:
     return JSONResponse(
         result, status_code=202 if result["status"] == "pending" else 200,
         headers={**PRIVATE, **({"Retry-After": "20"} if result["status"] == "pending" else {})},
+    )
+
+
+@router.get("/api/v1/client-auth/session-state")
+def session_state(request: Request, service: Service) -> JSONResponse:
+    grant, _ = authorized(request, service)
+    return JSONResponse(service.store.installation_state(grant["id"]), headers=PRIVATE)
+
+
+@router.post("/api/v1/client-auth/jwt-credentials")
+def jwt_credentials(request: Request, service: Service) -> JSONResponse:
+    return _jwt_credentials(request, service, image=False)
+
+
+@router.post("/api/v1/client-auth/image-jwt-credentials")
+def image_jwt_credentials(request: Request, service: Service) -> JSONResponse:
+    return _jwt_credentials(request, service, image=True)
+
+
+def _jwt_credentials(request: Request, service: ClientUserService, *, image: bool) -> JSONResponse:
+    try:
+        if image:
+            capability = bearer(request)
+            if not capability.startswith("tsci_"):
+                raise HTTPException(401, "An image capability is required")
+            grant = service.store.grant(capability, image=True)
+            identity = service.identity(grant)
+        else:
+            grant, identity = authorized(request, service)
+        result = service.gateway_credentials(grant, identity, image=image, jwt_only=True)
+    except HTTPException as error:
+        return JSONResponse({"error": error.detail}, status_code=error.status_code, headers=PRIVATE)
+    pending = result["status"] == "pending"
+    return JSONResponse(
+        result, status_code=202 if pending else 200,
+        headers={**PRIVATE, **({"Retry-After": "20"} if pending else {})},
     )
 
 

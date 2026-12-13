@@ -15,6 +15,7 @@ from turnstile_core.domain.models import StrictModel
 from turnstile_core.security import CredentialCipher
 
 GATEWAY_TOKEN_LIFETIME = timedelta(hours=1)
+JWT_ONLY_TOKEN_LIFETIME = timedelta(minutes=15)
 
 
 class GatewaySigningStore(Protocol):
@@ -77,16 +78,20 @@ def issue_gateway_user_token(
     session_expires_at: datetime,
     scope: Literal["Model.Invoke", "Model.Invoke.Images"] = "Model.Invoke",
     image_revision: int | None = None,
+    jwt_only: bool = False,
 ) -> IssuedGatewayToken:
     if now.utcoffset() is None or session_expires_at.utcoffset() is None:
         raise ValueError("Gateway token timestamps must include a timezone")
-    expiry = min(now + GATEWAY_TOKEN_LIFETIME, session_expires_at)
+    expiry = min(
+        now + (JWT_ONLY_TOKEN_LIFETIME if jwt_only else GATEWAY_TOKEN_LIFETIME),
+        session_expires_at,
+    )
     if int(expiry.timestamp()) <= int(now.timestamp()):
         raise ValueError("An expired session cannot issue a gateway token")
     claims = identity.model_dump(mode="json")
     claims.update({
         "iss": issuer,
-        "aud": gateway_token_audience(identity.gateway_profile_id),
+        "aud": gateway_token_audience(identity.gateway_profile_id, jwt_only=jwt_only),
         "sub": str(identity.user_id),
         "sid": str(identity.grant_id),
         "tid": str(identity.gateway_profile_id),
@@ -96,6 +101,8 @@ def issue_gateway_user_token(
         "exp": int(expiry.timestamp()),
         "scp": scope,
     })
+    if jwt_only:
+        claims["credential_version"] = "2"
     if scope == "Model.Invoke.Images":
         if image_revision is None or image_revision < 1:
             raise ValueError("An image capability requires its current authorization revision")

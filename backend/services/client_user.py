@@ -29,7 +29,7 @@ from turnstile_core.domain.budget_counting import (
     BudgetPublicationContracts,
     verified_budget_operations,
 )
-from turnstile_core.domain.client_gateway import ClientGatewayAccessKind
+from turnstile_core.domain.client_gateway import ClientGatewayAccessKind, jwt_only_gateway_url
 from turnstile_core.domain.ledger import LedgerScope
 from turnstile_core.domain.menu_permissions import menu_permissions
 from turnstile_core.domain.models import ModelPrice
@@ -57,6 +57,7 @@ from turnstile_core.services.budget_settlement import (
     execution_budget_view,
 )
 from turnstile_core.services.client_gateway_authorization import (
+    gateway_user_installation,
     gateway_user_program_ready,
     resolve_gateway_user_authorization,
 )
@@ -75,7 +76,7 @@ from .client_user_store import ClientUserStore
 from .download_filename import plugin_filename
 from .gateway_credentials import with_platform_gateway_credential
 
-USER_PLUGIN_VERSION = "0.6.0"
+USER_PLUGIN_VERSION = "0.7.0"
 CLIENT_ISSUER = "urn:turnstile:client-runtime"
 CLIENT_AUDIENCE = "turnstile-client-runtime"
 PERSONAL_BUDGET_REQUIRED = "暂未开通预算，请联系部门管理员。"
@@ -159,20 +160,25 @@ class ClientUserService:
             icons = load_plugin_icons()
         except PluginIconUnavailable as error:
             raise HTTPException(503, "插件图标资源尚未准备就绪") from error
-        selected = self.default_subscription(identity)
+        jwt_only = self.settings.client_gateway_jwt_only_enabled
+        selected = self.default_subscription(identity, **({"jwt_only": True} if jwt_only else {}))
         installation, grant_id = uuid4(), uuid4()
         access = "tsca_" + secrets.token_urlsafe(32)
         refresh = "tscr_" + secrets.token_urlsafe(32)
         selection = {k: selected[k] for k in ("application_id", "subscription_id", "gateway_id")}
-        self.store.issue_download(
-            identity.id, installation, identity.method, selection, access, refresh, grant_id
+        if not jwt_only:
+            self.store.issue_download(
+                identity.id, installation, identity.method, selection, access, refresh, grant_id
+            )
+        catalog = self.catalog(
+            {"id": grant_id, "selection": selection, "credential_version": 2 if jwt_only else 1},
+            identity, activate=not jwt_only,
         )
-        catalog = self.catalog({"id": grant_id, "selection": selection}, identity)
         provider_id = plugin_namespace(
             "user", identity.name or identity.email, self.origin, str(UUID(identity.id))
         )
         cfg = {
-            "version": 5 if self.settings.client_gateway_enabled else 4,
+            "version": 6 if jwt_only else 5 if self.settings.client_gateway_enabled else 4,
             "platformOrigin": self.origin,
             "clientId": "magpie-user",
             "userId": identity.id,
@@ -195,6 +201,8 @@ class ClientUserService:
                 "installationId": str(installation),
             },
         }
+        if jwt_only:
+            cfg.pop("authorization")
         root = Path(__file__).with_name("client_user_plugin")
         files = {
             name: (root / name).read_bytes()
@@ -203,6 +211,9 @@ class ClientUserService:
                 "quota.mjs", "README.md",
             )
         }
+        if jwt_only:
+            files["secure-auth.mjs"] = (root / "secure-auth.mjs").read_bytes()
+            files["keychain.mjs"] = (root / "keychain.mjs").read_bytes()
         files["pricing.mjs"] = (root.parent / "client_plugin" / "pricing.mjs").read_bytes()
         files.update(icons.package_files())
         files["aigateway-user.config.json"] = json.dumps(cfg, ensure_ascii=False, indent=2).encode()
@@ -226,8 +237,12 @@ class ClientUserService:
                 z.writestr(info, data, compress_type=ZIP_DEFLATED)
         return out.getvalue()
 
-    def default_subscription(self, identity: SessionIdentity) -> dict[str, Any]:
-        items = [x for x in self.subscriptions(identity, force=True) if x["models"]]
+    def default_subscription(
+        self, identity: SessionIdentity, *, jwt_only: bool = False,
+    ) -> dict[str, Any]:
+        items = [x for x in self.subscriptions(
+            identity, force=True, **({"jwt_only": True} if jwt_only else {}),
+        ) if x["models"]]
         gateways = self.repository.registry()["gateways"]
         for gateway in sorted(gateways, key=lambda g: not g.get("is_default", False)):
             configured = (gateway.get("config") or {}).get("client_user_default_subscriptions", {})
@@ -364,15 +379,24 @@ class ClientUserService:
         binding: str,
         installation: UUID,
         purpose: str,
+        *,
+        credential_version: int = 1,
     ) -> dict[str, Any]:
         self.require_enabled()
+        if credential_version == 2 and not self.settings.client_gateway_jwt_only_enabled:
+            raise HTTPException(409, "JWT-only client authorization is not enabled")
         if not hmac.compare_digest(self._binding(uid), binding):
             raise HTTPException(400, "Invalid personal bootstrap")
         device = secrets.token_urlsafe(32)
         alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         code = "".join(secrets.choice(alphabet) for _ in range(8))
         code = code[:4] + "-" + code[4:]
-        self.store.create_device(uid, installation, purpose, device, code)
+        if credential_version == 2:
+            self.store.create_device(
+                uid, installation, purpose, device, code, credential_version=2,
+            )
+        else:
+            self.store.create_device(uid, installation, purpose, device, code)
         return {
             "device_code": device,
             "user_code": code,
@@ -424,16 +448,20 @@ class ClientUserService:
         identity: SessionIdentity,
         *,
         force: bool = False,
+        jwt_only: bool = False,
     ) -> list[dict[str, Any]]:
         personal_status = self._personal_execution_status(identity)
         key = f"directory:{identity.id}:{identity.role}:{identity.directory_permission_revision}"
+        key += ":jwt-only" if jwt_only else ""
         if personal_status is not None:
             key += f":{personal_status.get('budget_mode')}:{personal_status.get('policy_revision')}"
         with self._lock:
             cached = self._cache.get(key)
             if not force and cached and cached[0] > time.monotonic():
                 return cast(list[dict[str, Any]], cached[1]["items"])
-            items = self._build_subscriptions(identity, personal_status=personal_status)
+            items = self._build_subscriptions(
+                identity, personal_status=personal_status, jwt_only=jwt_only,
+            )
             if len(self._cache) > 256:
                 self._cache.clear()
             self._cache[key] = (time.monotonic() + 60, {"items": items})
@@ -441,6 +469,7 @@ class ClientUserService:
 
     def _build_subscriptions(
         self, identity: SessionIdentity, *, personal_status: dict[str, Any] | None = None,
+        jwt_only: bool = False,
     ) -> list[dict[str, Any]]:
         self.require_enabled()
         if self.settings.directory_source == "database" and (
@@ -569,9 +598,14 @@ class ClientUserService:
                         "capabilities": capabilities,
                     }
                 )
-            if self.settings.client_gateway_enabled and personal_router_program_ready(
+            installation = gateway_user_installation(self.repository, app.gateway_profile_id) if (
+                jwt_only and self.settings.client_gateway_jwt_only_enabled
+            ) else None
+            if self.settings.client_gateway_enabled and (
+                installation is not None and installation.router_enabled
+                or personal_router_program_ready(
                 publication, str(app.gateway_profile_id), g.get("config") or {},
-            ):
+            )):
                 model_rows = {str(model["id"]): model for model in rows["models"]}
                 for router, document in native_user_router_documents(
                     self.repository.list_assigned_model_routers(identity.effective_user_id),
@@ -642,11 +676,14 @@ class ClientUserService:
         selection: dict[str, Any],
         *,
         fresh: bool = False,
+        jwt_only: bool = False,
     ) -> dict[str, Any]:
         found = next(
             (
                 x
-                for x in self.subscriptions(identity, force=fresh)
+                for x in self.subscriptions(
+                    identity, force=fresh, **({"jwt_only": True} if jwt_only else {}),
+                )
                 if all(
                     x[k] == str(selection.get(k, ""))
                     for k in ("application_id", "subscription_id", "gateway_id")
@@ -740,6 +777,7 @@ class ClientUserService:
         if row["state"] != "approved":
             raise HTTPException(400, "authorization_pending")
         access, refresh = "tsca_" + secrets.token_urlsafe(32), "tscr_" + secrets.token_urlsafe(32)
+        grant_id = uuid4()
         result = {
             "access_token": access,
             "refresh_token": refresh,
@@ -747,8 +785,13 @@ class ClientUserService:
             "token_type": "Bearer",
             "account_id": str(row["user_id"]),
         }
+        if row.get("credential_version", 1) == 2:
+            result.update({
+                "grant_id": str(grant_id), "installation_id": str(row["installation_id"]),
+                "credential_version": 2,
+            })
         if not self.store.issue(
-            row["id"], access, refresh, self.cipher.encrypt(json.dumps(result)), uuid4()
+            row["id"], access, refresh, self.cipher.encrypt(json.dumps(result)), grant_id
         ):
             return self.poll(device)
         return result
@@ -772,13 +815,40 @@ class ClientUserService:
         return cast(dict[str, Any], json.loads(self.cipher.decrypt(encrypted) or "{}"))
 
     def catalog(
-        self, grant: dict[str, Any], identity: SessionIdentity, *, fresh: bool = False
+        self, grant: dict[str, Any], identity: SessionIdentity, *, fresh: bool = False,
+        activate: bool = True,
     ) -> dict[str, Any]:
         if not grant["selection"]:
             return {"models": {}, "images": [], "selection": None}
-        selected = self.selected(identity, grant["selection"], fresh=fresh)
+        selected = self.selected(
+            identity, grant["selection"], fresh=fresh,
+            **({"jwt_only": True} if grant.get("credential_version", 1) == 2 else {}),
+        )
         prices = self.repository.model_prices()
-        self.store.activate(grant["id"])
+        gateway_url = selected["base_url"]
+        if grant.get("credential_version", 1) == 2:
+            if not self.settings.client_gateway_jwt_only_enabled:
+                raise HTTPException(409, "JWT-only access is not enabled")
+            installation = gateway_user_installation(self.repository, UUID(selected["gateway_id"]))
+            if installation is None or installation.program.scope.gateway_id != "managed":
+                raise HTTPException(
+                    409, "JWT-only access requires a verified managed fixed gateway",
+                )
+            gateway_url = jwt_only_gateway_url(installation.gateway_endpoint)
+            if activate and not grant.get("activated", False):
+                binding = self.store.gateway_binding(grant["id"])
+                signing = self.store.active_gateway_signing_key()
+                if (binding is None or binding["status"] != "ready"
+                    or binding.get("jwt_gateway_url") != gateway_url
+                    or binding.get("jwt_source_program_digest")
+                    != installation.program.program_sha256
+                    or bool(binding.get("jwt_router_enabled")) != installation.router_enabled
+                    or signing is None or binding.get("jwt_signing_key_id") != signing["id"]):
+                    raise HTTPException(
+                        409, "Prepare and verify the JWT-only gateway before activation",
+                    )
+        if activate:
+            self.store.activate(grant["id"])
         models = {}
         images = []
         for m in selected["models"]:
@@ -791,7 +861,7 @@ class ClientUserService:
                 "cost": plugin_model_cost(prices.get(m["model_id"])),
                 "provider": {
                     "npm": SDK[m["protocol"]],
-                    "api": selected["base_url"] if self.settings.client_gateway_enabled
+                    "api": gateway_url if self.settings.client_gateway_enabled
                         else self.origin + "/api/v1/client-runtime",
                 },
                 "limit": {"context": m["context_window"] or 32768, "output": 8192},
@@ -808,7 +878,7 @@ class ClientUserService:
             "aliases": {m["id"]: m["upstream_model_id"] for m in selected["models"]},
             "selection": {
                 **{k: v for k, v in selected.items() if k not in {"models", "base_url"}},
-                     **({"gateway_url": selected["base_url"]}
+                     **({"gateway_url": gateway_url}
                          if self.settings.client_gateway_enabled else {}),
             },
         }
@@ -816,17 +886,24 @@ class ClientUserService:
     def gateway_credentials(
         self, grant: dict[str, Any], identity: SessionIdentity,
         *, image: bool = False,
+        jwt_only: bool = False,
     ) -> dict[str, Any]:
         self.require_enabled()
         if not self.settings.client_gateway_enabled:
             raise HTTPException(409, "Direct user gateway authorization is not enabled")
+        if jwt_only and not self.settings.client_gateway_jwt_only_enabled:
+            raise HTTPException(409, "JWT-only user gateway authorization is not enabled")
+        if grant.get("credential_version", 1) != (2 if jwt_only else 1):
+            raise HTTPException(409, "Reauthorize for the selected credential contract")
         if self.origin != self.settings.client_gateway_issuer:
             raise HTTPException(503, "The user gateway issuer does not match this platform")
         require_plugin_download(identity, "user-plugin")
         self.require_personal_budget(identity)
         if not grant["selection"]:
             raise HTTPException(409, "Import a subscription first")
-        selected = self.selected(identity, grant["selection"], fresh=True)
+        selected = self.selected(
+            identity, grant["selection"], fresh=True, **({"jwt_only": True} if jwt_only else {}),
+        )
         target_id = UUID(selected["gateway_id"])
         if (not self.settings.budget_execution_enabled or (
             target_id not in self.settings.budget_execution_target_ids
@@ -841,14 +918,36 @@ class ClientUserService:
             if selected["subscription_id"] == self.platform_subscription()["subscription_id"]
             else "owner" if identity.role == "owner" else "application_owner"
         )
-        self.store.activate(grant["id"])
+        if not jwt_only:
+            self.store.activate(grant["id"])
         try:
-            binding = self.store.ensure_gateway_binding(
-                grant["id"], self.cipher.encrypt(secrets.token_hex(32)),
-                self.cipher.encrypt(secrets.token_hex(32)), authorization_kind=kind,
-            )
+            if jwt_only:
+                binding = self.store.ensure_gateway_binding(
+                    grant["id"], None, None, authorization_kind=kind, credential_version=2,
+                    **({"allow_unactivated": True} if not grant.get("activated", True) else {}),
+                )
+            else:
+                binding = self.store.ensure_gateway_binding(
+                    grant["id"], self.cipher.encrypt(secrets.token_hex(32)),
+                    self.cipher.encrypt(secrets.token_hex(32)), authorization_kind=kind,
+                )
             if binding["status"] in {"pending", "provisioning"}:
                 return {"status": "pending", "retry_after": 20}
+            if jwt_only and binding["status"] == "ready" and not grant.get("activated", True):
+                installation = gateway_user_installation(self.repository, target_id)
+                if (installation is None
+                    or binding.get("jwt_gateway_url") != (
+                        jwt_only_gateway_url(installation.gateway_endpoint)
+                    ) or binding.get("jwt_source_program_digest")
+                    != installation.program.program_sha256
+                    or bool(binding.get("jwt_router_enabled")) != installation.router_enabled
+                    or binding.get("jwt_signing_key_id") != UUID(key_id)):
+                    raise HTTPException(409, "The staged JWT-only gateway proof changed")
+                return {
+                    "status": "ready", "credential_version": 2,
+                    "gateway_url": binding["jwt_gateway_url"],
+                    "grant_id": str(grant["id"]), "installation_id": str(grant["installation_id"]),
+                }
             if binding["status"] != "active":
                 raise HTTPException(409, "User gateway authorization is unavailable; sign in again")
             current = self.store.gateway_authorization(grant["id"])
@@ -860,6 +959,16 @@ class ClientUserService:
             state, source = resolve_gateway_user_authorization(
                 current, self.repository, self.settings,
             )
+            if jwt_only:
+                installation = gateway_user_installation(self.repository, target_id)
+                if (installation is None or binding.get("jwt_gateway_url") != (
+                    jwt_only_gateway_url(installation.gateway_endpoint)
+                ) or not binding.get("jwt_program_digest")
+                    or binding.get("jwt_source_program_digest")
+                    != installation.program.program_sha256
+                    or bool(binding.get("jwt_router_enabled")) != installation.router_enabled
+                    or binding.get("jwt_signing_key_id") != UUID(key_id)):
+                    raise HTTPException(409, "The verified JWT-only gateway requires republication")
         except GatewayBindingError as error:
             raise HTTPException(error.status_code, str(error)) from error
         assert self.settings.ledger_table_endpoint
@@ -879,8 +988,22 @@ class ClientUserService:
             session_expires_at=authorization_expires_at,
             scope="Model.Invoke.Images" if image else "Model.Invoke",
             image_revision=state.image_revision if image else None,
+            jwt_only=jwt_only,
         )
         self.store.record_gateway_token_expiry(grant["id"], issued.expires_at)
+        if jwt_only:
+            return {
+                "status": "active", "credential_version": 2,
+                "gateway_url": binding["jwt_gateway_url"],
+                "access_token": issued.access_token.get_secret_value(),
+                "expires_at": issued.expires_at.isoformat(),
+                "gateway_profile_id": str(state.identity.gateway_profile_id),
+                "application_id": str(state.identity.application_id),
+                "user_id": str(state.identity.user_id), "scope": "image" if image else "model",
+                "grant_id": str(state.identity.grant_id),
+                "installation_id": str(state.identity.installation_id),
+                "generation": current["installation_generation"],
+            }
         key = self.cipher.decrypt(binding["primary_key_cipher"])
         if not key:
             raise HTTPException(503, "User gateway consumer credential is unavailable")

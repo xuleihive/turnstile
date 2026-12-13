@@ -1,4 +1,9 @@
 export const CLIENT_USER_PHRASES: Record<string, string> = {
+  "使用个人授权和短期 JWT，首次使用需登录。": "Uses personal authorization and short-lived JWTs. Sign in before first use.",
+  "首次使用点击「重新登录」完成浏览器授权，入口验证就绪后导入模型。": "On first use, select Sign in again to authorize in your browser. Models are imported after the gateway is verified.",
+  "用户版下载包仅含个人配置，不含登录令牌或订阅密钥。登录凭据保存在系统安全存储中。": "The user package contains personal configuration, not sign-in tokens or subscription keys. Credentials use system secure storage.",
+  "我已了解首次使用需要完成个人授权": "I understand that personal authorization is required before first use",
+  "用户版已下载。首次使用请点击「重新登录」完成授权；模型调用使用短期 JWT。": "User plugin downloaded. Select Sign in again before first use; model calls use short-lived JWTs.",
   "暂未开通预算，请联系部门管理员。": "Your personal budget has not been enabled. Please contact your department administrator.",
   "从客户端官网下载；在新标签页打开": "Download from the client's official website; opens in a new tab",
   "在客户端官网选择系统和处理器版本；在新标签页打开": "Choose your system and processor on the client's official website; opens in a new tab",

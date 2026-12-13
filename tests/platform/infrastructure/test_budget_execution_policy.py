@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
 from threading import Event
 from typing import Any, cast
@@ -59,6 +60,11 @@ from turnstile_core.integrations.client_gateway_policy import (
     GATEWAY_USER_PHYSICAL_MODEL,
     GATEWAY_USER_SUBSCRIPTION,
     GATEWAY_USER_TOKEN_INVALID,
+)
+from turnstile_core.integrations.client_jwt_gateway_policy import (
+    _adapt_expression,
+    compile_jwt_only_operations,
+    compose_jwt_only_parent,
 )
 from turnstile_core.integrations.table_batch import conditional_batch
 
@@ -493,6 +499,71 @@ def native_router_expressions(*, personal: bool = False) -> dict[str, str]:
             node.attrib["value"] for node in catalog.iter("set-variable")
             if node.get("name") == "routerMergedCatalogBody"
         )
+    return result
+
+
+@cache
+def jwt_native_router_expressions(legacy: bool = False) -> dict[str, str]:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from backend.services.client_user_gateway import gateway_verification_key
+    from tests.backend.model_platform.test_client_jwt_gateway import router_source_program
+
+    program = router_source_program(legacy=legacy)
+    installation = program.installation("a" * 64, "https://gateway.example/llm")
+    public = gateway_verification_key(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048), "current-jwt-router-key",
+    )
+    policies = compile_jwt_only_operations(
+        program.parent_policy, {
+            name: (*contract, dict(program.operation_policies)[name])
+            for name, contract in installation.operation_contracts.items()
+        }, installation, issuer="https://platform.example.com", public_keys=[public],
+        ledger_endpoint=program.binding.ledger_table_endpoint,
+        ledger_table=program.binding.ledger_table_name,
+    )
+    chat = parse_policy(policies["chat-completions"])
+    models = parse_policy(policies["models"])
+    decision = parse_policy(policies["microsoft-decision"])
+    lookup = chat.find(".//set-variable[@name='routerLookupRowKey']")
+    catalog = models.find(".//set-variable[@name='routerMergedCatalogBody']")
+    assert lookup is not None and catalog is not None
+    result = {
+        "proof": chat.findtext(
+            ".//send-request[@response-variable-name='routerDecisionHttp']"
+            "/set-header[@name='x-turnstile-router-proof']/value", "",
+        ),
+        "lookup": lookup.attrib["value"],
+        "catalog": catalog.attrib["value"],
+    }
+    for name, root in (("chat", chat), ("decision", decision)):
+        inbound = root.find("inbound")
+        assert inbound is not None
+        stages = list(inbound)
+        guarded = next(node for node in stages if node.find(".//validate-jwt") is not None)
+        admission = next(node for node in stages if any(
+            "HMACSHA256" in candidate.get("value", "")
+            for candidate in node.iter("set-variable")
+        ))
+        base = inbound.find("base")
+        assert base is not None
+        assert stages.index(guarded) < stages.index(admission) < stages.index(base)
+        assert guarded.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None
+        result[name + "Admission"] = next(
+            node.attrib["value"] for node in admission.iter("set-variable")
+            if node.get("name") == "gatewayUserRouterModel"
+        )
+    parents = {child: owner for owner in chat.iter() for child in owner}
+    rejection = next(node for node in chat.iter("return-response") if (
+        node.findtext("set-body") == '{"error":{"code":"router_subscription_auth_required"}}'
+    ))
+    result["reject"] = parents[rejection].attrib["condition"]
+    parents = {child: owner for owner in models.iter() for child in owner}
+    request = models.find(".//send-request[@response-variable-name='routerInternalCatalogResp']")
+    assert request is not None
+    result["catalogCondition"] = parents[request].attrib["condition"]
+    assert request.find("set-header[@name='Ocp-Apim-Subscription-Key']") is None
+    assert request.find("set-header[@name='Authorization']") is not None
     return result
 
 
@@ -1923,6 +1994,83 @@ def test_personal_router_decision_proof_is_bound_to_the_actual_internal_request(
     assert result == ("router:" + document["router_id"] if mutation == "valid" else "")
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("operation", ["chat-completions", "microsoft-decision"])
+def test_jwt_only_router_admits_keyless_decisions_and_catalog_with_verified_identity(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, legacy: bool, operation: str,
+) -> None:
+    expressions = jwt_native_router_expressions(legacy)
+    document = personal_router_document()
+    from tests.backend.model_platform.test_client_jwt_gateway import router_source_program
+
+    document["gateway_profile_id"] = router_source_program(legacy=legacy).binding.scope.target_id
+    body = '{"model":"routing-model","messages":[{"role":"user","content":"Hello"}]}'
+    request = str(UUID(int=907))
+    identity = {
+        "person_id": "verified-person",
+        "apim_subscription_id": "turnstile-user-" + "7" * 32,
+    }
+    variables: dict[str, Any] = {
+        "gatewayUserGrantAllowed": True, "budgetDelegationToken": identity,
+        "routerDecisionRequestId": request, "routerDecisionBody": body,
+        "routerRequestedModel": document["router_id"],
+        "routerPlanState": json.dumps({
+            "router_id": document["router_id"], "routing_model_id": "routing-model",
+            "routing_models_by_id": {"routing-model": {
+                "decision_protocol": (
+                    "system_one" if operation == "microsoft-decision" else "chat_json"
+                ),
+            }},
+        }),
+    }
+    proof, rejected, catalog_allowed, lookup = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["proof"]), "body": "{}",
+        "subscription": False, "headers": {"Authorization": "Bearer verified-jwt"},
+        "variables": variables,
+    }, {
+        "expression": expression_id(expressions["reject"]), "body": "{}",
+        "subscription": False, "variables": variables,
+    }, {
+        "expression": expression_id(expressions["catalogCondition"]), "body": "{}",
+        "subscription": False, "method": "GET", "operation": "models", "variables": variables,
+    }, {
+        "expression": expression_id(expressions["lookup"]), "body": "{}",
+        "subscription": False, "variables": variables,
+    }])
+    assert proof and rejected is False and catalog_allowed is True
+    assert lookup == "router-id:" + hashlib.sha256(document["router_id"].encode()).hexdigest()
+    admission = expressions[
+        "decisionAdmission" if operation == "microsoft-decision" else "chatAdmission"
+    ]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(admission), "body": body, "operation": operation,
+        "subscription": False, "variables": variables,
+        "headers": {"Authorization": "Bearer verified-jwt", "x-request-id": request,
+                    "x-turnstile-router-proof": proof},
+    }])[0]
+    assert result == "router:" + document["router_id"]
+    variables.update({
+        "gatewayUserGrantRead": {
+            "__response": True, "status": 200, "headers": {},
+            "body": json.dumps({"Document": json.dumps({
+                "role_allowed_models": [document["router_id"]],
+                "router_allowed_models": [document["router_id"]],
+            })}),
+        },
+        "routerCatalogPage": json.dumps({"value": [{
+            "PrimaryEntry": True, "Status": "published", "Document": json.dumps(document),
+        }]}),
+        "routerInternalCatalogResp": {
+            "__response": True, "status": 200, "headers": {}, "body": '{"data":[]}',
+        },
+    })
+    catalog = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["catalog"]), "body": "{}",
+        "subscription": False, "method": "GET", "operation": "models", "variables": variables,
+    }])[0]
+    assert [item["id"] for item in json.loads(catalog)["data"]] == [document["router_id"]]
+
+
 def native_router_catalog_policy(models_path: str = "/v1/models") -> ET.Element:
     from tests.backend.model_platform.test_apim_onboarding import (
         onboarding_configuration,
@@ -2295,6 +2443,65 @@ def direct_identity_policy() -> ET.Element:
     ))
 
 
+@cache
+def jwt_only_identity_policy() -> ET.Element:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from backend.services.client_user_gateway import gateway_verification_key
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_fixed_program
+    from turnstile_core.integrations.apim_policy_components import serialize_policy
+
+    plan = onboarding_plan()
+    program = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(),
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    public = gateway_verification_key(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048), "jwt-only-test",
+    )
+    source = compose_jwt_only_parent(
+        program.parent_policy, source_api_id=program.binding.scope.api_id,
+        source_api_revision=program.binding.api_revision,
+        gateway_profile_id=plan.request.gateway_profile_id, issuer="https://platform.example.com",
+        public_keys=[public], ledger_endpoint=program.binding.ledger_table_endpoint,
+        ledger_table=program.binding.ledger_table_name,
+    )
+    assert "context.Subscription" not in serialize_policy(parse_policy(source))
+    return parse_policy(source)
+
+
+def jwt_only_grant_expression() -> str:
+    guard = jwt_only_identity_policy().find(".//set-variable[@name='gatewayUserGrantAllowed']")
+    assert guard is not None
+    return guard.attrib["value"]
+
+
+def test_jwt_only_parent_authenticates_and_checks_live_grants_before_inheritance() -> None:
+    root = jwt_only_identity_policy()
+    inbound = root.find("inbound")
+    assert inbound is not None
+    validator = inbound.find("validate-jwt")
+    assert validator is not None
+    assert validator.findtext(
+        "required-claims/claim[@name='credential_version']/value",
+    ) == "2"
+    assert validator.findtext("audiences/audience", "").endswith(":user:v2")
+    grant = next(node for node in inbound if node.find(
+        ".//set-variable[@name='gatewayUserGrantAllowed']",
+    ) is not None)
+    base = inbound.find("base")
+    assert base is not None
+    assert list(inbound).index(validator) < list(inbound).index(grant) < list(inbound).index(
+        base,
+    )
+
+
 def delegated_identity_policy() -> ET.Element:
     from turnstile_core.integrations.apim_policy_compiler import ApimPolicyCompiler
 
@@ -2347,6 +2554,8 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     expressions.update(application_attribution_expressions().values())
     expressions.update(native_router_expressions().values())
     expressions.update(native_router_expressions(personal=True).values())
+    expressions.update(jwt_native_router_expressions(False).values())
+    expressions.update(jwt_native_router_expressions(True).values())
     expressions.update(policy_compaction_expressions())
     for models_path in ("/models", "/v1/models"):
         expressions.update(native_router_catalog_expressions(models_path).values())
@@ -2357,6 +2566,8 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     expressions.add(GATEWAY_USER_PHYSICAL_MODEL)
     expressions.add(GATEWAY_USER_SUBSCRIPTION)
     expressions.add(GATEWAY_USER_TOKEN_INVALID)
+    expressions.add(jwt_only_grant_expression())
+    expressions.add(_adapt_expression(compiler.PLAN, "unit-turnstile"))
     expressions.add(error_event_expression())
     observer_headers = ET.Element("inbound")
     storage_routes.observer_headers(observer_headers)
@@ -2644,10 +2855,14 @@ def test_direct_gateway_token_type_in_native_policy(
     "missing_scope", "wrong_scope",
     "model_role_restricted", "runtime_role_restricted", "tightened_role_restricted",
     "owner_role_valid", "missing_role_models", "invalid_role_models",
+    "jwt_valid", "jwt_revoked", "jwt_expired", "jwt_application_id", "jwt_image_valid",
+    "jwt_image_text_denied", "jwt_image_revoked", "jwt_text_image_denied",
 ])
 def test_direct_gateway_grant_checks_revoke_and_binding_in_native_policy(
     compiled_expressions: tuple[Path, str], tmp_path: Path, mutation: str,
 ) -> None:
+    jwt_only = mutation.startswith("jwt_")
+    mutation = mutation.removeprefix("jwt_")
     identity_fields: dict[str, Any] = {
         "user_id": "10000000-0000-4000-8000-000000000001", "person_id": "person-test",
         "user_name": "Test Person",
@@ -2667,6 +2882,8 @@ def test_direct_gateway_grant_checks_revoke_and_binding_in_native_policy(
     claims.update(sub=identity_fields["user_id"], sid=identity_fields["grant_id"])
     claims["scp"] = "Model.Invoke.Images" if mutation.startswith("image_") else "Model.Invoke"
     claims["image_revision"] = "2"
+    if jwt_only:
+        claims["credential_version"] = "2"
     if mutation == "missing_scope":
         del claims["scp"]
     elif mutation == "wrong_scope":
@@ -2731,12 +2948,16 @@ def test_direct_gateway_grant_checks_revoke_and_binding_in_native_policy(
     elif mutation == "missing_read":
         del variables["gatewayUserGrantRead"]
     result = run_cases(compiled_expressions, tmp_path, [{
-        "expression": expression_id(GATEWAY_USER_GRANT_ALLOWED),
+        "expression": expression_id(
+            jwt_only_grant_expression() if jwt_only else GATEWAY_USER_GRANT_ALLOWED,
+        ),
         "body": '{"model":"test-model"}', "variables": variables,
-        "subscription": mutation != "missing_native_subscription",
+        "subscription": not jwt_only and mutation != "missing_native_subscription",
         "subscription_id": identity_fields["apim_subscription_id"],
-        "operation": "images-generations" if mutation.startswith("image_")
-            and mutation != "image_text_denied" else "responses",
+        "operation": "images-generations" if (
+            mutation.startswith("image_") and mutation != "image_text_denied"
+            or mutation == "text_image_denied"
+        ) else "responses",
     }])[0]
     assert result is (mutation in {
         "valid", "image_valid", "text_image_revoked", "text_image_revision", "owner_role_valid",
@@ -3283,6 +3504,8 @@ def planned_case(
             "upper_bound_padding_tokens": 8,
         },
     }
+
+
     return {
         "expression": expression_id(compiler.PLAN),
         "body": json.dumps(body),
@@ -3317,6 +3540,31 @@ def planned_case(
             }
         ],
     }
+
+
+def test_jwt_only_and_key_entries_reserve_the_same_person_and_application_scopes(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    legacy = planned_case({"model": "unit-model", "max_tokens": 32, "messages": []})
+    legacy["variables"].update({
+        "hasEmployeeToken": True, "employeeName": "person@example.test",
+        "modelAdmission": "allowed",
+    })
+    direct = {
+        **legacy, "subscription": False,
+        "variables": {**legacy["variables"], "jwtOnlySubscriptionId": "logical-user-binding"},
+        "expression": expression_id(_adapt_expression(compiler.PLAN, "unit-turnstile")),
+    }
+    first, second = run_cases(compiled_expressions, tmp_path, [legacy, direct])
+    assert first["error"] == second["error"] == ""
+    for key in ("scope", "gateway_profile_id", "native_gateway_id", "correlation_id", "model_id"):
+        assert [row["identity"][key] for row in first["receipts"]] == [
+            row["identity"][key] for row in second["receipts"]
+        ]
+    assert {row["identity"]["scope"]["scope_type"] for row in second["receipts"]} == {
+        "person", "application",
+    }
+    assert first["attempt_key"] == second["attempt_key"]
 
 
 @pytest.mark.parametrize("legacy", [False, True])

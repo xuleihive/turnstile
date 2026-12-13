@@ -1272,9 +1272,13 @@ def runtime_release_parameters(
         personal_client_enabled and api_settings.get("DIRECTORY_SOURCE") == "database"
         and bool(client_origin),
     ))
+    client_jwt_only_enabled = TypeAdapter(bool).validate_python(
+        api_settings.get("CLIENT_GATEWAY_JWT_ONLY_ENABLED", "false"),
+    )
     for current in (api_settings, control_plane_settings):
         current.update({
             "CLIENT_GATEWAY_ENABLED": str(client_gateway_enabled).lower(),
+            "CLIENT_GATEWAY_JWT_ONLY_ENABLED": str(client_jwt_only_enabled).lower(),
             "CLIENT_GATEWAY_ISSUER": client_origin if client_gateway_enabled else "",
         })
     fixed_parameters: JsonObject = {}

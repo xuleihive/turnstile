@@ -25,6 +25,9 @@ OBSERVER_MAIN = (ROOT / "infra/envoy-cache-adapter/main.bicep").read_text(
 CONTROL_PLANE_APIM_RBAC = (
     ROOT / "infra/modules/control-plane-apim-rbac.bicep"
 ).read_text(encoding="utf-8")
+CONTROL_PLANE_APIM_BASE_ACTIONS = CONTROL_PLANE_APIM_RBAC.split(
+    "actions: concat([", 1,
+)[1].split("], oauthActions", 1)[0]
 APPLICATION_KEY_MANAGEMENT_RBAC = (
     ROOT / "infra/modules/application-key-management-rbac.bicep"
 ).read_text(encoding="utf-8")
@@ -191,7 +194,10 @@ def test_fresh_apim_precreates_a_fail_closed_image_operation() -> None:
     assert body["error"]["code"] == "image_model_not_published"
     assert policy.find(".//send-request") is None
     assert policy.find(".//forward-request") is None
-    assert "Microsoft.ApiManagement/service/apis/operations/write" not in CONTROL_PLANE_APIM_RBAC
+    assert (
+        "Microsoft.ApiManagement/service/apis/operations/write"
+        not in CONTROL_PLANE_APIM_BASE_ACTIONS
+    )
 
 
 def test_incremental_apim_template_only_prepares_and_promotes_existing_api_revisions() -> None:
@@ -656,8 +662,26 @@ def test_databricks_oauth_is_opt_in_for_api_publisher_and_scoped_permissions() -
         for operation in ("read", "write"):
             action = f"Microsoft.ApiManagement/service/authorizationProviders{suffix}/{operation}"
             assert action in oauth
-    assert "], oauthActions, userGatewayActions)" in CONTROL_PLANE_APIM_RBAC
-    assert "Microsoft.ApiManagement/service/apis/operations/write" not in CONTROL_PLANE_APIM_RBAC
+    assert "], oauthActions, userGatewayActions, jwtOnlyActions)" in CONTROL_PLANE_APIM_RBAC
+    assert (
+        "Microsoft.ApiManagement/service/apis/operations/write"
+        not in CONTROL_PLANE_APIM_BASE_ACTIONS
+    )
+
+
+def test_jwt_only_ingress_operation_creation_is_an_explicit_publisher_permission() -> None:
+    for template in (MAIN, CONTROL_PLANE_APIM_RBAC):
+        assert "param userGatewayJwtOnlyEnabled bool = false" in template
+    actions = CONTROL_PLANE_APIM_RBAC.split(
+        "var jwtOnlyActions = userGatewayJwtOnlyEnabled ? [", 1,
+    )[1].split("] : []", 1)[0]
+    assert actions.strip() == "'Microsoft.ApiManagement/service/apis/operations/write'"
+    assert "userGatewayJwtOnlyEnabled: userGatewayJwtOnlyEnabled" in MAIN
+    assert "], oauthActions, userGatewayActions, jwtOnlyActions)" in CONTROL_PLANE_APIM_RBAC
+    assert (
+        "Microsoft.ApiManagement/service/apis/operations/write"
+        not in CONTROL_PLANE_APIM_BASE_ACTIONS
+    )
 
 
 def test_control_plane_features_default_to_disabled() -> None:
@@ -734,7 +758,7 @@ def test_application_creation_is_gated_and_uses_the_exact_platform_ledger() -> N
         "var userGatewayActions = userGatewayRetirementEnabled ? [", 1,
     )[1].split("] : []", 1)[0]
     assert retirement.strip() == "'Microsoft.ApiManagement/service/subscriptions/delete'"
-    assert "], oauthActions, userGatewayActions)" in CONTROL_PLANE_APIM_RBAC
+    assert "], oauthActions, userGatewayActions, jwtOnlyActions)" in CONTROL_PLANE_APIM_RBAC
     assert "userGatewayRetirementEnabled: directoryEmptyInitializationAllowed" in MAIN
 
 

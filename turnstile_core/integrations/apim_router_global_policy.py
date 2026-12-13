@@ -391,13 +391,15 @@ def _bound_router_engine_templates(
 
 def fixed_router_catalog_stage(
   ledger_table_endpoint: str, ledger_table_name: str, api_id: str, gateway_profile_id: str,
-  models_path: str, *, user_gateway_policy: str | None = None,
+  models_path: str, *, user_gateway_policy: str | None = None, jwt_only: bool = False,
 ) -> ET.Element:
   from copy import deepcopy
 
   from .client_gateway_policy import gateway_user_router_guard
 
   user_guard = gateway_user_router_guard(user_gateway_policy, gateway_profile_id)
+  if jwt_only and user_guard is None:
+    raise ValueError("JWT-only Router catalog requires verified user authentication")
   inbound_xml, _ = _bound_router_engine_templates(
     ledger_table_endpoint, ledger_table_name, api_id, gateway_profile_id,
     user_gateway=user_guard is not None,
@@ -420,6 +422,16 @@ def fixed_router_catalog_stage(
     '"x-turnstile-delegation-token", "")) '
     '&& !context.Request.Headers.ContainsKey("x-turnstile-availability-probe") '
     '&& !context.Request.Headers.ContainsKey("x-turnstile-internal-catalog"))')
+  if jwt_only:
+    branch.set("condition", '@(context.Operation.Id == "models" && context.Request.Method == "GET" '
+      '&& context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false) '
+      '&& string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("x-turnstile-delegation-token", "")) '
+      '&& !context.Request.Headers.ContainsKey("x-turnstile-availability-probe") '
+      '&& !context.Request.Headers.ContainsKey("x-turnstile-internal-catalog"))')
+    internal = branch.find("send-request")
+    assert internal is not None
+    for header in internal.findall("set-header[@name='Ocp-Apim-Subscription-Key']"):
+      internal.remove(header)
   catalog_url = branch.find("send-request/set-url")
   assert catalog_url is not None
   catalog_url.text = ('@{ return "https://" + context.Request.OriginalUrl.Host + "/" '
@@ -494,6 +506,7 @@ def fixed_router_operation_stages(
   ledger_table_endpoint: str, ledger_table_name: str, api_id: str, gateway_profile_id: str,
   *, logger_id: str = "__LOGGER_ID__", usage_identity: str = "__ROUTER_USAGE_IDENTITY__",
   user_gateway_policy: str | None = None, proof_key: str | None = None,
+  jwt_only: bool = False,
 ) -> tuple[ET.Element, ET.Element]:
   from copy import deepcopy
 
@@ -501,6 +514,8 @@ def fixed_router_operation_stages(
   from .client_gateway_policy import gateway_user_router_guard
 
   user_guard = gateway_user_router_guard(user_gateway_policy, gateway_profile_id)
+  if jwt_only and user_guard is None:
+    raise ValueError("JWT-only Router invocation requires verified user authentication")
   if user_guard is not None and proof_key is None:
     raise ValueError("Personal Router decisions require a gateway-only proof key")
   inbound_xml, outbound_xml = _bound_router_engine_templates(
@@ -550,6 +565,9 @@ def fixed_router_operation_stages(
     +
     '!string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault('
     '"x-turnstile-delegation-token", "")))'})
+  if jwt_only:
+    denied.set("condition", '@(!context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false) '
+      '|| !string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("x-turnstile-delegation-token", "")))')
   response = ET.SubElement(denied, "return-response")
   ET.SubElement(response, "set-status", {"code": "403", "reason": "Forbidden"})
   ET.SubElement(response, "set-body").text = (
@@ -661,7 +679,8 @@ def fixed_router_operation_stages(
   ET.SubElement(header, "value").text = (
     '@(context.Request.Headers.GetValueOrDefault("Ocp-Apim-Subscription-Key", ""))'
   )
-  decision.insert(2, header)
+  if not jwt_only:
+    decision.insert(2, header)
   if user_guard is not None:
     assert proof_key is not None
     owner = next(node for node in matched.iter() if decision in list(node))
@@ -722,6 +741,10 @@ def fixed_router_operation_stages(
     )
     owner = parents[rejected]
     owner.insert(list(owner).index(rejected), diagnostic)
+  if jwt_only:
+    for owner in inbound.iter():
+      for header in owner.findall("set-header[@name='Ocp-Apim-Subscription-Key']"):
+        owner.remove(header)
   return inbound, outbound
 
 

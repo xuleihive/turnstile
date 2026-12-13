@@ -37,6 +37,8 @@ POST_MERGE_EXTENSIONS = {
     "053_preserve_legacy_manual_prices.up.sql",
     "054_password_client_revocation.up.sql",
     "055_user_gateway_retirement.up.sql",
+    "056_client_jwt_only.up.sql",
+    "057_client_jwt_preparation.up.sql",
 }
 FORK_EXTENSIONS = {
     "035_assistant_api_format.up.sql", "036_models_dev_pricing.up.sql",
@@ -102,10 +104,10 @@ def test_combined_migrations_preserve_fork_history_and_are_repeatable(
         shutil.copy2(path, directory / path.name)
     applied = runner.migrate()
     assert len(applied) == {
-        "fresh": 55, "fork": 35, "legacy-fork": 37, "upstream": 21, "pr34": 11,
+        "fresh": 57, "fork": 37, "legacy-fork": 39, "upstream": 23, "pr34": 13,
     }[installation]
     complete = ledger(local_postgres)
-    assert len(complete) == 55
+    assert len(complete) == 57
     for row in complete:
         if row[0] in old_ledger:
             assert row == old_ledger[row[0]]

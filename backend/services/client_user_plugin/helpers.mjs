@@ -11,10 +11,12 @@ export async function privateJSON(path, value) {
 }
 
 export function gatewayCredentialCache({ cfg, directory, installation, call, scope = "model", getAuthorization }) {
+  const jwtOnly = cfg.version === 6;
   const path = join(directory, scope === "image" ? "image-gateway-authorization.json" : "gateway-authorization.json");
   let cached, loaded, pending, timer, activeAuthorization, generation = 0;
   let writing = Promise.resolve();
   const persist = (value, expected) => {
+    if (jwtOnly) return Promise.resolve();
     writing = writing.catch(() => {}).then(async () => {
       if (expected !== generation) return;
       if (value) await privateJSON(path, value);
@@ -24,6 +26,7 @@ export function gatewayCredentialCache({ cfg, directory, installation, call, sco
   };
   const hash = access => createHash("sha256").update(access).digest("hex");
   const load = () => {
+    if (jwtOnly) return Promise.resolve();
     if (loaded) return loaded;
     // Re-read shared state without replacing credentials updated during this read.
     loaded = writing.catch(() => {}).then(() => {
@@ -46,7 +49,8 @@ export function gatewayCredentialCache({ cfg, directory, installation, call, sco
     const url = new URL(data.gateway_url);
     if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash
         || typeof data.access_token !== "string" || !data.access_token
-        || typeof data.subscription_key !== "string" || !data.subscription_key
+        || (jwtOnly ? data.credential_version !== 2 || data.subscription_key !== undefined
+          : typeof data.subscription_key !== "string" || !data.subscription_key)
         || !Number.isFinite(Date.parse(data.expires_at)))
       throw new Error("Invalid direct gateway authorization");
     return Date.parse(data.expires_at) > Date.now() + 15_000 ? data : null;
@@ -104,14 +108,18 @@ export function gatewayCredentialCache({ cfg, directory, installation, call, sco
     if (pending?.binding === binding) return ready ?? pending.promise;
     const started = generation;
     const promise = (async () => {
-      const data = await call(scope === "image" ? "/api/v1/client-auth/image-gateway-credentials"
-        : "/api/v1/client-auth/gateway-credentials", {}, access);
+      const data = await call(jwtOnly
+        ? scope === "image" ? "/api/v1/client-auth/image-jwt-credentials" : "/api/v1/client-auth/jwt-credentials"
+        : scope === "image" ? "/api/v1/client-auth/image-gateway-credentials" : "/api/v1/client-auth/gateway-credentials", {}, access);
       if (data.status === "pending") throw Object.assign(new Error("Gateway authorization is still being published; retry after 20 seconds"),
         { status: 425, retryAfter: 20 });
       const next = { ...data, authorization_hash: authorization, platform_origin: cfg.platformOrigin };
       const valid = validate(next, selection, authorization);
       if (data.status !== "active" || !valid) throw new Error("Direct gateway authorization is unavailable");
-      if (started !== generation) return valid;
+      if (started !== generation) {
+        if (jwtOnly) throw new Error("JWT-only authorization changed during renewal");
+        return valid;
+      }
       await persist(next, started);
       if (started !== generation) return valid;
       cached = next;

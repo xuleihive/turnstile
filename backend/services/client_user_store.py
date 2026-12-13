@@ -77,9 +77,18 @@ class ClientUserStore(ClientGatewayStore):
         purpose: str,
         device: str,
         code: str,
+        *,
+        credential_version: int = 1,
     ) -> None:
         with self._connection() as c, c.transaction():
             c.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (user_id,))
+            current = c.execute(
+                "SELECT credential_version_floor FROM client_user_installation "
+                "WHERE user_id=%s AND installation_id=%s",
+                (user_id, installation),
+            ).fetchone()
+            if current is not None and credential_version < current["credential_version_floor"]:
+                raise HTTPException(409, "This installation requires a JWT-only-compatible client")
             count = c.execute(
                 "SELECT count(*) AS n FROM client_device_authorization WHERE user_id=%s "
                 "AND created_at>now()-interval '1 minute'",
@@ -92,9 +101,10 @@ class ClientUserStore(ClientGatewayStore):
             )
             c.execute(
                 "INSERT INTO client_device_authorization "
-                "(id,user_id,installation_id,purpose,device_digest,code_digest,expires_at) "
-                "VALUES (%s,%s,%s,%s,%s,%s,now()+interval '5 minutes')",
-                (uuid4(), user_id, installation, purpose, digest(device), digest(code)),
+                "(id,user_id,installation_id,purpose,device_digest,code_digest,expires_at,"
+                "credential_version) VALUES (%s,%s,%s,%s,%s,%s,now()+interval '5 minutes',%s)",
+                (uuid4(), user_id, installation, purpose, digest(device), digest(code),
+                 credential_version),
             )
 
     def device(self, code: str, user_id: str) -> dict[str, Any]:
@@ -183,13 +193,16 @@ class ClientUserStore(ClientGatewayStore):
                 (row["user_id"], row["installation_id"]),
             ).fetchone()
             selection = row["selection"]
+            if row["credential_version"] < current["credential_version_floor"]:
+                raise HTTPException(409, "This installation requires a JWT-only-compatible client")
             if selection is None and row["purpose"] in {"login", "reauth"}:
                 selection = current["selection"]
             c.execute(
                 "INSERT INTO client_user_grant (id,user_id,installation_id,method,access_digest,"
                 "refresh_digest,access_expires_at,refresh_expires_at,expires_at,selection,"
-                "expected_generation) VALUES(%s,%s,%s,%s,%s,%s,now()+interval '15 minutes',"
-                "now()+interval '7 days',now()+interval '30 days',%s,%s)",
+                "expected_generation,credential_version) VALUES(%s,%s,%s,%s,%s,%s,"
+                "now()+interval '15 minutes',now()+interval '7 days',"
+                "now()+interval '30 days',%s,%s,%s)",
                 (
                     grant_id,
                     row["user_id"],
@@ -199,6 +212,7 @@ class ClientUserStore(ClientGatewayStore):
                     digest(refresh),
                     Jsonb(selection),
                     current["generation"],
+                    row["credential_version"],
                 ),
             )
             c.execute(
@@ -223,6 +237,30 @@ class ClientUserStore(ClientGatewayStore):
             raise HTTPException(401, "Sign in again; authorization expired or revoked")
         return dict(row)
 
+    def installation_state(self, grant_id: UUID) -> dict[str, Any]:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT g.id AS grant_id,g.user_id,g.installation_id,i.generation "
+                "FROM client_user_grant g JOIN client_user_installation i "
+                "ON i.user_id=g.user_id AND i.installation_id=g.installation_id "
+                "JOIN app_user u ON u.id=g.user_id "
+                "WHERE g.id=%s AND i.active_grant=g.id AND g.activated AND NOT g.revoked "
+                "AND u.enabled AND g.expires_at>now() AND g.refresh_expires_at>now()",
+                (grant_id,),
+            ).fetchone()
+            retired = connection.execute(
+                "SELECT id FROM client_user_grant WHERE user_id=%s AND installation_id=%s "
+                "AND revoked AND id<>%s ORDER BY created_at,id",
+                (row["user_id"], row["installation_id"], grant_id),
+            ).fetchall() if row is not None else []
+        if row is None:
+            raise HTTPException(401, "The installation authorization changed; sign in again")
+        return {
+            "grant_id": str(row["grant_id"]), "user_id": str(row["user_id"]),
+            "installation_id": str(row["installation_id"]), "generation": row["generation"],
+            "retired_grant_ids": [str(previous["id"]) for previous in retired],
+        }
+
     def activate(self, grant_id: UUID) -> dict[str, Any]:
         with self._connection() as c, c.transaction():
             row = c.execute(
@@ -241,10 +279,23 @@ class ClientUserStore(ClientGatewayStore):
             ).fetchone()
             if state["generation"] != row["expected_generation"]:
                 raise HTTPException(409, "A newer import is active; sign in and import again")
+            if row["credential_version"] < state["credential_version_floor"]:
+                raise HTTPException(409, "This installation requires a JWT-only-compatible client")
+            if row["credential_version"] == 2:
+                ready = c.execute(
+                    "SELECT grant_id FROM client_gateway_binding WHERE grant_id=%s "
+                    "AND credential_version=2 AND status='ready' FOR UPDATE",
+                    (grant_id,),
+                ).fetchone()
+                if ready is None:
+                    raise HTTPException(
+                        409, "Prepare and verify the JWT-only gateway before activation",
+                    )
             c.execute(
                 "UPDATE client_user_installation SET generation=generation+1,active_grant=%s,"
+                "credential_version_floor=GREATEST(credential_version_floor,%s),"
                 "updated_at=now() WHERE user_id=%s AND installation_id=%s",
-                (grant_id, row["user_id"], row["installation_id"]),
+                (grant_id, row["credential_version"], row["user_id"], row["installation_id"]),
             )
             c.execute(
                 "UPDATE client_user_grant SET revoked=TRUE WHERE user_id=%s AND installation_id=%s "
@@ -255,6 +306,11 @@ class ClientUserStore(ClientGatewayStore):
                 "UPDATE client_user_grant SET activated=TRUE WHERE id=%s RETURNING *",
                 (grant_id,),
             ).fetchone()
+            if row is not None and row["credential_version"] == 2:
+                c.execute(
+                    "UPDATE client_gateway_binding SET status='active',updated_at=now() "
+                    "WHERE grant_id=%s AND status='ready'", (grant_id,),
+                )
             assert row is not None
         return dict(row)
 
