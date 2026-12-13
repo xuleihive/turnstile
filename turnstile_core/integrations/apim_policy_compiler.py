@@ -48,7 +48,9 @@ from .apim_policy_components import (
     IMAGE_POLICY_VERSION,
     NATIVE_STREAM_REQUEST,
     OBSERVER_DISPLAY_ENCODING_HEADER,
+    expression_tokens,
     observer_display_header_value,
+    parse_policy,
     validate_native_stream_policy,
 )
 from .apim_storage_routes import (
@@ -1895,9 +1897,12 @@ class ApimPolicyCompiler:
             "    </choose>\n"
         )
         result = source
-        core_marker = 'name="telemetryWorkflow"'
-        complete_marker = 'name="telemetryOrganization"'
-        if core_marker not in result:
+        inbound = parse_policy(result).find("inbound")
+        if inbound is None:
+            raise PolicyCompilationError("The live parent policy has no inbound boundary")
+        core_marker = inbound.find("set-variable[@name='telemetryWorkflow']")
+        complete_marker = inbound.find("set-variable[@name='telemetryOrganization']")
+        if core_marker is None:
             inbound_end = result.find("</inbound>")
             if inbound_end < 0:
                 raise PolicyCompilationError("The live parent policy has no inbound boundary")
@@ -1908,7 +1913,7 @@ class ApimPolicyCompiler:
                 + codex_cleanup_lines
                 + result[inbound_end:]
             )
-        elif complete_marker not in result:
+        elif complete_marker is None:
             core_match = re.search(
                 r'(?m)^(?P<indent>\s*)<set-variable name="telemetryWorkflow"',
                 result,
@@ -1996,8 +2001,11 @@ class ApimPolicyCompiler:
             )
             result = result[:inbound_end] + additions + result[inbound_end:]
 
+        inbound = parse_policy(result).find("inbound")
+        if inbound is None:
+            raise PolicyCompilationError("The live parent policy has no inbound boundary")
         for name in snapshots:
-            if result.count(f'name="{name}"') != 1:
+            if len(inbound.findall(f"set-variable[@name='{name}']")) != 1:
                 raise PolicyCompilationError(
                     f"The live parent policy has an invalid {name} snapshot"
                 )
@@ -2044,7 +2052,7 @@ class ApimPolicyCompiler:
                 'context.Request.Headers.GetValueOrDefault(&quot;x-user-name&quot;, &quot;unattributed&quot;)': 'context.Variables.GetValueOrDefault&lt;string&gt;(&quot;telemetryUser&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-name&quot;, &quot;unattributed&quot;))',
                 'context.Request.Headers.GetValueOrDefault(&quot;x-user-id&quot;, &quot;unattributed&quot;)': 'context.Variables.GetValueOrDefault&lt;string&gt;(&quot;telemetryUserId&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-id&quot;, &quot;unattributed&quot;))',
                 'context.Request.Headers.GetValueOrDefault(&quot;x-model-id&quot;, &quot;unattributed&quot;)': 'context.Variables.GetValueOrDefault&lt;string&gt;(&quot;telemetryModelId&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-model-id&quot;, &quot;unattributed&quot;))',
-                'context.Request.Headers.GetValueOrDefault(&quot;x-request-source&quot;, &quot;unattributed&quot;)': 'context.Variables.GetValueOrDefault&lt;string&gt;(&quot;telemetryRequestSource&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-request-source&quot;, &quot;unattributed&quot;))',
+                'context.Request.Headers.GetValueOrDefault(&quot;x-request-source&quot;, &quot;unattributed&quot;)': 'context.Variables.GetValueOrDefault&lt;string&gt;(&quot;telemetryRequestSource&quot;, context.Variables.GetValueOrDefault&lt;string&gt;(&quot;subscriptionRequestSource&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-request-source&quot;, &quot;unattributed&quot;)))',
                 'context.Request.Headers.GetValueOrDefault(&quot;x-hive-workflow&quot;, &quot;unattributed&quot;)': 'context.Variables.GetValueOrDefault&lt;string&gt;(&quot;telemetryWorkflow&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-hive-workflow&quot;, &quot;unattributed&quot;))',
                 'context.Request.Headers.GetValueOrDefault(&quot;x-hive-run-id&quot;, context.RequestId.ToString())': 'context.Variables.GetValueOrDefault&lt;string&gt;(&quot;telemetryRunId&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-hive-run-id&quot;, context.RequestId.ToString()))',
                 'context.Request.Headers.GetValueOrDefault(&quot;x-hive-model&quot;, &quot;unattributed&quot;)': 'context.Variables.GetValueOrDefault&lt;string&gt;(&quot;telemetryModel&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-hive-model&quot;, &quot;unattributed&quot;))',
@@ -2066,13 +2074,63 @@ class ApimPolicyCompiler:
                 'context.Request.Headers.GetValueOrDefault(&quot;x-hive-runtime&quot;, '
                 '&quot;unattributed&quot;)',
             )
+            bindings = []
+            bodies = [
+                expression_tokens(event.text or "")
+                for event in parse_policy(section + end_anchor).iter("log-to-eventhub")
+            ]
+            for qualified, alias in (
+                ("context.Variables", "vars"), ("context.Request.Headers", "headers"),
+            ):
+                declaration = expression_tokens(f"var {alias} = {qualified};")
+                if any(
+                    body[index:index + len(declaration)] == declaration
+                    for body in bodies for index in range(len(body) - len(declaration) + 1)
+                ):
+                    bindings.append((qualified, alias))
+                elif any(
+                    body[index] == alias and body[index + 1] in {".", "["}
+                    for body in bodies for index in range(len(body) - 1)
+                ):
+                    raise PolicyCompilationError(
+                        f"The live parent policy has an invalid {alias} telemetry alias"
+                    )
+
+            def spellings(
+                value: str, aliases: tuple[tuple[str, str], ...] = tuple(bindings),
+            ) -> tuple[str, ...]:
+                aliased = value
+                for qualified, alias in aliases:
+                    aliased = aliased.replace(qualified + ".", alias + ".").replace(
+                        qualified + "[", alias + "[",
+                    )
+                return (value, value.replace("&lt;string&gt;", ""),
+                        aliased, aliased.replace("&lt;string&gt;", ""))
+
+            if section_name == "on-error":
+                header = (
+                    'context.Request.Headers.GetValueOrDefault'
+                    '(&quot;x-request-source&quot;, &quot;unattributed&quot;)'
+                )
+                previous_source = (
+                    'context.Variables.GetValueOrDefault&lt;string&gt;'
+                    '(&quot;telemetryRequestSource&quot;, ' + header + ')'
+                )
+                for previous, current in zip(
+                    spellings(previous_source), spellings(replacements[section_name][header]),
+                    strict=True,
+                ):
+                    section = section.replace(previous, current)
             for old, new in replacements[section_name].items():
-                if new in section:
+                if any(value in section for value in spellings(new)):
                     continue
-                if old not in section:
+                for previous, current in zip(spellings(old), spellings(new), strict=True):
+                    if previous in section:
+                        section = section.replace(previous, current)
+                        break
+                else:
                     raise PolicyCompilationError(
                         f"The live parent policy no longer matches the {section_name} telemetry anchors"
                     )
-                section = section.replace(old, new)
             result = result[:start] + section + result[end:]
         return result

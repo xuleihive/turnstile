@@ -205,6 +205,7 @@ sealed class Context {
         Deployment.Gateway.IsManaged = Deployment.Gateway.Id == "managed";
         Response = new Response(new JObject(
             new JProperty("status", (int?)source["response_status"] ?? 200),
+            new JProperty("reason", (string)source["response_reason"]),
             new JProperty("headers", new JObject()),
             new JProperty("body", (string)source["response"] ?? "{}")));
     Operation = new Operation { Id = (string)source["operation"] ?? "responses" };
@@ -354,7 +355,8 @@ def application_attribution_expressions() -> dict[str, str]:
     return {
         node.attrib["name"]: node.findtext("value", "")
         for node in root.iter("set-header")
-        if "applicationMapState" in node.findtext("value", "")
+        if ("applicationMapState" in node.findtext("value", "")
+            or "telemetry" in node.findtext("value", ""))
         and node.get("name") in {"x-org-id", "x-org-name", "x-department-id", "x-department-name"}
     }
 
@@ -385,24 +387,40 @@ def usage_name_expressions(event: str, names: set[str] | None = None) -> dict[st
     return result
 
 
-def application_name_expressions() -> dict[str, str]:
+def application_name_expressions(*, budget_execution: bool = True) -> dict[str, str]:
     source = (ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
-    root = parse_policy(compiler.compose_budget_execution_parent(source, source, enabled=True))
+    root = parse_policy(compiler.compose_budget_execution_parent(source, source, enabled=True)
+                        if budget_execution else source)
+    parents = {child: node for node in root.iter() for child in node}
     result = {
         node.attrib["name"]: node.findtext("value", "")
         for node in root.iter("set-header")
-        if "applicationMapState" in node.findtext("value", "")
+        if ("applicationMapState" in node.findtext("value", "")
+            or "telemetry" in node.findtext("value", ""))
         and node.get("name") in {"x-org-name", "x-department-name", "x-agent-name"}
         or node.get("name") == "x-request-source" and node.get("exists-action") == "skip"
     }
     result.update({
         node.attrib["name"]: node.attrib["value"]
-        for node in root.iter("set-variable")
+        for node in root.findall("./inbound/set-variable")
         if node.get("name") in {
             "telemetryOrganization", "telemetryDepartment", "telemetryAgent",
-            "telemetryRequestSource", "subscriptionRequestSource",
+            "telemetryRequestSource",
         }
     })
+    source_snapshot = root.find(".//set-variable[@name='subscriptionRequestSource']")
+    assert source_snapshot is not None
+    result["subscriptionRequestSource"] = source_snapshot.attrib["value"]
+    for header, name in (
+        ("x-org-name", "telemetryOrganization"), ("x-department-name", "telemetryDepartment"),
+        ("x-agent-name", "telemetryAgent"),
+    ):
+        for node in root.findall(f".//set-header[@name='{header}']"):
+            if node.find("value") is None:
+                continue
+            capture = parents[node].find(f"set-variable[@name='{name}']")
+            if capture is not None:
+                result["capture." + name] = capture.attrib["value"]
     response = next(node for node in root.iter("return-response")
                     if node.find("set-header[@name='x-application-budget-remaining-tokens']")
                     is not None)
@@ -411,28 +429,9 @@ def application_name_expressions() -> dict[str, str]:
     assert event is not None
     result.update({f"denial.{name}": value
                    for name, value in usage_name_expressions(event.text or "").items()})
-    return result
-
-
-def router_decision_name_expressions() -> dict[str, str]:
-    from turnstile_core.integrations.apim_router_global_policy import (
-        build_router_global_service_policy,
-    )
-
-    root = parse_policy(build_router_global_service_policy(
-        "<policies><inbound></inbound><outbound></outbound></policies>",
-        ledger_table_endpoint="https://unitstore.table.core.windows.net",
-        ledger_table_name="Ledger", api_id="unit-turnstile",
-    ))
-    events = [value for node in root.iter() for value in (
-        *node.attrib.values(), node.text or "",
-    ) if 'new JProperty("workflow",' in value and '"model-router-decision"' in value]
-    assert events
-    result = {}
-    for index, event in enumerate(events):
-        fields = usage_name_expressions(event)
-        assert set(fields) == {"organization", "department", "team", "agent", "request_source"}
-        result.update({f"{index}.{name}": value for name, value in fields.items()})
+    error = root.find("./on-error//log-to-eventhub")
+    assert error is not None
+    result["on_error"] = error.text or ""
     return result
 
 
@@ -2549,7 +2548,7 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     expressions.update(application_tpm_expressions().values())
     expressions.update(application_attribution_expressions().values())
     expressions.update(application_name_expressions().values())
-    expressions.update(router_decision_name_expressions().values())
+    expressions.update(application_name_expressions(budget_execution=False).values())
     expressions.update(observer_name_expressions().values())
     expressions.update(directory_name_expressions().values())
     expressions.update(native_router_expressions().values())
@@ -3223,9 +3222,16 @@ def test_application_traffic_keeps_validated_person_organization(
         "organizationId": "org-application", "organizationName": "Application Org",
         "departmentId": "department-application", "departmentName": "Application Department",
     }
+    variables: dict[str, Any] = {"hasEmployeeToken": person, "applicationMapState": registered}
+    for name in ("telemetryOrganization", "telemetryDepartment"):
+        variables[name] = run_cases(compiled_expressions, tmp_path, [{
+            "body": "{}", "expression": expression_id(
+                application_name_expressions()["capture." + name],
+            ), "headers": person_headers, "variables": variables,
+        }])[0]
     values = run_cases(compiled_expressions, tmp_path, [{
         "body": "{}", "expression": expression_id(expression), "headers": person_headers,
-        "variables": {"hasEmployeeToken": person, "applicationMapState": registered},
+        "variables": variables,
     } for expression in expressions.values()])
     assert dict(zip(expressions, values, strict=True)) == (
         person_headers if person else dict(zip(person_headers, registered.values(), strict=True))
@@ -3256,6 +3262,14 @@ def test_application_names_keep_utf8_when_admission_is_not_ok(
             **case, "expression": expression_id(expressions["subscriptionRequestSource"]),
             "headers": {}, "variables": variables,
         }])[0]
+    for name, expression in expressions.items():
+        if name.startswith("capture."):
+            variables[name.removeprefix("capture.")] = run_cases(
+                compiled_expressions, tmp_path, [{
+                    **case, "expression": expression_id(expression), "headers": {},
+                    "variables": variables,
+                }],
+            )[0]
     expected_headers = dict(zip(
         ["x-org-name", "x-department-name", "x-agent-name", "x-request-source"],
         names, strict=True,
@@ -3290,30 +3304,47 @@ def test_application_names_keep_utf8_when_admission_is_not_ok(
     assert dict(zip(expected, actual, strict=True)) == expected
 
 
-def test_router_decision_usage_uses_original_name_snapshots(
-    compiled_expressions: tuple[Path, str], tmp_path: Path,
+@pytest.mark.parametrize("budget_execution", [False, True])
+def test_application_names_are_raw_in_on_error_before_snapshots(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, budget_execution: bool,
 ) -> None:
-    expressions = router_decision_name_expressions()
-    expected = {
-        "organization": "研发集团", "department": "核心研发部", "team": "核心研发部",
-        "agent": "代理助手", "request_source": "应用订阅",
-    }
-    headers = {
-        "x-org-name": "%E7%A0%94%E5%8F%91%E9%9B%86%E5%9B%A2",
-        "x-department-name": "%E6%A0%B8%E5%BF%83%E7%A0%94%E5%8F%91%E9%83%A8",
-        "x-agent-name": "%E4%BB%A3%E7%90%86%E5%8A%A9%E6%89%8B",
-        "x-request-source": "%E5%BA%94%E7%94%A8%E8%AE%A2%E9%98%85",
-    }
-    values = run_cases(compiled_expressions, tmp_path, [{
-        "body": "{}", "expression": expression_id(expression), "headers": headers,
-        "variables": {
-            "telemetryOrganization": expected["organization"],
-            "telemetryDepartment": expected["department"],
-            "telemetryAgent": expected["agent"],
-            "telemetryRequestSource": expected["request_source"],
+    expressions = application_name_expressions(budget_execution=budget_execution)
+    names = ["门禁研发集团", "门禁研发部", "门禁助手", "门禁订阅"]
+    variables: dict[str, Any] = {
+        "hasEmployeeToken": False, "applicationAdmission": "ok",
+        "applicationMapState": {
+            "status": "ok", "applicationType": "agent", "applicationName": names[2],
+            "organizationName": names[0], "departmentName": names[1],
         },
-    } for expression in expressions.values()])
-    assert values == [expected[name.split(".", 1)[1]] for name in expressions]
+    }
+    case = {"body": "{}", "subscription": True, "subscription_name": names[3],
+            "response_status": 429}
+    for name, expression in expressions.items():
+        if name.startswith("capture.") or name == "subscriptionRequestSource":
+            variables[name.removeprefix("capture.")] = run_cases(
+                compiled_expressions, tmp_path, [{
+                    **case, "expression": expression_id(expression), "headers": {},
+                    "variables": variables,
+                }],
+            )[0]
+    header_names = ["x-org-name", "x-department-name", "x-agent-name", "x-request-source"]
+    headers = dict(zip(header_names, run_cases(compiled_expressions, tmp_path, [{
+        **case, "expression": expression_id(expressions[name]),
+        "headers": {}, "variables": variables,
+    } for name in header_names]), strict=True))
+    assert all(isinstance(value, str) and all(32 <= ord(char) <= 126 for char in value)
+               for value in headers.values())
+    expected = {
+        "organization": names[0], "department": names[1],
+        "team": names[1], "agent": names[2], "request_source": names[3],
+    }
+    actual = run_cases(compiled_expressions, tmp_path, [{
+        **case, "expression": expression_id(expressions["on_error"]),
+        "headers": headers, "variables": variables,
+    }])[0]
+    assert isinstance(actual, str)
+    event = json.loads(actual)
+    assert {name: event[name] for name in expected} == expected
 
 
 def test_observer_name_headers_transport_raw_snapshots_as_ascii(

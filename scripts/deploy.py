@@ -2809,12 +2809,6 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
     observer_version = observer_source_version(runner)
     packages = build_packages(runner, inputs, version)
     expected_asset = frontend_asset()
-    deploy_packages(
-        runner, inputs, platform_outputs, packages,
-        defer_api_health=pending_installation and inputs.parameters.get(
-            "directoryEmptyInitializationAllowed",
-        ) is True,
-    )
 
     observer_document = observer_parameters(
         inputs,
@@ -2850,6 +2844,12 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
         _write_outputs(inputs, platform_outputs)
     build_and_start_observer(runner, inputs, observer_outputs, observer_version)
     wait_for_observer_health(_output_string(observer_outputs, "webAppUrl"))
+    deploy_packages(
+        runner, inputs, platform_outputs, packages,
+        defer_api_health=pending_installation and inputs.parameters.get(
+            "directoryEmptyInitializationAllowed",
+        ) is True,
+    )
 
     api_settings = current_app_settings(runner, inputs, _output_string(platform_outputs, "apiName"))
     control_plane_settings = current_app_settings(

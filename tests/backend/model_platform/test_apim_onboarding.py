@@ -640,9 +640,8 @@ def test_program_refresh_adopts_router_header_encoding_from_9f6d772(
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
 def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
-    tier: str, monkeypatch: pytest.MonkeyPatch,
+    tier: str,
 ) -> None:
-    from turnstile_core.integrations import apim_router_global_policy as router_policy
     from turnstile_core.integrations.apim_model_availability import compose_availability_parent
     from turnstile_core.integrations.apim_policy_components import component_digest
     from turnstile_core.integrations.apim_storage_routes import (
@@ -660,12 +659,14 @@ def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
             continue
         if name == "x-request-source" and node.get("exists-action") == "skip":
             value.text = '@(context.Subscription.Name ?? "apim-subscription")'
-        elif name == "x-agent-name" and "applicationMapState" in (value.text or ""):
+        elif name == "x-agent-name" and (
+            "applicationMapState" in (value.text or "") or "telemetryAgent" in (value.text or "")
+        ):
             value.text = (
                 '@((string)((JObject)context.Variables["applicationMapState"])["applicationName"])'
             )
-        elif name in {"x-org-name", "x-department-name"} and "applicationMapState" in (
-            value.text or ""
+        elif name in {"x-org-name", "x-department-name"} and (
+            "applicationMapState" in (value.text or "") or "telemetry" in (value.text or "")
         ):
             field = "organizationName" if name == "x-org-name" else "departmentName"
             value.text = (
@@ -686,7 +687,9 @@ def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
         )
     parents = {child: owner for owner in legacy.iter() for child in owner}
     for node in list(legacy.iter("set-variable")):
-        if node.get("name") == "subscriptionRequestSource":
+        if node.get("name") == "subscriptionRequestSource" or (
+            node.get("name") in snapshots and parents[node] is not legacy.find("inbound")
+        ):
             parents[node].remove(node)
     fields = {
         "organization": "x-org-name", "department": "x-department-name",
@@ -703,27 +706,34 @@ def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
                         '"unattributed")),')
             lines.append(line)
         event.text = "\n".join(lines)
+    error = legacy.find("./on-error//log-to-eventhub")
+    assert error is not None
+    lines = []
+    for line in (error.text or "").splitlines():
+        if line.strip() in {
+            "var vars = context.Variables;", "var headers = context.Request.Headers;",
+        }:
+            continue
+        line = line.replace("vars.", "context.Variables.").replace(
+            "vars[", "context.Variables[",
+        ).replace("headers.", "context.Request.Headers.").replace(
+            "context.Variables.GetValueOrDefault(", "context.Variables.GetValueOrDefault<string>(",
+        )
+        if 'new JProperty("request_source",' in line:
+            line = (
+                '        new JProperty("request_source", context.Variables.GetValueOrDefault'
+                '<string>("telemetryRequestSource", context.Request.Headers.GetValueOrDefault'
+                '("x-request-source", "unattributed"))),'
+            )
+        lines.append(line)
+    error.text = "\n".join(lines)
     assert component_digest(legacy) == (
         "b91dad7c8df97c80eb8f84f1b7f6c18def90deda834ec45d935d45766db63c28"
     )
-    with monkeypatch.context() as previous:
-        engine = router_policy._INBOUND_ROUTER_ENGINE_XML
-        for name, header in fields.items():
-            snapshot = "telemetry" + {
-                "organization": "Organization", "department": "Department",
-                "team": "Department", "agent": "Agent", "request_source": "RequestSource",
-            }[name]
-            engine = engine.replace(
-                'context.Variables.GetValueOrDefault&lt;string&gt;'
-                f'(&quot;{snapshot}&quot;, context.Request.Headers.GetValueOrDefault'
-                f'(&quot;{header}&quot;, &quot;&quot;))',
-                f'context.Request.Headers.GetValueOrDefault(&quot;{header}&quot;, &quot;&quot;)',
-            )
-        previous.setattr(router_policy, "_INBOUND_ROUTER_ENGINE_XML", engine)
-        installed = render_onboarding_fixed_program(
-            plan.request, onboarding_configuration(), serialize_policy(legacy),
-            self_hosted_gateway=capability,
-        )
+    installed = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), serialize_policy(legacy),
+        self_hosted_gateway=capability,
+    )
     current = render_onboarding_fixed_program(
         plan.request, onboarding_configuration(), template, self_hosted_gateway=capability,
     )
@@ -747,6 +757,66 @@ def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
     assert refreshed.operation_policies == current.operation_policies
     assert again.parent_policy == refreshed.parent_policy
     assert again.operation_policies == refreshed.operation_policies
+
+
+@pytest.mark.parametrize("capture,header", [
+    ("telemetryOrganization", "x-org-name"), ("telemetryDepartment", "x-department-name"),
+    ("telemetryAgent", "x-agent-name"), ("subscriptionRequestSource", "x-request-source"),
+])
+@pytest.mark.parametrize("mutation", [
+    "missing", "duplicate", "missing_value", "after_header", "wrong_value",
+])
+def test_program_refresh_rejects_missing_or_duplicate_name_captures(
+    capture: str, header: str, mutation: str,
+) -> None:
+    from copy import deepcopy
+
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_policy_components import policy_document_digest
+    from turnstile_core.integrations.apim_storage_routes import (
+        _without_fixed_route_parent,
+        upgrade_fixed_program_parent,
+    )
+
+    plan = onboarding_plan(service_tier="StandardV2")
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    program = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template,
+        self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
+    )
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+    root = _without_fixed_route_parent(program.parent_policy, program.binding)
+    source = serialize_policy(root)
+    upgrade_fixed_program_parent(source, program.binding, canonical, policy_document_digest(source))
+    parents = {child: owner for owner in root.iter() for child in owner}
+    captures = [
+        node for node in root.iter("set-variable") if node.get("name") == capture
+        and any(item.find("value") is not None for item in parents[node].findall(
+            f"set-header[@name='{header}']",
+        ))
+    ]
+    assert len(captures) == 1
+    owner = parents[captures[0]]
+    if mutation == "missing":
+        owner.remove(captures[0])
+    elif mutation == "duplicate":
+        owner.append(deepcopy(captures[0]))
+    elif mutation == "missing_value":
+        captures[0].attrib.pop("value")
+    elif mutation == "wrong_value":
+        captures[0].set("value", '@("untrusted-capture-value")')
+    else:
+        owner.remove(captures[0])
+        encoded = owner.find(f"set-header[@name='{header}']")
+        assert encoded is not None
+        owner.insert(list(owner).index(encoded) + 1, captures[0])
+    source = serialize_policy(root)
+    with pytest.raises(PolicyCompilationError, match="capture|snapshot"):
+        upgrade_fixed_program_parent(
+            source, program.binding, canonical, policy_document_digest(source),
+        )
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
