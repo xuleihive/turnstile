@@ -427,6 +427,7 @@ def application_name_expressions(*, budget_execution: bool = True) -> dict[str, 
     owner = next(node for node in root.iter() if response in list(node))
     event = owner.find("log-to-eventhub")
     assert event is not None
+    result["denial_event"] = event.text or ""
     result.update({f"denial.{name}": value
                    for name, value in usage_name_expressions(event.text or "").items()})
     error = root.find("./on-error//log-to-eventhub")
@@ -2539,6 +2540,48 @@ def test_personal_names_are_raw_in_on_error_before_snapshots(
         "user": names["telemetryUser"], "organization": names["telemetryOrganization"],
         "department": names["telemetryDepartment"], "team": names["telemetryDepartment"],
     }
+
+
+@pytest.mark.parametrize("scope", ["directory", "gateway"])
+def test_application_denial_keeps_raw_personal_user(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, scope: str,
+) -> None:
+    name = "目录员工%20"
+    expressions = personal_name_error_expressions(scope)
+    variables: dict[str, Any] = {
+        "telemetryUsageId": "unit-usage", "telemetryNativeGatewayId": "managed",
+        "telemetryNativeGatewayInstanceId": "managed", "telemetryGatewayIsManaged": True,
+        "telemetryApimServiceId": "unit-service", "telemetryApimRegion": "unit-region",
+        "telemetryApiRevision": "candidate", "callerRequestId": "unit-request",
+        "providerName": "unit-provider", "apimSubscriptionId": "unit-subscription",
+        "hasEmployeeToken": scope == "directory", "employeeName": "unit-person",
+        "applicationAdmission": "application_monthly_token_budget_exhausted",
+        "applicationDenialReason": "application_monthly_token_budget_exhausted",
+        "requestStarted": NOW.isoformat(),
+    }
+    if scope == "directory":
+        variables["directoryIdentityJson"] = json.dumps({"UserName": name}, ensure_ascii=False)
+    else:
+        variables["budgetDelegationToken"] = {"user_name": name}
+    steps = [
+        {"variable": "telemetryUser",
+         "expression": expression_id(expressions["capture.telemetryUser"])},
+        {"header": "x-user-name", "expression": expression_id(expressions["x-user-name"])},
+    ]
+    denial = application_name_expressions(budget_execution=False)["denial_event"]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "variables": variables, "steps": steps,
+        "expression": expression_id(denial),
+    }])[0]
+    event = json.loads(result)
+    assert event["user"] == name
+    assert event["status_code"] == 403
+    assert event["application_admission"] == variables["applicationAdmission"]
+    fallback = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "variables": variables, "headers": {"x-user-name": "Legacy%20literal"},
+        "expression": expression_id(denial),
+    }])[0]
+    assert json.loads(fallback)["user"] == "Legacy%20literal"
 
 
 @pytest.mark.parametrize("unicode_names", [False, True])
