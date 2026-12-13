@@ -24,6 +24,7 @@ def _header(parent: ET.Element, name: str, value: str) -> None:
 
 def _identity_block(
     cloud: str, endpoint: str, table: str, *, encode_names: bool = True,
+    capture_names: bool = True,
 ) -> ET.Element:
     choose = ET.Element("choose")
     branch = ET.SubElement(choose, "when", {"condition": "@(true)"})
@@ -175,10 +176,19 @@ def _identity_block(
         value = (
             f'@((string)JObject.Parse((string)context.Variables["directoryIdentityJson"])["{field}"])'
         )
+        snapshot = {
+            "x-user-name": "telemetryUser", "x-org-name": "telemetryOrganization",
+            "x-department-name": "telemetryDepartment",
+        }.get(name)
+        if capture_names and snapshot is not None:
+            _variable(branch, snapshot, value)
         if encode_names and name.endswith("-name"):
+            original = (
+                f'(string)context.Variables["{snapshot}"]' if capture_names else
+                f'(string)JObject.Parse((string)context.Variables["directoryIdentityJson"])["{field}"]'
+            )
             value = (
-                '@{ var value = (string)JObject.Parse((string)context.Variables'
-                f'["directoryIdentityJson"])["{field}"]; '
+                f'@{{ var value = {original}; '
                 'return value.Any(character => character < 32 || character > 126) '
                 '? Uri.EscapeDataString(value) : value; }'
             )
@@ -305,15 +315,20 @@ def strip_validated_directory_identity_policy(source: str) -> str:
     endpoint, table = endpoint_node.get("value", ""), table_node.get("value", "")
     if cloud not in {"public", "usgov", "china"}:
         raise PolicyCompilationError("Directory identity cloud is invalid")
-    legacy_names = False
+    legacy_block = False
     if component_digest(block) != component_digest(_identity_block(cloud, endpoint, table)):
-        if component_digest(block) != component_digest(
-            _identity_block(cloud, endpoint, table, encode_names=False),
-        ):
+        if component_digest(block) not in {
+            component_digest(_identity_block(
+                cloud, endpoint, table, capture_names=False,
+            )),
+            component_digest(_identity_block(
+                cloud, endpoint, table, encode_names=False, capture_names=False,
+            )),
+        }:
             raise PolicyCompilationError(
                 "Directory identity lookup differs from the reviewed contract",
             )
-        legacy_names = True
+        legacy_block = True
     employee.remove(block)
     inbound.remove(markers[0])
     partition = employee.find(".//set-variable[@name='ledgerPartition']")
@@ -343,7 +358,7 @@ def strip_validated_directory_identity_policy(source: str) -> str:
     # Validate target and insertion anchors against the base, including ledger reuse.
     composed = compose_directory_identity_policy(base, cloud=cloud, endpoint=endpoint, table=table)
     expected = parse_policy(composed)
-    if legacy_names:
+    if legacy_block:
         expected_employee = expected.find("./inbound/choose/when/validate-azure-ad-token/..")
         assert expected_employee is not None
         expected_block = next(node for node in expected_employee.findall("choose") if node.find(

@@ -14,10 +14,15 @@ from typing import Any
 import httpx
 
 from turnstile_core.integrations.apim_directory_policy import (
+    _identity_block,
     compose_directory_identity_policy,
     strip_validated_directory_identity_policy,
 )
-from turnstile_core.integrations.apim_policy_components import validate_parent_policy
+from turnstile_core.integrations.apim_policy_components import (
+    parse_policy,
+    serialize_policy,
+    validate_parent_policy,
+)
 
 from .apim_upgrade import (
     ApimUpgradeError,
@@ -76,8 +81,22 @@ def plan_directory_upgrade(
             base, cloud=cloud, endpoint=endpoint, table=table
         )
         if policy_digest(expected) != policy_digest(snapshot.parent_policy):
-            raise ApimUpgradeError("The current directory policy has different identity targets")
-        parent = snapshot.parent_policy
+            previous = parse_policy(expected)
+            directory_block = next(
+                node for node in previous.iter("choose")
+                if node.find("./when/set-variable[@name='directoryIdentityCloud']") is not None
+            )
+            owner = next(node for node in previous.iter() if directory_block in list(node))
+            owner[list(owner).index(directory_block)] = _identity_block(
+                cloud, endpoint.rstrip("/"), table, capture_names=False,
+            )
+            if policy_digest(serialize_policy(previous)) != policy_digest(snapshot.parent_policy):
+                raise ApimUpgradeError(
+                    "The current directory policy has different identity targets",
+                )
+            parent = expected
+        else:
+            parent = snapshot.parent_policy
     else:
         parent = compose_directory_identity_policy(
             snapshot.parent_policy,

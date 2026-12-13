@@ -2680,12 +2680,18 @@ def upgrade_fixed_program_parent(
             raise PolicyCompilationError(f"Fixed program upgrade name capture is ambiguous: {name}")
         if expected_captures[0].get("value") is None:
             raise PolicyCompilationError(f"Fixed program upgrade name capture is missing: {name}")
+        expected_capture = expected_captures[0].attrib["value"]
+        header_fallback = f'context.Request.Headers.GetValueOrDefault("{header}", "unattributed")'
+        # Main's existing captures precede the directory and user-gateway name producers.
+        main_capture = expected_capture.replace(
+            f'context.Variables.GetValueOrDefault("{name}", {header_fallback})', header_fallback,
+        )
         if actual_captures:
             if (actual_captures[0].get("value") is None
                 or list(actual_owner).index(actual_captures[0])
                 >= list(actual_owner).index(actual_headers[0])
                 or expression_tokens(actual_captures[0].attrib["value"])
-                != expression_tokens(expected_captures[0].attrib["value"])):
+                not in {expression_tokens(expected_capture), expression_tokens(main_capture)}):
                 raise PolicyCompilationError(f"Fixed program upgrade name capture is invalid: {name}")
             actual_owner.remove(actual_captures[0])
         elif f'"{name}"' in expression_tokens(actual_headers[0].findtext("value", "")):

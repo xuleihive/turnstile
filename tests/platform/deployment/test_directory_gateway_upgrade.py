@@ -94,6 +94,39 @@ def test_identity_revision_is_independent_and_retains_every_existing_operation()
     )
 
 
+@pytest.mark.parametrize("encode_names", [False, True])
+def test_existing_name_capture_upgrade_accepts_only_the_previous_encoded_block(
+    encode_names: bool,
+) -> None:
+    from tests.platform.infrastructure.test_directory_identity_policy import (
+        restore_legacy_directory_headers,
+    )
+    from turnstile_core.integrations.apim_policy_components import parse_policy, serialize_policy
+
+    current = plan()
+    root = parse_policy(current.parent_policy)
+    restore_legacy_directory_headers(root, encode_names=encode_names)
+    previous = replace(current.source, parent_policy=serialize_policy(root))
+    if not encode_names:
+        with pytest.raises(ApimUpgradeError, match="different identity targets"):
+            plan_directory_upgrade(
+                API_ID, previous, CANONICAL_PARENT, cloud="public",
+                endpoint="__LEDGER_TABLE_ENDPOINT__", table="__LEDGER_TABLE_NAME__",
+            )
+        return
+    upgraded = plan_directory_upgrade(
+        API_ID, previous, CANONICAL_PARENT, cloud="public",
+        endpoint="__LEDGER_TABLE_ENDPOINT__", table="__LEDGER_TABLE_NAME__",
+    )
+    assert upgraded.required
+    assert upgraded.parent_policy == current.parent_policy
+    candidate = replace(previous, parent_policy=upgraded.parent_policy)
+    assert not plan_directory_upgrade(
+        API_ID, candidate, CANONICAL_PARENT, cloud="public",
+        endpoint="__LEDGER_TABLE_ENDPOINT__", table="__LEDGER_TABLE_NAME__",
+    ).required
+
+
 def test_prepare_does_not_promote_and_promotion_requires_identity_probes() -> None:
     value = plan()
     backend = DirectoryBackend(value)

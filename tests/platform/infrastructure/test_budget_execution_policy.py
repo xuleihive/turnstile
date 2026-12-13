@@ -2408,10 +2408,11 @@ def directory_name_expressions() -> dict[str, str]:
     ))
     names = {"x-user-name": "user", "x-org-name": "organization",
              "x-department-name": "department"}
+    identity = root.find(".//set-variable[@name='directoryIdentityCloud']/..")
+    assert identity is not None
     result = {
         "header." + names[node.attrib["name"]]: node.findtext("value", "")
-        for node in root.iter("set-header")
-        if node.get("name") in names and "directoryIdentityJson" in node.findtext("value", "")
+        for node in identity.findall("set-header") if node.get("name") in names
     }
     for name, variable in (
         ("user", "telemetryUser"), ("organization", "telemetryOrganization"),
@@ -2420,6 +2421,9 @@ def directory_name_expressions() -> dict[str, str]:
         snapshot = root.find(f"./inbound/set-variable[@name='{variable}']")
         assert snapshot is not None
         result["snapshot." + name] = snapshot.attrib["value"]
+        capture = identity.find(f"set-variable[@name='{variable}']")
+        assert capture is not None
+        result["capture." + name] = capture.attrib["value"]
     employee = root.find("./inbound/choose/when/validate-azure-ad-token/..")
     assert employee is not None
     for index, event in enumerate(employee.iter("log-to-eventhub")):
@@ -2429,6 +2433,112 @@ def directory_name_expressions() -> dict[str, str]:
             result[f"denial{index}.{name}"] = value
     assert sum(name.startswith("denial") for name in result) == 8
     return result
+
+
+def personal_name_error_expressions(scope: str) -> dict[str, str]:
+    if scope == "directory":
+        from turnstile_core.integrations.apim_directory_policy import (
+            compose_directory_identity_policy,
+        )
+
+        root = parse_policy(compose_directory_identity_policy(
+            (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+            cloud="public", endpoint="__LEDGER_TABLE_ENDPOINT__", table="__LEDGER_TABLE_NAME__",
+        ))
+        identity = root.find(".//set-variable[@name='directoryIdentityCloud']/..")
+    else:
+        root = direct_identity_policy()
+        identity = root.find("./inbound/choose/when/validate-jwt/..")
+    assert identity is not None
+    result = {}
+    for header, name in (
+        ("x-user-name", "telemetryUser"), ("x-org-name", "telemetryOrganization"),
+        ("x-department-name", "telemetryDepartment"),
+    ):
+        headers = identity.findall(f"set-header[@name='{header}']")
+        assert len(headers) == 1
+        result[header] = headers[0].findtext("value", "")
+        capture = identity.find(f"set-variable[@name='{name}']")
+        if capture is not None:
+            result["capture." + name] = capture.attrib["value"]
+    event = root.find("./on-error//log-to-eventhub")
+    assert event is not None and event.text is not None
+    result["on_error"] = event.text
+    return result
+
+
+@pytest.mark.parametrize("scope", ["directory", "gateway"])
+@pytest.mark.parametrize("application_mapping", [False, True])
+def test_personal_names_are_raw_in_on_error_before_snapshots(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, scope: str, application_mapping: bool,
+) -> None:
+    names = {
+        "telemetryUser": "门禁员工%20", "telemetryOrganization": "门禁研发集团",
+        "telemetryDepartment": "门禁研发部",
+    }
+    variables: dict[str, Any] = {"hasEmployeeToken": True}
+    if scope == "directory":
+        variables.update({
+            "directoryIdentityStatus": "ok",
+            "directoryIdentityJson": json.dumps({
+                "UserName": names["telemetryUser"],
+                "OrganizationName": names["telemetryOrganization"],
+                "DepartmentName": names["telemetryDepartment"],
+            }, ensure_ascii=False),
+        })
+    else:
+        variables.update({
+            "gatewayUserGrantAllowed": True, "budgetDelegationToken": {
+                "user_name": names["telemetryUser"],
+                "organization_name": names["telemetryOrganization"],
+                "department_name": names["telemetryDepartment"],
+            },
+        })
+    expressions = personal_name_error_expressions(scope)
+    case = {"body": "{}", "response_status": 429}
+    for name, expression in expressions.items():
+        if name.startswith("capture."):
+            variables[name.removeprefix("capture.")] = run_cases(
+                compiled_expressions, tmp_path, [{
+                    **case, "headers": {}, "variables": variables,
+                    "expression": expression_id(expression),
+                }],
+            )[0]
+    header_names = ["x-user-name", "x-org-name", "x-department-name"]
+    headers = dict(zip(header_names, run_cases(compiled_expressions, tmp_path, [{
+        **case, "headers": {}, "variables": variables,
+        "expression": expression_id(expressions[name]),
+    } for name in header_names]), strict=True))
+    assert all(isinstance(value, str) and all(32 <= ord(char) <= 126 for char in value)
+               for value in headers.values())
+    if application_mapping:
+        variables["applicationMapState"] = {
+            "status": "ok", "organizationName": "Unrelated app organization",
+            "departmentName": "Unrelated app department",
+        }
+        application = application_name_expressions()
+        for header, name in (
+            ("x-org-name", "telemetryOrganization"),
+            ("x-department-name", "telemetryDepartment"),
+        ):
+            variables[name] = run_cases(compiled_expressions, tmp_path, [{
+                **case, "headers": headers, "variables": variables,
+                "expression": expression_id(application["capture." + name]),
+            }])[0]
+            headers[header] = run_cases(compiled_expressions, tmp_path, [{
+                **case, "headers": headers, "variables": variables,
+                "expression": expression_id(application[header]),
+            }])[0]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        **case, "headers": headers, "variables": variables,
+        "expression": expression_id(expressions["on_error"]),
+    }])[0]
+    assert isinstance(result, str)
+    event = json.loads(result)
+    assert {name: event[name] for name in ("user", "organization", "department", "team")} == {
+        "user": names["telemetryUser"], "organization": names["telemetryOrganization"],
+        "department": names["telemetryDepartment"], "team": names["telemetryDepartment"],
+    }
 
 
 @pytest.mark.parametrize("unicode_names", [False, True])
@@ -2447,14 +2557,24 @@ def test_directory_names_keep_utf8_in_snapshots_and_denials(
         )
     }
     expressions = directory_name_expressions()
+    variables: dict[str, Any] = {
+        "hasEmployeeToken": True, "directoryIdentityStatus": "ok",
+        "directoryIdentityJson": json.dumps({
+            "UserName": names["user"], "OrganizationName": names["organization"],
+            "DepartmentName": names["department"],
+        }, ensure_ascii=False),
+    }
+    for name, variable in (
+        ("user", "telemetryUser"), ("organization", "telemetryOrganization"),
+        ("department", "telemetryDepartment"),
+    ):
+        variables[variable] = run_cases(compiled_expressions, tmp_path, [{
+            "body": "{}", "headers": {}, "variables": variables,
+            "expression": expression_id(expressions["capture." + name]),
+        }])[0]
     values = run_cases(compiled_expressions, tmp_path, [{
-        "body": "{}", "headers": headers, "variables": {
-            "hasEmployeeToken": True, "directoryIdentityStatus": "ok",
-            "directoryIdentityJson": json.dumps({
-                "UserName": names["user"], "OrganizationName": names["organization"],
-                "DepartmentName": names["department"],
-            }, ensure_ascii=False),
-        }, "expression": expression_id(expression),
+        "body": "{}", "headers": headers, "variables": variables,
+        "expression": expression_id(expression),
     } for expression in expressions.values()])
     for key, value in zip(expressions, values, strict=True):
         expected = names[key.split(".", 1)[1]]
@@ -2480,18 +2600,28 @@ def test_gateway_names_preserve_parent_mapping_without_authorization(
         snapshot = root.find(f"./inbound/set-variable[@name='{name}']")
         assert snapshot is not None
         expressions[name] = snapshot.attrib["value"]
+    variables: dict[str, Any] = {
+        "hasEmployeeToken": False, "gatewayUserGrantAllowed": allowed,
+        "budgetDelegationToken": claims, "applicationMapState": {
+            "status": "ok", "organizationName": names["telemetryOrganization"],
+            "departmentName": names["telemetryDepartment"],
+        },
+    }
+    captures = (personal_name_error_expressions("gateway") if allowed
+                else application_name_expressions())
+    for name in names:
+        capture = captures.get("capture." + name)
+        if capture is not None:
+            variables[name] = run_cases(compiled_expressions, tmp_path, [{
+                "body": "{}", "headers": {}, "variables": variables,
+                "expression": expression_id(capture),
+            }])[0]
     results = run_cases(compiled_expressions, tmp_path, [{
         "body": "{}", "headers": {
             "x-user-name": names["telemetryUser"],
             "x-org-name": quote(names["telemetryOrganization"], safe=""),
             "x-department-name": quote(names["telemetryDepartment"], safe=""),
-        }, "variables": {
-            "hasEmployeeToken": False, "gatewayUserGrantAllowed": allowed,
-            "budgetDelegationToken": claims, "applicationMapState": {
-                "status": "ok", "organizationName": names["telemetryOrganization"],
-                "departmentName": names["telemetryDepartment"],
-            },
-        }, "expression": expression_id(expression),
+        }, "variables": variables, "expression": expression_id(expression),
     } for expression in expressions.values()])
     assert results == (list(claims.values()) if allowed else list(names.values()))
     if allowed:
@@ -2502,9 +2632,7 @@ def test_gateway_names_preserve_parent_mapping_without_authorization(
                 "x-user-name": quote(claims["user_name"], safe=""),
                 "x-org-name": quote(claims["organization_name"], safe=""),
                 "x-department-name": quote(claims["department_name"], safe=""),
-            }, "variables": {
-                "gatewayUserGrantAllowed": True, "budgetDelegationToken": claims,
-            }, "expression": expression_id(expression),
+            }, "variables": variables, "expression": expression_id(expression),
         } for expression in denials.values()])
         expected = {"user": claims["user_name"], "organization": claims["organization_name"],
                     "department": claims["department_name"], "team": claims["department_name"]}
@@ -2551,6 +2679,8 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     expressions.update(application_name_expressions(budget_execution=False).values())
     expressions.update(observer_name_expressions().values())
     expressions.update(directory_name_expressions().values())
+    expressions.update(personal_name_error_expressions("directory").values())
+    expressions.update(personal_name_error_expressions("gateway").values())
     expressions.update(native_router_expressions().values())
     expressions.update(native_router_expressions(personal=True).values())
     expressions.update(policy_compaction_expressions())
@@ -2599,7 +2729,9 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
         "employeeName", "ledgerPartition", "ledgerUrl",
         "telemetryUser", "telemetryOrganization", "telemetryDepartment",
     ):
-        identity_node = direct.find(f".//set-variable[@name='{name}']")
+        identity_node = (direct.find(f"./inbound/set-variable[@name='{name}']")
+                         if name.startswith("telemetry") else
+                         direct.find(f".//set-variable[@name='{name}']"))
         assert identity_node is not None
         expressions.add(identity_node.attrib["value"])
     for node in assembled.iter():
@@ -2728,10 +2860,16 @@ def test_direct_gateway_identity_headers_keep_original_person_model_and_budget_p
         {"variable": "gatewayUserPhysicalModel", "expression": expression_id(
             GATEWAY_USER_PHYSICAL_MODEL,
         )},
-    ] + [
-        {"header": node.attrib["name"], "expression": expression_id(node.findtext("value", ""))}
-        for node in branch.findall("set-header") if node.findtext("value", "").startswith("@")
     ]
+    for producer in branch:
+        if producer.tag == "set-variable" and producer.get("name") in {
+            "telemetryUser", "telemetryOrganization", "telemetryDepartment",
+        }:
+            steps.append({"variable": producer.attrib["name"],
+                          "expression": expression_id(producer.attrib["value"])})
+        elif producer.tag == "set-header" and producer.findtext("value", "").startswith("@"):
+            steps.append({"header": producer.attrib["name"],
+                          "expression": expression_id(producer.findtext("value", ""))})
     for name in ("employeeName", "ledgerPartition"):
         node = root.find(f".//set-variable[@name='{name}']")
         assert node is not None
@@ -2761,9 +2899,22 @@ def test_direct_gateway_verified_unicode_identity_names_are_header_safe(
     node = root.find(f"./inbound/choose/when/validate-jwt/../set-header[@name='{header}']/value")
     assert node is not None
     name = "\u7814\u53d1 %2F Original Name"
+    variable = {
+        "x-user-name": "telemetryUser", "x-org-name": "telemetryOrganization",
+        "x-department-name": "telemetryDepartment",
+    }[header]
+    capture = root.find(
+        f"./inbound/choose/when/validate-jwt/../set-variable[@name='{variable}']",
+    )
+    assert capture is not None
+    variables: dict[str, Any] = {"budgetDelegationToken": {claim: name}}
+    variables[variable] = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(capture.attrib["value"]), "body": "{}",
+        "variables": variables,
+    }])[0]
     result = run_cases(compiled_expressions, tmp_path, [{
         "expression": expression_id(node.text or ""), "body": "{}",
-        "variables": {"budgetDelegationToken": {claim: name}},
+        "variables": variables,
     }])[0]
     assert result.isascii()
     assert unquote(result) == name

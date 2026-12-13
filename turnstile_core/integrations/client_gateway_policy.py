@@ -383,6 +383,11 @@ def compose_gateway_user_policy(
     for header, claim in _IDENTITY_HEADERS.items():
         value = ('((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
                  f'GetValueOrDefault("{claim}", "")')
+        if header in _NAME_SNAPSHOTS:
+            ET.SubElement(branch, "set-variable", {
+                "name": _NAME_SNAPSHOTS[header], "value": f"@({value})",
+            })
+            value = f'(string)context.Variables["{_NAME_SNAPSHOTS[header]}"]'
         _header(branch, header, f'@(Uri.EscapeDataString({value}))'
                 if header in _NAME_SNAPSHOTS else f'@({value})')
         if header in _NAME_SNAPSHOTS:
@@ -513,7 +518,24 @@ def split_verified_gateway_user_policy(source: str) -> tuple[str, dict[str, Any]
                 "value", _without_application_model_prefix(application_model.attrib["value"]),
             )
         verified = False
+        candidates = []
         for candidate in (parse_policy(rebuilt), legacy):
+            candidates.append(candidate)
+            previous = deepcopy(candidate)
+            previous_branch = previous.find("./inbound/choose/when/validate-jwt/..")
+            assert previous_branch is not None
+            for header, name in _NAME_SNAPSHOTS.items():
+                capture = previous_branch.find(f"set-variable[@name='{name}']")
+                assert capture is not None
+                previous_branch.remove(capture)
+                value = previous_branch.find(f"set-header[@name='{header}']/value")
+                assert value is not None
+                value.text = (
+                    '@(Uri.EscapeDataString(((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
+                    f'GetValueOrDefault("{_IDENTITY_HEADERS[header]}", "")))'
+                )
+            candidates.append(previous)
+        for candidate in candidates:
             if component_digest(candidate) == digest:
                 verified = True
                 break

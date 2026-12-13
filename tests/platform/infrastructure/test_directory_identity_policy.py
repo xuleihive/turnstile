@@ -72,13 +72,23 @@ def test_directory_lookup_preserves_base_and_runs_after_signature_before_reserva
     }
     status = block.find(".//set-variable[@name='directoryIdentityStatus']")
     assert status is not None and "ExpiresAt" in status.get("value", "")
-    for header, field in (
-        ("x-user-name", "UserName"), ("x-org-name", "OrganizationName"),
-        ("x-department-name", "DepartmentName"),
+    for header, field, name in (
+        ("x-user-name", "UserName", "telemetryUser"),
+        ("x-org-name", "OrganizationName", "telemetryOrganization"),
+        ("x-department-name", "DepartmentName", "telemetryDepartment"),
     ):
+        producer = block.find(f".//set-variable[@name='{name}']/..")
+        assert producer is not None
+        capture = producer.find(f"set-variable[@name='{name}']")
+        encoded = producer.find(f"set-header[@name='{header}']")
+        assert capture is not None and encoded is not None
+        assert capture.attrib["value"] == (
+            '@((string)JObject.Parse((string)context.Variables'
+            f'["directoryIdentityJson"])["{field}"])'
+        )
+        assert list(producer).index(capture) < list(producer).index(encoded)
         assert block.findtext(f".//set-header[@name='{header}']/value") == (
-            '@{ var value = (string)JObject.Parse((string)context.Variables'
-            f'["directoryIdentityJson"])["{field}"]; '
+            f'@{{ var value = (string)context.Variables["{name}"]; '
             'return value.Any(character => character < 32 || character > 126) '
             '? Uri.EscapeDataString(value) : value; }'
         )
@@ -97,7 +107,7 @@ def test_missing_disabled_and_unavailable_are_fail_closed_without_legacy_fallbac
     assert "budget_scope" not in serialize_policy(identity)
 
 
-@pytest.mark.parametrize("change", ["disabled", "url", "position", "version"])
+@pytest.mark.parametrize("change", ["disabled", "url", "position", "version", "capture"])
 @pytest.mark.parametrize("legacy_names", [False, True])
 def test_identity_policy_drift_is_rejected(change: str, legacy_names: bool) -> None:
     root = parse_policy(composed())
@@ -122,6 +132,13 @@ def test_identity_policy_drift_is_rejected(change: str, legacy_names: bool) -> N
             url = block.find(".//set-url")
             assert url is not None
             url.text = "https://attacker.invalid"
+        elif change == "capture":
+            producer = block.find("when")
+            assert producer is not None
+            capture = producer.find("set-variable[@name='telemetryUser']")
+            if capture is None:
+                capture = ET.SubElement(producer, "set-variable", {"name": "telemetryUser"})
+            capture.set("value", '@("untrusted-name")')
         else:
             status = block.find(".//set-variable[@name='directoryIdentityStatus']")
             assert status is not None
@@ -130,27 +147,34 @@ def test_identity_policy_drift_is_rejected(change: str, legacy_names: bool) -> N
         validate_parent_policy(serialize_policy(root), BASE)
 
 
-def restore_legacy_directory_headers(root: ET.Element) -> None:
-    for header, field in (
-        ("x-user-name", "UserName"), ("x-org-name", "OrganizationName"),
-        ("x-department-name", "DepartmentName"),
+def restore_legacy_directory_headers(root: ET.Element, *, encode_names: bool = False) -> None:
+    producer = root.find(".//set-variable[@name='directoryIdentityCloud']/..")
+    assert producer is not None
+    for header, field, name in (
+        ("x-user-name", "UserName", "telemetryUser"),
+        ("x-org-name", "OrganizationName", "telemetryOrganization"),
+        ("x-department-name", "DepartmentName", "telemetryDepartment"),
     ):
-        matches = [
-            node for node in root.findall(f".//set-header[@name='{header}']")
-            if "directoryIdentityJson" in node.findtext("value", "")
-        ]
-        assert len(matches) == 1
-        value = matches[0].find("value")
+        capture = producer.find(f"set-variable[@name='{name}']")
+        assert capture is not None
+        producer.remove(capture)
+        value = producer.find(f"set-header[@name='{header}']/value")
         assert value is not None
-        value.text = (
-            '@((string)JObject.Parse((string)context.Variables'
-            f'["directoryIdentityJson"])["{field}"])'
+        original = (
+            '(string)JObject.Parse((string)context.Variables'
+            f'["directoryIdentityJson"])["{field}"]'
         )
+        value.text = (
+            f'@{{ var value = {original}; '
+            'return value.Any(character => character < 32 || character > 126) '
+            '? Uri.EscapeDataString(value) : value; }'
+        ) if encode_names else f'@({original})'
 
 
-def test_legacy_directory_name_headers_remain_fully_verified() -> None:
+@pytest.mark.parametrize("encode_names", [False, True])
+def test_legacy_directory_name_headers_remain_fully_verified(encode_names: bool) -> None:
     root = parse_policy(composed())
-    restore_legacy_directory_headers(root)
+    restore_legacy_directory_headers(root, encode_names=encode_names)
     restored = strip_validated_directory_identity_policy(serialize_policy(root))
     assert component_digest(parse_policy(restored)) == component_digest(parse_policy(BASE))
 

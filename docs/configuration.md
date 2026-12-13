@@ -84,12 +84,6 @@ remains archived. The login account, credentials and sessions are not transferre
 reassignment. The cross-person reassignment audit is Owner-only. An unlinked Owner login does
 not trigger member-account auto-linking or block unrelated reviewed source changes.
 
-Directory display-name headers preserve printable ASCII and URI-encode other names. Usage
-snapshots and employee denial events retain the original UTF-8 from verified directory records
-or authorized gateway claims. User-gateway snapshots preserve the parent expression when no
-user grant is authorized. Refresh accepts legacy name-header forms only after complete policy
-integrity verification.
-
 Personal client authorization additionally requires `CLIENT_USER_ENABLED`,
 `CLIENT_GATEWAY_ENABLED`, a trusted HTTPS `CLIENT_GATEWAY_ISSUER`, the existing ledger and an
 approved fixed Gateway program. Gateway tokens remain short-lived; authorization projection

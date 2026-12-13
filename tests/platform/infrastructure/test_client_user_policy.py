@@ -477,6 +477,9 @@ def test_direct_gateway_composition_preserves_old_guards_and_requires_user_key_a
             ("x-org-name", "organization_name", "telemetryOrganization"),
             ("x-department-name", "department_name", "telemetryDepartment"),
         ):
+            capture = identity.find(f"set-variable[@name='{name}']")
+            assert capture is not None
+            identity.remove(capture)
             value = identity.find(f"set-header[@name='{header}']/value")
             snapshot = composed.find(f"./inbound/set-variable[@name='{name}']")
             assert value is not None and snapshot is not None
@@ -637,7 +640,17 @@ def test_gateway_legacy_encoded_snapshots_keep_complete_verification(
         public_keys=[gateway_verification_key(key, "legacy-snapshot-key")],
         ledger_endpoint="https://ledger.example.com", ledger_table="Ledger",
     ))
+    identity = root.find("./inbound/choose/when/validate-jwt/..")
+    assert identity is not None
     for header, (name, claim) in names.items():
+        capture = identity.find(f"set-variable[@name='{name}']")
+        value = identity.find(f"set-header[@name='{header}']/value")
+        assert capture is not None and value is not None
+        identity.remove(capture)
+        value.text = (
+            '@(Uri.EscapeDataString(((Jwt)context.Variables["budgetDelegationToken"]).Claims.'
+            f'GetValueOrDefault("{claim}", "")))'
+        )
         fallback = f'context.Request.Headers.GetValueOrDefault("{header}", "unattributed")'
         if delegated_metadata:
             fallback = ('context.Variables.GetValueOrDefault<string>("'
