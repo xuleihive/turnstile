@@ -336,6 +336,7 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
   const sampleEndpoint = (explicitGateway ? selectedGateway?.endpoint
     : sampleGateway?.enabled && sampleGateway.implementation === "apim" ? sampleTarget?.gateway_endpoint ?? sampleGateway.base_url : null)?.replace(/\/+$/, "") ?? "";
   const sampleModelKey = selectedRouter?.name ?? invocationModel?.model_key ?? "";
+  const invocationGateway = registry.data?.gateways.find(item => item.id === gatewaySelection.targetId);
   const sampleOperation: ClientSampleOperation = decisionMode ? "decision" : imageMode ? "image_generations" : "chat_completions";
   let sampleRequest: ClientSampleRequest | undefined;
   let sampleError: string | null = null;
@@ -466,7 +467,7 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
                 setGatewaySelection({ targetId, deploymentId: first?.deploymentId ?? null });
                 setInvokeError(null);
               }}>
-                <SelectTrigger aria-label="APIM 实例"><SelectValue>{explicitGateway ? <span data-no-localize>{registry.data?.gateways.find(item => item.id === gatewaySelection.targetId)?.name}</span> : "默认路由"}</SelectValue></SelectTrigger>
+                <SelectTrigger aria-label="APIM 实例"><SelectValue>{explicitGateway ? invocationGateway ? <span data-no-localize title={invocationGateway.name}>{invocationGateway.name}</span> : "选择 APIM 实例" : "默认路由"}</SelectValue></SelectTrigger>
                 <SelectContent align="start" alignItemWithTrigger={false}>
                   <SelectItem value={DEFAULT_MODEL_OPTION}>默认路由</SelectItem>
                   {registry.data?.gateways.filter(target => invocationGateways.some(choice => choice.targetId === target.id)).map(target => <SelectItem value={target.id} key={target.id}><span data-no-localize title={target.name}>{target.name}</span></SelectItem>)}

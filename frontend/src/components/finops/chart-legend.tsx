@@ -5,6 +5,7 @@ export type ChartLegendItem = {
   label: string
   color?: string
   markClassName?: string
+  localize?: boolean
 }
 
 export function useSeriesToggle() {
@@ -16,11 +17,12 @@ export function useSeriesToggle() {
   return { hiddenSeries, toggleSeries, isHidden }
 }
 
-export function ChartSeriesLegend({ className, items, hiddenSeries, onToggle }: {
+export function ChartSeriesLegend({ className, items, hiddenSeries, onToggle, localizeLabels = true }: {
   className: string
   items: ChartLegendItem[]
   hiddenSeries: string[]
   onToggle: (key: string) => void
+  localizeLabels?: boolean
 }) {
   return <div className={className}>
     {items.map((item) => {
@@ -33,7 +35,8 @@ export function ChartSeriesLegend({ className, items, hiddenSeries, onToggle }: 
         data-hidden={hidden ? "true" : undefined}
         onClick={() => onToggle(item.key)}
       >
-        <i className={item.markClassName} style={item.color ? { background: item.color } : undefined} />{item.label}
+        <i className={item.markClassName} style={item.color ? { background: item.color } : undefined} />{localizeLabels || item.localize
+          ? item.label : <span data-no-localize title={item.label}>{item.label}</span>}
       </button>
     })}
   </div>

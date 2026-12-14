@@ -902,7 +902,7 @@ function RuntimeDetailView({ canManage, runtime, registry, busy, checking, onEdi
         <aside className="runtime-detail-rail">
           <section className="runtime-detail-sidecard serving-agents-card">
             <header><b>智能体用量</b><span>{days} 天 · {agentTotal} 个</span></header>
-            {agents.length ? <div>{agents.map((agent) => <div className="serving-agent-row" key={agent.id}><span className="detail-agent-icon"><Bot size={12} /></span><span><b>{agent.name}</b><small><i />{agent.calls} 次调用</small></span></div>)}</div> : <p>所选时间范围内暂无智能体调用</p>}
+            {agents.length ? <div>{agents.map((agent) => <div className="serving-agent-row" key={agent.id}><span className="detail-agent-icon"><Bot size={12} /></span><span><b data-no-localize>{agent.name}</b><small><i />{agent.calls} 次调用</small></span></div>)}</div> : <p>所选时间范围内暂无智能体调用</p>}
           </section>
           <section className="runtime-detail-sidecard diagnostics-card">
             <header><b>诊断</b></header>

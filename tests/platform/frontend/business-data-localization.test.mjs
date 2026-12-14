@@ -13,7 +13,9 @@ const hooks = {
   useMemo: callback => callback(),
   useEffect() {},
   useRef: current => ({ current }),
+  useId: () => `business-test-${nextId++}`,
 }
+let nextId = 0
 
 async function load(path, expose = [], imports = {}) {
   const entry = fileURLToPath(new URL(`../../../frontend/src/${path}`, import.meta.url))
@@ -76,7 +78,7 @@ class Element {
   }
 }
 
-const document = { title: "组织", body: null }
+const document = { title: "组织", body: null, createElement: () => ({ getContext: () => null }) }
 async function englishCatalog() {
   const bundle = await rolldown({ input: fileURLToPath(new URL("../../../frontend/src/locales/en.ts", import.meta.url)) })
   try {
@@ -92,9 +94,12 @@ const filters = await load("components/finops/filter-menu-field.tsx")
 const applications = await load("pages/applications-page.tsx", [
   "ApplicationBudgetDialog", "ApplicationOrganizationDialog", "ApplicationModelAccessDialog",
 ])
-const budgets = await load("data-sources/apim/pages/budget-page.tsx", ["BudgetHistory", "BudgetRiskPanel"])
+const budgets = await load("data-sources/apim/pages/budget-page.tsx", ["BudgetHistory", "BudgetRiskPanel", "BudgetRow", "BudgetProgress"])
 const copilotBudgets = await load("data-sources/github-copilot/pages/budget-page.tsx", ["ReviewDialog", "CostCenterReviewDialog"])
-const traces = await load("data-sources/apim/pages/dashboard-page.tsx", ["TraceFacts"])
+const traces = await load("data-sources/apim/pages/dashboard-page.tsx", ["TraceFacts", "Kpi"])
+const tooltips = await load("components/finops/chart-tooltip.tsx")
+const legends = await load("components/finops/chart-legend.tsx")
+const charts = await load("components/charts/chart-card.tsx", ["ChartBody", "CategoryAxisTick"])
 const graphContext = {
   projection: {
     gateways: [{ id: "gateway", name: "发布网关（复核）", apimName: "组织网关", entry: { deployment: { id: "gateway" } } }],
@@ -122,14 +127,24 @@ function render(value, parent) {
   if (typeof value.type === "function") { render(value.type(value.props), parent); return }
   if (typeof value.type === "symbol") { render(value.props.children, parent); return }
   const element = new Element(value.type, value.props, parent)
+  element.reactKey = value.key
   parent.childNodes.push(element)
   render(value.props.render, element)
   render(value.props.children, element)
 }
 
-async function inEnglish(tree, names, fixed = []) {
+function retainReactNodes(previous, next) {
+  if (!(previous instanceof Element) || !(next instanceof Element)
+    || previous.tag !== next.tag || previous.reactKey !== next.reactKey) return
+  if (previous.getAttribute("className") === next.getAttribute("className")
+    && previous.classes.has("ignore-opencc")) next.classes.add("ignore-opencc")
+  next.childNodes.forEach((child, index) => retainReactNodes(previous.childNodes[index], child))
+}
+
+async function inEnglish(tree, names, fixed = [], previous) {
   const body = new Element("body")
   render(tree, body)
+  if (previous) retainReactNodes(previous, body)
   document.body = body
   const texts = []
   const visit = node => {
@@ -151,8 +166,66 @@ async function inEnglish(tree, names, fixed = []) {
   for (const label of fixed) {
     assert.notEqual(translate(label), label)
     assert.ok(body.textContent.includes(translate(label)), `Fixed copy did not translate: ${label}`)
+    for (const [node, original] of texts.filter(([, value]) => value.includes(label))) {
+      assert.ok(node.data.includes(translate(label)), `Fixed copy stayed local: ${original} became ${node.data}`)
+    }
   }
   return body
+}
+
+const parsedSources = new Map()
+async function fragment(path, matches, values, globals = {}) {
+  if (!parsedSources.has(path)) {
+    const source = readFileSync(new URL(`../../../frontend/src/${path}`, import.meta.url), "utf8")
+    const { parse } = await import(require.resolve("rolldown/utils"))
+    parsedSources.set(path, { source, program: (await parse(path, source)).program })
+  }
+  const { source, program } = parsedSources.get(path)
+  const nodes = []
+  function visit(node) {
+    if (!node || typeof node !== "object") return
+    if (node.type === "JSXElement" && matches(source.slice(node.start, node.end), node)) nodes.push(node)
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(visit)
+      else if (value && typeof value === "object") visit(value)
+    }
+  }
+  visit(program)
+  assert.equal(nodes.length, 1, `${path}: expected one actual JSX renderer, found ${nodes.length}`)
+  const entry = "\0business-data-fragment.tsx"
+  const code = `export function Fragment({${Object.keys(values).join(",")}}) { return ${source.slice(nodes[0].start, nodes[0].end)} }`
+  const bundle = await rolldown({
+    input: entry, external: value => value === "react/jsx-runtime", transform: { jsx: { runtime: "automatic" } },
+    plugins: [{ name: "actual-business-data-renderer", resolveId: value => value === entry ? entry : null,
+      load: value => value === entry ? code : null }],
+  })
+  const imports = Object.fromEntries(program.body.filter(node => node.type === "ImportDeclaration")
+    .flatMap(node => node.specifiers.map(specifier => [specifier.local.name, specifier.local.name])))
+  const exports = {}
+  try {
+    runInNewContext((await bundle.generate({ format: "cjs" })).output[0].code, {
+      exports, require, ...imports, ...globals,
+    })
+  } finally { await bundle.close() }
+  return exports.Fragment(values)
+}
+
+function assertAccessible(body, businessName, fixedLabel) {
+  const nodes = body.querySelectorAll("*")
+  const controls = nodes.filter(node => node.getAttribute("aria-label")?.includes(businessName)
+    || node.getAttribute("aria-labelledby")?.split(" ").some(id =>
+      nodes.find(label => label.getAttribute("id") === id)?.textContent.includes(businessName)))
+  assert.ok(controls.length, `Missing accessible business identity ${businessName}`)
+  const labels = controls.map(control => {
+    const value = control.getAttribute("aria-label") ?? control.getAttribute("aria-labelledby")
+      .split(" ").map(id => {
+        const label = nodes.find(node => node.getAttribute("id") === id)
+        assert.ok(label, `Missing referenced label ${id}`)
+        return label.textContent
+      }).join(" ")
+    return value
+  })
+  assert.ok(labels.some(value => value.includes(businessName) && value.includes(translate(fixedLabel))), labels.join("; "))
 }
 
 const names = ["人员发布团队（复核）", "组织应用模型（复核）"]
@@ -326,4 +399,183 @@ test("English directory audit reasons and tree titles stay raw while archived ba
     await inEnglish(Fragment(props), [index < 3 ? names[0] : props.event.reason],
       index < 3 ? ["已归档"] : [])
   }
+})
+test("APIM published-model summary returns to translated fixed copy after the last model is removed", async () => {
+  const tree = publishedModels => fragment("components/model-management/apim-gateway-workspace.tsx",
+    (code, node) => node.openingElement.name.name === "div" && code.startsWith('<div className="model-pricing-cell"')
+      && code.includes("publishedModels.length"), { publishedModels, entry: { target: { target: { api_id: "api" } } } },
+    { publishedModelSummary: () => "1" })
+  const before = await inEnglish(await tree([{ display_name: names[0] }]), [names[0]])
+  await inEnglish(await tree([]), [], ["尚未发布模型"], before)
+})
+
+test("Application ownership names can be unassigned without freezing the English fallback", async () => {
+  for (const field of ["organization", "department", "person"]) {
+    const tree = value => fragment("pages/applications-page.tsx",
+      (code, node) => node.openingElement.name.name === "dd"
+        && code.includes(`application.${field}_name`), {
+        application: { [`${field}_name`]: value, [`${field}_assignment_supported`]: true },
+        canManage: false, governanceWriteAvailable: false,
+      })
+    const before = await inEnglish(await tree(names[0]), [names[0]])
+    await inEnglish(await tree(null), [], ["未分配"], before)
+  }
+})
+
+test("Anomaly scope names and choices remain raw while switching to the global scope translates", async () => {
+  const tree = scope_type => fragment("data-sources/apim/pages/anomaly-rule-management.tsx",
+    (code, node) => node.openingElement.name.name === "div" && code.startsWith("<div><strong>{scopeLabels[rule.scope_type]}")
+      && code.includes("scopeName(rule"), { rule: { scope_type }, entities: {}, models: [] },
+    { scopeLabels: { department: "部门", global: "全部范围" },
+      scopeName: rule => rule.scope_type === "global" ? "全部范围" : names[0] })
+  const before = await inEnglish(await tree("department"), [names[0]], ["部门"])
+  await inEnglish(await tree("global"), [], ["全部范围"], before)
+})
+
+test("Anomaly business scope selectors protect option names and preserve missing-selection prompts", async () => {
+  const options = names.map((label, index) => ({ value: String(index), label }))
+  const tree = scopeId => fragment("data-sources/apim/pages/anomaly-rule-management.tsx",
+    (code, node) => node.openingElement.name.name === "Select" && code.startsWith("<Select value={scopeId"),
+    { options, scopeId, selectedScope: options.find(option => option.value === scopeId), setScopeId() {} })
+  await inEnglish(await tree("0"), names)
+  await inEnglish(await tree("missing"), names, ["选择对象"])
+})
+
+test("Invocation APIM selection keeps a translated prompt for a missing selected id", async () => {
+  const tree = present => fragment("data-sources/apim/pages/dashboard-invocation.tsx",
+    code => code.startsWith('<SelectTrigger aria-label="APIM 实例"'), {
+      explicitGateway: true, registry: { data: { gateways: present ? [{ id: "target", name: names[0] }] : [] } },
+      gatewaySelection: { targetId: "target" }, invocationGateway: present ? { name: names[0] } : undefined,
+    })
+  await inEnglish(await tree(true), [names[0]])
+  await inEnglish(await tree(false), [], ["选择 APIM 实例"])
+})
+
+test("Copilot cost-center selection falls back when the selected business object disappears", async () => {
+  const tree = present => fragment("data-sources/github-copilot/pages/governance-page.tsx",
+    code => code.startsWith('<SelectTrigger aria-label="目标成本中心"'), {
+      selected: "center", activeOptions: present ? [{ id: "center", name: names[0] }] : [],
+      selectedCenter: present ? { name: names[0] } : undefined,
+    })
+  await inEnglish(await tree(true), [names[0]])
+  await inEnglish(await tree(false), [], ["选择成本中心"])
+})
+
+test("Budget department selectors preserve raw values and missing-object fallback", async () => {
+  const source = readFileSync(new URL("../../../frontend/src/data-sources/apim/pages/budget-page.tsx", import.meta.url), "utf8")
+  if (source.includes("people-team-trigger")) {
+    const tree = teamId => fragment("data-sources/apim/pages/budget-page.tsx",
+      code => code.startsWith('<SelectTrigger aria-label="人员预算团队"'), {
+        teamId, teams: [{ id: "team", name: names[0] }], selectedTeam: teamId ? { name: names[0] } : undefined,
+      })
+    await inEnglish(await tree("team"), [names[0]])
+    await inEnglish(await tree(""), [], ["全部团队"])
+    return
+  }
+  const tree = present => fragment("data-sources/apim/pages/budget-page.tsx",
+    code => code.startsWith('<SelectTrigger aria-label="人员预算部门"'), {
+      departmentId: "department", departments: present ? [{ scope_id: "department", scope_name: names[0] }] : [],
+      selectedDepartment: present ? { scope_name: names[0] } : undefined,
+    })
+  await inEnglish(await tree(true), [names[0]])
+  await inEnglish(await tree(false), [], ["选择部门"])
+})
+
+test("Budget model-access history retains its raw transition tooltip", async () => {
+  const event = { id: "models", event_type: "model_access", user_name: names[0], previous_model_ids: ["a"],
+    new_model_ids: ["b"], changed_by: "owner", changed_at: "2026-12-14T00:00:00Z" }
+  const body = await inEnglish(budgets.BudgetHistory({ data: { history: [event] },
+    models: [{ id: "a", display_name: names[0] }, { id: "b", display_name: names[1] }] }), names)
+  assert.equal(body.querySelectorAll("p")[0].getAttribute("title"), `${names[0]} → ${names[1]}`)
+})
+
+test("Router personnel department selection and select-entire-department accessible name stay raw", async () => {
+  const tree = selectedDeptId => fragment("pages/model-router-page.tsx",
+    (code, node) => node.openingElement.name.name === "Select" && code.startsWith("<Select value={selectedDeptId}"),
+    { selectedDeptId, departments: [{ id: "one", name: names[0] }], selectedDepartment: { id: "one", name: names[0] }, setSelectedDeptId() {} })
+  await inEnglish(await tree("one"), [names[0]], ["全部部门"])
+  await inEnglish(await tree("all"), [names[0]], ["全部部门"])
+  const header = await fragment("pages/model-router-page.tsx",
+    code => code.startsWith('<div className="router-access-dept-header"'), {
+      group: { id: "one", name: names[0] }, router: { id: "router" }, labelId: "router-label", allDeptAssigned: false,
+      someDeptAssigned: false, busy: false, collapsed: false, deptAssignedCount: 0, deptTotal: 1,
+      toggleEntireDept() {}, toggleDeptCollapse() {},
+    }, { getIntlLocale: () => "en-US" })
+  assertAccessible(await inEnglish(header, [names[0]]), names[0], "选择整个部门")
+})
+
+test("Business chart tooltips preserve categories and series while metric labels still translate", async () => {
+  await inEnglish(tooltips.FinOpsChartTooltip({
+    active: true, label: names[0], payload: [{ name: names[1], value: 1 }],
+    localizeLabel: false, localizeNames: false,
+  }), names)
+  await inEnglish(tooltips.FinOpsChartTooltip({
+    active: true, label: "部门", payload: [{ name: "已使用", value: 1 }],
+  }), [], ["部门", "已使用"])
+})
+
+test("Business chart legends keep category labels raw and fixed series labels localizable", async () => {
+  await inEnglish(legends.ChartSeriesLegend({
+    className: "legend", items: names.map(label => ({ key: label, label })), hiddenSeries: [],
+    onToggle() {}, localizeLabels: false,
+  }), names)
+  await inEnglish(legends.ChartSeriesLegend({
+    className: "legend", items: [{ key: "usage", label: "已使用" }], hiddenSeries: [], onToggle() {},
+  }), [], ["已使用"])
+})
+
+test("Budget progress, enforcement and row actions expose raw scope names with English actions", async () => {
+  const item = { scope_type: "department", scope_id: "department", scope_name: names[0], used_tokens: 1,
+    status: "healthy", token_limit: 10, remaining_tokens: 9, forecast_tokens: 1,
+    usage_percent: 10, warning_threshold_percent: 80 }
+  const tree = budgets.BudgetRow({ item, canManage: true, depth: 0, hasChildren: false,
+    parentAllocated: true, enforcement: { mode: "block" }, onToggle() {}, onEdit() {} })
+  const body = await inEnglish(tree, [names[0]])
+  for (const action of ["已使用", "改为仅告警", "操作"]) assertAccessible(body, names[0], action)
+})
+
+test("Dashboard business KPI values and governance signal accessible labels remain raw", async () => {
+  await inEnglish(traces.Kpi({ label: "部门", value: names[0], change: null, icon: "svg",
+    localizeValue: false }), [names[0]], ["部门"])
+  const signal = { id: "signal", title: "调用异常", description: "", severity: "warning",
+    dimension_name: names[0], actual_value: 1, threshold_value: 2, detected_at: "2026-12-14T00:00:00Z" }
+  const tree = await fragment("data-sources/apim/pages/dashboard-page.tsx",
+    (code, node) => node.openingElement.name.name === "button" && code.startsWith('<button type="button" className="governance-signal-row"'),
+    { item: signal, onSelect() {}, labelId: "signal-label", timezone: "UTC" },
+    { getIntlLocale: () => "en-US", formatUsageTimestamp: () => "time" })
+  assertAccessible(await inEnglish(tree, [names[0]]), names[0], "查看信号详情")
+})
+
+test("Created applications retain their entered name in the confirmation description", async () => {
+  const tree = accepted => fragment("components/applications/application-create-dialog.tsx",
+    (code, node) => node.openingElement.name.name === "DialogDescription" && code.includes("accepted"),
+    { accepted, displayName: names[0] })
+  await inEnglish(await tree(true), [names[0]])
+  await inEnglish(await tree(false), [], ["独立的 APIM 订阅、调用密钥和预算。"])
+})
+
+test("Assistant and report chart category ticks, KPI labels and table cells preserve business data", async () => {
+  const chart = { category_key: "category", category_label: "部门", rows: [{ category: names[0], value: 1 }],
+    series: [{ key: "value", label: "已使用" }], unit: "tokens" }
+  await inEnglish(charts.CategoryAxisTick({ x: 1000, payload: { value: names[0] } }), [names[0]])
+  await inEnglish(charts.ChartBody({ chart: { ...chart, kind: "kpi" } }), [names[0]])
+  await inEnglish(charts.ChartBody({ chart: { ...chart, kind: "table" } }), [names[0]], ["部门", "已使用"])
+})
+
+test("Runtime serving-application rows preserve the business application name", async () => {
+  await inEnglish(await fragment("pages/model-management-page.tsx",
+    code => code.startsWith('<div className="serving-agent-row"'),
+    { agent: { id: "application", name: names[0], calls: 1 } }), [names[0]])
+})
+
+test("Budget personnel selection uses an English action plus the raw person name", async () => {
+  const item = { scope_id: "person", scope_name: names[0], allowed_model_ids: [], model_policy_configured: false,
+    token_limit: 10, used_tokens: 1, remaining_tokens: 9, usage_percent: 10, warning_threshold_percent: 80 }
+  const tree = await fragment("data-sources/apim/pages/budget-page.tsx",
+    code => code.startsWith('<div className="people-table-row"'), {
+      item, canManage: true, selectedIds: new Set(), allMatching: false, models: [], labelId: "people",
+      togglePerson() {}, setSelectedIds() {}, setAllMatching() {}, setBulkOpen() {}, bulk: {}, removePerson: {},
+    }, { BudgetProgress: "span", budgetLimit: () => 10, budgetStatusLabel: () => "正常",
+      formatFullTokens: String })
+  assertAccessible(await inEnglish(tree, [names[0]], ["正常"]), names[0], "选择")
 })

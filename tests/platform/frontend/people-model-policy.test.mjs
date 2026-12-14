@@ -142,7 +142,9 @@ function harness(initial = peopleResponse(), { seed = true } = {}) {
   let effects = []
   let dirty = false
   let seen
+  let nextId = 0
   const hooks = {
+    useId: () => hooks.useState(() => `people-label-${++nextId}`)[0],
     useState(initialValue) {
       const fiber = active
       const index = fiber.cursor++
