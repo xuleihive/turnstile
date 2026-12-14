@@ -53,13 +53,14 @@ import { isOpenAICompatibleBaseUrl } from "./openai-compatible"
 type ConnectionProviderOption = {
   value: string
   name: string
+  isBusinessName: boolean
   brandKey: BrandKey
   providerKind: ModelProvider["provider_kind"]
   existingId?: string
   template?: NonNullable<ModelConnectionCreate["provider"]["template"]>
 }
 
-const connectionProviderTemplates: Array<Omit<ConnectionProviderOption, "value">> = [
+const connectionProviderTemplates: Array<Omit<ConnectionProviderOption, "value" | "isBusinessName">> = [
   {
     name: "Microsoft Foundry",
     brandKey: "microsoft_foundry",
@@ -187,6 +188,7 @@ export function ConnectionDialog({
             `${runtime.name} ${runtime.provider_name}`,
           ))
         : provider.name,
+      isBusinessName: provider.provider_kind !== "openai_compatible" || !runtime,
       brandKey: provider.brand_key as ConnectionProviderOption["brandKey"],
       providerKind: provider.provider_kind,
       existingId: provider.id,
@@ -199,6 +201,7 @@ export function ConnectionDialog({
       .map((template) => ({
         ...template,
         value: `template:${template.template}`,
+        isBusinessName: false,
       }))),
   ]
   const runtimeGateway = runtime
@@ -366,10 +369,10 @@ export function ConnectionDialog({
               <span className="registry-field-label-row"><span className="registry-field-label">{editing ? "API 服务商" : "接入类型"}</span>{editing && <FieldHelp>提供方、APIM 网关、Endpoint 和认证方式共同定义已发布路由。要更换连接身份，请添加新连接并迁移模型。</FieldHelp>}</span>
               <Select value={providerValue} onValueChange={(value) => { if (value) { setProviderValue(value); setFormError(null) } }} disabled={busy || editing}>
                 <SelectTrigger className="registry-select-trigger" aria-label={editing ? "API 服务商" : "接入类型"}>
-                  <SelectValue>{provider ? <span className="registry-option"><ConnectionOptionLogo option={provider} /><span data-no-localize title={provider.name}>{provider.name}</span></span> : "选择接入类型"}</SelectValue>
+                  <SelectValue>{provider ? <span className="registry-option"><ConnectionOptionLogo option={provider} />{provider.isBusinessName ? <span key="provider-name" data-no-localize title={provider.name}>{provider.name}</span> : <span key="vendor-label" title={provider.name}>{provider.name}</span>}</span> : "选择接入类型"}</SelectValue>
                 </SelectTrigger>
                 <SelectContent align="start" alignItemWithTrigger={false}>
-                  {providerOptions.map((item) => <SelectItem key={item.value} value={item.value}><span className="registry-option"><ConnectionOptionLogo option={item} /><span data-no-localize title={item.name}>{item.name}</span></span></SelectItem>)}
+                  {providerOptions.map((item) => <SelectItem key={item.value} value={item.value}><span className="registry-option"><ConnectionOptionLogo option={item} />{item.isBusinessName ? <span key="provider-name" data-no-localize title={item.name}>{item.name}</span> : <span key="vendor-label" title={item.name}>{item.name}</span>}</span></SelectItem>)}
                 </SelectContent>
               </Select>
             </div>

@@ -114,6 +114,13 @@ const healthLogic = await load("lib/runtime-health.ts")
 const healthCopy = await load("components/model-management/runtime-health-description.tsx", [], {
   "../../lib/runtime-health": healthLogic, "@base-ui/react/tooltip": { Tooltip: primitives },
 })
+const vendorLabels = await load("components/model-management/model-vendor-select.tsx")
+const providerLabels = await load("pages/model-management-page.tsx",
+  ["providerInventoryName", "providerInventoryVendor"], {
+    "../components/brand-logos": { providerBrandFromIdentity: () => "generic", ProviderBrandLogo: "svg",
+      gatewayBrandFromIdentity: () => "apim", GatewayBrandLogo: "svg" },
+    "../components/model-management/model-vendor-select": vendorLabels,
+  })
 const graphContext = {
   projection: {
     gateways: [{ id: "gateway", name: "发布网关（复核）", apimName: "组织网关", entry: { deployment: { id: "gateway" } } }],
@@ -227,7 +234,7 @@ async function fragment(path, matches, values, globals = {}) {
   try {
     runInNewContext((await bundle.generate({ format: "cjs" })).output[0].code, {
       exports, require, ...imports, BusinessNameText, BUSINESS_NAME_TOKEN: messages.BUSINESS_NAME_TOKEN,
-      ...healthCopy, ...globals,
+      ...healthCopy, ...providerLabels, ...globals,
     })
   } finally { await bundle.close() }
   return exports.Fragment(values)
@@ -1116,7 +1123,7 @@ test("Provider filters protect user-defined provider names in current values and
     code => code.startsWith("<Select value={providerFilter}"), {
       providerFilter, registry: { providers: [{ id: "provider", name: expandedName }] },
       providers: [{ id: "provider", name: expandedName }], inventoryConnections: [], setProviderFilter() {},
-    }, { providerInventoryName: value => value.name, ProviderInventoryLogo: "svg" })
+    }, { ProviderInventoryLogo: "svg" })
   const before = await inEnglish(await tree("provider"), [expandedName], ["全部提供方"])
   await inEnglish(await tree("all"), [expandedName], ["全部提供方"], before)
 })
@@ -1190,4 +1197,69 @@ test("Runtime health name segments yield to translated pending copy after a diag
   await inEnglish(healthCopy.RuntimeHealthDescription({ runtime: { id: "runtime",
     health_message: `${healthLogic.runtimeDiagnosticPrefix}pending:operation` } }),
   [], ["诊断尚未完成"], before)
+})
+
+test("Provider filters translate generic vendor labels but preserve custom provider names across origin changes", async () => {
+  const tree = (providerKind, name = expandedName) => {
+    const provider = { id: "provider", name, provider_kind: providerKind }
+    return fragment("pages/model-management-page.tsx",
+      code => code.startsWith("<Select value={providerFilter}"), {
+        providerFilter: "provider", registry: { providers: [provider] }, providers: [provider],
+        inventoryConnections: [{ provider_id: "provider", name: expandedName, config: {} }],
+        setProviderFilter() {},
+      }, { ProviderInventoryLogo: "svg" })
+  }
+  const before = await inEnglish(await tree("anthropic"), [expandedName], ["全部提供方"])
+  const fixed = await inEnglish(await tree("openai_compatible"), [], ["其他服务商"], before)
+  const labels = fixed.querySelectorAll("*").filter(node => node.getAttribute("title") === "Other provider")
+  assert.equal(labels.length, 2)
+  for (const label of labels) assert.equal(label.closest("[data-no-localize],.ignore-opencc"), null)
+  await inEnglish(await tree("anthropic"), [expandedName], ["全部提供方"], fixed)
+  await inEnglish(await tree("anthropic", "其他服务商"), ["其他服务商"], ["全部提供方"], fixed)
+})
+
+test("Provider groups retain their accessible id while raw names and fixed vendor labels exchange places", async () => {
+  const tree = providerKind => fragment("pages/model-management-page.tsx",
+    code => code.startsWith('<section className="connection-provider-group" role="rowgroup"'), {
+      provider: { id: "provider", name: expandedName, provider_kind: providerKind, enabled: true },
+      providerConnections: [{ provider_id: "provider", name: expandedName, config: {} }],
+      collapsed: true, connectionCount: 1, modelCount: 0, toggleProviderGroup() {},
+    }, { providerBrand: () => "generic", ProviderInventoryLogo: "svg", providerKindLabels: {} })
+  const before = await inEnglish(await tree("anthropic"), [expandedName])
+  const fixed = await inEnglish(await tree("openai_compatible"), [], ["其他服务商"], before)
+  const nodes = fixed.querySelectorAll("*")
+  const group = nodes.find(node => node.getAttribute("role") === "rowgroup")
+  const labelledBy = group.getAttribute("aria-labelledby")
+  assert.equal(labelledBy, "provider-name-provider")
+  const labels = nodes.filter(node => node.getAttribute("id") === labelledBy)
+  assert.equal(labels.length, 1)
+  assert.equal(labels[0].textContent, "Other provider")
+  assert.equal(labels[0].closest("[data-no-localize],.ignore-opencc"), null)
+  await inEnglish(await tree("anthropic"), [expandedName], [], fixed)
+})
+
+test("Connection provider selections retain name origin through real option projection", async () => {
+  const dialog = await load("components/model-management/connection-dialog.tsx", [], {
+    "./model-vendor-select": vendorLabels,
+    "../brand-logos": { providerBrandFromMetadata: () => "generic", ProviderBrandLogo: "svg" },
+  })
+  const nodes = node => [node, ...require("react").Children.toArray(node?.props?.children).flatMap(nodes)]
+  const tree = providerKind => {
+    const provider = { id: "provider", name: expandedName, provider_kind: providerKind, brand_key: "generic" }
+    const rendered = dialog.ConnectionDialog({
+      registry: { providers: [provider], gateways: [] }, topology: null, topologyLoading: false, topologyError: null,
+      runtime: { id: "runtime", name: expandedName, provider_name: expandedName,
+        provider_id: "provider", config: {}, runtime_kind: "openai_compatible", enabled: true },
+      busy: false, error: null, onClose() {}, onCreate() {}, onUpdate() {},
+    })
+    const select = nodes(rendered).find(node => node?.type === "Select" && node.props.value === "provider")
+    assert.ok(select)
+    return select
+  }
+  const before = await inEnglish(tree("anthropic"), [expandedName])
+  const fixed = await inEnglish(tree("openai_compatible"), [], ["其他服务商"], before)
+  const labels = fixed.querySelectorAll("*").filter(node => node.getAttribute("title") === "Other provider")
+  assert.equal(labels.length, 2)
+  for (const label of labels) assert.equal(label.closest("[data-no-localize],.ignore-opencc"), null)
+  await inEnglish(tree("anthropic"), [expandedName], [], fixed)
 })
