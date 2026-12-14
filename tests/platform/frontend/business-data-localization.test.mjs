@@ -95,6 +95,20 @@ const applications = await load("pages/applications-page.tsx", [
 const budgets = await load("data-sources/apim/pages/budget-page.tsx", ["BudgetHistory", "BudgetRiskPanel"])
 const copilotBudgets = await load("data-sources/github-copilot/pages/budget-page.tsx", ["ReviewDialog", "CostCenterReviewDialog"])
 const traces = await load("data-sources/apim/pages/dashboard-page.tsx", ["TraceFacts"])
+const graphContext = {
+  projection: {
+    gateways: [{ id: "gateway", name: "发布网关（复核）", apimName: "组织网关", entry: { deployment: { id: "gateway" } } }],
+    connections: [{ id: "connection", name: "模型连接（复核）", gatewayId: "gateway", runtime: null,
+      models: [{ id: "model", display_name: "人员团队应用模型（复核）", capabilities: [], enabled: true }] }],
+  },
+  selection: null,
+}
+const graph = await load("components/model-management/model-inventory-graph.tsx",
+  ["GatewayNode", "ConnectionNode", "ModelNode"], {
+    react: { ...require("react"), ...hooks, useContext: () => graphContext },
+    "../brand-logos": { ApimLogo: "svg", ProviderBrandLogo: "svg", providerBrandLabel: () => "Provider" },
+    "./model-vendor-select": { modelVendorFromMetadata: () => "generic", ModelVendorLogo: "svg" },
+  })
 
 function render(value, parent) {
   if (Array.isArray(value)) { value.forEach(child => render(child, parent)); return }
@@ -195,4 +209,49 @@ test("English Trace facts preserve business identities without freezing fixed re
   await inEnglish(traces.TraceFacts({
     title: "调用结果", facts: [["one", "失败"], ["two", "成功"], ["three", "未知"], ["four", "网关记录未匹配"]],
   }), [], ["失败", "成功", "未知", "网关记录未匹配"])
+})
+
+test("English filters clear business selections without retaining ignored-node metadata", async () => {
+  for (const showLabel of [true, false]) {
+    const props = { label: "部门", icon: "svg", showLabel, localizeOptions: false,
+      value: "one", options: [{ value: "one", label: names[0] }], onChange() {} }
+    const selected = filters.FilterMenuField(props)
+    const cleared = filters.FilterMenuField({ ...props, value: undefined })
+    const elements = value => Array.isArray(value) ? value.flatMap(elements)
+      : value && typeof value === "object" ? [value, ...elements(value.props?.render), ...elements(value.props?.children)] : []
+    const selectedValue = elements(selected).find(node => node.type === "span" && node.props.title === names[0])
+    const clearedValue = elements(cleared).find(node => node.type === "span"
+      && node.props.children === (showLabel ? "全部" : "部门"))
+    assert.ok(selectedValue && clearedValue)
+    const body = await inEnglish(selected, [names[0]])
+    if (selectedValue.key !== clearedValue.key || selectedValue.type !== clearedValue.type) {
+      await inEnglish(cleared, [], [showLabel ? "全部" : "部门"])
+      continue
+    }
+    const reused = body.querySelectorAll("span").find(node => node.getAttribute("title") === names[0])
+    reused.attributes.delete("data-no-localize")
+    reused.attributes.delete("title")
+    reused.childNodes = [{ nodeType: 3, data: showLabel ? "全部" : "部门", parentElement: reused, childNodes: [],
+      get textContent() { return this.data } }]
+    await startPhraseConversion(body, () => false, "en", async () => ({ translate }))
+    assert.equal(reused.textContent, translate(showLabel ? "全部" : "部门"))
+  }
+})
+
+test("English graph accessible actions translate while referenced names and titles stay raw", async () => {
+  for (const [component, prefix, name] of [
+    ["GatewayNode", "查看网关", graphContext.projection.gateways[0].name],
+    ["ConnectionNode", "查看连接", graphContext.projection.connections[0].name],
+    ["ModelNode", "查看模型", graphContext.projection.connections[0].models[0].display_name],
+  ]) {
+    const body = await inEnglish(graph[component]({
+      data: { gatewayId: "gateway", connectionId: "connection", modelId: "model", radius: 60, innerRadius: 40 },
+    }), [name], [prefix])
+    const elements = body.querySelectorAll("*")
+    const button = elements.find(node => node.tag === "button")
+    const labels = button.getAttribute("aria-labelledby")
+    assert.ok(labels)
+    assert.equal(labels.split(" ").map(id => elements.find(node => node.getAttribute("id") === id)?.textContent).join(" "),
+      `${translate(prefix)} ${name}`)
+  }
 })

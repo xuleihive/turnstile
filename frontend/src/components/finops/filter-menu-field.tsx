@@ -44,9 +44,9 @@ export function FilterMenuField({
         <Icon size={14} />
         {showLabel ? <>
           <span className="finops-scope-filter-label">{label}</span>
-          {selected ? <span className="finops-scope-filter-value" title={selected.label} data-no-localize={!localizeOptions || undefined}>{selected.label}</span>
-            : <span className="finops-scope-filter-value">全部</span>}
-        </> : <span data-no-localize={selected && !localizeOptions || undefined} title={selected?.label}>{selected?.label ?? label}</span>}
+          {selected ? <span key={localizeOptions ? "localized-value" : "business-value"} className="finops-scope-filter-value" title={selected.label} data-no-localize={!localizeOptions || undefined}>{selected.label}</span>
+            : <span key="all-value" className="finops-scope-filter-value">全部</span>}
+        </> : <span key={selected && !localizeOptions ? "business-value" : "localized-value"} data-no-localize={selected && !localizeOptions || undefined} title={selected?.label}>{selected?.label ?? label}</span>}
         {(showLabel || showChevron) && <ChevronDown size={14} aria-hidden="true" />}
       </Button>} />
       <DropdownMenuContent align="start" className="finops-filter-menu-options">

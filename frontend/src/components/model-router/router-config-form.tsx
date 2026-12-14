@@ -141,7 +141,7 @@ function StrategyConfiguration({
         <SelectTrigger aria-label="常规配置选择 Routing Model" title={node.routing_model_id ?? undefined}>
           <SelectValue>{node.routing_model_id ? <span className="registry-option">
             <ModelBrandLogo familyKey={routingModel?.family_key} identity={`${routingModel?.display_name ?? ""} ${routingModel?.model_key ?? ""}`} providerName={routingModel?.provider_name ?? ""} size={15} />
-            <span data-no-localize={routingModel ? true : undefined}>{routingModel?.display_name ?? "已不可用的模型"}</span>
+            <span key={routingModel ? "model-name" : "unavailable-label"} data-no-localize={routingModel ? true : undefined}>{routingModel?.display_name ?? "已不可用的模型"}</span>
             {routingModel && routingModel.status !== "available" && <small>{routerModelStatusLabel(routingModel.status)}</small>}
           </span> : "选择判路由模型"}</SelectValue>
         </SelectTrigger>

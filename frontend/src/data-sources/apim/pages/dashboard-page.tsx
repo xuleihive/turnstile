@@ -1131,7 +1131,7 @@ function GovernanceSignalDialog({ signal, rule, requests, onClose, onOpenRequest
             <div><small>阈值</small><strong>{signal.threshold_value.toFixed(2)}</strong></div>
           </div>
           <dl className="governance-signal-facts">
-            <div><dt>触发规则</dt><dd data-no-localize={rule ? true : undefined}>{rule?.name ?? signal.title}</dd></div>
+            <div><dt>触发规则</dt><dd key={rule ? "rule-name" : "signal-title"} data-no-localize={rule ? true : undefined}>{rule?.name ?? signal.title}</dd></div>
             <div><dt>信号类型</dt><dd>{rule ? signalMetricLabels[rule.metric] : signal.dimension}</dd></div>
             <div><dt>维度</dt><dd data-no-localize>{signal.dimension_name}</dd></div>
             <div><dt>触发时间</dt><dd>{new Date(signal.detected_at).toLocaleString(getIntlLocale())}</dd></div>
@@ -1151,7 +1151,7 @@ function GovernanceSignalDialog({ signal, rule, requests, onClose, onOpenRequest
             </dl> : <dl>
               <div><dt>请求数</dt><dd>{scopedRequests.length.toLocaleString(getIntlLocale())}</dd></div>
               <div><dt>失败请求</dt><dd>{failedRequests.toLocaleString(getIntlLocale())}</dd></div>
-              <div><dt>作用范围</dt><dd data-no-localize={rule?.scope_type !== "global" || undefined}>{rule?.scope_type === "global" ? "全部范围" : signal.dimension_name}</dd></div>
+              <div><dt>作用范围</dt><dd key={rule?.scope_type === "global" ? "global-label" : "scope-name"} data-no-localize={rule?.scope_type !== "global" || undefined}>{rule?.scope_type === "global" ? "全部范围" : signal.dimension_name}</dd></div>
               <div><dt>阈值模式</dt><dd>{rule?.threshold_mode === "percentile" ? "动态百分位" : "固定阈值"}</dd></div>
             </dl>}
           </section>
