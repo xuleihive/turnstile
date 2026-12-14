@@ -56,7 +56,7 @@ function GatewayNode({ data }: NodeProps<InventoryGraphNode>) {
   const models = context.projection.connections.filter(item => item.gatewayId === gateway.id).flatMap(item => item.models)
   const related = graphRelated(data, context.selection, context.projection)
   return <div className={`model-graph-gateway${related ? "" : " relation-muted"}`} data-gateway-id={gateway.entry.deployment.id}>
-    <button type="button" className="model-graph-gateway-circle" aria-label={`查看网关 ${gateway.name}`} title={`${gateway.apimName} / ${gateway.name}`} aria-pressed={context.selection?.kind === "gateway" && context.selection.id === gateway.id}><ApimLogo size={44} /></button>
+    <button type="button" className="model-graph-gateway-circle" data-no-localize aria-label={`查看网关 ${gateway.name}`} title={`${gateway.apimName} / ${gateway.name}`} aria-pressed={context.selection?.kind === "gateway" && context.selection.id === gateway.id}><ApimLogo size={44} /></button>
     <strong data-no-localize>{gateway.name}</strong><small data-no-localize>{gateway.apimName} · {new Set(models.map(model => model.id)).size}</small>
     <GraphHandles gateway />
   </div>
@@ -76,7 +76,7 @@ function ConnectionNode({ data }: NodeProps<InventoryGraphNode>) {
       {data.innerRadius > 0 && <circle className="model-graph-ring" cx={data.radius} cy={data.radius} r={data.innerRadius} />}
     </svg>
     <button type="button" className={`model-graph-connection-center${active ? " active" : ""}`} style={{ left: data.radius - 30, top: data.radius - 30 }}
-      title={`${connection.name} · ${providerBrandLabel(brand)}`} aria-label={`查看连接 ${connection.name}`} aria-pressed={context.selection?.kind === "connection" && context.selection.id === connection.id}>
+      data-no-localize title={`${connection.name} · ${providerBrandLabel(brand)}`} aria-label={`查看连接 ${connection.name}`} aria-pressed={context.selection?.kind === "connection" && context.selection.id === connection.id}>
       <ProviderBrandLogo brand={brand} size={30} />
     </button>
     <small className="model-graph-connection-name" style={{ left: data.radius - 60, top: data.radius + 34 }} title={connection.name} data-no-localize>{connection.name}</small>
@@ -95,7 +95,7 @@ function ModelNode({ data }: NodeProps<InventoryGraphNode>) {
   const active = context.selection?.kind === "model" && context.selection.id === model.id && context.selection.connectionId === connection.id
   return <div className="model-graph-model-content" data-tone={data.tone}>
     <button type="button" className={`model-graph-model${related ? "" : " relation-muted"}${active ? " selected" : ""}`}
-      title={model.display_name} aria-label={`查看模型 ${model.display_name}`} aria-pressed={active} data-model-id={model.id}>
+      data-no-localize title={model.display_name} aria-label={`查看模型 ${model.display_name}`} aria-pressed={active} data-model-id={model.id}>
       {model.capabilities.includes("decision") ? <MicrosoftLogo size={18} /> : foundryRouter ? <FoundryLogo size={18} /> : <ModelVendorLogo value={vendor} size={18} />}<span data-no-localize>{model.display_name}</span><i data-enabled={model.enabled} />
     </button><GraphHandles model />
   </div>

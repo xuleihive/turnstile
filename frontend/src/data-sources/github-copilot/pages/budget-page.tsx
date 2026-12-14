@@ -179,7 +179,7 @@ function RequestTable({
       : <ResizableGridTable className="copilot-request-table" role="table" aria-label="GitHub Copilot 预算申请" headerSelector=".copilot-request-head" minWidths={[160, 120, 100, 86, 88, 120, 64]} columnGap={12} horizontalPadding={32}>
         <div className="copilot-request-head" role="row"><span>申请人</span><span>组织</span><span>申请金额</span><span>状态</span><span>GitHub</span><span>提交时间</span><span /></div>
         {requests.map((request) => <div className="copilot-request-row" role="row" key={request.id}>
-          <div><b>{request.user_display_name ?? request.github_login}</b><small data-no-localize>{request.github_login}</small></div>
+          <div><b data-no-localize>{request.user_display_name ?? request.github_login}</b><small data-no-localize>{request.github_login}</small></div>
           <span data-no-localize>{request.organization}</span>
           <span>{currency.format(request.requested_amount_usd)}{request.approved_amount_usd != null && request.approved_amount_usd !== request.requested_amount_usd ? <small>批准 {currency.format(request.approved_amount_usd)}</small> : null}</span>
           <span className="copilot-request-status" data-status={request.status}>{statusLabels[request.status]}</span>
@@ -226,11 +226,11 @@ function ReviewDialog({
       <div className="registry-editor">
         <DialogHeader className="registry-editor-header">
           <DialogTitle>审核 Copilot 预算</DialogTitle>
-          <DialogDescription><span data-no-localize>{request.github_login}</span> · {request.organization}</DialogDescription>
+          <DialogDescription><span data-no-localize>{request.github_login}</span> · <span data-no-localize>{request.organization}</span></DialogDescription>
           <DialogClose className="registry-editor-close" aria-label="关闭"><X size={16} /></DialogClose>
         </DialogHeader>
         <div className="registry-editor-body copilot-review-body">
-          <div className="copilot-review-summary"><span>申请金额</span><strong>{currency.format(request.requested_amount_usd)}</strong><p>{request.reason || "未填写申请说明"}</p></div>
+          <div className="copilot-review-summary"><span>申请金额</span><strong>{currency.format(request.requested_amount_usd)}</strong><p data-no-localize={request.reason ? true : undefined}>{request.reason || "未填写申请说明"}</p></div>
           <label className="registry-field"><span className="registry-field-label">批准金额（USD/月）</span><Input value={amount} type="number" min={1} step={1} onChange={(event) => setAmount(event.target.value)} /></label>
           <label className="registry-field"><span className="registry-field-label">审核意见</span><Textarea value={comment} rows={3} maxLength={1000} onChange={(event) => setComment(event.target.value)} /></label>
           <label className="copilot-github-sync-option" data-disabled={!writeEnabled || undefined}>
@@ -264,7 +264,7 @@ function CostCenterRequestTable({
       : <ResizableGridTable className="copilot-request-table" role="table" aria-label="GitHub 成本中心申请" headerSelector=".copilot-request-head" minWidths={[160, 120, 100, 86, 88, 120, 64]} columnGap={12} horizontalPadding={32}>
         <div className="copilot-request-head" role="row"><span>申请人</span><span>组织</span><span>目标成本中心</span><span>状态</span><span>GitHub</span><span>提交时间</span><span /></div>
         {requests.map((request) => <div className="copilot-request-row" role="row" key={request.id}>
-          <div><b>{request.user_display_name ?? request.github_login}</b><small data-no-localize>{request.github_login}</small></div>
+          <div><b data-no-localize>{request.user_display_name ?? request.github_login}</b><small data-no-localize>{request.github_login}</small></div>
           <span data-no-localize>{request.organization}</span>
           <span data-no-localize>{request.cost_center_name}</span>
           <span className="copilot-request-status" data-status={request.status}>{statusLabels[request.status]}</span>
@@ -308,7 +308,7 @@ function CostCenterReviewDialog({
           <DialogClose className="registry-editor-close" aria-label="关闭"><X size={16} /></DialogClose>
         </DialogHeader>
         <div className="registry-editor-body copilot-review-body">
-          <div className="copilot-review-summary"><span>目标成本中心</span><strong data-no-localize>{request.cost_center_name}</strong><p>{request.reason || "未填写申请说明"}</p></div>
+          <div className="copilot-review-summary"><span>目标成本中心</span><strong data-no-localize>{request.cost_center_name}</strong><p data-no-localize={request.reason ? true : undefined}>{request.reason || "未填写申请说明"}</p></div>
           <label className="registry-field"><span className="registry-field-label">审核意见</span><Textarea value={comment} rows={3} maxLength={1000} onChange={(event) => setComment(event.target.value)} /></label>
           <label className="copilot-github-sync-option" data-disabled={!writeEnabled || undefined}>
             <Checkbox checked={applyToGitHub} disabled={!writeEnabled} onCheckedChange={(checked) => setApplyToGitHub(checked === true)} />

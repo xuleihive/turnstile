@@ -212,7 +212,7 @@ function RouterCreateDialog({
           <div className="router-create-models">
             <div className="router-create-models-head"><b>初始候选模型</b><small>{modelIds.size} / {candidateModels.length} 已选</small></div>
             <div className="smh-search router-create-search"><Search size={14} /><input aria-label="搜索候选模型" placeholder="搜索模型或提供方..." value={search} onChange={(event) => setSearch(event.target.value)} /></div>
-            <div className="router-create-model-list">{visibleModels.map((model) => <label key={model.id}><Checkbox checked={modelIds.has(model.id)} onCheckedChange={(checked) => setModelIds((current) => { const next = new Set(current); if (checked === true) next.add(model.id); else next.delete(model.id); return next })} /><span><b>{model.display_name}</b><small>{model.provider_name} · {model.capabilities.join(" / ")}</small></span></label>)}</div>
+            <div className="router-create-model-list">{visibleModels.map((model) => <label key={model.id}><Checkbox checked={modelIds.has(model.id)} onCheckedChange={(checked) => setModelIds((current) => { const next = new Set(current); if (checked === true) next.add(model.id); else next.delete(model.id); return next })} /><span><b data-no-localize>{model.display_name}</b><small><span data-no-localize>{model.provider_name}</span> · {model.capabilities.join(" / ")}</small></span></label>)}</div>
             {!visibleModels.length && <div className="router-config-empty">没有匹配的可用模型。</div>}
           </div>
           {error && <div className="registry-error">{error}</div>}
@@ -550,13 +550,13 @@ function RouterAccessDialog({
                   />
                   <button type="button" className="router-access-dept-toggle" onClick={() => toggleDeptCollapse(group.id)} aria-expanded={!collapsed}>
                     <Building2 size={13} />
-                    <b>{group.name}</b>
+                    <b data-no-localize>{group.name}</b>
                     <small>{deptAssignedCount.toLocaleString(getIntlLocale())} / {deptTotal.toLocaleString(getIntlLocale())} 已分配</small>
                     <ChevronDown className={collapsed ? "collapsed" : ""} size={14} />
                   </button>
                 </div>
                 {!collapsed && <div className="router-access-dept-members">
-                  {group.visibleUsers.map((person) => <label className="people-model-option" key={person.id}><Checkbox checked={isPersonAssigned(person)} disabled={busy} onCheckedChange={(checked) => togglePerson(person, checked === true)} /><span><b>{person.name}</b><small>{person.id}</small></span></label>)}
+                  {group.visibleUsers.map((person) => <label className="people-model-option" key={person.id}><Checkbox checked={isPersonAssigned(person)} disabled={busy} onCheckedChange={(checked) => togglePerson(person, checked === true)} /><span><b data-no-localize>{person.name}</b><small data-no-localize>{person.id}</small></span></label>)}
                 </div>}
               </div>
             })}

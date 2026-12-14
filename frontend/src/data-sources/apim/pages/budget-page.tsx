@@ -436,11 +436,11 @@ function BudgetEditor({
       <form className="registry-editor" onSubmit={submit}>
         <DialogHeader className="registry-editor-header">
           <DialogTitle>{budgetLimit(item) == null ? "分配预算" : "调整预算"}</DialogTitle>
-          <DialogDescription>{scopeLabels[item.scope_type]} · {item.scope_name}</DialogDescription>
+          <DialogDescription>{scopeLabels[item.scope_type]} · <span data-no-localize>{item.scope_name}</span></DialogDescription>
         </DialogHeader>
         <div className="registry-editor-body budget-editor-body">
           <div className="budget-editor-context">
-            {constraint.parentName && <div><span>上级范围</span><strong>{constraint.parentName}</strong><small>{constraint.parentLimit == null ? "尚未分配预算" : amountLabel(constraint.parentLimit)}</small></div>}
+            {constraint.parentName && <div><span>上级范围</span><strong data-no-localize>{constraint.parentName}</strong><small>{constraint.parentLimit == null ? "尚未分配预算" : amountLabel(constraint.parentLimit)}</small></div>}
             <div><span>已使用</span><strong>{item.budget_mode === "usd" ? budgetUsdMetric(item, "used_usd") : formatFullTokens(item.used_tokens)}</strong><small>{item.budget_mode === "usd" ? "USD" : "本自然月实际 Token"}</small></div>
             {item.scope_type !== "user" && <div><span>{previewRequired ? "切换后下级分配" : "下级已分配"}</span><strong>{previewRequired
               ? allocationPreview ? formatBudgetUsd(allocationPreview.allocatedUsd) : "--"
@@ -883,7 +883,7 @@ function BulkPeopleEditor({
       <form className="registry-editor" onSubmit={submit}>
         <DialogHeader className="registry-editor-header">
           <DialogTitle>人员预算与模型访问</DialogTitle>
-          <DialogDescription>{people.department_name} · {targetCount.toLocaleString(getIntlLocale())} 人</DialogDescription>
+          <DialogDescription><span data-no-localize>{people.department_name}</span> · {targetCount.toLocaleString(getIntlLocale())} 人</DialogDescription>
         </DialogHeader>
         <div className="registry-editor-body people-bulk-body">
           <div className="people-bulk-summary">
@@ -953,14 +953,14 @@ function ModelAccessPicker({
     <span className="registry-field-label">允许使用的模型</span>
     <Popover open={open} onOpenChange={(next) => { setOpen(next); if (!next) setSearch("") }}>
       <PopoverTrigger className="people-model-select-trigger" aria-label="选择允许模型">
-        <span><b>{triggerLabel}</b><small>{selectedIds.size === 0 ? "明确禁止所选人员调用任何模型" : "长期有效"}</small></span>
+        <span><b data-no-localize={selectedModel ? true : undefined}>{triggerLabel}</b><small>{selectedIds.size === 0 ? "明确禁止所选人员调用任何模型" : "长期有效"}</small></span>
         <ChevronDown size={14} />
       </PopoverTrigger>
       <PopoverContent className="people-model-select-content" align="start">
         <label className="people-model-search"><Search size={14} /><Input autoFocus value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索模型或提供方" aria-label="搜索允许模型" /></label>
         <div className="people-model-select-actions"><span>{selectedIds.size.toLocaleString(getIntlLocale())} / {models.length.toLocaleString(getIntlLocale())} 已选</span><button type="button" onClick={() => onChange(new Set(models.map((model) => model.id)))}>全选可用</button><button type="button" onClick={() => onChange(new Set())}>清空</button></div>
         <div className="people-model-select-list" role="group" aria-label="允许模型选项">
-          {filteredModels.map((model) => <div className="people-model-option" key={model.id} onClick={(event) => { if (!(event.target as HTMLElement).closest('[data-slot="checkbox"]')) toggleModel(model.id, !selectedIds.has(model.id)) }}><Checkbox checked={selectedIds.has(model.id)} onCheckedChange={(checked) => toggleModel(model.id, checked === true)} aria-label={`选择模型：${model.display_name}`} /><span><b>{model.display_name}</b><small>{model.provider_name} · {model.model_key}</small></span></div>)}
+          {filteredModels.map((model) => <div className="people-model-option" key={model.id} onClick={(event) => { if (!(event.target as HTMLElement).closest('[data-slot="checkbox"]')) toggleModel(model.id, !selectedIds.has(model.id)) }}><Checkbox checked={selectedIds.has(model.id)} onCheckedChange={(checked) => toggleModel(model.id, checked === true)} aria-label={`选择模型：${model.display_name}`} /><span><b data-no-localize>{model.display_name}</b><small data-no-localize>{model.provider_name} · {model.model_key}</small></span></div>)}
           {filteredModels.length === 0 && <div className="people-model-empty">没有匹配的模型</div>}
         </div>
       </PopoverContent>
@@ -1126,7 +1126,7 @@ function PeopleBudgetWorkspace({
         <div className="people-name-cell"><strong title={item.scope_name} data-no-localize>{item.scope_name}</strong>{item.scope_id !== item.scope_name && <small data-no-localize>{item.scope_id}</small>}</div>
         <div className="people-model-cell">{item.model_policy_configured
           ? item.allowed_model_ids.length > 0
-            ? <><strong title={item.allowed_model_ids.map((id) => models.find((model) => model.id === id)?.display_name ?? id).join("、")}>{models.find((model) => model.id === item.allowed_model_ids[0])?.display_name ?? "已分配模型"}</strong><small>{item.allowed_model_ids.length > 1 ? `另有 ${item.allowed_model_ids.length - 1} 个` : "长期有效"}</small></>
+            ? <><strong data-no-localize={models.some((model) => model.id === item.allowed_model_ids[0]) || undefined} title={item.allowed_model_ids.map((id) => models.find((model) => model.id === id)?.display_name ?? id).join("、")}>{models.find((model) => model.id === item.allowed_model_ids[0])?.display_name ?? "已分配模型"}</strong><small>{item.allowed_model_ids.length > 1 ? `另有 ${item.allowed_model_ids.length - 1} 个` : "长期有效"}</small></>
             : <><strong>禁止全部</strong><small>已配置策略</small></>
           : <><strong>未配置</strong><small>兼容现有权限</small></>}</div>
         <div><strong>{item.budget_mode === "usd" ? formatBudgetUsd(item.usd_limit) : item.token_limit == null ? "--" : formatFullTokens(item.token_limit)}</strong><small>{budgetLimit(item) == null ? "未分配" : `预警 ${item.warning_threshold_percent}%`}</small></div>
@@ -1192,7 +1192,7 @@ function BudgetRiskPanel({ data }: { data: TokenBudgetResponse }) {
       ? <div className="budget-empty-state"><CheckCircle2 size={20} /><strong>当前无预算风险</strong><span>达到预警阈值或预计超额的范围会出现在这里。</span></div>
       : <div className="budget-risk-list">{risks.slice(0, limit).map((item) => <div key={`${item.scope_type}:${item.scope_id}`}>
           <span data-status={item.status}>{item.status === "exceeded" ? <CircleSlash2 size={14} /> : <AlertTriangle size={14} />}</span>
-          <div><strong>{item.scope_name}</strong><small>{scopeLabels[item.scope_type]} · 已使用 {item.usage_percent ?? 0}%</small></div>
+          <div><strong data-no-localize>{item.scope_name}</strong><small>{scopeLabels[item.scope_type]} · 已使用 {item.usage_percent ?? 0}%</small></div>
           <div className="budget-risk-forecast"><small>月底预测</small><b>{item.forecast_percent ?? 0}%</b></div>
         </div>)}</div>}
   </section>
@@ -1216,7 +1216,9 @@ function modelAccessValue(
     ?? recordedNames[index]
     ?? modelId
   ))
-  return names.length <= 2 ? names.join("、") : `${names.length} 个模型`
+  return names.length <= 2
+    ? <span data-no-localize title={names.join("、")}>{names.join("、")}</span>
+    : `${names.length} 个模型`
 }
 
 function BudgetHistory({ data, models }: { data: TokenBudgetResponse; models: ManagedModel[] }) {
@@ -1239,7 +1241,7 @@ function BudgetHistory({ data, models }: { data: TokenBudgetResponse; models: Ma
               mode === "block" ? "拦截" : mode === "audit" ? "仅告警" : "未配置"
             return <div key={event.id}>
               <span data-action={`enforcement_${event.new_mode}`}>{label(event.new_mode)}</span>
-              <div><strong>{event.department_name}</strong><small>拦截开关 · {event.changed_by}</small></div>
+              <div><strong data-no-localize>{event.department_name}</strong><small>拦截开关{" · "}<span data-no-localize>{event.changed_by}</span></small></div>
               <p>{label(event.previous_mode)} → {label(event.new_mode)}</p>
               <time>{formatDateTime(event.changed_at)}</time>
             </div>
@@ -1249,8 +1251,8 @@ function BudgetHistory({ data, models }: { data: TokenBudgetResponse; models: Ma
             const next = modelAccessValue(event.new_model_ids, models, "禁止全部", event.new_model_names)
             return <div key={event.id}>
               <span data-action="model_access">模型</span>
-              <div><strong>{event.user_name}</strong><small>模型访问 · {event.changed_by}</small></div>
-              <p title={`${previous} → ${next}`}>{previous} → {next}</p>
+              <div><strong data-no-localize>{event.user_name}</strong><small>模型访问{" · "}<span data-no-localize>{event.changed_by}</span></small></div>
+              <p>{previous} → {next}</p>
               <time>{formatDateTime(event.changed_at)}</time>
             </div>
           }
@@ -1266,7 +1268,7 @@ function BudgetHistory({ data, models }: { data: TokenBudgetResponse; models: Ma
             : event.new_token_limit == null ? "未分配" : formatFullTokens(event.new_token_limit)
           return <div key={event.id}>
             <span data-action={event.action}>{event.new_budget_mode === "usd" || (event.action === "removed" && event.previous_budget_mode === "usd") ? "USD" : "Token"}</span>
-            <div><strong>{event.scope_name}</strong><small>{scopeLabels[event.scope_type]} · {event.changed_by}</small></div>
+            <div><strong data-no-localize>{event.scope_name}</strong><small>{scopeLabels[event.scope_type]} · <span data-no-localize>{event.changed_by}</span></small></div>
             <p>{(tokenChanged || event.action !== "updated") && (event.action === "removed"
               ? `${previousAmount} → 未分配`
               : `${previousAmount} → ${nextAmount}`)}

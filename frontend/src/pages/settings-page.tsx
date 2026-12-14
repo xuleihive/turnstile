@@ -138,7 +138,7 @@ function AssistantSection({ editor, canEdit }: {
           <SelectValue>
             {!value && settings.isPending
               ? <span className="settings-inline-loading"><RefreshCw className="spin" size={13} />正在加载模型</span>
-              : chosen ? chosen.display_name : form?.model_id ? "指定模型不可用" : automaticLabel}
+              : chosen ? <span data-no-localize title={chosen.display_name}>{chosen.display_name}</span> : form?.model_id ? "指定模型不可用" : automaticLabel}
           </SelectValue>
         </SelectTrigger>
         <SelectContent align="start" alignItemWithTrigger={false}>
@@ -147,9 +147,9 @@ function AssistantSection({ editor, canEdit }: {
           {form?.model_id && !chosen && <SelectItem value={form.model_id} disabled>指定模型不可用</SelectItem>}
           {(value?.available_models ?? []).map((model) => <SelectItem key={model.id} value={model.id}>
             <span className="settings-model-option">
-              <b>{model.display_name}</b>
+              <b data-no-localize title={model.display_name}>{model.display_name}</b>
               <small>
-                {model.runtime_name} · 输入 {price(model.input_cost_per_million)} / 输出{" "}
+                <span data-no-localize>{model.runtime_name}</span> · 输入 {price(model.input_cost_per_million)} / 输出{" "}
                 {price(model.output_cost_per_million)} 每百万 Token
               </small>
             </span>

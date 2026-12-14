@@ -1562,8 +1562,8 @@ export function App() {
                     <span className="sidebar-account-text">
                       {/* A password account has no name to show, so the email is the
                           identity rather than a subtitle under an invented one. */}
-                      <b>{user.name ?? user.email}</b>
-                      {user.name && <small>{user.email}</small>}
+                      <b data-no-localize>{user.name ?? user.email}</b>
+                      {user.name && <small data-no-localize>{user.email}</small>}
                     </span>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="start" side="top" sideOffset={8} className="sidebar-help-menu">

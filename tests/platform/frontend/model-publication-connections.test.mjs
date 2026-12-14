@@ -501,7 +501,7 @@ test("scope filters keep muted labels beside selected values and disclosure icon
     : Object.fromEntries(parts.map(part => [part, part])) })
   const nodes = node => [node, ...frontendRequire("react").Children.toArray(node?.props?.children).flatMap(nodes)]
   const changes = []
-  const props = { label: "组织", icon: "UnitIcon", options: [{ value: "unit-org", label: "Unit organization" }], onChange: value => changes.push(value) }
+  const props = { label: "组织", icon: "UnitIcon", localizeOptions: false, options: [{ value: "unit-org", label: "Unit organization" }], onChange: value => changes.push(value) }
   for (const [value, expected] of [[undefined, "全部"], ["unit-org", "Unit organization"]]) {
     const tree = exports.FilterMenuField({ ...props, value, showLabel: true })
     const elements = nodes(tree)
@@ -523,7 +523,7 @@ test("scope filters keep muted labels beside selected values and disclosure icon
   const regularButton = nodes(regular).find(node => node?.type === "DropdownMenuTrigger").props.render
   assert.equal(regularButton.props.className, "finops-filter-menu-trigger")
   assert.equal(nodes(regularButton).filter(node => node?.type === "ChevronDown").length, 0)
-  const period = exports.FilterMenuField({ ...props, label: "时间范围", value: "month", active: false, allowAll: false,
+  const period = exports.FilterMenuField({ ...props, label: "时间范围", localizeOptions: true, value: "month", active: false, allowAll: false,
     options: [{ value: "month", label: "本月" }], showChevron: true })
   const periodNodes = nodes(period)
   const periodButton = periodNodes.find(node => node?.type === "DropdownMenuTrigger").props.render

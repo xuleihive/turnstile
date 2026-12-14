@@ -109,7 +109,7 @@ export function CategoryAxisTick({ x = 0, y = 0, maxWidth = 0, payload }: {
   const maxLines = band > 0 && band < categoryTickLineHeight * categoryTickMaxLines + 2 ? 1 : categoryTickMaxLines
   const lines = wrapCategoryLabel(String(payload?.value ?? ""), maxWidth, maxLines)
   const top = y - (lines.length - 1) * categoryTickLineHeight / 2
-  return <text x={x} y={top} dominantBaseline="central" textAnchor="end" fill="var(--muted-foreground)" fontSize={categoryTickFontSize}>
+  return <text data-no-localize x={x} y={top} dominantBaseline="central" textAnchor="end" fill="var(--muted-foreground)" fontSize={categoryTickFontSize}>
     {lines.map((line, index) => <tspan key={`${index}-${line}`} x={x} dy={index === 0 ? 0 : categoryTickLineHeight}>{line}</tspan>)}
   </text>
 }

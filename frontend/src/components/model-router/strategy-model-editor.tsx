@@ -101,7 +101,7 @@ export function StrategyModelEditor({
           <div className="router-strategy-model-main">
             {orderedMode && <strong>P{index + 1}</strong>}
             <span className="router-model-logo"><ModelBrandLogo familyKey={model?.family_key} identity={`${model?.display_name ?? ""} ${model?.model_key ?? ""}`} providerName={model?.provider_name ?? ""} size={14} /></span>
-            <span className="router-strategy-model-name"><b>{model?.display_name ?? "已不可用的模型"}</b><small>{model?.provider_name}{model?.provider_name && model.status !== "available" ? " · " : null}{model ? routerModelStatusLabel(model.status) : "候选模型"}</small></span>
+            <span className="router-strategy-model-name"><b data-no-localize={model ? true : undefined}>{model?.display_name ?? "已不可用的模型"}</b><small><span data-no-localize>{model?.provider_name}</span>{model?.provider_name && model.status !== "available" ? " · " : null}{model ? routerModelStatusLabel(model.status) : "候选模型"}</small></span>
             <span className="router-strategy-row-actions">
               {orderedMode && <span className="router-strategy-order-actions">
                 <Button type="button" variant="ghost" size="icon-sm" disabled={index === 0} onClick={() => moveConfig(index, -1)} title="提高优先级" aria-label="提高优先级"><ArrowUp size={13} /></Button>
