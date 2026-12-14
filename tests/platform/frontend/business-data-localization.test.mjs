@@ -95,6 +95,21 @@ const applications = await load("pages/applications-page.tsx", [
 const budgets = await load("data-sources/apim/pages/budget-page.tsx", ["BudgetHistory", "BudgetRiskPanel"])
 const copilotBudgets = await load("data-sources/github-copilot/pages/budget-page.tsx", ["ReviewDialog", "CostCenterReviewDialog"])
 const traces = await load("data-sources/apim/pages/dashboard-page.tsx", ["TraceFacts"])
+const graphContext = {
+  projection: {
+    gateways: [{ id: "gateway", name: "发布网关（复核）", apimName: "组织网关", entry: { deployment: { id: "gateway" } } }],
+    connections: [{ id: "connection", name: "模型连接（复核）", gatewayId: "gateway", runtime: null,
+      models: [{ id: "model", display_name: "人员团队应用模型（复核）", capabilities: [], enabled: true }] }],
+  },
+  selection: null,
+}
+const graph = await load("components/model-management/model-inventory-graph.tsx",
+  ["GatewayNode", "ConnectionNode", "ModelNode"], {
+    react: { ...require("react"), ...hooks, useContext: () => graphContext },
+    "../brand-logos": { ApimLogo: "svg", ProviderBrandLogo: "svg", providerBrandLabel: () => "Provider" },
+    "./model-vendor-select": { modelVendorFromMetadata: () => "generic", ModelVendorLogo: "svg" },
+  })
+const directory = await load("components/directory-controls.tsx")
 
 function render(value, parent) {
   if (Array.isArray(value)) { value.forEach(child => render(child, parent)); return }
@@ -195,4 +210,120 @@ test("English Trace facts preserve business identities without freezing fixed re
   await inEnglish(traces.TraceFacts({
     title: "调用结果", facts: [["one", "失败"], ["two", "成功"], ["three", "未知"], ["four", "网关记录未匹配"]],
   }), [], ["失败", "成功", "未知", "网关记录未匹配"])
+})
+
+test("English filters clear business selections without retaining ignored-node metadata", async () => {
+  for (const showLabel of [true, false]) {
+    const props = { label: "部门", icon: "svg", showLabel, localizeOptions: false,
+      value: "one", options: [{ value: "one", label: names[0] }], onChange() {} }
+    const selected = filters.FilterMenuField(props)
+    const cleared = filters.FilterMenuField({ ...props, value: undefined })
+    const elements = value => Array.isArray(value) ? value.flatMap(elements)
+      : value && typeof value === "object" ? [value, ...elements(value.props?.render), ...elements(value.props?.children)] : []
+    const selectedValue = elements(selected).find(node => node.type === "span" && node.props.title === names[0])
+    const clearedValue = elements(cleared).find(node => node.type === "span"
+      && node.props.children === (showLabel ? "全部" : "部门"))
+    assert.ok(selectedValue && clearedValue)
+    const body = await inEnglish(selected, [names[0]])
+    if (selectedValue.key !== clearedValue.key || selectedValue.type !== clearedValue.type) {
+      await inEnglish(cleared, [], [showLabel ? "全部" : "部门"])
+      continue
+    }
+    const reused = body.querySelectorAll("span").find(node => node.getAttribute("title") === names[0])
+    reused.attributes.delete("data-no-localize")
+    reused.attributes.delete("title")
+    reused.childNodes = [{ nodeType: 3, data: showLabel ? "全部" : "部门", parentElement: reused, childNodes: [],
+      get textContent() { return this.data } }]
+    await startPhraseConversion(body, () => false, "en", async () => ({ translate }))
+    assert.equal(reused.textContent, translate(showLabel ? "全部" : "部门"))
+  }
+})
+
+test("English graph accessible actions translate while referenced names and titles stay raw", async () => {
+  for (const [component, prefix, name] of [
+    ["GatewayNode", "查看网关", graphContext.projection.gateways[0].name],
+    ["ConnectionNode", "查看连接", graphContext.projection.connections[0].name],
+    ["ModelNode", "查看模型", graphContext.projection.connections[0].models[0].display_name],
+  ]) {
+    const body = await inEnglish(graph[component]({
+      data: { gatewayId: "gateway", connectionId: "connection", modelId: "model", radius: 60, innerRadius: 40 },
+    }), [name], [prefix])
+    const elements = body.querySelectorAll("*")
+    const button = elements.find(node => node.tag === "button")
+    const labels = button.getAttribute("aria-labelledby")
+    assert.ok(labels)
+    assert.equal(labels.split(" ").map(id => elements.find(node => node.getAttribute("id") === id)?.textContent).join(" "),
+      `${translate(prefix)} ${name}`)
+  }
+})
+
+test("English directory selectors preserve business labels and titles while status options translate", async () => {
+  const { jsx } = require("react/jsx-runtime")
+  await inEnglish(directory.DirectorySelect({
+    label: "所属部门", value: "one", onChange() {},
+    items: [
+      ...names.map((label, index) => ({ value: index ? "two" : "one", label,
+        display: jsx("span", { "data-no-localize": true, title: label, children: label }) })),
+      { value: "automatic", label: "自动选择" },
+    ],
+  }), names, ["自动选择"])
+  await inEnglish(directory.DirectorySelect({
+    label: "人员状态", value: "active", onChange() {},
+    items: [{ value: "active", label: "已启用" }, { value: "archived", label: "已归档" }],
+  }), [], ["已启用", "已归档"])
+})
+
+async function directoryFragments() {
+  const source = readFileSync(new URL("../../../frontend/src/pages/organization-management-page.tsx", import.meta.url), "utf8")
+  const { parse } = await import(require.resolve("rolldown/utils"))
+  const { program } = await parse("organization-management-page.tsx", source)
+  const found = []
+  function visit(node) {
+    if (!node || typeof node !== "object") return
+    if (node.type === "JSXElement") {
+      const attributes = node.openingElement.attributes
+      const classes = attributes.find(attribute => attribute.name?.name === "className")?.value
+      const value = classes ? source.slice(classes.start, classes.end) : ""
+      if (value.includes("directory-audit-reason") || node.openingElement.name.name === "button"
+        && /directory-(?:organization-row|tree-node directory-tree-department|tree-node directory-tree-team)/.test(value)) found.push(node)
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(visit)
+      else if (value && typeof value === "object") visit(value)
+    }
+  }
+  visit(program)
+  assert.equal(found.length, 4)
+  const entry = "\0actual-directory-localization.tsx"
+  const bundle = await rolldown({
+    input: entry, external: value => value === "react/jsx-runtime",
+    transform: { jsx: { runtime: "automatic" } },
+    plugins: [{ name: "actual-directory-renderers", resolveId: value => value === entry ? entry : null,
+      load: value => value === entry ? found.map((node, index) => `
+        export function Fragment${index}({event,org,unit,team}) {
+          const effectiveOrgId="org",effectiveUnitId="unit",expanded=true;
+          const cn=(...values)=>values.filter(Boolean).join(" ");
+          const selectOrganization=()=>{},selectUnit=()=>{};
+          const Building2="svg",Users="svg",UserRound="svg",ChevronRight="svg",Badge="span";
+          const managedDirectoryStatus=value=>value,statusNames={archived:"已归档"};
+          return ${source.slice(node.start, node.end)};
+        }`).join("\n") : null }],
+  })
+  const exports = {}
+  try { runInNewContext((await bundle.generate({ format: "cjs" })).output[0].code, { exports, require }) }
+  finally { await bundle.close() }
+  return Object.values(exports)
+}
+
+test("English directory audit reasons and tree titles stay raw while archived badges translate", async () => {
+  const props = {
+    org: { id: "org", name: names[0], status: "archived" },
+    unit: { id: "unit", name: names[0], status: "archived" },
+    team: { id: "team", name: names[0], status: "archived" },
+    event: { reason: "发版验证：人员恢复后加入核心验收团队，发布模型应用（复核）", source: "manual" },
+  }
+  for (const [index, Fragment] of (await directoryFragments()).entries()) {
+    await inEnglish(Fragment(props), [index < 3 ? names[0] : props.event.reason],
+      index < 3 ? ["已归档"] : [])
+  }
 })

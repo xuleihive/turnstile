@@ -240,7 +240,7 @@ function RouterNodeCard({ data, selected }: NodeProps<RouteFlowNode>) {
       {data.routerNode.type === "candidate_models" && <div className="router-node-candidate-list">
         {candidateModels.map(({ candidate, model }) => <div className="router-node-candidate-item" key={candidate.model_id} data-model-id={candidate.model_id} data-model-status={model?.status ?? "unavailable"} title={candidate.model_id}>
           <span className="router-model-logo"><ModelBrandLogo familyKey={model?.family_key} identity={`${model?.display_name ?? ""} ${model?.model_key ?? ""}`} providerName={model?.provider_name ?? ""} size={15} /></span>
-          <span><b data-no-localize={model ? true : undefined}>{model?.display_name ?? "已不可用的模型"}</b><small><span data-no-localize>{model?.provider_name}</span>{model?.provider_name && model.status !== "available" ? " · " : null}{model ? routerModelStatusLabel(model.status) : "候选模型"}</small></span>
+          <span><b key={model ? "model-name" : "unavailable-label"} data-no-localize={model ? true : undefined}>{model?.display_name ?? "已不可用的模型"}</b><small><span data-no-localize>{model?.provider_name}</span>{model?.provider_name && model.status !== "available" ? " · " : null}{model ? routerModelStatusLabel(model.status) : "候选模型"}</small></span>
         </div>)}
         {candidateModels.length === 0 && <span className="router-node-candidate-empty">尚未选择模型</span>}
       </div>}
@@ -772,7 +772,7 @@ function RouterProperties({
             <SelectTrigger aria-label="选择判路由模型" title={selected.routing_model_id ?? undefined}>
               <SelectValue>{selected.routing_model_id ? <span className="registry-option">
                 <ModelBrandLogo familyKey={routingModel?.family_key} identity={`${routingModel?.display_name ?? ""} ${routingModel?.model_key ?? ""}`} providerName={routingModel?.provider_name ?? ""} size={15} />
-                <span data-no-localize={routingModel ? true : undefined}>{routingModel?.display_name ?? "已不可用的模型"}</span>
+                <span key={routingModel ? "model-name" : "unavailable-label"} data-no-localize={routingModel ? true : undefined}>{routingModel?.display_name ?? "已不可用的模型"}</span>
                 {routingModel && routingModel.status !== "available" && <small>{routerModelStatusLabel(routingModel.status)}</small>}
               </span> : "选择判路由模型"}</SelectValue>
             </SelectTrigger>

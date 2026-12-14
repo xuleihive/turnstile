@@ -40,9 +40,10 @@ def test_each_organization_row_is_one_disclosure_button_with_a_right_side_arrow(
     source = (FRONTEND_SOURCE / "pages/organization-management-page.tsx").read_text()
     assert "expandedOrganizations[org.id] ?? org.id === effectiveOrgId" in source
     assert (
-        'onClick={() => selectOrganization(org.id)} title={org.name} '
+        'onClick={() => selectOrganization(org.id)} '
         'aria-expanded={expanded}'
     ) in source
+    assert '<span data-no-localize title={org.name}>{org.name}</span>' in source
     assert '<span className="directory-organization-toggle" data-expanded={expanded}' in source
     assert '...current, [id]: !(current[id] ?? id === effectiveOrgId)' in source
     assert "hidden={!expanded}" in source

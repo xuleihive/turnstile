@@ -106,7 +106,8 @@ def test_person_action_dialog_controls_and_status_values_are_consistent() -> Non
     assert '<dl className="directory-status-facts">' in action
     assert "<dt>人员状态</dt><dd><Badge>" in action
     assert 'className="directory-team-name" data-no-localize' in action
-    assert 'title={selectedLabel}' in controls
+    assert 'title={selected?.display ? undefined : selectedLabel}' in controls
+    assert "<SelectValue>{selected?.display ?? selectedLabel}</SelectValue>" in controls
     assert 'className="directory-select-content"' in controls
     trigger = styles.split('\n.directory-dialog [data-slot="select-trigger"] {', 1)[1].split(
         "}", 1,

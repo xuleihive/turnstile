@@ -185,7 +185,8 @@ export function DirectoryConnectionFields({
       items={[{ value: "all_users", label: "全部人员" }, { value: "selected_groups", label: "指定组" }]}
       onChange={(scope) => update({ scope: scope as DirectoryConnectionDraft["scope"] })} /></Field>
     {value.scope === "all_users" && <Field><FieldLabel>部门来源</FieldLabel><DirectorySelect label="部门来源" value={value.default_department_id}
-      items={[{ value: "entra", label: "Entra ID（自动创建部门）" }, ...units.filter((unit) => unit.kind === "department" && unit.status === "active").map((unit) => ({ value: unit.id, label: unit.name }))]}
+      items={[{ value: "entra", label: "Entra ID（自动创建部门）" }, ...units.filter((unit) => unit.kind === "department" && unit.status === "active").map((unit) => ({ value: unit.id, label: unit.name,
+        display: <span data-no-localize title={unit.name}>{unit.name}</span> }))]}
       onChange={(default_department_id) => update({ default_department_id })} /></Field>}
     <Field><FieldLabel htmlFor="sync-interval">同步间隔（分钟）</FieldLabel><Input id="sync-interval" type="number"
       min={15} max={1440} required value={value.sync_interval_minutes}
@@ -295,6 +296,7 @@ function MappingEditor({ connection, mappings, units, onSaved }: {
       <Field><FieldLabel>目标部门或团队</FieldLabel><DirectorySelect label="目标部门或团队" value={item.unit_id}
         items={units.filter((unit) => unit.status === "active").map((unit) => ({
           value: unit.id, label: `${unit.kind === "department" ? "部门" : "团队"} · ${unit.name}`,
+          display: <>{unit.kind === "department" ? "部门" : "团队"} · <span data-no-localize title={unit.name}>{unit.name}</span></>,
         }))} onChange={(unit_id) => update(index, { unit_id })} /></Field>
       <Field><FieldLabel>成员范围</FieldLabel><DirectorySelect label="成员范围" value={item.membership_mode}
         items={[{ value: "direct", label: "直接成员" }, { value: "transitive", label: "递归成员" }]}
@@ -338,7 +340,8 @@ function BindingDialog({ connection, job, change, onSaved, onClose }: {
         <Field><FieldLabel htmlFor="sync-person-search">搜索人员</FieldLabel><Input id="sync-person-search" value={query}
           maxLength={200} onChange={(event) => { setQuery(event.target.value); setPersonId(""); setLogin(false) }} /></Field>
         <Field><FieldLabel>本地人员</FieldLabel><DirectorySelect label="本地人员" value={personId}
-          items={(people.data?.items ?? []).map((item) => ({ value: item.id, label: `${item.display_name} · ${item.governance_user_id}` }))}
+          items={(people.data?.items ?? []).map((item) => ({ value: item.id, label: `${item.display_name} · ${item.governance_user_id}`,
+            display: <span data-no-localize title={item.display_name}>{item.display_name} · {item.governance_user_id}</span> }))}
           onChange={(id) => { setPersonId(id); setLogin(false) }} /></Field>
         <label className="directory-checkbox-line"><Checkbox checked={login} disabled={!person?.app_user_id}
           onCheckedChange={setLogin} />同时授权此 Entra 身份登录已关联账号</label>
@@ -473,7 +476,8 @@ export function DirectorySyncPanel({ organization, units, capabilities, onSaved 
   const error = connections.error || mappings.error || jobs.error || run.error
   return <div className="directory-sync">
     <div className="directory-toolbar">
-      <DirectorySelect label="目录连接" value={connection?.id ?? ""} items={available.map((item) => ({ value: item.id, label: item.name }))}
+      <DirectorySelect label="目录连接" value={connection?.id ?? ""} items={available.map((item) => ({ value: item.id, label: item.name,
+        display: <span data-no-localize title={item.name}>{item.name}</span> }))}
         onChange={(value) => confirmDirectoryLeave(() => setSelected(value))} />
       <Button variant="outline" size="sm" onClick={() => guardConfiguration(() => setEditor("new"))}><Plus data-icon="inline-start" />新增目录连接</Button>
     </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -59,16 +59,17 @@ export function useDirectoryLeaveGuard(dirty: boolean) {
 }
 
 export function DirectorySelect({ label, value, items, onChange, disabled = false, required = false }: {
-  label: string; value: string; items: Array<{ value: string; label: string }>
+  label: string; value: string; items: Array<{ value: string; label: string; display?: ReactNode }>
   onChange: (value: string) => void; disabled?: boolean; required?: boolean
 }) {
-  const selectedLabel = items.find((item) => item.value === value)?.label ?? label
+  const selected = items.find((item) => item.value === value)
+  const selectedLabel = selected?.label ?? label
   return <Select items={items} value={value} onValueChange={(next) => next && onChange(next)} disabled={disabled} required={required}>
-    <SelectTrigger aria-label={label} aria-required={required || undefined} title={selectedLabel}>
-      <SelectValue>{selectedLabel}</SelectValue>
+    <SelectTrigger aria-label={label} aria-required={required || undefined} title={selected?.display ? undefined : selectedLabel}>
+      <SelectValue>{selected?.display ?? selectedLabel}</SelectValue>
     </SelectTrigger>
     <SelectContent className="directory-select-content" alignItemWithTrigger={false}><SelectGroup>
-      {items.map((item) => <SelectItem key={item.value} value={item.value} title={item.label}>{item.label}</SelectItem>)}
+      {items.map((item) => <SelectItem key={item.value} value={item.value} title={item.display ? undefined : item.label}>{item.display ?? item.label}</SelectItem>)}
     </SelectGroup></SelectContent>
   </Select>
 }

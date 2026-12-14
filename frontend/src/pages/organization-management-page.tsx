@@ -243,7 +243,8 @@ function DirectoryEditor({ editor, organizationId, departmentId, units, capabili
           {editor.kind === "person" && !person && <Field><FieldLabel>归属部门</FieldLabel>
             <MenuSelect label="归属部门" value={primaryDepartmentId} required
               items={units.filter((unit) => unit.kind === "department" && unit.organization_id === organizationId && unit.status === "active")
-                .map((unit) => ({ value: unit.id, label: unit.name }))}
+                .map((unit) => ({ value: unit.id, label: unit.name,
+                  display: <span data-no-localize title={unit.name}>{unit.name}</span> }))}
               onChange={(value) => { setPrimaryDepartmentId(value); setDirty(true) }} />
           </Field>}
           {editor.kind === "person" ? <>
@@ -332,7 +333,8 @@ function PersonActionDialog({ person, action, units, onClose, onSaved }: {
             onChange={(event) => { setAccountQuery(event.target.value); setAccountId("") }} />
         </FormInput>}
         {action === "link" && <Field><FieldLabel>登录账号</FieldLabel><MenuSelect label="登录账号" value={accountId}
-          items={(accounts.data ?? []).map((account) => ({ value: account.id, label: `${account.display_name ?? account.email} · ${account.email}` }))}
+          items={(accounts.data ?? []).map((account) => ({ value: account.id, label: `${account.display_name ?? account.email} · ${account.email}`,
+            display: <span data-no-localize title={account.display_name ?? account.email}>{account.display_name ?? account.email} · {account.email}</span> }))}
           onChange={setAccountId} /></Field>}
         {action === "teams" && <FieldSet><FieldLegend>团队</FieldLegend><div className="directory-checkboxes directory-team-options">
           {teams.map((team) => <label key={team.id}><Checkbox
@@ -647,9 +649,9 @@ export function OrganizationManagementPage({
               const visibleUnits = treeUnits.get(org.id) ?? []
               return <div key={org.id} className="directory-tree-group">
               <button type="button" className={cn("directory-organization-row", effectiveOrgId === org.id && !effectiveUnitId && "selected")}
-                onClick={() => selectOrganization(org.id)} title={org.name} aria-expanded={expanded}
+                onClick={() => selectOrganization(org.id)} aria-expanded={expanded}
                 aria-controls={`directory-children-${org.id}`}>
-                <span className="directory-tree-node"><Building2 /><span data-no-localize>{org.name}</span>
+                <span className="directory-tree-node"><Building2 /><span data-no-localize title={org.name}>{org.name}</span>
                   {org.status !== "active" && <Badge variant="outline">{statusNames[managedDirectoryStatus(org.status)]}</Badge>}
                 </span>
                 <span className="directory-organization-toggle" data-expanded={expanded} aria-hidden="true">
@@ -660,12 +662,12 @@ export function OrganizationManagementPage({
               {expanded && (treePending.get(org.id) ? <DirectoryTreeSkeleton childrenOnly />
                 : visibleUnits.filter((unit) => unit.kind === "department").map((unit) => <div key={unit.id} className="directory-tree-group">
                 <button type="button" className={cn("directory-tree-node directory-tree-department", effectiveUnitId === unit.id && "selected")}
-                  onClick={() => selectUnit(org.id, unit.id)} title={unit.name}><Users /><span data-no-localize>{unit.name}</span>
+                  onClick={() => selectUnit(org.id, unit.id)}><Users /><span data-no-localize title={unit.name}>{unit.name}</span>
                   {unit.status !== "active" && <Badge variant="outline">{statusNames[managedDirectoryStatus(unit.status)]}</Badge>}
                 </button>
                 {visibleUnits.filter((team) => team.parent_unit_id === unit.id).map((team) => <button type="button" key={team.id}
                   className={cn("directory-tree-node directory-tree-team", effectiveUnitId === team.id && "selected")}
-                  onClick={() => selectUnit(org.id, team.id)} title={team.name}><UserRound /><span data-no-localize>{team.name}</span>
+                  onClick={() => selectUnit(org.id, team.id)}><UserRound /><span data-no-localize title={team.name}>{team.name}</span>
                   {team.status !== "active" && <Badge variant="outline">{statusNames[managedDirectoryStatus(team.status)]}</Badge>}
                 </button>)}
               </div>))}
@@ -806,7 +808,7 @@ export function OrganizationManagementPage({
                       <small className="directory-audit-meta"><time data-no-localize>{new Intl.DateTimeFormat(getIntlLocale(), {
                         dateStyle: "medium", timeStyle: "short", timeZone: timezone,
                       }).format(new Date(event.changed_at))}</time><span data-no-localize title={event.actor_label}>{"· "}{event.actor_label}</span>
-                        <span className="directory-audit-reason" title={event.reason || event.source}>{event.reason || event.source}</span>
+                        <span className="directory-audit-reason" data-no-localize title={event.reason || event.source}>{event.reason || event.source}</span>
                       </small>
                     </span>
                   </div>)}</div>}

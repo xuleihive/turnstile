@@ -42,9 +42,9 @@ export function FilterMenuField({
         <Icon size={14} aria-hidden="true" />
         {showLabel ? <>
           <span className="finops-scope-filter-label">{label}</span>
-          {selected ? <span className="finops-scope-filter-value" title={selected.label} data-no-localize={!localizeOptions || undefined}>{selected.label}</span>
-            : <span className="finops-scope-filter-value">全部</span>}
-        </> : <span data-no-localize={selected && !localizeOptions || undefined} title={selected?.label}>{selected?.label ?? label}</span>}
+          {selected ? <span key={localizeOptions ? "localized-value" : "business-value"} className="finops-scope-filter-value" title={selected.label} data-no-localize={!localizeOptions || undefined}>{selected.label}</span>
+            : <span key="all-value" className="finops-scope-filter-value">全部</span>}
+        </> : <span key={selected && !localizeOptions ? "business-value" : "localized-value"} data-no-localize={selected && !localizeOptions || undefined} title={selected?.label}>{selected?.label ?? label}</span>}
         {(showLabel || showChevron) && <ChevronDown size={14} aria-hidden="true" />}
       </Button>} />
       <DropdownMenuContent align="start" className="finops-filter-menu-options">
@@ -77,12 +77,12 @@ export function MultiSelectFilterField({
   const text = selected.length ? selected.map(row => row.label).join(", ") : "全部"
   return <div className="finops-filter-setting">
     <DropdownMenu>
-      <DropdownMenuTrigger render={<Button variant="outline" size="sm" aria-label={label} title={text}
+      <DropdownMenuTrigger render={<Button variant="outline" size="sm" aria-label={label}
         className="finops-filter-menu-trigger finops-scope-filter-trigger"
         data-active={(active ?? value.length > 0) || undefined}>
         <Icon size={14} aria-hidden="true" />
         <span className="finops-scope-filter-label">{label}</span>
-        <span className="finops-scope-filter-value" data-no-localize={!translateValues && selected.length > 0 || undefined}>
+        <span key={!translateValues && selected.length > 0 ? "business-values" : "localized-values"} className="finops-scope-filter-value" title={text} data-no-localize={!translateValues && selected.length > 0 || undefined}>
           {selected.length > 1 ? `${selected[0].label} +${selected.length - 1}` : text}
         </span>
         <ChevronDown size={14} aria-hidden="true" />
