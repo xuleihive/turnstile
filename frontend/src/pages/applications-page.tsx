@@ -908,7 +908,7 @@ export function ApplicationsPage() {
           {apimCards.map((card) => {
             return <a key={card.id ?? "all"} data-apim-id={card.id ?? "all"} className={`subscriptions-category-card ${selectedApimId === card.id ? "active" : ""}`} aria-current={selectedApimId === card.id ? "page" : undefined} href={applicationRouteHref(null, card.id)} onClick={openApplicationRoute(null, card.id)}>
               <span className="subscriptions-category-icon">{card.id ? <ApimLogo size={15} /> : <Layers3 size={15} />}</span>
-              <span className="subscriptions-category-copy"><b data-no-localize={card.id ? true : undefined} title={card.name}>{card.name}</b><small>{applications.isLoading ? "—" : `${card.items.length} 个订阅`}</small></span>
+              <span className="subscriptions-category-copy"><b>{card.id ? <span data-no-localize title={card.name}>{card.name}</span> : card.name}</b><small>{applications.isLoading ? "—" : `${card.items.length} 个订阅`}</small></span>
               <strong data-no-localize>{applications.isLoading ? "—" : card.items.length}</strong>
             </a>
           })}

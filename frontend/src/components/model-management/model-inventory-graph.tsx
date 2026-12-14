@@ -263,7 +263,8 @@ function InventoryCanvas({ registry, models, topology }: { registry: ModelRegist
           : <Database size={24} />}<h2 data-no-localize>{selectedModel?.display_name ?? (selection.kind === "gateway" ? selectedGateway?.name : selectedConnection?.name)}</h2></header>
       <dl>
         {selectedModel && <><div><dt>模型标识</dt><dd data-no-localize>{selectedModel.model_key}</dd></div><div><dt>上游模型</dt><dd data-no-localize>{selectedModel.upstream_model_id ?? "—"}</dd></div><div><dt>注册状态</dt><dd>{selectedModel.enabled ? "已启用" : "已停用"}</dd></div></>}
-        {selection.kind !== "gateway" && <div><dt>Connection</dt><dd data-no-localize={Boolean(selectedConnection?.runtime)}>{selectedConnection?.name}</dd></div>}
+        {selection.kind !== "gateway" && <div><dt>Connection</dt><dd>{selectedConnection?.runtime
+          ? <span data-no-localize>{selectedConnection.name}</span> : selectedConnection?.name}</dd></div>}
         {selection.kind !== "gateway" && <div><dt>认证方式</dt><dd>{runtimeAuthenticationLabel(selectedConnection?.runtime ?? null)}</dd></div>}
         {selectedGateway ? <><div><dt>目标网关</dt><dd data-no-localize>{selectedGateway.name}</dd></div><div><dt>APIM 实例</dt><dd data-no-localize>{selectedGateway.apimName}</dd></div><div><dt>Gateway 类型</dt><dd>{selectedGateway.entry.deployment.kind === "managed" ? "Managed Gateway" : "Self-hosted Gateway"}</dd></div></>
           : <div><dt>目标网关</dt><dd>网关关系未记录</dd></div>}

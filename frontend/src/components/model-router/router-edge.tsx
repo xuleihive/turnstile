@@ -43,6 +43,7 @@ export function RouterEdge({
     {label && <EdgeLabelRenderer>
       <span
         className={`router-edge-label router-edge-label-${tone}`}
+        data-no-localize
         style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}
       >{String(label)}</span>
     </EdgeLabelRenderer>}

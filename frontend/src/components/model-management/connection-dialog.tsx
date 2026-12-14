@@ -366,10 +366,10 @@ export function ConnectionDialog({
               <span className="registry-field-label-row"><span className="registry-field-label">{editing ? "API 服务商" : "接入类型"}</span>{editing && <FieldHelp>提供方、APIM 网关、Endpoint 和认证方式共同定义已发布路由。要更换连接身份，请添加新连接并迁移模型。</FieldHelp>}</span>
               <Select value={providerValue} onValueChange={(value) => { if (value) { setProviderValue(value); setFormError(null) } }} disabled={busy || editing}>
                 <SelectTrigger className="registry-select-trigger" aria-label={editing ? "API 服务商" : "接入类型"}>
-                  <SelectValue>{provider ? <span className="registry-option"><ConnectionOptionLogo option={provider} /><span>{provider.name}</span></span> : "选择接入类型"}</SelectValue>
+                  <SelectValue>{provider ? <span className="registry-option"><ConnectionOptionLogo option={provider} /><span data-no-localize title={provider.name}>{provider.name}</span></span> : "选择接入类型"}</SelectValue>
                 </SelectTrigger>
                 <SelectContent align="start" alignItemWithTrigger={false}>
-                  {providerOptions.map((item) => <SelectItem key={item.value} value={item.value}><span className="registry-option"><ConnectionOptionLogo option={item} /><span>{item.name}</span></span></SelectItem>)}
+                  {providerOptions.map((item) => <SelectItem key={item.value} value={item.value}><span className="registry-option"><ConnectionOptionLogo option={item} /><span data-no-localize title={item.name}>{item.name}</span></span></SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
@@ -377,10 +377,10 @@ export function ConnectionDialog({
               <span className="registry-field-label">APIM 网关</span>
               {editing && !runtimeGateway ? <Input value="本地 CLI / 直连" disabled /> : <Select value={gatewayId} onValueChange={(value) => { if (value) { setGatewayId(value); setFormError(null) } }} disabled={busy || editing}>
                 <SelectTrigger className="registry-select-trigger" aria-label="APIM 网关">
-                  <SelectValue>{gateway ? <span className="registry-option"><GatewayBrandLogo brand={gatewayBrandFromIdentity(`${gateway.name} ${gateway.implementation}`)} size={15} /><span>{gateway.name}</span></span> : "选择 APIM 网关"}</SelectValue>
+                  <SelectValue>{gateway ? <span className="registry-option"><GatewayBrandLogo brand={gatewayBrandFromIdentity(`${gateway.name} ${gateway.implementation}`)} size={15} /><span data-no-localize title={gateway.name}>{gateway.name}</span></span> : "选择 APIM 网关"}</SelectValue>
                 </SelectTrigger>
                 <SelectContent align="start" alignItemWithTrigger={false}>
-                  {gateways.map((item) => <SelectItem key={item.id} value={item.id}><span className="registry-option"><GatewayBrandLogo brand={gatewayBrandFromIdentity(`${item.name} ${item.implementation}`)} size={15} /><span>{item.name}</span></span></SelectItem>)}
+                  {gateways.map((item) => <SelectItem key={item.id} value={item.id}><span className="registry-option"><GatewayBrandLogo brand={gatewayBrandFromIdentity(`${item.name} ${item.implementation}`)} size={15} /><span data-no-localize title={item.name}>{item.name}</span></span></SelectItem>)}
                 </SelectContent>
               </Select>}
             </div>

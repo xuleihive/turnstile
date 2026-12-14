@@ -875,6 +875,7 @@ function ModelAccessPicker({
   selectedIds: Set<string>
   onChange: (ids: Set<string>) => void
 }) {
+  const labelId = useId()
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState("")
   const normalizedSearch = search.trim().toLocaleLowerCase()
@@ -895,14 +896,14 @@ function ModelAccessPicker({
     <span className="registry-field-label">允许使用的模型</span>
     <Popover open={open} onOpenChange={(next) => { setOpen(next); if (!next) setSearch("") }}>
       <PopoverTrigger className="people-model-select-trigger" aria-label="选择允许模型">
-        <span><b key={selectedModel ? "model-name" : "model-summary"} data-no-localize={selectedModel ? true : undefined}>{triggerLabel}</b><small>{selectedIds.size === 0 ? "明确禁止所选人员调用任何模型" : "长期有效"}</small></span>
+        <span><b>{selectedModel ? <span data-no-localize>{selectedModel.display_name}</span> : triggerLabel}</b><small>{selectedIds.size === 0 ? "明确禁止所选人员调用任何模型" : "长期有效"}</small></span>
         <ChevronDown size={14} />
       </PopoverTrigger>
       <PopoverContent className="people-model-select-content" align="start">
         <label className="people-model-search"><Search size={14} /><Input autoFocus value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索模型或提供方" aria-label="搜索允许模型" /></label>
         <div className="people-model-select-actions"><span>{selectedIds.size.toLocaleString(getIntlLocale())} / {models.length.toLocaleString(getIntlLocale())} 已选</span><button type="button" onClick={() => onChange(new Set(models.map((model) => model.id)))}>全选可用</button><button type="button" onClick={() => onChange(new Set())}>清空</button></div>
         <div className="people-model-select-list" role="group" aria-label="允许模型选项">
-          {filteredModels.map((model) => <div className="people-model-option" key={model.id} onClick={(event) => { if (!(event.target as HTMLElement).closest('[data-slot="checkbox"]')) toggleModel(model.id, !selectedIds.has(model.id)) }}><Checkbox checked={selectedIds.has(model.id)} onCheckedChange={(checked) => toggleModel(model.id, checked === true)} aria-label={`选择模型：${model.display_name}`} /><span><b data-no-localize>{model.display_name}</b><small data-no-localize>{model.provider_name} · {model.model_key}</small></span></div>)}
+          {filteredModels.map((model) => <div className="people-model-option" key={model.id} onClick={(event) => { if (!(event.target as HTMLElement).closest('[data-slot="checkbox"]')) toggleModel(model.id, !selectedIds.has(model.id)) }}><span className="sr-only" id={`${labelId}-select-${model.id}`}>选择模型</span><Checkbox checked={selectedIds.has(model.id)} onCheckedChange={(checked) => toggleModel(model.id, checked === true)} aria-labelledby={`${labelId}-select-${model.id} ${labelId}-name-${model.id}`} /><span><b data-no-localize id={`${labelId}-name-${model.id}`}>{model.display_name}</b><small data-no-localize>{model.provider_name} · {model.model_key}</small></span></div>)}
           {filteredModels.length === 0 && <div className="people-model-empty">没有匹配的模型</div>}
         </div>
       </PopoverContent>
@@ -1043,7 +1044,9 @@ function PeopleBudgetWorkspace({
         <div className="people-name-cell"><strong id={`${labelId}-name-${item.scope_id}`} data-no-localize title={item.scope_name}>{item.scope_name}</strong>{item.scope_id !== item.scope_name && <small data-no-localize>{item.scope_id}</small>}</div>
         <div className="people-model-cell">{item.model_policy_configured
           ? item.allowed_model_ids.length > 0
-            ? <><strong key={models.some((model) => model.id === item.allowed_model_ids[0]) ? "model-name" : "assigned-label"} data-no-localize={models.some((model) => model.id === item.allowed_model_ids[0]) || undefined} title={item.allowed_model_ids.map((id) => models.find((model) => model.id === id)?.display_name ?? id).join("、")}>{models.find((model) => model.id === item.allowed_model_ids[0])?.display_name ?? "已分配模型"}</strong><small>{item.allowed_model_ids.length > 1 ? `另有 ${item.allowed_model_ids.length - 1} 个` : "长期有效"}</small></>
+            ? <><strong>{models.find((model) => model.id === item.allowed_model_ids[0])
+              ? <span data-no-localize title={item.allowed_model_ids.map((id) => models.find((model) => model.id === id)?.display_name ?? id).join("、")}>{models.find((model) => model.id === item.allowed_model_ids[0])!.display_name}</span>
+              : "已分配模型"}</strong><small>{item.allowed_model_ids.length > 1 ? `另有 ${item.allowed_model_ids.length - 1} 个` : "长期有效"}</small></>
             : <><strong>禁止全部</strong><small>已配置策略</small></>
           : <><strong>未配置</strong><small>兼容现有权限</small></>}</div>
         <div><strong>{item.budget_mode === "usd" ? formatBudgetUsd(item.usd_limit) : item.token_limit == null ? "--" : formatFullTokens(item.token_limit)}</strong><small>{budgetLimit(item) == null ? "未分配" : `预警 ${item.warning_threshold_percent}%`}</small></div>

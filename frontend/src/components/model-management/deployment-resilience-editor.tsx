@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react"
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 
 import { dataSource } from "../../data-sources/apim/api"
@@ -271,6 +271,7 @@ export function DeploymentResilienceEditor({
   onBusyChange?: (busy: boolean) => void
   renderFrame?: (editor: ReactNode, controls: ReactNode) => ReactNode
 }) {
+  const labelId = useId()
   const queryClient = useQueryClient()
   const { user } = useAuth()
   const canManage = user?.role === "owner"
@@ -683,7 +684,8 @@ export function DeploymentResilienceEditor({
           {!renderFrame && hasEffectivePool && <i data-active>{"已生效"}</i>}
         </div>
       </div>
-      <div className="router-resilience-runtime-list" role="list" data-pool={hasEffectivePool} aria-label={`${model.display_name} APIM Backend Pool Runtime`}>
+      <div className="router-resilience-runtime-list" role="list" data-pool={hasEffectivePool} aria-labelledby={`${labelId}-model ${labelId}-pool`}>
+        <span className="sr-only" id={`${labelId}-model`} data-no-localize>{model.display_name}</span><span className="sr-only" id={`${labelId}-pool`}>APIM Backend Pool Runtime</span>
         {showCandidates && candidates.isPending && !previewCandidates.length && <div className="router-resilience-state" role="status"><LoaderCircle className="spin" size={14} />加载部署列表</div>}
         {[...groups.entries()].map(([runtimeId, group]) => <div className="router-resilience-project" key={runtimeId}>
           {group.deployments.map((deployment) => {
@@ -705,12 +707,12 @@ export function DeploymentResilienceEditor({
             ? deployment.runtime_name.slice(providerLabel.length + 1)
             : deployment.runtime_name).replace(/\s+via APIM$/i, "")
           return <div className="router-resilience-runtime" role="listitem" data-selected={shownSelected} data-unavailable={unavailable} key={deployment.model_id}>
-            <label className="router-resilience-member-heading"><Checkbox checked={shownSelected} title={primary ? "主部署（必选）" : deployment.deployment_name} disabled={!canManage || busy || primary || (!selected && (!candidates.isPending && !verifiedIds.has(deployment.model_id) || draft.members.length >= 30))} onCheckedChange={(checked) => toggleDeployment(deployment, checked === true)} /><span><b data-no-localize title={deployment.deployment_name}>{deployment.deployment_name}</b>{hasEffectivePool && <small>{membershipState}</small>}</span></label>
+            <label className="router-resilience-member-heading"><Checkbox checked={shownSelected} title={primary ? "主部署（必选）" : undefined} aria-labelledby={`${labelId}-deployment-${deployment.model_id}`} disabled={!canManage || busy || primary || (!selected && (!candidates.isPending && !verifiedIds.has(deployment.model_id) || draft.members.length >= 30))} onCheckedChange={(checked) => toggleDeployment(deployment, checked === true)} /><span><b id={`${labelId}-deployment-${deployment.model_id}`} data-no-localize title={deployment.deployment_name}>{deployment.deployment_name}</b>{hasEffectivePool && <small>{membershipState}</small>}</span></label>
             <span className="router-resilience-member-role" data-primary={primary} data-selected={selected}>{role}</span>
-            <span className="router-resilience-member-connection" data-no-localize title={deployment.runtime_name}><ProviderBrandLogo brand={connectionBrand} size={14} /><span>{connectionName}</span></span>
+            <span className="router-resilience-member-connection" data-no-localize title={deployment.runtime_name}><ProviderBrandLogo brand={connectionBrand} size={14} /><span id={`${labelId}-connection-${deployment.model_id}`}>{connectionName}</span></span>
             {(hasEffectivePool || hasPendingPool && member) && <div className="router-resilience-member-meta">
               <span className="router-resilience-member-priority"><small>APIM</small><b>{member ? `P${member.priority + 1}` : "--"}</b></span>
-              {mode === "weighted" && member ? <label className="router-resilience-member-weight"><small>权重</small><Input aria-label={`${deployment.runtime_name} ${deployment.deployment_name} 权重`} type="number" min="1" max="100" value={member.weight} disabled={!canManage || busy} onChange={(event) => changeWeight(deployment.model_id, Number(event.target.value))} /></label> : <span className="router-resilience-member-weight-readonly"><small>权重</small><b>{member?.weight ?? "--"}</b></span>}
+              {mode === "weighted" && member ? <label className="router-resilience-member-weight"><small id={`${labelId}-weight-${deployment.model_id}`}>权重</small><Input aria-labelledby={`${labelId}-connection-${deployment.model_id} ${labelId}-deployment-${deployment.model_id} ${labelId}-weight-${deployment.model_id}`} type="number" min="1" max="100" value={member.weight} disabled={!canManage || busy} onChange={(event) => changeWeight(deployment.model_id, Number(event.target.value))} /></label> : <span className="router-resilience-member-weight-readonly"><small>权重</small><b>{member?.weight ?? "--"}</b></span>}
               <span className="router-resilience-member-traffic"><small>流量占比</small><b>{member && mode !== "failover" ? `${trafficShare}%` : "--"}</b></span>
             </div>}
           </div>

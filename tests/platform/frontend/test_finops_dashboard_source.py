@@ -167,7 +167,8 @@ def test_pages_nest_no_main_landmark_and_name_model_options() -> None:
 
     assert nested == []
     assert (
-        "toggleModel(model.id, checked === true)} aria-label={`选择模型：${model.display_name}`} />"
+        'toggleModel(model.id, checked === true)} '
+        'aria-labelledby={`${labelId}-select-${model.id} ${labelId}-name-${model.id}`} />'
         in budget
     )
 

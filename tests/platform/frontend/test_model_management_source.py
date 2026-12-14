@@ -187,7 +187,10 @@ def test_apim_onboarding_shows_display_name_and_azure_resource_name() -> None:
     assert "profiles={registry.gateways}" in workspace
     assert "apimTargetDisplayName(item, registry.gateways)" in workspace
     assert "apimTargetDisplayName(item, profiles)" in workspace
-    assert "<b data-no-localize title={displayName}>{displayName}</b>" in workspace
+    assert (
+        '<b id={`${labelId}-name-${targetId}`} data-no-localize '
+        "title={displayName}>{displayName}</b>"
+    ) in workspace
     for locale in ("en", "ja", "ko"):
         phrases = (FRONTEND_SOURCE / f"locales/{locale}/phrases-core.ts").read_text(
             encoding="utf-8"

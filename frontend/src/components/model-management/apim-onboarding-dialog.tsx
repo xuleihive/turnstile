@@ -146,11 +146,11 @@ export function ApimOnboardingRow({ operation, available, retryingId, onRetry }:
   const activeStep = Object.keys(steps).find(step => !completed.has(step))
   const status = failed ? "初始化失败" : succeeded ? "初始化完成" : operation.worker_available ? "正在初始化" : "初始化已排队，Worker 当前不可用"
   const disclosureLabel = expanded ? "收起初始化进度" : "展开初始化进度"
-  return <section className="connection-provider-group apim-target-group apim-onboarding-row" role="rowgroup" aria-label={name} data-status={operation.status}>
+  return <section className="connection-provider-group apim-target-group apim-onboarding-row" role="rowgroup" aria-labelledby={`${detailsId}-name`} data-status={operation.status}>
     <article className="connection-provider-heading apim-target-heading" role="row">
       <div className="connection-provider-identity" role="cell">
         <span className="model-list-icon" data-model-family="apim"><ApimLogo size={16} /></span>
-        <span><b title={name} data-no-localize>{name}</b><small className="apim-target-resource" title={resourceLabel} data-no-localize>{resourceLabel}</small></span>
+        <span><b id={`${detailsId}-name`} title={name} data-no-localize>{name}</b><small className="apim-target-resource" title={resourceLabel} data-no-localize>{resourceLabel}</small></span>
       </div>
       <span className="connection-provider-summary" role="cell"><b title={details.endpoint ?? undefined} data-no-localize>{details.endpoint ?? "-"}</b><small>计划调用地址</small></span>
       <span className="connection-provider-summary" role="cell"><b>Managed Gateway</b><small title={details.apiId} data-no-localize>{details.apiId || "-"}</small></span>

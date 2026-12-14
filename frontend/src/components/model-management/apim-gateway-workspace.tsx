@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Tooltip } from "@base-ui/react/tooltip"
 import {
   ArrowRightLeft,
   Boxes,
@@ -496,6 +497,7 @@ function ApimTable({ targets, profiles, onboardingItems, onboardingAvailable, re
   onRemoveGateway: (entry: GatewayEntry) => void
   onRemove: (target: ApimTargetTopology) => void
 }) {
+  const labelId = useId()
   return <ResourceTable kind="apim" label="APIM 实例列表" headers={resourceTableHeaders.apim}>
     {targets.map((item) => {
       const targetId = item.target.gateway_profile_id
@@ -504,11 +506,11 @@ function ApimTable({ targets, profiles, onboardingItems, onboardingAvailable, re
       const entries = apimGatewayEntries(item)
       const expanded = entries.length > 0 && !collapsedTargetIds.has(targetId)
       const childrenId = `apim-gateways-${targetId}`
-      return <section className="connection-provider-group apim-target-group" role="rowgroup" aria-label={displayName} key={targetId}>
+      return <section className="connection-provider-group apim-target-group" role="rowgroup" aria-labelledby={`${labelId}-name-${targetId}`} key={targetId}>
         <article className="connection-provider-heading apim-target-heading" role="row">
           <div className="connection-provider-identity" role="cell">
             {entries.length ? <button type="button" className="model-list-icon apim-hierarchy-toggle" aria-label={expanded ? "折叠网关" : "展开网关"} aria-expanded={expanded} aria-controls={childrenId} onClick={() => onToggleTarget(targetId)}><span className="apim-hierarchy-logo"><ApimLogo size={16} /></span><ChevronRight className="apim-hierarchy-chevron" size={16} /></button> : <span className="model-list-icon" data-model-family="apim"><ApimLogo size={16} /></span>}
-            <span><b data-no-localize title={displayName}>{displayName}</b><small data-no-localize className="apim-target-resource" title={resourceLabel}>{resourceLabel}</small></span>
+            <span><b id={`${labelId}-name-${targetId}`} data-no-localize title={displayName}>{displayName}</b><small data-no-localize className="apim-target-resource" title={resourceLabel}>{resourceLabel}</small></span>
           </div>
           <span className="connection-provider-summary" role="cell"><b data-no-localize={item.gateway_endpoint ? true : undefined} title={item.gateway_endpoint ?? undefined}>{item.gateway_endpoint ?? "网关端点未发现"}</b><small title={`${item.management_endpoint} · ${item.configuration_endpoint}`}><span>管理端点</span> · <span data-no-localize>{item.management_endpoint}</span> · <span>配置端点</span> · <span data-no-localize>{item.configuration_endpoint}</span></small></span>
           <span className="connection-provider-summary" role="cell"><b>{`${entries.length} 个网关`}</b><small>{item.published_models_available === false ? "模型关系需升级 API" : publishedModelSummary(item.published_model_count, item.target.api_id)}</small></span>
@@ -533,11 +535,13 @@ function GatewayChildRow({ entry, busy, lifecycleAvailable, validating, onEdit, 
   onChange: () => void
   onRemove: () => void
 }) {
+  const labelId = useId()
   const managed = entry.deployment.kind === "managed"
   const connected = gatewayEvidence(entry).state === "ready"
   const publishedModels = gatewayPublishedModels(entry)
   const location = entry.deployment.location ?? entry.target.target.service_location
-  return <article className="model-list-row connection-list-row infrastructure-resource-row gateway apim-gateway-child-row" role="row" data-gateway-kind={entry.deployment.kind} aria-label={`${entry.deployment.display_name} · ${entry.target.target.service_name}`}>
+  return <article className="model-list-row connection-list-row infrastructure-resource-row gateway apim-gateway-child-row" role="row" data-gateway-kind={entry.deployment.kind} aria-labelledby={labelId}>
+    <span className="sr-only" id={labelId} data-no-localize>{entry.deployment.display_name} · {entry.target.target.service_name}</span>
     <div className="model-primary-cell connection-primary-cell" role="cell"><span className="connection-branch" aria-hidden="true" /><span className="model-list-icon gateway-child-icon" data-model-family="apim">{managed ? <ManagedGatewayLogo size={16} /> : connected ? <Wifi size={15} /> : <WifiOff size={15} />}</span><div>{managed ? <b>托管网关</b> : <b data-no-localize title={entry.deployment.display_name}>{entry.deployment.display_name}</b>}<GatewayDeploymentMetadata entry={entry} /></div></div>
     <div className="model-runtime-cell" role="cell"><b data-no-localize={entry.deployment.endpoint_url ? true : undefined} title={entry.deployment.endpoint_url ?? undefined}>{entry.deployment.endpoint_url ?? "端点未配置"}</b>{managed ? <span data-no-localize title={location}>{location}</span> : <span title={entry.configuration_endpoint}><span>配置端点</span> · <span data-no-localize>{entry.configuration_endpoint}</span></span>}</div>
     <div className="model-pricing-cell" role="cell"><b>{publishedModelSummary(publishedModels.length, entry.target.target.api_id)}</b><span>{publishedModels.length ? <span data-no-localize>{publishedModels.map((model) => model.display_name).join("、")}</span> : "尚未发布模型"}</span></div>
@@ -575,7 +579,7 @@ function GatewayTable({ entries, provisionItems = [], provisionError, provisioni
       const publishedModels = gatewayPublishedModels(entry)
       return <article className="model-list-row infrastructure-resource-row gateway" role="row" key={entry.deployment.id}>
         <div className="model-primary-cell" role="cell"><span className="model-list-icon gateway-child-icon" data-model-family="apim">{connected ? <Wifi size={15} /> : <WifiOff size={15} />}</span><div><b data-no-localize title={entry.deployment.display_name}>{entry.deployment.display_name}</b><GatewayDeploymentMetadata entry={entry} /></div></div>
-        <div className="model-runtime-cell" role="cell"><b data-no-localize title={`${entry.target.target.service_name} · ${entry.target.target.resource_group}`}>{entry.target.target.service_name}</b><span title={publishedModels.map((model) => model.display_name).join("、")}>{entry.published_models_available === false ? "模型关系需升级 API" : publishedModelSummary(publishedModels.length, entry.target.target.api_id)}</span></div>
+        <div className="model-runtime-cell" role="cell"><b data-no-localize title={`${entry.target.target.service_name} · ${entry.target.target.resource_group}`}>{entry.target.target.service_name}</b><Tooltip.Provider><Tooltip.Root><Tooltip.Trigger render={<span />}>{entry.published_models_available === false ? "模型关系需升级 API" : publishedModelSummary(publishedModels.length, entry.target.target.api_id)}</Tooltip.Trigger>{publishedModels.length > 0 && <Tooltip.Portal><Tooltip.Positioner sideOffset={6}><Tooltip.Popup className="field-help-popup" data-no-localize title={publishedModels.map((model) => model.display_name).join("、")}>{publishedModels.map((model) => model.display_name).join("、")}</Tooltip.Popup></Tooltip.Positioner></Tooltip.Portal>}</Tooltip.Root></Tooltip.Provider></div>
         <div className="model-pricing-cell" role="cell"><b data-no-localize={entry.deployment.endpoint_url ? true : undefined} title={entry.deployment.endpoint_url ?? undefined}>{entry.deployment.endpoint_url ?? "端点未配置"}</b><span title={entry.configuration_endpoint}><span>配置端点</span> · <span data-no-localize>{entry.configuration_endpoint}</span></span></div>
         <div className="model-status-cell" role="cell"><GatewayReadiness entry={entry} /></div>
         <InfrastructureActions name={entry.deployment.display_name} checkLabel="验证连接" editLabel="编辑网关名称" removeLabel="从 Turnstile 移除网关" busy={busy} checkDisabled={!lifecycleAvailable || !entry.deployment.endpoint_url} removeDisabled={!lifecycleAvailable} checking={validatingId === entry.deployment.id} onCheck={() => onValidate(entry.deployment.id)} onEdit={() => onEdit(entry)} onBinding={() => onChange(entry)} onBootstrap={entry.deployment.provisioning_operation_id && onBootstrap ? () => onBootstrap(entry) : undefined} onRemove={() => onRemove(entry)} />
@@ -604,6 +608,7 @@ function InfrastructureActions({ name, checkLabel, editLabel = "编辑 APIM 名�
   disclosure?: { expanded: boolean; controls: string; onToggle: () => void }
 }) {
   const { user } = useAuth()
+  const labelId = useId()
   const gatewayNameActions = Boolean(onEdit && onBinding)
   const menuActions = Boolean(onAttach || gatewayNameActions)
   return <div className={`model-row-actions infrastructure-row-actions${gatewayNameActions ? " gateway-name-actions" : ""}`} role="cell">
@@ -613,7 +618,7 @@ function InfrastructureActions({ name, checkLabel, editLabel = "编辑 APIM 名�
     {onBinding && <button type="button" className="model-edit-action" aria-label="APIM 绑定" title="APIM 绑定" disabled={busy} onClick={onBinding}><Link2 size={14} /></button>}
     {!menuActions && <button type="button" className="model-delete-action" aria-label={removeLabel} title={removeLabel} disabled={busy || removeDisabled} onClick={onRemove}><Trash2 size={14} /></button>}
     <DropdownMenu>
-      <DropdownMenuTrigger render={<button type="button" className={menuActions ? "infrastructure-menu-trigger model-edit-action" : "infrastructure-menu-trigger"} aria-label="更多操作" title={name} disabled={busy} />}><MoreHorizontal size={15} /></DropdownMenuTrigger>
+      <DropdownMenuTrigger render={<button type="button" className={menuActions ? "infrastructure-menu-trigger model-edit-action" : "infrastructure-menu-trigger"} aria-labelledby={`${labelId}-action ${labelId}-name`} title="更多操作" disabled={busy} />}><MoreHorizontal size={15} /><span className="sr-only" id={`${labelId}-action`}>更多操作</span><span className="sr-only" id={`${labelId}-name`} data-no-localize>{name}</span></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="infrastructure-row-menu">
         {onAttach && <DropdownMenuItem disabled={busy || attachDisabled} title={attachDisabled ? "此 APIM 当前不支持挂载自托管网关" : undefined} onClick={onAttach}><Plus size={14} />添加自托管网关</DropdownMenuItem>}
         {onBootstrap && <DropdownMenuItem disabled={busy} onClick={onBootstrap}><Download size={14} />启动配置与续期</DropdownMenuItem>}
@@ -868,7 +873,7 @@ function GatewayAssociationEditor({ entry, targets, canChangeAssociation, lifecy
 
 function TargetSelect({ targets, value, onChange, disabled = false }: { targets: ApimTargetTopology[]; value: string; onChange: (value: string) => void; disabled?: boolean }) {
   const selected = targets.find((item) => item.target.gateway_profile_id === value)
-  return <div className="registry-field"><span className="registry-field-label">APIM 实例</span><Select value={value} disabled={disabled} onValueChange={(next) => onChange(next ?? "")}><SelectTrigger className="registry-select-trigger" aria-label="APIM 实例" title={selected?.target.service_name}><SelectValue>{selected?.target.service_name ?? "选择 APIM 实例"}</SelectValue></SelectTrigger><SelectContent>{targets.map((item) => <SelectItem key={item.target.gateway_profile_id} value={item.target.gateway_profile_id}><span className="registry-option"><ApimLogo size={15} /><span>{item.target.service_name}</span></span></SelectItem>)}</SelectContent></Select></div>
+  return <div className="registry-field"><span className="registry-field-label">APIM 实例</span><Select value={value} disabled={disabled} onValueChange={(next) => onChange(next ?? "")}><SelectTrigger className="registry-select-trigger" aria-label="APIM 实例"><SelectValue>{selected ? <span data-no-localize title={selected.target.service_name}>{selected.target.service_name}</span> : "选择 APIM 实例"}</SelectValue></SelectTrigger><SelectContent>{targets.map((item) => <SelectItem key={item.target.gateway_profile_id} value={item.target.gateway_profile_id}><span className="registry-option"><ApimLogo size={15} /><span data-no-localize title={item.target.service_name}>{item.target.service_name}</span></span></SelectItem>)}</SelectContent></Select></div>
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {

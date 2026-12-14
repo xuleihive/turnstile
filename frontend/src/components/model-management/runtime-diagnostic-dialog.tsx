@@ -161,7 +161,7 @@ export function RuntimeDiagnosticDialog({ runtime, supported, busy, error, resul
         <div className="runtime-diagnostic-field">
           <label id={targetLabelId}>被测模型 / Gateway</label>
           <Select value={selected} onValueChange={value => setSelected(value ?? "")} disabled={busy || Boolean(result) || !owner || !supported || !options.length}>
-            <SelectTrigger aria-labelledby={targetLabelId}><SelectValue placeholder="选择被测模型和 Gateway">{option ? `${option.model_name} · ${option.gateway_name}` : "选择被测模型和 Gateway"}</SelectValue></SelectTrigger>
+            <SelectTrigger aria-labelledby={targetLabelId}><SelectValue placeholder="选择被测模型和 Gateway">{option ? <span data-no-localize title={`${option.model_name} · ${option.gateway_name}`}>{option.model_name} · {option.gateway_name}</span> : "选择被测模型和 Gateway"}</SelectValue></SelectTrigger>
             <SelectContent>{options.map(item => <SelectItem key={`${item.model_id}:${item.gateway_deployment_id}`} value={`${item.model_id}:${item.gateway_deployment_id}`}>
               <span className="runtime-diagnostic-option"><b data-no-localize>{item.model_name}</b><small data-no-localize>{item.model_key} · {item.gateway_name} ({item.native_gateway_id})</small></span>
             </SelectItem>)}</SelectContent>

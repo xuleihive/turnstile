@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react"
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
+import { BusinessNameText, BUSINESS_NAME_TOKEN } from "../components/business-name-text"
 import {
   Activity,
   Bot,
@@ -816,8 +817,8 @@ function RuntimeDetailView({ runtime, registry, busy, checking, onEdit, onEditMo
               <div><h2 data-no-localize title={runtime.name}>{runtime.name}</h2><RuntimeDetailHealth state={healthState} /><small>{usage.isLoading ? "正在加载调用记录" : latestRequestTimestamp ? `最近调用 ${formatRuntimeTimestamp(latestRequestTimestamp, timezone)}` : "所选范围暂无调用"}</small></div>
             </div>
             <dl className="runtime-detail-facts">
-              <RuntimeDetailFact label="提供方">{runtime.provider_name}</RuntimeDetailFact>
-              <RuntimeDetailFact label="网关">{runtime.gateway_name ?? "—"}</RuntimeDetailFact>
+              <RuntimeDetailFact label="提供方"><span data-no-localize>{runtime.provider_name}</span></RuntimeDetailFact>
+              <RuntimeDetailFact label="网关"><span data-no-localize>{runtime.gateway_name ?? "—"}</span></RuntimeDetailFact>
               <RuntimeDetailFact label="启用模型">{enabledModelCount}</RuntimeDetailFact>
             </dl>
             <div className="runtime-technical-details">
@@ -945,7 +946,7 @@ function ModelDeleteDialog({ model, routerNames, busy, error, onClose, onConfirm
     <AlertDialogContent className="model-delete-dialog" onClick={(event) => event.stopPropagation()}>
       <div className="model-delete-body">
         <AlertDialogTitle>删除模型</AlertDialogTitle>
-        <AlertDialogDescription>{`将从 Turnstile 删除“${model.display_name}”。历史用量和上游模型会保留。`}</AlertDialogDescription>
+        <AlertDialogDescription><BusinessNameText name={model.display_name}>{`将从 Turnstile 删除“${BUSINESS_NAME_TOKEN}”。历史用量和上游模型会保留。`}</BusinessNameText></AlertDialogDescription>
         {routerNames.length > 0 && <div className="application-governance-unavailable" role="status"><TriangleAlert size={14} aria-hidden="true" /><span>已发布的模型路由器引用了此模型，请先更新这些路由器：</span><b data-no-localize>{routerNames.join(", ")}</b></div>}
         {error && <div className="registry-error">{error}</div>}
       </div>
@@ -991,7 +992,7 @@ function ConnectionDeleteDialog({ runtime, busy, error, onClose, onConfirm }: {
     <AlertDialogContent className="model-delete-dialog" onClick={(event) => event.stopPropagation()}>
       <div className="model-delete-body">
         <AlertDialogTitle>删除连接</AlertDialogTitle>
-        <AlertDialogDescription>{`将从 Turnstile 删除“${runtime.name}”。历史用量、发布记录和旧 APIM 资源会保留。`}</AlertDialogDescription>
+        <AlertDialogDescription><BusinessNameText name={runtime.name}>{`将从 Turnstile 删除“${BUSINESS_NAME_TOKEN}”。历史用量、发布记录和旧 APIM 资源会保留。`}</BusinessNameText></AlertDialogDescription>
         {error && <div className="registry-error">{error}</div>}
       </div>
       <AlertDialogFooter className="model-delete-footer">
@@ -1013,7 +1014,7 @@ function GatewayDeleteDialog({ gateway, busy, error, onClose, onConfirm }: {
     <AlertDialogContent className="model-delete-dialog" onClick={(event) => event.stopPropagation()}>
       <div className="model-delete-body">
         <AlertDialogTitle>删除网关记录</AlertDialogTitle>
-        <AlertDialogDescription>{`将从 Turnstile Registry 删除“${gateway.name}”。关联的 APIM 云资源必须单独清理。`}</AlertDialogDescription>
+        <AlertDialogDescription><BusinessNameText name={gateway.name}>{`将从 Turnstile Registry 删除“${BUSINESS_NAME_TOKEN}”。关联的 APIM 云资源必须单独清理。`}</BusinessNameText></AlertDialogDescription>
         {error && <div className="registry-error">{error}</div>}
       </div>
       <AlertDialogFooter className="model-delete-footer">
@@ -1294,9 +1295,9 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
         {activeTab === "models" && visiblePublications.map((publication) => <PublicationModelRow key={publication.id} publication={publication} registry={registry} topology={topology} onOpen={() => onOpenPublication(publication.id)} onArchive={onArchivePublication} busy={busy} />)}
         {activeTab === "connections" && connectionGroups.map(({ provider, connections: providerConnections, connectionCount, modelCount }) => {
           const collapsed = collapsedProviderIds.has(provider.id)
-          return <section className="connection-provider-group" role="rowgroup" aria-label={provider.name} key={provider.id}>
+          return <section className="connection-provider-group" role="rowgroup" aria-labelledby={`provider-name-${provider.id}`} key={provider.id}>
             <button className="connection-provider-heading" type="button" aria-expanded={!collapsed} onClick={() => toggleProviderGroup(provider.id)}>
-              <span className="connection-provider-identity"><span className="model-list-icon" data-model-family={providerBrand(provider)}><ProviderInventoryLogo provider={provider} runtimes={providerConnections} /></span><span><b>{providerInventoryName(provider, providerConnections)}</b><small>{providerKindLabels[provider.provider_kind] ?? provider.provider_kind.replaceAll("_", " ")}</small></span></span>
+              <span className="connection-provider-identity"><span className="model-list-icon" data-model-family={providerBrand(provider)}><ProviderInventoryLogo provider={provider} runtimes={providerConnections} /></span><span><b id={`provider-name-${provider.id}`} data-no-localize>{providerInventoryName(provider, providerConnections)}</b><small>{providerKindLabels[provider.provider_kind] ?? provider.provider_kind.replaceAll("_", " ")}</small></span></span>
               <span className="connection-provider-summary"><b>{connectionCount} 个连接</b><small>{modelCount} 个模型</small></span>
               <span className="model-status-cell"><span className="machine-health"><CircleDashed size={13} />{provider.enabled ? "已启用" : "已停用"}</span></span>
               <span className="connection-provider-chevron"><ChevronRight size={15} /></span>
@@ -1379,7 +1380,7 @@ export function ModelTargetGatewayCell({ target, emptyLabel = "目标未记录",
   return <div className="model-target-cell" role="cell">
     {target.gateways.length ? target.gateways.map(gateway => <div key={gateway.id} data-deployment-id={gateway.id}>
       {gateway.kind === "managed" ? <b title={gateway.nativeId}>托管网关</b> : <b data-no-localize title={gateway.nativeId}>{gateway.name}</b>}
-      <span title={target.serviceName ?? target.apimName}><span>{gateway.kind === "managed" ? "托管" : "自托管"}</span>{target.apimName && <> · <span data-no-localize>{target.apimName}</span></>}</span>
+      <span><span>{gateway.kind === "managed" ? "托管" : "自托管"}</span>{target.apimName && <> · <span data-no-localize title={target.serviceName ?? target.apimName}>{target.apimName}</span></>}</span>
     </div>) : <div><b>{emptyLabel}</b><span data-no-localize>{target.apimName || "—"}</span></div>}
     {target.gateways.length > 0 && unrecordedModelCount > 0 && <div><b>网关未记录</b><span>{unrecordedModelCount} 个模型</span></div>}
   </div>
@@ -1416,7 +1417,7 @@ function ModelRow({ model, runtime, target, availability, availabilityLoading, o
     : null
   return <article className="model-list-row" role="row" data-model-id={model.id}>
     <div className="model-primary-cell"><span className="model-list-icon" data-model-family={runtimeVendor ?? family} title={decision ? "Microsoft" : foundryRouter ? "Microsoft Foundry" : runtimeVendor ? modelVendorLabel(runtimeVendor) : modelFamilyLabel(family)}>{decision ? <MicrosoftLogo size={16} /> : foundryRouter ? <FoundryLogo size={16} /> : runtimeVendor ? <ModelVendorLogo value={runtimeVendor} size={18} /> : <ModelFamilyLogo family={family} />}</span><div><a className="connection-name-link model-name-link" href={modelDetailHref(model.id)} onClick={openModelDetailLink}><b data-no-localize title={model.display_name}>{model.display_name}</b></a><code title={model.model_key}>{model.model_key}</code></div>{model.is_default && <em>默认</em>}</div>
-    <div className="model-runtime-cell model-runtime-identity"><span className="model-list-icon" aria-hidden="true">{runtime ? <RuntimeLogo runtime={runtime} size={16} /> : <Cpu size={16} />}</span><div className="model-runtime-copy"><b title={model.runtime_name}>{model.runtime_name}</b><span>{runtimeVendor ? modelVendorLabel(runtimeVendor) : model.provider_name}</span></div></div>
+    <div className="model-runtime-cell model-runtime-identity"><span className="model-list-icon" aria-hidden="true">{runtime ? <RuntimeLogo runtime={runtime} size={16} /> : <Cpu size={16} />}</span><div className="model-runtime-copy"><b data-no-localize title={model.runtime_name}>{model.runtime_name}</b><span>{runtimeVendor ? modelVendorLabel(runtimeVendor) : <span data-no-localize>{model.provider_name}</span>}</span></div></div>
     <ModelTargetGatewayCell target={target} />
     <div className="model-pricing-cell"><b>{model.context_window?.toLocaleString() ?? "—"}</b>{model.context_price_tiers?.length
       ? <span>分档价格 <span data-no-localize>({model.context_price_tiers.length})</span></span>
@@ -1548,18 +1549,20 @@ function ConnectionGatewayChildRow({ gateway, apimName, modelCount, runtime, che
   disabled: boolean
   onCheck: () => void
 }) {
+  const labelId = useId()
   const diagnostic = runtimeDiagnostic(runtime)
   const diagnosticMatches = diagnostic?.selection?.gateway_deployment_id === gateway.id
   const state = checking && checkingGatewayDeploymentId === gateway.id
     ? "checking" : diagnosticMatches ? runtimeHealthState(runtime) : "unchecked"
   return <article className="model-list-row connection-list-row connection-gateway-child-row" role="row" data-parent-runtime-id={runtime.id} data-gateway-deployment-id={gateway.id}>
     <div role="cell" />
-    <div className="model-target-cell connection-gateway-child-target" role="cell"><div className="connection-gateway-child-copy" data-deployment-id={gateway.id}><b data-no-localize title={gateway.nativeId}>{gateway.name}</b><span><span>{gateway.kind === "managed" ? "托管" : "自托管"}</span> · <span data-no-localize>{apimName}</span></span></div></div>
+    <div className="model-target-cell connection-gateway-child-target" role="cell"><div className="connection-gateway-child-copy" data-deployment-id={gateway.id}><b id={`${labelId}-name`} data-no-localize title={gateway.name}>{gateway.name}</b><span><span>{gateway.kind === "managed" ? "托管" : "自托管"}</span> · <span data-no-localize>{apimName}</span></span></div></div>
     <div className="model-status-cell" title={diagnosticMatches ? runtimeHealthDescription(runtime) : "尚无此 Gateway 的诊断结果"} aria-busy={checking && checkingGatewayDeploymentId === gateway.id || undefined}>
       <RuntimeHealth state={state} checkedAt={diagnosticMatches ? diagnostic?.checked_at : undefined} />
     </div>
     <div className="model-row-actions connection-gateway-child-actions">
-      <button type="button" className="connection-gateway-diagnostic" title={`诊断 ${gateway.name}`} aria-label={`诊断 ${gateway.name}`} disabled={disabled || checking || modelCount === 0} onClick={onCheck}>
+      <button type="button" className="connection-gateway-diagnostic" title="诊断" aria-labelledby={`${labelId}-action ${labelId}-name`} disabled={disabled || checking || modelCount === 0} onClick={onCheck}>
+        <span className="sr-only" id={`${labelId}-action`}>诊断</span>
         <RefreshCw className={checking && checkingGatewayDeploymentId === gateway.id ? "spin" : ""} size={14} />
       </button>
     </div>
@@ -1609,7 +1612,7 @@ function Toggle({ checked, disabled, onChange }: { checked: boolean; disabled: b
 
 const NONE_SELECT_VALUE = "__none__"
 
-type RegistryOption = { value: string; label: string; icon?: React.ReactNode; disabled?: boolean }
+type RegistryOption = { value: string; label: React.ReactNode; icon?: React.ReactNode; disabled?: boolean }
 
 const providerKindLabels: Record<string, string> = {
   anthropic: "Anthropic Messages",
@@ -1685,8 +1688,8 @@ function RegistryEditor({ registry, kind, item, busy, onClose, onSave }: { regis
     <form className="registry-editor" onSubmit={submit}>
       <DialogHeader className="registry-editor-header"><DialogTitle>{`${item ? "编辑" : "新增"}${editorLabel}`}</DialogTitle><DialogDescription>配置会直接写入模型平台 Registry。</DialogDescription></DialogHeader>
       <div className="registry-editor-body">
-        {kind === "runtime" && <RegistrySelectField label="提供方" name="provider_id" defaultValue={runtime?.provider_id ?? registry.providers[0]?.id ?? ""} options={registry.providers.map((value) => ({ value: value.id, label: value.name }))} />}
-        {kind === "runtime" && <><RegistryInputField label="运行时名称" name="name" required defaultValue={runtime?.name} placeholder="例如 Foundry Production" /><div className="form-grid"><RegistrySelectField label="运行时类型" name="runtime_kind" defaultValue={runtime?.runtime_kind ?? "foundry"} options={[{ value: "foundry", label: "Microsoft Foundry" }, { value: "openai_compatible", label: "OpenAI Compatible" }]} /><RegistrySelectField label="网关" name="gateway_profile_id" defaultValue={runtime?.gateway_profile_id ?? NONE_SELECT_VALUE} options={[{ value: NONE_SELECT_VALUE, label: "提供方直连" }, ...registry.gateways.map((value) => ({ value: value.id, label: value.name }))]} /></div><RegistryInputField label="允许角色" name="allowed_roles" defaultValue={(runtime?.allowed_roles ?? ["owner", "admin", "member"]).join(", ")} /></>}
+        {kind === "runtime" && <RegistrySelectField label="提供方" name="provider_id" defaultValue={runtime?.provider_id ?? registry.providers[0]?.id ?? ""} options={registry.providers.map((value) => ({ value: value.id, label: <span data-no-localize title={value.name}>{value.name}</span> }))} />}
+        {kind === "runtime" && <><RegistryInputField label="运行时名称" name="name" required defaultValue={runtime?.name} placeholder="例如 Foundry Production" /><div className="form-grid"><RegistrySelectField label="运行时类型" name="runtime_kind" defaultValue={runtime?.runtime_kind ?? "foundry"} options={[{ value: "foundry", label: "Microsoft Foundry" }, { value: "openai_compatible", label: "OpenAI Compatible" }]} /><RegistrySelectField label="网关" name="gateway_profile_id" defaultValue={runtime?.gateway_profile_id ?? NONE_SELECT_VALUE} options={[{ value: NONE_SELECT_VALUE, label: "提供方直连" }, ...registry.gateways.map((value) => ({ value: value.id, label: <span data-no-localize title={value.name}>{value.name}</span> }))]} /></div><RegistryInputField label="允许角色" name="allowed_roles" defaultValue={(runtime?.allowed_roles ?? ["owner", "admin", "member"]).join(", ")} /></>}
         {kind === "provider" && <><RegistryInputField label="提供方名称" name="name" required defaultValue={provider?.name} /><div className="form-grid"><RegistrySelectField label="接口协议" name="provider_kind" defaultValue={provider?.provider_kind ?? "microsoft_foundry"} options={providerKindOptions} /><AuthSelect value={provider?.auth_type} /></div><RegistryInputField label="Endpoint URL" name="endpoint_url" type="url" defaultValue={provider?.endpoint_url ?? ""} placeholder="https://..." /><CredentialField configured={provider?.credential_configured} hint={provider?.credential_hint} /></>}
         {kind === "gateway" && <><RegistryInputField label="网关名称" name="name" required defaultValue={gateway?.name} /><div className="form-grid"><RegistrySelectField label="实现" name="implementation" defaultValue={gateway?.implementation ?? "apim"} options={gatewayImplementationOptions} /><AuthSelect value={gateway?.auth_type} /></div><RegistryInputField label="Base URL" name="base_url" type="url" defaultValue={gateway?.base_url ?? ""} placeholder="https://gateway.example.com" /><CredentialField configured={gateway?.credential_configured} hint={gateway?.credential_hint} /></>}
         {(kind === "runtime" || kind === "provider" || kind === "gateway") && <label className="registry-field"><span className="registry-field-label">参数 JSON</span><Textarea name="config" rows={5} defaultValue={JSON.stringify(runtime?.config ?? provider?.config ?? gateway?.config ?? {}, null, 2)} spellCheck={false} /></label>}
@@ -1743,5 +1746,10 @@ function GatewayConsole({ registry, onClose }: { registry: ModelRegistry; onClos
       stream: false,
     })
   }
-  return <div className="modal-backdrop" onMouseDown={onClose}><form className="modal gateway-console" onSubmit={submit} onMouseDown={(event) => event.stopPropagation()}><div className="modal-head"><div><h2>统一网关调用测试</h2><p>请求会经过实际 Runtime Adapter，并写入完整归因 telemetry。</p></div><button type="button" className="icon-button" onClick={onClose} aria-label="关闭"><X size={16} /></button></div><div className="form-grid"><div className="gateway-select-field"><span>运行时</span><Select value={runtimeId} onValueChange={updateRuntime}><SelectTrigger aria-label="运行时" className="gateway-select-trigger"><SelectValue>{selectedRuntime?.name}{selectedRuntime?.is_default ? "（默认）" : ""}</SelectValue></SelectTrigger><SelectContent align="start" alignItemWithTrigger={false}>{registry.runtimes.filter((item) => item.enabled).map((runtime) => <SelectItem key={runtime.id} value={runtime.id}>{runtime.name}{runtime.is_default ? "（默认）" : ""}</SelectItem>)}</SelectContent></Select></div><div className="gateway-select-field"><span>模型</span><Select value={selectedModel?.id ?? ""} onValueChange={(value) => value && setModelId(value)}><SelectTrigger aria-label="模型" className="gateway-select-trigger"><SelectValue>{selectedModel?.display_name ?? "无可用模型"}</SelectValue></SelectTrigger><SelectContent align="start" alignItemWithTrigger={false}>{availableModels.map((model) => <SelectItem key={model.id} value={model.id}>{model.display_name}</SelectItem>)}</SelectContent></Select></div></div><div className="form-grid three"><label>组织<input name="organization" required defaultValue="contoso" /></label><label>部门<input name="department" required defaultValue="platform" /></label><label>项目<input name="project" required defaultValue="token-finops" /></label></div><div className="form-grid three"><label>智能体<input name="agent" required defaultValue="delivery-engineer" /></label><label>用户<input name="user" required defaultValue="operator" /></label><label>Workflow<input name="workflow" required defaultValue="runtime-smoke-test" /></label></div><label>Prompt<textarea name="prompt" rows={4} required defaultValue="Reply with exactly: RUNTIME_OK" /></label>{invoke.error && <div className="registry-error">调用失败：{String(invoke.error)}</div>}{invoke.data && <div className="gateway-result"><div><span>ADAPTER</span><strong>{invoke.data.gateway}</strong></div><div><span>MODEL</span><strong>{invoke.data.model}</strong></div><div><span>LATENCY</span><strong>{invoke.data.latency_ms}ms</strong></div><div><span>TOKENS</span><strong>{invoke.data.usage ? invoke.data.usage.input_tokens + invoke.data.usage.cached_tokens + invoke.data.usage.output_tokens : "--"}</strong></div><pre>{invoke.data.content}</pre></div>}<div className="modal-actions"><button type="button" className="ghost-button" onClick={onClose}>关闭</button><button className="primary-button" disabled={invoke.isPending || !selectedModel}><Send size={13} />{invoke.isPending ? "调用中..." : "发送请求"}</button></div></form></div>
+  return <div className="modal-backdrop" onMouseDown={onClose}><form className="modal gateway-console" onSubmit={submit} onMouseDown={(event) => event.stopPropagation()}><div className="modal-head"><div><h2>统一网关调用测试</h2><p>请求会经过实际 Runtime Adapter，并写入完整归因 telemetry。</p></div><button type="button" className="icon-button" onClick={onClose} aria-label="关闭"><X size={16} /></button></div>
+    <div className="form-grid">
+      <div className="gateway-select-field"><span>运行时</span><Select value={runtimeId} onValueChange={updateRuntime}><SelectTrigger aria-label="运行时" className="gateway-select-trigger"><SelectValue><span data-no-localize title={selectedRuntime?.name}>{selectedRuntime?.name}</span>{selectedRuntime?.is_default ? "（默认）" : ""}</SelectValue></SelectTrigger><SelectContent align="start" alignItemWithTrigger={false}>{registry.runtimes.filter((item) => item.enabled).map((runtime) => <SelectItem key={runtime.id} value={runtime.id}><span data-no-localize title={runtime.name}>{runtime.name}</span>{runtime.is_default ? "（默认）" : ""}</SelectItem>)}</SelectContent></Select></div>
+      <div className="gateway-select-field"><span>模型</span><Select value={selectedModel?.id ?? ""} onValueChange={(value) => value && setModelId(value)}><SelectTrigger aria-label="模型" className="gateway-select-trigger"><SelectValue>{selectedModel ? <span data-no-localize title={selectedModel.display_name}>{selectedModel.display_name}</span> : "无可用模型"}</SelectValue></SelectTrigger><SelectContent align="start" alignItemWithTrigger={false}>{availableModels.map((model) => <SelectItem key={model.id} value={model.id}><span data-no-localize title={model.display_name}>{model.display_name}</span></SelectItem>)}</SelectContent></Select></div>
+    </div>
+    <div className="form-grid three"><label>组织<input name="organization" required defaultValue="contoso" /></label><label>部门<input name="department" required defaultValue="platform" /></label><label>项目<input name="project" required defaultValue="token-finops" /></label></div><div className="form-grid three"><label>智能体<input name="agent" required defaultValue="delivery-engineer" /></label><label>用户<input name="user" required defaultValue="operator" /></label><label>Workflow<input name="workflow" required defaultValue="runtime-smoke-test" /></label></div><label>Prompt<textarea name="prompt" rows={4} required defaultValue="Reply with exactly: RUNTIME_OK" /></label>{invoke.error && <div className="registry-error">调用失败：{String(invoke.error)}</div>}{invoke.data && <div className="gateway-result"><div><span>ADAPTER</span><strong data-no-localize>{invoke.data.gateway}</strong></div><div><span>MODEL</span><strong data-no-localize>{invoke.data.model}</strong></div><div><span>LATENCY</span><strong>{invoke.data.latency_ms}ms</strong></div><div><span>TOKENS</span><strong>{invoke.data.usage ? invoke.data.usage.input_tokens + invoke.data.usage.cached_tokens + invoke.data.usage.output_tokens : "--"}</strong></div><pre>{invoke.data.content}</pre></div>}<div className="modal-actions"><button type="button" className="ghost-button" onClick={onClose}>关闭</button><button className="primary-button" disabled={invoke.isPending || !selectedModel}><Send size={13} />{invoke.isPending ? "调用中..." : "发送请求"}</button></div></form></div>
 }

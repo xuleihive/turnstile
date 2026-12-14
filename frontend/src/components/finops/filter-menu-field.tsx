@@ -44,16 +44,19 @@ export function FilterMenuField({
         <Icon size={14} />
         {showLabel ? <>
           <span className="finops-scope-filter-label">{label}</span>
-          {selected ? <span key={localizeOptions ? "localized-value" : "business-value"} className="finops-scope-filter-value" title={selected.label} data-no-localize={!localizeOptions || undefined}>{selected.label}</span>
+          {selected ? <span key="selected-value" className="finops-scope-filter-value" title={localizeOptions ? selected.label : undefined}>{localizeOptions
+            ? selected.label
+            : <span data-no-localize title={selected.label}>{selected.label}</span>}</span>
             : <span key="all-value" className="finops-scope-filter-value">全部</span>}
-        </> : <span key={selected && !localizeOptions ? "business-value" : "localized-value"} data-no-localize={selected && !localizeOptions || undefined} title={selected?.label}>{selected?.label ?? label}</span>}
+        </> : <span>{selected && !localizeOptions ? <span data-no-localize title={selected.label}>{selected.label}</span> : selected?.label ?? label}</span>}
         {(showLabel || showChevron) && <ChevronDown size={14} aria-hidden="true" />}
       </Button>} />
       <DropdownMenuContent align="start" className="finops-filter-menu-options">
         <DropdownMenuGroup><DropdownMenuLabel>{label}</DropdownMenuLabel></DropdownMenuGroup>
         <DropdownMenuRadioGroup value={value ?? ALL_OPTION} onValueChange={(next) => onChange(next === ALL_OPTION ? undefined : next)}>
           {allowAll && <DropdownMenuRadioItem value={ALL_OPTION}><Icon size={16} />全部</DropdownMenuRadioItem>}
-          {options.map((option) => <DropdownMenuRadioItem key={option.value} value={option.value}><Icon size={16} /><span data-no-localize={!localizeOptions || undefined} title={option.label}>{option.label}</span></DropdownMenuRadioItem>)}
+          {options.map((option) => <DropdownMenuRadioItem key={option.value} value={option.value}><Icon size={16} /><span title={localizeOptions ? option.label : undefined}>{localizeOptions
+            ? option.label : <span data-no-localize title={option.label}>{option.label}</span>}</span></DropdownMenuRadioItem>)}
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
     </DropdownMenu>

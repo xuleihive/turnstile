@@ -83,7 +83,8 @@ export function SelfHostedGatewayProvisionProgress({ item, available, onAccepted
   const steps = [{ label: "创建 APIM 网关配置", done: operation.checkpoint.apim_gateway_created === true },
     { label: "关联 API", done: operation.checkpoint.api_associated === true },
     { label: "读回确认", done: false }]
-  return <section className="connection-provider-group gateway-provision-item" role="rowgroup" aria-label={details.name || "网关创建任务"} data-operation-id={operation.id}>
+  return <section className="connection-provider-group gateway-provision-item" role="rowgroup" aria-labelledby={`gateway-provision-name-${operation.id}`} data-operation-id={operation.id}>
+    <span className="sr-only" id={`gateway-provision-name-${operation.id}`}>{details.name ? <span data-no-localize>{details.name}</span> : "网关创建任务"}</span>
     <article className="model-list-row infrastructure-resource-row gateway gateway-provision-row" role="row">
       <div className="model-primary-cell" role="cell"><span className="model-list-icon gateway-child-icon" data-model-family="apim"><Server size={15} /></span><div><b data-no-localize title={details.name}>{details.name || details.nativeId}</b><code data-no-localize title={details.nativeId}>{details.nativeId}</code></div></div>
       <div className="model-runtime-cell" role="cell"><b data-no-localize title={target.target.service_name}>{target.target.service_name}</b><span data-no-localize>{target.target.api_id}</span></div>

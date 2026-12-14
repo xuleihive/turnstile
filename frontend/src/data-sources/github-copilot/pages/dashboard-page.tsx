@@ -131,15 +131,18 @@ function Kpi({
   </div>
 }
 
-function ChartTooltip({ active, payload, label, labelFormatter }: {
+function ChartTooltip({ active, payload, label, labelFormatter, localizeLabel = false }: {
   active?: boolean
   payload?: Array<{ name?: string; value?: number; color?: string }>
   label?: string
   labelFormatter?: (label: string) => string
+  localizeLabel?: boolean
 }) {
   if (!active || !payload?.length) return null
   return <div className="finops-chart-tooltip">
-    <b className="finops-chart-tooltip-label">{labelFormatter?.(label ?? "") ?? label}</b>
+    <b className="finops-chart-tooltip-label">{localizeLabel
+      ? labelFormatter?.(label ?? "") ?? label
+      : <span data-no-localize>{labelFormatter?.(label ?? "") ?? label}</span>}</b>
     <div className="finops-chart-tooltip-items">
       {payload.map((item) => <div className="finops-chart-tooltip-item" key={item.name}>
         <i style={{ background: item.color }} />

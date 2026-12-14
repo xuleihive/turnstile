@@ -456,8 +456,8 @@ test("scope filters keep muted labels beside selected values and disclosure icon
     const children = nodes(button)
     assert.equal(children.find(node => node?.props?.className === "finops-scope-filter-label").props.children, "组织")
     const selected = children.find(node => node?.props?.className === "finops-scope-filter-value")
-    assert.equal(selected.props.children, expected)
-    assert.equal(selected.props["data-no-localize"], value ? true : undefined)
+    assert.equal(value ? selected.props.children.props.children : selected.props.children, expected)
+    assert.equal(value ? selected.props.children.props["data-no-localize"] : undefined, value ? true : undefined)
     assert.equal(children.filter(node => node?.type === "ChevronDown").length, 1)
     const options = nodes(tree).find(node => node?.type === "DropdownMenuRadioGroup")
     options.props.onValueChange("unit-org")
@@ -552,7 +552,8 @@ function poolEditorHarness({ cachedPools = [], role = "owner", poolPending = fal
     return [states[index], value => { states[index] = typeof value === "function" ? value(states[index]) : value }]
   }
   const imports = {
-    react: { useState, useEffect() {}, useRef: initial => useState({ current: initial })[0] },
+    react: { useState, useEffect() {}, useRef: initial => useState({ current: initial })[0],
+      useId: () => useState(() => `pool-label-${cursor}`)[0] },
     "react/jsx-runtime": frontendRequire("react/jsx-runtime"),
     "@tanstack/react-query": {
       useQueryClient: () => ({ getQueryData: () => poolPending ? undefined : cachedPools, getQueryState: () => ({ dataUpdatedAt: 101 }) }),
@@ -941,7 +942,8 @@ test("Foundry model-router and Decision use their existing official icons withou
     assert.equal(copy.props.className, "model-runtime-copy")
     assert.equal(copy.props.children[0].props.children, model.runtime_name)
     assert.equal(copy.props.children[0].props.title, model.runtime_name)
-    assert.equal(copy.props.children[1].props.children, model.provider_name)
+    assert.equal(copy.props.children[1].props.children.props.children, model.provider_name)
+    assert.equal(copy.props.children[1].props.children.props["data-no-localize"], true)
     const toggle = row.props.children[5].props.children.at(-1)
     assert.equal(toggle.props.readback, availability)
     assert.equal(toggle.props.onChange, action.change)

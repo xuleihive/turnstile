@@ -141,7 +141,7 @@ function StrategyConfiguration({
         <SelectTrigger aria-label="常规配置选择 Routing Model" title={node.routing_model_id ?? undefined}>
           <SelectValue>{node.routing_model_id ? <span className="registry-option">
             <ModelBrandLogo familyKey={routingModel?.family_key} identity={`${routingModel?.display_name ?? ""} ${routingModel?.model_key ?? ""}`} providerName={routingModel?.provider_name ?? ""} size={15} />
-            <span key={routingModel ? "model-name" : "unavailable-label"} data-no-localize={routingModel ? true : undefined}>{routingModel?.display_name ?? "已不可用的模型"}</span>
+            <span>{routingModel ? <span data-no-localize>{routingModel.display_name}</span> : "已不可用的模型"}</span>
             {routingModel && routingModel.status !== "available" && <small>{routerModelStatusLabel(routingModel.status)}</small>}
           </span> : "选择判路由模型"}</SelectValue>
         </SelectTrigger>
@@ -241,7 +241,7 @@ function ConditionConfiguration({
     .map((edge) => edge.label.trim())
     .filter(Boolean)
   return <div className="router-condition-config">
-    <div className="router-condition-heading"><b>{node.label}</b><small>{routes.join(" / ") || "未连接分支"}</small></div>
+    <div className="router-condition-heading"><b data-no-localize>{node.label}</b><small>{routes.length ? <span data-no-localize>{routes.join(" / ")}</span> : "未连接分支"}</small></div>
     <div className="router-condition-grid">
       <RouterConditionEditor node={node} onChange={update} />
     </div>
@@ -289,10 +289,10 @@ export function RouterConfigForm({
       <header><div><Boxes size={16} /><span><b>路由分支</b><small>每条分支独立配置候选模型、选择策略和失败处理</small></span></div><em>{`${branches.length} 条分支`}</em></header>
       {branches.length > 0 ? <>
         <div className="router-branch-tabs" role="tablist" aria-label="路由分支">
-          {branches.map((branch) => <button type="button" role="tab" aria-selected={activeBranch?.candidate.id === branch.candidate.id} className={activeBranch?.candidate.id === branch.candidate.id ? "active" : ""} key={branch.candidate.id} onClick={() => setActiveBranchId(branch.candidate.id)}><span>{branch.routeLabel}</span><small>{`${branch.candidate.candidates.length} 个模型`}</small></button>)}
+          {branches.map((branch) => <button type="button" role="tab" aria-selected={activeBranch?.candidate.id === branch.candidate.id} className={activeBranch?.candidate.id === branch.candidate.id ? "active" : ""} key={branch.candidate.id} onClick={() => setActiveBranchId(branch.candidate.id)}><span data-no-localize>{branch.routeLabel}</span><small>{`${branch.candidate.candidates.length} 个模型`}</small></button>)}
         </div>
         {activeBranch && <div className="router-branch-editor" role="tabpanel">
-          <div className="router-branch-context"><div><b>{activeBranch.candidate.label}</b><small>{activeBranch.condition ? `${activeBranch.condition.label} · ${activeBranch.routeLabel}` : "直接路由"}</small></div></div>
+          <div className="router-branch-context"><div><b data-no-localize>{activeBranch.candidate.label}</b><small>{activeBranch.condition ? <span data-no-localize>{activeBranch.condition.label} · {activeBranch.routeLabel}</span> : "直接路由"}</small></div></div>
           <div className="router-branch-editor-grid">
             <div className="router-branch-block"><header><b>候选模型池</b><small>{`${activeBranch.candidate.candidates.length} 个模型`}</small></header><CandidateConfiguration definition={value.definition} node={activeBranch.candidate} models={models} onChange={(definition) => onChange({ ...value, definition })} /></div>
             <div className="router-branch-policy">

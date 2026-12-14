@@ -85,7 +85,7 @@ export function ApimNativeRouteCreateDialog({
   const modelPicker = <label className="registry-field apim-native-route-model-picker">
     <span className="registry-field-label">模型</span>
     <Select value={selectedModelId} items={modelItems} disabled={busy} onValueChange={value => setSelectedModelId(value)}>
-      <SelectTrigger aria-label="模型"><SelectValue placeholder="选择模型" /></SelectTrigger>
+      <SelectTrigger aria-label="模型"><SelectValue placeholder="选择模型">{selectedOption ? <span data-no-localize title={selectedOption.model.display_name}>{selectedOption.model.display_name}</span> : undefined}</SelectValue></SelectTrigger>
       <SelectContent align="start" alignItemWithTrigger={false} className="apim-native-route-model-options">
         {orderedOptions.map(option => <SelectItem value={option.model.id} key={option.model.id}>
           <span className="apim-native-route-model-option">

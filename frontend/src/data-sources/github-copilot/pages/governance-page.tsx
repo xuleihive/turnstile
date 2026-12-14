@@ -190,7 +190,7 @@ function TeamRow({ team, usageByLogin, seatPrice }: {
       <span>{seatPrice == null ? "--" : currency.format(team.seat_count * seatPrice)}</span>
     </summary>
     <div className="copilot-governance-detail-body">
-      {team.description && <p>{team.description}</p>}
+      {team.description && <p data-no-localize>{team.description}</p>}
       {team.organizations.length > 0 && <div className="copilot-governance-tags">{team.organizations.map((organization) => <span data-no-localize key={organization}>{organization}</span>)}</div>}
       <div className="copilot-governance-members">
         {team.members.map((member) => <MemberIdentity member={member} key={member.login} />)}

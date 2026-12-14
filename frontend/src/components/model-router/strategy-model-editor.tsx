@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, SlidersHorizontal } from "lucide-react"
-import { useState } from "react"
+import { useId, useState } from "react"
 
 import { ModelBrandLogo } from "../brand-logos"
 import { Button } from "../ui/button"
@@ -44,6 +44,7 @@ export function StrategyModelEditor({
   onChange: (node: ModelRouterNode) => void
   compact?: boolean
 }) {
+  const labelId = useId()
   const [expandedModelId, setExpandedModelId] = useState<string | null>(null)
   const modelIds = candidateModelIds(definition, node.id)
   const modelsById = new Map(models.map((model) => [model.id, model]))
@@ -101,7 +102,7 @@ export function StrategyModelEditor({
           <div className="router-strategy-model-main">
             {orderedMode && <strong>P{index + 1}</strong>}
             <span className="router-model-logo"><ModelBrandLogo familyKey={model?.family_key} identity={`${model?.display_name ?? ""} ${model?.model_key ?? ""}`} providerName={model?.provider_name ?? ""} size={14} /></span>
-            <span className="router-strategy-model-name"><b key={model ? "model-name" : "unavailable-label"} data-no-localize={model ? true : undefined}>{model?.display_name ?? "已不可用的模型"}</b><small><span data-no-localize>{model?.provider_name}</span>{model?.provider_name && model.status !== "available" ? " · " : null}{model ? routerModelStatusLabel(model.status) : "候选模型"}</small></span>
+            <span className="router-strategy-model-name"><b id={`${labelId}-name-${config.model_id}`}>{model ? <span data-no-localize>{model.display_name}</span> : "已不可用的模型"}</b><small><span data-no-localize>{model?.provider_name}</span>{model?.provider_name && model.status !== "available" ? " · " : null}{model ? routerModelStatusLabel(model.status) : "候选模型"}</small></span>
             <span className="router-strategy-row-actions">
               {orderedMode && <span className="router-strategy-order-actions">
                 <Button type="button" variant="ghost" size="icon-sm" disabled={index === 0} onClick={() => moveConfig(index, -1)} title="提高优先级" aria-label="提高优先级"><ArrowUp size={13} /></Button>
@@ -121,7 +122,7 @@ export function StrategyModelEditor({
               ><SlidersHorizontal size={13} /></Button>
             </span>
           </div>
-          {weightedMode && <label className="router-field router-strategy-weight"><span>权重</span><Input aria-label={`${model?.display_name ?? config.model_id} 权重`} type="number" min={1} max={100} value={config.weight} onChange={(event) => updateConfig(config.model_id, { weight: Math.min(100, Math.max(1, Number(event.target.value) || 1)) })} /></label>}
+          {weightedMode && <label className="router-field router-strategy-weight"><span id={`${labelId}-weight-${config.model_id}`}>权重</span><Input aria-labelledby={`${labelId}-name-${config.model_id} ${labelId}-weight-${config.model_id}`} type="number" min={1} max={100} value={config.weight} onChange={(event) => updateConfig(config.model_id, { weight: Math.min(100, Math.max(1, Number(event.target.value) || 1)) })} /></label>}
           {modelBasedMode && <label className="router-field router-strategy-description"><span>路由用途说明</span><Textarea rows={2} maxLength={1000} placeholder="说明该模型适合处理的任务，供 Routing Model 判路由时参考" value={config.description} onChange={(event) => updateConfig(config.model_id, { description: event.target.value })} /></label>}
           {constraintsExpanded && <div className="router-strategy-model-constraints">
             {!modelBasedMode && <label className="router-field span-2"><span>路由用途说明</span><Textarea rows={3} maxLength={1000} placeholder="说明该模型适合处理的任务，供 Routing Model 判路由时参考" value={config.description} onChange={(event) => updateConfig(config.model_id, { description: event.target.value })} /></label>}

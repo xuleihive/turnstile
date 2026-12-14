@@ -1076,7 +1076,7 @@ function GovernanceSignalTable({ signals, onSelect }: {
   return <>
     <ResizableGridTable className="governance-table" role="table" aria-label="治理信号" headerSelector=".governance-head" minWidths={[220, 120, 90, 90, 140, 24]} columnGap={14} horizontalPadding={36}>
       <div className="governance-head" role="row"><span>信号</span><span>维度</span><span>实际值</span><span>阈值</span><span>时间</span><span /></div>
-      {rows.map((item) => <button type="button" className="governance-signal-row" key={item.id} aria-labelledby={`${labelId}-action-${item.id} ${labelId}-title-${item.id} ${labelId}-name-${item.id}`} onClick={() => onSelect(item)}><span><span id={`${labelId}-action-${item.id}`} className="sr-only">查看信号详情</span><i className={item.severity} /><b id={`${labelId}-title-${item.id}`}>{item.title}</b><small>{item.description}</small></span><span id={`${labelId}-name-${item.id}`} data-no-localize title={item.dimension_name}>{item.dimension_name}</span><span>{item.actual_value.toFixed(2)}</span><span>{item.threshold_value.toFixed(2)}</span><span>{new Date(item.detected_at).toLocaleString(getIntlLocale())}</span><ChevronRight aria-hidden="true" size={16} /></button>)}
+      {rows.map((item) => <button type="button" className="governance-signal-row" key={item.id} aria-labelledby={`${labelId}-action-${item.id} ${labelId}-title-${item.id} ${labelId}-name-${item.id}`} onClick={() => onSelect(item)}><span><span id={`${labelId}-action-${item.id}`} className="sr-only">查看信号详情</span><i className={item.severity} /><b id={`${labelId}-title-${item.id}`} data-no-localize title={item.title}>{item.title}</b><small data-no-localize>{item.description}</small></span><span id={`${labelId}-name-${item.id}`} data-no-localize title={item.dimension_name}>{item.dimension_name}</span><span>{item.actual_value.toFixed(2)}</span><span>{item.threshold_value.toFixed(2)}</span><span>{new Date(item.detected_at).toLocaleString(getIntlLocale())}</span><ChevronRight aria-hidden="true" size={16} /></button>)}
     </ResizableGridTable>
     {pageCount > 1 && <div className="people-table-footer">
       {/* Controls on the left, count on the right: the assistant FAB is anchored to the
@@ -1125,7 +1125,7 @@ function GovernanceSignalDialog({ signal, rule, requests, onClose, onOpenRequest
       <div className="registry-editor">
         <DialogHeader className="registry-editor-header">
           <DialogTitle>信号详情</DialogTitle>
-          <DialogDescription>{signal.title}</DialogDescription>
+          <DialogDescription><span data-no-localize>{signal.title}</span></DialogDescription>
         </DialogHeader>
         <div className="registry-editor-body governance-signal-dialog-body">
           <div className="governance-signal-summary">
@@ -1134,7 +1134,7 @@ function GovernanceSignalDialog({ signal, rule, requests, onClose, onOpenRequest
             <div><small>阈值</small><strong>{signal.threshold_value.toFixed(2)}</strong></div>
           </div>
           <dl className="governance-signal-facts">
-            <div><dt>触发规则</dt><dd key={rule ? "rule-name" : "signal-title"} data-no-localize={rule ? true : undefined}>{rule?.name ?? signal.title}</dd></div>
+            <div><dt>触发规则</dt><dd><span data-no-localize>{rule?.name ?? signal.title}</span></dd></div>
             <div><dt>信号类型</dt><dd>{rule ? signalMetricLabels[rule.metric] : signal.dimension}</dd></div>
             <div><dt>维度</dt><dd data-no-localize>{signal.dimension_name}</dd></div>
             <div><dt>触发时间</dt><dd>{new Date(signal.detected_at).toLocaleString(getIntlLocale())}</dd></div>
@@ -1673,10 +1673,10 @@ function RequestTraceDetail({
             <span>{formatLatency(totalTimelineMs)}</span>
           </div>
           <div className="trace-router-gantt-labels">
-            {ganttSpans.map((span) => <div className="trace-router-gantt-label" key={span.id} data-tone={span.tone} title={`${span.stageLabel} · ${span.modelLabel} (${span.detailLabel})`}>
+            {ganttSpans.map((span) => <div className="trace-router-gantt-label" key={span.id} data-tone={span.tone} title={`${span.stageLabel} (${span.detailLabel})`}>
               <i className="trace-gantt-dot" aria-hidden="true" />
               <span>{span.stageLabel}</span>
-              <small>{span.modelLabel.split(" · ")[0]}</small>
+              <small>{span.tone === "rule" ? span.modelLabel.split(" · ")[0] : <span data-no-localize title={span.modelLabel}>{span.modelLabel.split(" · ")[0]}</span>}</small>
             </div>)}
           </div>
           <div className="trace-router-gantt-canvas">
@@ -1685,7 +1685,7 @@ function RequestTraceDetail({
               <div
                 className="trace-router-gantt-bar"
                 style={{ left: `${span.leftPct}%`, width: `${span.widthPct}%` }}
-                title={`${span.stageLabel} (${span.modelLabel}): +${formatLatency(span.startMs)} → +${formatLatency(span.startMs + span.durationMs)} (${span.durationMs === 0 ? "< 1 ms" : formatLatency(span.durationMs)}, ${span.sharePct.toFixed(1)}%)`}
+                title={`${span.stageLabel}: +${formatLatency(span.startMs)} → +${formatLatency(span.startMs + span.durationMs)} (${span.durationMs === 0 ? "< 1 ms" : formatLatency(span.durationMs)}, ${span.sharePct.toFixed(1)}%)`}
               />
             </div>)}
           </div>
@@ -1702,12 +1702,12 @@ function RequestTraceDetail({
         <div className="trace-routing-conditions">
           {conditionEvaluations.map((evaluation) => {
             const condNode = tracedConditionNodes.get(evaluation.node_id);
-            const nodeLabel = evaluation.node_label ?? condNode?.label ?? "Condition";
+            const nodeLabel = evaluation.node_label ?? condNode?.label;
             const comparisonValue = evaluation.expected !== undefined ? evaluation.expected : condNode?.condition?.value;
             const fieldName = conditionFieldLabels[evaluation.field] ?? evaluation.field;
             return <div className="trace-condition-eval-row" key={evaluation.node_id} data-matched={evaluation.matched}>
               <div className="trace-condition-eval-main">
-                <b>{nodeLabel}</b>
+                <b>{nodeLabel != null ? <span data-no-localize title={nodeLabel}>{nodeLabel}</span> : "Condition"}</b>
                 <span className="trace-condition-expr">
                   <span>{fieldName}</span>
                   <code>({evaluation.field})</code>
@@ -1768,7 +1768,7 @@ function RequestTraceDetail({
                 const candidateName = models.find((item) => item.id === candidateId)?.display_name ?? candidateId.slice(0, 8);
                 const isWinner = candidateId === attempt.selected_candidate_model_id;
                 return <div className={`trace-decision-prob-row ${isWinner ? "winner" : ""}`} key={candidateId}>
-                  <span className="trace-decision-prob-name"><b>{candidateName}</b>{isWinner && <em>选中</em>}</span>
+                  <span className="trace-decision-prob-name"><b data-no-localize title={candidateName}>{candidateName}</b>{isWinner && <em>选中</em>}</span>
                   <div className="trace-decision-prob-bar"><i style={{ width: `${Math.max(2, Math.min(100, prob * 100))}%` }} /></div>
                   <strong className="trace-decision-prob-val">{(prob * 100).toFixed(1)}%</strong>
                 </div>;
