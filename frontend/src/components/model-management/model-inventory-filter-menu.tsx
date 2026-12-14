@@ -129,9 +129,9 @@ export function ModelInventoryFilterMenu({
             sideOffset={compact ? 4 : 0}
           >
             {options.map(option => key === "apim" ? <DropdownMenuSub key={option.value}>
-              <DropdownMenuSubTrigger className="model-filter-option" title={option.label}>
+              <DropdownMenuSubTrigger className="model-filter-option">
                 <Server size={16} aria-hidden="true" />
-                <span className="model-filter-option-label" data-no-localize>{option.label}</span>
+                <span className="model-filter-option-label" data-no-localize title={option.label}>{option.label}</span>
                 <span className="model-filter-option-count" aria-hidden="true">{option.count}</span>
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent
@@ -146,7 +146,6 @@ export function ModelInventoryFilterMenu({
                   closeOnClick={false}
                   onCheckedChange={() => onChange(toggleModelFilter(filters, "apim", option.value))}
                   className="model-filter-option"
-                  title={option.label}
                 >
                   <span className="model-filter-option-label">全部</span>
                   <span className="model-filter-option-count" aria-hidden="true">{option.count}</span>
@@ -161,10 +160,9 @@ export function ModelInventoryFilterMenu({
                     closeOnClick={false}
                     onCheckedChange={() => onChange(toggleModelFilter(filters, "apim", value))}
                     className="model-filter-option"
-                    title={`${option.label} / ${gateway.name}`}
                   >
                     <Network size={16} aria-hidden="true" />
-                    <span className="model-filter-option-label" data-no-localize>{gateway.name}</span>
+                    <span className="model-filter-option-label" data-no-localize title={`${option.label} / ${gateway.name}`}>{gateway.name}</span>
                     <span className="model-filter-option-count" aria-hidden="true">{count}</span>
                   </DropdownMenuCheckboxItem>
                 })}
@@ -175,12 +173,13 @@ export function ModelInventoryFilterMenu({
               closeOnClick={false}
               onCheckedChange={() => onChange(toggleModelFilter(filters, key, option.value))}
               className="model-filter-option"
-              title={option.label}
+              title={key === "connection" ? undefined : option.label}
             >
               {key === "family" && <ModelFamilyIcon family={option.value} size={16} />}
               {key === "platform" && <ModelPlatformIcon platform={option.value} size={16} />}
               {key === "connection" && <ModelPlatformIcon platform={modelInventoryPlatform(connections.find(connection => connection.id === option.value))} size={16} />}
-              <span className="model-filter-option-label" data-no-localize={key === "connection" || undefined}>{option.label}</span>
+              <span className="model-filter-option-label">{key === "connection"
+                ? <span data-no-localize title={option.label}>{option.label}</span> : option.label}</span>
               <span className="model-filter-option-count" aria-hidden="true">{option.count}</span>
             </DropdownMenuCheckboxItem>)}
           </DropdownMenuSubContent>
@@ -212,8 +211,10 @@ export function ModelInventoryFilterChips({ filters, connections, gateways, apim
           {(key === "platform" || key === "connection") && <span className="model-filter-chip-icons">
             {selected.slice(0, 3).map(value => <ModelPlatformIcon key={value} platform={key === "platform" ? value : modelInventoryPlatform(connections.find(connection => connection.id === value))} size={14} />)}
           </span>}
-          <span className="model-filter-chip-value" title={selectedLabels.join(", ")} data-no-localize={(key === "connection" || key === "apim") && selected.length === 1 || undefined}>
-            {selected.length === 1 ? selectedLabels[0] : `${selected.length} 项`}
+          <span className="model-filter-chip-value">
+            {(key === "connection" || key === "apim") && selected.length === 1
+              ? <span data-no-localize title={selectedLabels[0]}>{selectedLabels[0]}</span>
+              : <span title={key === "connection" || key === "apim" ? undefined : selectedLabels.join(", ")}>{selected.length === 1 ? selectedLabels[0] : `${selected.length} 项`}</span>}
           </span>
           <button
             type="button"

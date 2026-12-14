@@ -42,9 +42,11 @@ export function FilterMenuField({
         <Icon size={14} aria-hidden="true" />
         {showLabel ? <>
           <span className="finops-scope-filter-label">{label}</span>
-          {selected ? <span key={localizeOptions ? "localized-value" : "business-value"} className="finops-scope-filter-value" title={selected.label} data-no-localize={!localizeOptions || undefined}>{selected.label}</span>
+          {selected ? <span key="selected-value" className="finops-scope-filter-value" title={localizeOptions ? selected.label : undefined}>{localizeOptions
+            ? selected.label
+            : <span data-no-localize title={selected.label}>{selected.label}</span>}</span>
             : <span key="all-value" className="finops-scope-filter-value">全部</span>}
-        </> : <span key={selected && !localizeOptions ? "business-value" : "localized-value"} data-no-localize={selected && !localizeOptions || undefined} title={selected?.label}>{selected?.label ?? label}</span>}
+        </> : <span>{selected && !localizeOptions ? <span data-no-localize title={selected.label}>{selected.label}</span> : selected?.label ?? label}</span>}
         {(showLabel || showChevron) && <ChevronDown size={14} aria-hidden="true" />}
       </Button>} />
       <DropdownMenuContent align="start" className="finops-filter-menu-options">
@@ -53,7 +55,8 @@ export function FilterMenuField({
           onValueChange={next => onChange(next === ALL_OPTION ? undefined : next)}>
           {allowAll && <DropdownMenuRadioItem value={ALL_OPTION}><Icon size={16} aria-hidden="true" />全部</DropdownMenuRadioItem>}
           {options.map(option => <DropdownMenuRadioItem key={option.value} value={option.value}>
-            <Icon size={16} aria-hidden="true" /><span data-no-localize={!localizeOptions || undefined} title={option.label}>{option.label}</span>
+            <Icon size={16} aria-hidden="true" /><span title={localizeOptions ? option.label : undefined}>{localizeOptions
+              ? option.label : <span data-no-localize title={option.label}>{option.label}</span>}</span>
           </DropdownMenuRadioItem>)}
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
@@ -82,8 +85,10 @@ export function MultiSelectFilterField({
         data-active={(active ?? value.length > 0) || undefined}>
         <Icon size={14} aria-hidden="true" />
         <span className="finops-scope-filter-label">{label}</span>
-        <span key={!translateValues && selected.length > 0 ? "business-values" : "localized-values"} className="finops-scope-filter-value" title={text} data-no-localize={!translateValues && selected.length > 0 || undefined}>
-          {selected.length > 1 ? `${selected[0].label} +${selected.length - 1}` : text}
+        <span className="finops-scope-filter-value" title={translateValues ? text : undefined}>
+          {selected.length > 0 ? <>{translateValues ? selected[0].label
+            : <span data-no-localize title={text}>{selected[0].label}</span>}
+            {selected.length > 1 && ` +${selected.length - 1}`}</> : "全部"}
         </span>
         <ChevronDown size={14} aria-hidden="true" />
       </Button>} />
@@ -91,11 +96,12 @@ export function MultiSelectFilterField({
         <DropdownMenuGroup><DropdownMenuLabel>{label}</DropdownMenuLabel>
           {items.map(option => <DropdownMenuCheckboxItem key={option.value}
             checked={option.value === ALL_OPTION ? value.length === 0 : value.includes(option.value)}
-            closeOnClick={false} title={option.label}
-            data-no-localize={!translateValues && option.value !== ALL_OPTION || undefined}
+            closeOnClick={false}
             onCheckedChange={checked => onChange(option.value === ALL_OPTION ? []
               : usageSelection(checked ? [...value, option.value] : value.filter(item => item !== option.value)))}>
-            <Icon size={16} aria-hidden="true" />{option.label}
+            <Icon size={16} aria-hidden="true" /><span title={translateValues || option.value === ALL_OPTION ? option.label : undefined}>
+              {translateValues || option.value === ALL_OPTION ? option.label : <span data-no-localize title={option.label}>{option.label}</span>}
+            </span>
           </DropdownMenuCheckboxItem>)}
         </DropdownMenuGroup>
       </DropdownMenuContent>

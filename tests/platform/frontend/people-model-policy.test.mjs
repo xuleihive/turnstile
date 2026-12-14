@@ -276,7 +276,7 @@ function harness(initial = peopleResponse(), { seed = true } = {}) {
       assert.equal(control.props.disabled, false)
       control.props.onClick()
     },
-    model: checked => find(node => node.type === "Checkbox" && node.props["aria-label"] === "选择模型：Alpha").props.onCheckedChange(checked),
+    model: checked => find(node => node.type === "Checkbox" && node.props["aria-labelledby"]?.includes("-select-model-a")).props.onCheckedChange(checked),
     submit: async () => { find(node => node.type === "form").props.onSubmit({ preventDefault() {} }); await tick() },
     settle: async result => { write.resolve(result); await mutations.at(-1); await tick() },
     reject: async error => { write.reject(error); await assert.rejects(mutations.at(-1), failure => failure === error); await tick() },

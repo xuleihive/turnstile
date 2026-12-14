@@ -89,6 +89,16 @@ async function englishCatalog() {
 }
 const translate = await englishCatalog()
 const { startPhraseConversion } = await load("locales/provider.tsx", ["startPhraseConversion"])
+let messageTemplate
+const messages = await load("components/business-name-text.tsx", [], {
+  react: { ...require("react"), ...hooks, useState: () => [{
+    source: messageTemplate, locale: "en", text: translate(messageTemplate),
+  }, () => {}] },
+})
+function BusinessNameText(props) {
+  messageTemplate = props.children
+  return messages.BusinessNameText(props)
+}
 const shared = await load("data-sources/apim/pages/dashboard-shared.tsx")
 const filters = await load("components/finops/filter-menu-field.tsx")
 const applications = await load("pages/applications-page.tsx", [
@@ -174,7 +184,8 @@ async function inEnglish(tree, names, fixed = [], previous) {
   for (const label of fixed) {
     assert.notEqual(translate(label), label)
     assert.ok(body.textContent.includes(translate(label)), `Fixed copy did not translate: ${label}`)
-    for (const [node, original] of texts.filter(([, value]) => value.includes(label))) {
+    for (const [node, original] of texts.filter(([, value]) => value.includes(label)
+      && !names.some(name => value.includes(name)))) {
       assert.ok(node.data.includes(translate(label)), `Fixed copy stayed local: ${original} became ${node.data}`)
     }
   }
@@ -212,7 +223,7 @@ async function fragment(path, matches, values, globals = {}) {
   const exports = {}
   try {
     runInNewContext((await bundle.generate({ format: "cjs" })).output[0].code, {
-      exports, require, ...imports, ...globals,
+      exports, require, ...imports, BusinessNameText, BUSINESS_NAME_TOKEN: messages.BUSINESS_NAME_TOKEN, ...globals,
     })
   } finally { await bundle.close() }
   return exports.Fragment(values)
@@ -299,24 +310,8 @@ test("English filters clear business selections without retaining ignored-node m
       value: "one", options: [{ value: "one", label: names[0] }], onChange() {} }
     const selected = filters.FilterMenuField(props)
     const cleared = filters.FilterMenuField({ ...props, value: undefined })
-    const elements = value => Array.isArray(value) ? value.flatMap(elements)
-      : value && typeof value === "object" ? [value, ...elements(value.props?.render), ...elements(value.props?.children)] : []
-    const selectedValue = elements(selected).find(node => node.type === "span" && node.props.title === names[0])
-    const clearedValue = elements(cleared).find(node => node.type === "span"
-      && node.props.children === (showLabel ? "全部" : "部门"))
-    assert.ok(selectedValue && clearedValue)
     const body = await inEnglish(selected, [names[0]])
-    if (selectedValue.key !== clearedValue.key || selectedValue.type !== clearedValue.type) {
-      await inEnglish(cleared, [], [showLabel ? "全部" : "部门"])
-      continue
-    }
-    const reused = body.querySelectorAll("span").find(node => node.getAttribute("title") === names[0])
-    reused.attributes.delete("data-no-localize")
-    reused.attributes.delete("title")
-    reused.childNodes = [{ nodeType: 3, data: showLabel ? "全部" : "部门", parentElement: reused, childNodes: [],
-      get textContent() { return this.data } }]
-    await startPhraseConversion(body, () => false, "en", async () => ({ translate }))
-    assert.equal(reused.textContent, translate(showLabel ? "全部" : "部门"))
+    await inEnglish(cleared, [], [showLabel ? "全部" : "部门"], body)
   }
 })
 
@@ -639,4 +634,392 @@ test("Native client subscription and gateway select titles preserve raw business
       setSubscription() {}, setAcknowledged() {}, setNotice() {}, setError() {}, setKeyKind() {},
     })
   await inEnglish(tree, names, ["应用订阅", "平台网关", "主密钥"])
+})
+
+const expandedName = "模型发布人员应用团队组织预算（复核）"
+
+test("Router action menus and mobile drawer descriptions preserve the router name", async () => {
+  const row = await fragment("pages/model-router-page.tsx",
+    code => code.startsWith('<div className={`router-list-row'), {
+      router: { id: "router", name: expandedName, status: "draft", updated_at: "2026-12-14", version: 0 },
+      selectedId: "", labelId: "router-list", busy: false, dirty: false, canManage: false, readOnly: false,
+      onSelect() {}, onRename() {}, onDuplicate() {}, onAccess() {}, onDisable() {}, onDelete() {},
+    }, { STATUS_LABELS: { draft: "草稿" }, relativeUpdatedAt: () => "" })
+  assertAccessible(await inEnglish(row, [expandedName], ["草稿"]), expandedName, "操作")
+  await inEnglish(await fragment("pages/model-router-page.tsx",
+    code => code.startsWith('<DialogDescription className="sr-only">') && code.includes("selectedRouter"),
+    { selectedRouter: { name: expandedName } }), [expandedName])
+})
+
+test("Router canvas drawer and configuration branches preserve entered node labels", async () => {
+  await inEnglish(await fragment("components/model-router/router-canvas.tsx",
+    code => code.startsWith('<DialogDescription className="sr-only">') && code.includes("selectedNodeId"), {
+      definition: { nodes: [{ id: "node", label: expandedName }] }, selectedNodeId: "node", routerName: "router",
+    }), [expandedName])
+  await inEnglish(await fragment("components/model-router/router-config-form.tsx",
+    code => code.startsWith('<div className="router-condition-heading"'),
+    { node: { label: expandedName }, routes: [] }), [expandedName], ["未连接分支"])
+  await inEnglish(await fragment("components/model-router/router-config-form.tsx",
+    code => code.startsWith('<div className="router-branch-context"'), {
+      activeBranch: { candidate: { label: expandedName }, condition: { label: expandedName }, routeLabel: expandedName },
+    }), [expandedName])
+})
+
+test("Rule switch and edit controls use a raw rule identity and English action labels", async () => {
+  const row = await fragment("data-sources/apim/pages/anomaly-rule-management.tsx",
+    code => code.startsWith('<div className="anomaly-rule-row"'), {
+      rule: { id: "rule", name: expandedName, enabled: true, scope_type: "global", severity: "warning" },
+      labelId: "rule", busy: false, canManage: true, entities: {}, models: [], save: {}, remove: {}, setEditing() {},
+    }, { metricLabels: {}, sampleLabel: () => "", conditionLabel: () => "", scopeLabels: { global: "全部范围" },
+      scopeName: () => "全部范围" })
+  const body = await inEnglish(row, [expandedName], ["全部范围"])
+  assertAccessible(body, expandedName, "停用")
+  assertAccessible(body, expandedName, "编辑")
+})
+
+test("Governance rule titles stay raw in signal rows, descriptions, and missing-rule fallbacks", async () => {
+  const item = { id: "rule", title: expandedName, description: "", severity: "warning",
+    dimension_name: "scope", actual_value: 1, threshold_value: 2, detected_at: "2026-12-14" }
+  await inEnglish(await fragment("data-sources/apim/pages/dashboard-page.tsx",
+    code => code.startsWith('<button type="button" className="governance-signal-row"'),
+    { item, onSelect() {}, labelId: "signal", timezone: "UTC" },
+    { getIntlLocale: () => "en-US", formatUsageTimestamp: () => "" }), [expandedName])
+  await inEnglish(await fragment("data-sources/apim/pages/dashboard-page.tsx",
+    (code, node) => node.openingElement.name.name === "DialogDescription" && code.includes("signal.title"),
+    { signal: { title: expandedName } }), [expandedName])
+  await inEnglish(await fragment("data-sources/apim/pages/dashboard-page.tsx",
+    code => code.startsWith("<div><dt>触发规则</dt>"),
+    { signal: { title: expandedName }, rule: undefined }), [expandedName], ["触发规则"])
+})
+
+test("Model connection names and gateway diagnostic controls preserve raw titles and accessible names", async () => {
+  await inEnglish(await fragment("pages/model-management-page.tsx",
+    code => code.startsWith('<div className="model-runtime-cell model-runtime-identity"'), {
+      model: { runtime_name: expandedName, provider_name: expandedName }, runtime: undefined, runtimeVendor: null,
+    }), [expandedName])
+  const row = await fragment("pages/model-management-page.tsx",
+    code => code.startsWith('<article className="model-list-row connection-list-row connection-gateway-child-row"'), {
+      runtime: { id: "runtime" }, gateway: { id: "gateway", name: expandedName, nativeId: "edge", kind: "self_hosted" },
+      apimName: "apim", labelId: "diagnostic", state: "unchecked", diagnosticMatches: false,
+      disabled: false, checking: false, modelCount: 1, canManage: true, onCheck() {},
+    }, { RuntimeHealth: "span" })
+  assertAccessible(await inEnglish(row, [expandedName]), expandedName, "诊断")
+})
+
+test("Gateway console options and selected model and runtime names stay raw while default labels translate", async () => {
+  for (const [label, values] of [
+    ["运行时", { runtimeId: "runtime", selectedRuntime: { name: expandedName, is_default: true },
+      registry: { runtimes: [{ id: "runtime", name: expandedName, is_default: true, enabled: true }] }, updateRuntime() {} }],
+    ["模型", { selectedModel: { id: "model", display_name: expandedName },
+      availableModels: [{ id: "model", display_name: expandedName }], setModelId() {} }],
+  ]) {
+    await inEnglish(await fragment("pages/model-management-page.tsx",
+      code => code.startsWith('<div className="gateway-select-field"') && code.startsWith(`<div className="gateway-select-field"><span>${label}</span>`),
+      values), [expandedName], [label])
+  }
+})
+
+test("Connection dialog gateway names are protected in selected and option labels", async () => {
+  await inEnglish(await fragment("components/model-management/connection-dialog.tsx",
+    code => code.startsWith("<Select value={gatewayId}"), {
+      gatewayId: "gateway", gateway: { id: "gateway", name: expandedName, implementation: "apim" },
+      gateways: [{ id: "gateway", name: expandedName, implementation: "apim" }],
+      busy: false, editing: false, setGatewayId() {}, setFormError() {},
+    }, { gatewayBrandFromIdentity: () => "apim" }), [expandedName])
+})
+
+test("Infrastructure rows and target selectors preserve APIM and gateway identities", async () => {
+  const entry = { deployment: { id: "gateway", display_name: expandedName, native_gateway_id: "edge",
+    hosting_mode: "other", kind: "self_hosted", endpoint_url: "https://gateway", location: "region" },
+    target: { target: { service_name: expandedName, service_location: "region", api_id: "api" } } }
+  await inEnglish(await fragment("components/model-management/apim-gateway-workspace.tsx",
+    code => code.startsWith('<article className="model-list-row connection-list-row infrastructure-resource-row gateway apim-gateway-child-row"'), {
+      entry, labelId: "infrastructure", managed: false, connected: false, publishedModels: [], location: "region",
+      busy: false, lifecycleAvailable: false, validating: false,
+      onValidate() {}, onEdit() {}, onChange() {}, onRemove() {},
+    }, { GatewayDeploymentMetadata: "span", GatewayReadiness: "span", InfrastructureActions: "span",
+      publishedModelSummary: () => "", ApimLogo: "svg" }), [expandedName], ["尚未发布模型"])
+  const targets = await load("components/model-management/apim-gateway-workspace.tsx", ["TargetSelect"])
+  await inEnglish(targets.TargetSelect({ targets: [{ target: { gateway_profile_id: "target", service_name: expandedName } }],
+    value: "target", onChange() {} }), [expandedName], ["APIM 实例"])
+})
+
+test("Runtime diagnostics and application quickstarts display raw model and gateway selections", async () => {
+  await inEnglish(await fragment("components/model-management/runtime-diagnostic-dialog.tsx",
+    code => code.startsWith("<SelectTrigger aria-labelledby={targetLabelId}"), {
+      targetLabelId: "target", option: { model_name: expandedName, gateway_name: expandedName },
+    }), [expandedName])
+  await inEnglish(await fragment("components/finops/application-client-quickstart.tsx",
+    code => code.startsWith('<label><span>模型</span>'), {
+      selectedModel: { id: "model", display_name: expandedName, model_key: "model-key" },
+      modelOptions: [{ value: "model", label: `${expandedName} · model-key` }], setSelectedModelId() {},
+    }), [expandedName], ["模型"])
+})
+
+test("Budget model choices expose the raw model name and a translated selection action", async () => {
+  const tree = await fragment("data-sources/apim/pages/budget-page.tsx",
+    code => code.startsWith('<div className="people-model-option"'), {
+      model: { id: "model", display_name: expandedName, provider_name: "provider", model_key: "key" },
+      labelId: "budget-model", selectedIds: new Set(), toggleModel() {},
+    })
+  assertAccessible(await inEnglish(tree, [expandedName]), expandedName, "选择模型")
+})
+
+test("Release group accessible identities preserve raw gateway names", async () => {
+  await inEnglish(await fragment("pages/gateway-releases-page.tsx",
+    code => code.startsWith('<section className="gateway-release-group"'), {
+      group: { gatewayId: "gateway", gatewayName: expandedName, releases: [] }, labelId: "release",
+      contentId: "group-content", closeOnSelect: false, collapsed: true, toggleGatewayGroup() {},
+    }), [expandedName])
+})
+
+test("Copilot team descriptions and chart categories preserve user-entered names", async () => {
+  await inEnglish(await fragment("data-sources/github-copilot/pages/governance-page.tsx",
+    (code, node) => node.openingElement.name.name === "p" && code.includes("team.description"),
+    { team: { description: expandedName } }), [expandedName])
+  const copilot = await load("data-sources/github-copilot/pages/dashboard-page.tsx", ["ChartTooltip"])
+  await inEnglish(copilot.ChartTooltip({ active: true, label: expandedName,
+    payload: [{ name: "已使用", value: 1 }] }), [expandedName], ["已使用"])
+})
+
+test("Connection filter titles keep business names while multi-selection counts remain English", async () => {
+  const tree = await fragment("components/model-management/model-inventory-filter-menu.tsx",
+    code => code.startsWith('<DropdownMenuSubTrigger className="model-filter-option"'), {
+      option: { value: "apim", label: expandedName }, filters: { apim: [] },
+    })
+  await inEnglish(tree, [expandedName])
+})
+
+test("Destructive model, connection, gateway and router messages translate fixed templates before inserting names", async () => {
+  for (const [path, identity, values] of [
+    ["pages/model-management-page.tsx", "model.display_name", { model: { display_name: expandedName } }],
+    ["pages/model-management-page.tsx", "runtime.name", { runtime: { name: expandedName } }],
+    ["pages/model-management-page.tsx", "gateway.name", { gateway: { name: expandedName } }],
+    ["pages/model-router-page.tsx", "deleteTarget.name", { deleteTarget: { name: expandedName } }],
+    ["pages/model-router-page.tsx", "disableTarget.name", { disableTarget: { name: expandedName } }],
+  ]) {
+    const body = await inEnglish(await fragment(path,
+      (code, node) => node.openingElement.name.name === "AlertDialogDescription" && code.includes(identity),
+      values), [expandedName])
+    assert.doesNotMatch(body.textContent.replaceAll(expandedName, ""), /[\u4e00-\u9fff]/)
+    assert.match(body.textContent, /Delete|Disable/)
+  }
+})
+
+test("Business-name messages translate only the fixed template through the locale API", async () => {
+  let state = null
+  const effects = [], requests = []
+  const actual = await load("components/business-name-text.tsx", [], {
+    react: { ...require("react"), useState: () => [state, value => { state = value }],
+      useEffect: effect => effects.push(effect) },
+    "../locales/index": { useLocale: () => ({ locale: "en" }), translateForLocale: async value => {
+      requests.push(value)
+      return translate(value)
+    } },
+  })
+  const template = `将从 Turnstile 删除“${actual.BUSINESS_NAME_TOKEN}”。历史用量和上游模型会保留。`
+  actual.BusinessNameText({ name: expandedName, children: template })
+  effects[0]()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(requests, [template])
+  const body = await inEnglish(actual.BusinessNameText({ name: expandedName, children: template }), [expandedName])
+  assert.doesNotMatch(body.textContent.replaceAll(expandedName, ""), /[\u4e00-\u9fff]/)
+})
+
+test("Strategy weight inputs bind the raw model identity to a translated weight label", async () => {
+  const tree = await fragment("components/model-router/strategy-model-editor.tsx",
+    code => code.startsWith('<div className="router-strategy-model-row"'), {
+      config: { model_id: "model", weight: 20 }, model: { display_name: expandedName, provider_name: "provider", status: "available" },
+      labelId: "strategy", index: 0, orderedMode: false, weightedMode: true, modelBasedMode: false,
+      constraintsExpanded: false, configs: [{}], updateConfig() {}, moveConfig() {}, setExpandedModelId() {},
+    }, { routerModelStatusLabel: () => "可用" })
+  assertAccessible(await inEnglish(tree, [expandedName], ["权重"]), expandedName, "权重")
+})
+
+test("Deployment pool weights and accessible list labels preserve runtime and deployment names", async () => {
+  const tree = await fragment("components/model-management/deployment-resilience-editor.tsx",
+    code => code.startsWith('<div className="router-resilience-runtime"'), {
+      deployment: { model_id: "model", deployment_name: expandedName, runtime_name: expandedName },
+      labelId: "pool", model: { display_name: expandedName }, shownSelected: true, primary: false,
+      canManage: true, busy: false, selected: true, candidates: { isPending: false }, verifiedIds: new Set(["model"]),
+      draft: { members: [] }, hasEffectivePool: true, hasPendingPool: false, member: { priority: 0, weight: 20 },
+      mode: "weighted", trafficShare: 20, connectionBrand: "generic", connectionName: expandedName,
+      membershipState: "已生效", role: "成员", unavailable: false, toggleDeployment() {}, changeWeight() {},
+    })
+  assertAccessible(await inEnglish(tree, [expandedName], ["权重"]), expandedName, "权重")
+})
+
+test("Provisioning rows preserve gateway names in accessible group labels without freezing task placeholders", async () => {
+  const tree = await fragment("components/model-management/self-hosted-gateway-dialog.tsx",
+    code => code.startsWith('<section className="connection-provider-group gateway-provision-item"'), {
+      details: { name: expandedName, nativeId: "edge" }, operation: { id: "operation", status: "running" },
+      target: { target: { service_name: "service", api_id: "api" } }, busy: false, canManage: false,
+      runtime: null, blocked: false, failed: false, onRetry() {},
+      status: "正在创建网关", steps: [], retry: {},
+    }, { GatewayProvisionStatus: "span", GatewayProvisionActions: "span" })
+  await inEnglish(tree, [expandedName])
+})
+
+test("Connection detail facts isolate the raw connection identity from unavailable fixed copy", async () => {
+  const tree = selectedConnection => fragment("components/model-management/model-inventory-graph.tsx",
+    code => code.startsWith("<div><dt>Connection</dt>"), {
+      selectedConnection,
+    })
+  const before = await inEnglish(await tree({ runtime: {}, name: expandedName }), [expandedName])
+  await inEnglish(await tree({ runtime: null, name: "连接未记录" }), [], ["连接未记录"], before)
+})
+
+test("Generic filter options keep fixed labels localizable when business labels are replaced", async () => {
+  const props = { label: "部门", icon: "svg", value: "one", onChange() {}, showLabel: true }
+  const before = await inEnglish(filters.FilterMenuField({ ...props, localizeOptions: false,
+    options: [{ value: "one", label: expandedName }] }), [expandedName])
+  await inEnglish(filters.FilterMenuField({ ...props, localizeOptions: true,
+    options: [{ value: "one", label: "已启用" }] }), [], ["已启用"], before)
+})
+
+test("Application APIM category cards separate gateway names from the fixed All category", async () => {
+  const tree = card => fragment("pages/applications-page.tsx",
+    code => code.startsWith('<span className="subscriptions-category-copy"'), {
+      card, applications: { isLoading: false },
+    })
+  const before = await inEnglish(await tree({ id: "gateway", name: expandedName, items: [] }), [expandedName])
+  await inEnglish(await tree({ id: null, name: "全部", items: [] }), [], ["全部"], before)
+})
+
+test("APIM instance group identities reference their original service names", async () => {
+  const tree = await fragment("components/model-management/apim-gateway-workspace.tsx",
+    code => code.startsWith('<section className="connection-provider-group apim-target-group"'), {
+      labelId: "apim-table", targetId: "target", displayName: expandedName, resourceLabel: expandedName,
+      item: { target: { service_name: expandedName, capabilities: {} } }, profiles: [], entries: [],
+      expanded: false, childrenId: "children", busy: false, inventorySyncAvailable: false,
+      lifecycleAvailable: false, gatewayAttachmentAvailable: false, syncingId: null,
+    }, { publishedModelSummary: () => "尚未发布模型", connectionLabel: () => "未连接",
+      ResourceReadiness: "span", InfrastructureActions: "span" })
+  const body = await inEnglish(tree, [expandedName], ["尚未发布模型"])
+  assertAccessible(body, expandedName, "")
+})
+
+test("Self-hosted model tooltips isolate names from fixed summary and menu actions", async () => {
+  const entry = { target: { target: { service_name: expandedName, resource_group: "rg", api_id: "api" } },
+    published_models_available: false }
+  await inEnglish(await fragment("components/model-management/apim-gateway-workspace.tsx",
+    code => code.startsWith('<div className="model-runtime-cell" role="cell">')
+      && code.includes("published_models_available"), {
+      entry, publishedModels: [{ display_name: expandedName }],
+    }), [expandedName], ["模型关系需升级 API"])
+  const actions = await load("components/model-management/apim-gateway-workspace.tsx", ["InfrastructureActions"], {
+    "../../providers/auth-provider": { useAuth: () => ({ user: { role: "owner" } }) },
+  })
+  const body = await inEnglish(actions.InfrastructureActions({ name: expandedName, checkLabel: "验证连接",
+    removeLabel: "删除", busy: false, checking: false, checkDisabled: false, removeDisabled: false,
+    onCheck() {}, onRemove() {},
+  }), [expandedName], ["验证连接", "更多操作"])
+  assertAccessible(body, expandedName, "更多操作")
+})
+
+test("Budget delegation and joint-ledger gateway selectors preserve raw selected names and prompts", async () => {
+  const values = { readinessGateway: "gateway", readinessOptions: [{ value: "gateway", label: expandedName }],
+    selectedReadinessGateway: { value: "gateway", label: expandedName },
+    readinessMutation: { isPending: false }, setReadinessGateway() {} }
+  const picker = await inEnglish(await fragment("pages/gateway-releases-page.tsx",
+    code => code.startsWith('<label className="registry-field gateway-budget-target"'), values), [expandedName])
+  assert.ok(picker.querySelectorAll("*").find(node => node.tag === "SelectValue").textContent.includes(expandedName))
+  await inEnglish(await fragment("pages/gateway-releases-page.tsx",
+    code => code.startsWith('<span className="gateway-budget-gateway"'), values), [expandedName])
+  const empty = await inEnglish(await fragment("pages/gateway-releases-page.tsx",
+    code => code.startsWith('<label className="registry-field gateway-budget-target"'),
+    { ...values, readinessGateway: "missing", selectedReadinessGateway: undefined }), [])
+  assert.equal(empty.querySelectorAll("*").find(node => node.tag === "SelectValue")
+    .getAttribute("placeholder"), translate("选择 Gateway"))
+})
+
+test("Published gateway cells leave kind labels English and APIM service tooltips original", async () => {
+  for (const kind of ["self_hosted", "managed"]) {
+    await inEnglish(await fragment("pages/model-management-page.tsx",
+      code => code.startsWith('<div className="model-target-cell" role="cell"') && code.includes("target.gateways.length"), {
+        target: { apimName: expandedName, serviceName: expandedName,
+          gateways: [{ id: "gateway", kind, nativeId: "edge", name: expandedName }] },
+        emptyLabel: "目标未记录", unrecordedModelCount: 0,
+      }), [expandedName], [kind === "managed" ? "托管网关" : "自托管"])
+  }
+})
+
+test("Router canvas edge labels preserve stored branch names", async () => {
+  const edges = await load("components/model-router/router-edge.tsx", [], {
+    "@xyflow/react": { BaseEdge: "svg", EdgeLabelRenderer: "span", getBezierPath: () => ["", 0, 0] },
+  })
+  await inEnglish(edges.RouterEdge({ id: "edge", label: expandedName }), [expandedName])
+})
+
+test("Trace Gantt model names stay raw while stage and rule summaries translate after state changes", async () => {
+  const span = { id: "attempt", stageLabel: "目标模型推理", detailLabel: "HTTP 200", modelLabel: expandedName,
+    tone: "selected", startMs: 0, durationMs: 1, sharePct: 100, leftPct: 0, widthPct: 100 }
+  const tree = value => fragment("data-sources/apim/pages/dashboard-page.tsx",
+    code => code.startsWith('<div className="trace-router-gantt-label"'), { span: value })
+  const before = await inEnglish(await tree(span), [expandedName], ["目标模型推理"])
+  await inEnglish(await tree({ ...span, tone: "rule", modelLabel: "复用首轮模型" }), [], ["复用首轮模型"], before)
+  const bar = await inEnglish(await fragment("data-sources/apim/pages/dashboard-page.tsx",
+    code => code.startsWith('<div\n                className="trace-router-gantt-bar"'),
+    { span }, { formatLatency: value => `${value} ms` }), [])
+  const title = bar.querySelectorAll("*").find(node => node.getAttribute("className") === "trace-router-gantt-bar")
+    .getAttribute("title")
+  assert.ok(!title.includes(translate(expandedName)), `Raw name leaked into fixed timing title: ${title}`)
+})
+
+test("Trace conditions and probability names separate router and model data from fixed status copy", async () => {
+  const tree = nodeLabel => fragment("data-sources/apim/pages/dashboard-page.tsx",
+    code => code.startsWith('<div className="trace-condition-eval-main"'), {
+      nodeLabel, fieldName: "模型", evaluation: { field: "model", operator: "equals" }, comparisonValue: null,
+    }, { conditionOperatorLabels: { equals: "等于" } })
+  const before = await inEnglish(await tree(expandedName), [expandedName], ["模型"])
+  const empty = await inEnglish(await tree(undefined), [], ["模型"], before)
+  assert.ok(empty.textContent.includes("Condition"))
+  await inEnglish(await fragment("data-sources/apim/pages/dashboard-page.tsx",
+    code => code.startsWith('<span className="trace-decision-prob-name"'),
+    { candidateName: expandedName, isWinner: true }), [expandedName], ["选中"])
+})
+
+test("APIM onboarding groups resolve their original names through protected labels", async () => {
+  const tree = await fragment("components/model-management/apim-onboarding-dialog.tsx",
+    code => code.startsWith('<section className="connection-provider-group apim-target-group apim-onboarding-row"'), {
+      name: expandedName, detailsId: "onboard", resourceLabel: expandedName,
+      details: { endpoint: "https://gateway", apiId: "api" }, operation: { status: "succeeded", worker_available: true },
+      expanded: true, failed: false, succeeded: true, activeStep: undefined, completed: new Set(),
+      status: "初始化完成", disclosureLabel: "收起初始化进度", available: true, retryingId: null, onRetry() {},
+    }, { steps: {} })
+  const body = await inEnglish(tree, [expandedName], ["计划调用地址"])
+  assertAccessible(body, expandedName, "")
+})
+
+test("Native backend-pool selections preserve both available and already-active model names", async () => {
+  for (const state of ["available", "active"]) {
+    const option = { model: { id: "model", display_name: expandedName, runtime_name: expandedName }, state }
+    const tree = await fragment("components/model-management/apim-native-route-create-dialog.tsx",
+      code => code.startsWith('<label className="registry-field apim-native-route-model-picker"'), {
+        selectedModelId: "model", selectedOption: option, selectedModel: state === "available" ? option.model : null,
+        modelItems: [{ value: "model", label: expandedName }], orderedOptions: [option], busy: false, setSelectedModelId() {},
+      }, { optionStatus: value => value.state === "active" ? "已添加" : null })
+    const body = await inEnglish(tree, [expandedName], ["模型"])
+    assert.ok(body.querySelectorAll("*").find(node => node.tag === "SelectValue").textContent.includes(expandedName))
+  }
+})
+
+test("PR35 multiselect names stay raw while All and fixed option labels remain localizable", async () => {
+  const props = { label: "模型", icon: "svg", value: ["one", "two"], onChange() {},
+    options: [{ value: "one", label: expandedName }, { value: "two", label: names[1] }] }
+  const before = await inEnglish(filters.MultiSelectFilterField(props), [expandedName, names[1]], ["全部"])
+  await inEnglish(filters.MultiSelectFilterField({ ...props, value: [] }), [], ["全部"], before)
+  await inEnglish(filters.MultiSelectFilterField({ ...props, translateValues: true,
+    options: [{ value: "one", label: "已启用" }, { value: "two", label: "已归档" }] }),
+  [], ["已启用", "已归档"], before)
+})
+
+test("PR35 missing team objects preserve the English fallback without changing the selected id", async () => {
+  const tree = present => fragment("data-sources/apim/pages/budget-page.tsx",
+    code => code.startsWith('<SelectTrigger aria-label="人员预算团队"'), {
+      teamId: "team", teams: present ? [{ id: "team", name: expandedName }] : [],
+      selectedTeam: present ? { name: expandedName } : undefined,
+    })
+  const before = await inEnglish(await tree(true), [expandedName])
+  await inEnglish(await tree(false), [], ["全部团队"], before)
 })

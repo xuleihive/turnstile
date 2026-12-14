@@ -6,6 +6,7 @@ import {
   useState,
 } from "react"
 import { createPortal } from "react-dom"
+import { BusinessNameText, BUSINESS_NAME_TOKEN } from "../components/business-name-text"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   AlertCircle,
@@ -627,6 +628,7 @@ function RouterListPane({
     published: routers.filter((router) => router.status === "published").length,
     disabled: routers.filter((router) => router.status === "disabled").length,
   }
+  const labelId = useId()
   const matches = routers.filter((router) => {
     const searchMatch = `${router.name} ${router.description}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())
     return searchMatch && (filter === "all" || router.status === filter)
@@ -645,10 +647,10 @@ function RouterListPane({
       {matches.map((router) => <div className={`router-list-row ${router.id === selectedId ? "active" : ""}`} key={router.id}>
         <button type="button" className="router-list-main" onClick={() => onSelect(router.id)}>
           <span className="router-list-icon"><GitBranch size={15} /><i data-status={router.status} /></span>
-          <span className="router-list-copy"><b data-no-localize>{router.name}</b><small><span>{STATUS_LABELS[router.status]}</span>{router.version > 0 && <> · v{router.version}</>}{router.status === "published" && router.has_unpublished_changes && <> · <span>未发布</span></>} · <span data-no-localize>{relativeUpdatedAt(router.updated_at)}</span></small></span>
+          <span className="router-list-copy"><b id={`${labelId}-name-${router.id}`} data-no-localize>{router.name}</b><small><span>{STATUS_LABELS[router.status]}</span>{router.version > 0 && <> · v{router.version}</>}{router.status === "published" && router.has_unpublished_changes && <> · <span>未发布</span></>} · <span data-no-localize>{relativeUpdatedAt(router.updated_at)}</span></small></span>
         </button>
         {!readOnly && <DropdownMenu>
-          <DropdownMenuTrigger render={<Button type="button" variant="ghost" size="icon-sm" className="router-list-menu" aria-label={`${router.name} 操作`} title="更多操作" disabled={busy} />}><MoreHorizontal size={15} /></DropdownMenuTrigger>
+          <DropdownMenuTrigger render={<Button type="button" variant="ghost" size="icon-sm" className="router-list-menu" aria-labelledby={`${labelId}-name-${router.id} ${labelId}-action-${router.id}`} title="更多操作" disabled={busy} />}><MoreHorizontal size={15} /><span id={`${labelId}-action-${router.id}`} className="sr-only">操作</span></DropdownMenuTrigger>
           <DropdownMenuContent className="router-list-menu-content" align="end" side="right">
             <DropdownMenuItem onClick={() => onRename(router)}><Pencil size={14} />编辑基础信息</DropdownMenuItem>
             <DropdownMenuItem disabled={dirty && router.id === selectedId} onClick={() => onDuplicate(router)}><Copy size={14} />复制</DropdownMenuItem>
@@ -1004,7 +1006,7 @@ export function ModelRouterPage({
 
     {isMobile && <Dialog open={routerDrawerOpen} onOpenChange={onRouterDrawerOpenChange}>
       <DialogContent className="apim-native-route-drawer model-router-drawer" finalFocus={false}>
-        <DialogHeader className="apim-native-route-drawer-header"><DialogTitle>模型路由器</DialogTitle><DialogDescription className="sr-only">{selectedRouter?.name ?? "模型路由器"}</DialogDescription><DialogClose render={<Button type="button" variant="ghost" size="icon-sm" className="apim-native-route-drawer-close" />}><X size={16} /><span className="sr-only">关闭</span></DialogClose></DialogHeader>
+        <DialogHeader className="apim-native-route-drawer-header"><DialogTitle>模型路由器</DialogTitle><DialogDescription className="sr-only">{selectedRouter ? <span data-no-localize>{selectedRouter.name}</span> : "模型路由器"}</DialogDescription><DialogClose render={<Button type="button" variant="ghost" size="icon-sm" className="apim-native-route-drawer-close" />}><X size={16} /><span className="sr-only">关闭</span></DialogClose></DialogHeader>
         {routerList}
       </DialogContent>
     </Dialog>}
@@ -1018,10 +1020,10 @@ export function ModelRouterPage({
       }
     }} />}
     <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(open) => { if (!open && !remove.isPending) setDeleteTarget(null) }}>
-      <AlertDialogContent className="model-delete-dialog router-confirm-dialog" data-tone="destructive"><div className="model-delete-body"><AlertDialogHeader><AlertDialogTitle>删除模型路由器</AlertDialogTitle><AlertDialogDescription>{deleteTarget ? `将删除“${deleteTarget.name}”及其当前草稿，并从路由器列表中移除。已发布版本记录会保留用于审计。` : ""}</AlertDialogDescription></AlertDialogHeader></div><AlertDialogFooter className="model-delete-footer"><AlertDialogCancel disabled={remove.isPending}>取消</AlertDialogCancel><AlertDialogAction variant="destructive" disabled={remove.isPending} onClick={() => deleteTarget && remove.mutate(deleteTarget.id)}>{remove.isPending ? "正在删除" : "删除路由器"}</AlertDialogAction></AlertDialogFooter></AlertDialogContent>
+      <AlertDialogContent className="model-delete-dialog router-confirm-dialog" data-tone="destructive"><div className="model-delete-body"><AlertDialogHeader><AlertDialogTitle>删除模型路由器</AlertDialogTitle><AlertDialogDescription>{deleteTarget && <BusinessNameText name={deleteTarget.name}>{`将删除“${BUSINESS_NAME_TOKEN}”及其当前草稿，并从路由器列表中移除。已发布版本记录会保留用于审计。`}</BusinessNameText>}</AlertDialogDescription></AlertDialogHeader></div><AlertDialogFooter className="model-delete-footer"><AlertDialogCancel disabled={remove.isPending}>取消</AlertDialogCancel><AlertDialogAction variant="destructive" disabled={remove.isPending} onClick={() => deleteTarget && remove.mutate(deleteTarget.id)}>{remove.isPending ? "正在删除" : "删除路由器"}</AlertDialogAction></AlertDialogFooter></AlertDialogContent>
     </AlertDialog>
     <AlertDialog open={Boolean(disableTarget)} onOpenChange={(open) => { if (!open && !disable.isPending) setDisableTarget(null) }}>
-      <AlertDialogContent className="model-delete-dialog router-confirm-dialog" data-tone="neutral"><div className="model-delete-body"><AlertDialogHeader><AlertDialogTitle>停用模型路由器</AlertDialogTitle><AlertDialogDescription>{disableTarget ? `停用“${disableTarget.name}”后，其已发布版本将不再作为可用路由。草稿与版本记录会保留。` : ""}</AlertDialogDescription></AlertDialogHeader></div><AlertDialogFooter className="model-delete-footer"><AlertDialogCancel disabled={disable.isPending}>取消</AlertDialogCancel><AlertDialogAction disabled={disable.isPending} onClick={() => disableTarget && disable.mutate(disableTarget.id)}>停用</AlertDialogAction></AlertDialogFooter></AlertDialogContent>
+      <AlertDialogContent className="model-delete-dialog router-confirm-dialog" data-tone="neutral"><div className="model-delete-body"><AlertDialogHeader><AlertDialogTitle>停用模型路由器</AlertDialogTitle><AlertDialogDescription>{disableTarget && <BusinessNameText name={disableTarget.name}>{`停用“${BUSINESS_NAME_TOKEN}”后，其已发布版本将不再作为可用路由。草稿与版本记录会保留。`}</BusinessNameText>}</AlertDialogDescription></AlertDialogHeader></div><AlertDialogFooter className="model-delete-footer"><AlertDialogCancel disabled={disable.isPending}>取消</AlertDialogCancel><AlertDialogAction disabled={disable.isPending} onClick={() => disableTarget && disable.mutate(disableTarget.id)}>停用</AlertDialogAction></AlertDialogFooter></AlertDialogContent>
     </AlertDialog>
     <AlertDialog open={Boolean(pendingSelection)} onOpenChange={(open) => { if (!open) setPendingSelection(null) }}>
       <AlertDialogContent className="model-delete-dialog router-confirm-dialog" data-tone="destructive"><div className="model-delete-body"><AlertDialogHeader><AlertDialogTitle>放弃未保存的修改？</AlertDialogTitle><AlertDialogDescription>当前画布有尚未保存的更改。切换路由器将丢失这些更改。</AlertDialogDescription></AlertDialogHeader></div><AlertDialogFooter className="model-delete-footer"><AlertDialogCancel>继续编辑</AlertDialogCancel><AlertDialogAction variant="destructive" onClick={() => { if (!pendingSelection) return; setSelectedId(pendingSelection); writeRouterUrl(pendingSelection, true); setPendingSelection(null) }}>放弃并切换</AlertDialogAction></AlertDialogFooter></AlertDialogContent>

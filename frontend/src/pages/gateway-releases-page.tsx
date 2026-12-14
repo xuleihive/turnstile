@@ -478,6 +478,7 @@ export function GatewayReleasesPage({
   const readinessOptions = (readinessRegistry.data?.gateways ?? [])
     .filter(gateway => gateway.enabled && gateway.implementation === "apim")
     .map(gateway => ({value: gateway.id, label: gateway.name}))
+  const selectedReadinessGateway = readinessOptions.find(option => option.value === readinessGateway)
   const executionApplications = useQuery({
     ...finopsQueries.gatewayApplications(),
     enabled: executionOpen && user?.role === "owner",
@@ -640,10 +641,10 @@ export function GatewayReleasesPage({
       {releaseGroups.map((group) => {
         const collapsed = collapsedGatewayIds.has(group.gatewayId)
         const contentId = `gateway-release-group-${closeOnSelect ? "drawer" : "rail"}-${group.gatewayId}`
-        return <section className="gateway-release-group" aria-label={group.gatewayName} key={group.gatewayId}>
+        return <section className="gateway-release-group" aria-labelledby={`${contentId}-name`} key={group.gatewayId}>
           <button type="button" className="gateway-release-group-trigger" aria-expanded={!collapsed} aria-controls={contentId} onClick={() => toggleGatewayGroup(group.gatewayId)}>
             <ChevronRight className="gateway-release-group-caret" size={13} aria-hidden="true" />
-            <span title={group.gatewayName} data-no-localize>{group.gatewayName}</span>
+            <span id={`${contentId}-name`} title={group.gatewayName} data-no-localize>{group.gatewayName}</span>
             <i aria-hidden="true" />
             <small>{group.releases.length}</small>
           </button>
@@ -704,8 +705,8 @@ export function GatewayReleasesPage({
               readinessMutation.reset()
             }
           }}>
-            <SelectTrigger aria-label="Gateway" title={readinessOptions.find(option => option.value === readinessGateway)?.label}><SelectValue placeholder="选择 Gateway" /></SelectTrigger>
-            <SelectContent align="start" alignItemWithTrigger={false}>{readinessOptions.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
+            <SelectTrigger aria-label="Gateway"><SelectValue placeholder="选择 Gateway">{selectedReadinessGateway ? <span data-no-localize title={selectedReadinessGateway.label}>{selectedReadinessGateway.label}</span> : undefined}</SelectValue></SelectTrigger>
+            <SelectContent align="start" alignItemWithTrigger={false}>{readinessOptions.map(option => <SelectItem key={option.value} value={option.value}><span data-no-localize title={option.label}>{option.label}</span></SelectItem>)}</SelectContent>
           </Select>
         </label>
         {readinessRegistry.isLoading && <div className="gateway-budget-state" role="status"><RefreshCw className="spin" size={15} /><span>正在加载调用配置</span></div>}
@@ -742,7 +743,7 @@ export function GatewayReleasesPage({
       <DialogContent className="gateway-budget-dialog">
         <DialogHeader><DialogTitle>联合账本验证</DialogTitle><DialogDescription className="sr-only">候选双作用域账本</DialogDescription></DialogHeader>
         <div className="gateway-budget-fields">
-          <span className="gateway-budget-gateway">{readinessOptions.find(option => option.value === readinessGateway)?.label}</span>
+          <span className="gateway-budget-gateway" data-no-localize>{selectedReadinessGateway?.label}</span>
           <label className="registry-field"><span className="registry-field-label">Application</span>
             <Select value={executionApplication || null} items={applicationOptions} disabled={executionMutation.isPending || executionApplications.isLoading || !applicationOptions.length} onValueChange={value => {
               setExecutionApplication(value ?? "")

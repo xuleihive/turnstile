@@ -44,7 +44,7 @@ def test_model_router_is_an_apim_model_platform_workspace() -> None:
 def test_model_router_user_names_are_not_localized() -> None:
     page = (FRONTEND_SOURCE / "pages/model-router-page.tsx").read_text(encoding="utf-8")
 
-    assert '<b data-no-localize>{router.name}</b>' in page
+    assert '<b id={`${labelId}-name-${router.id}`} data-no-localize>{router.name}</b>' in page
     assert '<span data-no-localize>{value.name}</span>' in page
     assert '<DialogDescription data-no-localize>{router.name}</DialogDescription>' in page
     assert '<span data-no-localize>{router.name}</span> · 已发布' in page
@@ -326,7 +326,9 @@ def test_model_router_embeds_real_apim_deployment_resilience() -> None:
     assert "membersForMode" in resilience
     assert "changeWeight" in resilience
     assert (
-        'aria-label={`${deployment.runtime_name} ${deployment.deployment_name} 权重`}'
+        'aria-labelledby={`${labelId}-connection-${deployment.model_id} '
+        '${labelId}-deployment-${deployment.model_id} '
+        '${labelId}-weight-${deployment.model_id}`}'
     ) in resilience
     assert 'type="number" min="1" max="100"' in resilience
     assert "weightedIsDistinct" in resilience
@@ -766,7 +768,10 @@ def test_model_router_canvas_and_regular_mode_share_one_definition() -> None:
     )
     assert 'displayModels.find((model) => model.id === node.routing_model_id)' in form
     for source in (canvas, form):
-        assert 'routingModel?.display_name ?? "已不可用的模型"' in source
+        assert (
+            'routingModel ? <span data-no-localize>{routingModel.display_name}</span> '
+            ': "已不可用的模型"'
+        ) in source
         assert 'routerModelStatusLabel(routingModel.status)' in source
         assert 'routingModel.status !== "available"' in source
     assert "resolveRouterDisplayModels" in page
@@ -896,7 +901,7 @@ def test_model_router_canvas_and_regular_mode_share_one_definition() -> None:
     assert 'role="toolbar"' in canvas
     assert "ModelBrandLogo" in canvas
     assert "router-candidate-search" in canvas
-    assert "ariaLabel:" in canvas
+    assert 'domAttributes: { "aria-labelledby":' in canvas
     assert "turnstile_model_router_properties_width" in canvas
     assert "router-properties-handle" in canvas
     assert 'aria-label="候选模型池"' in form

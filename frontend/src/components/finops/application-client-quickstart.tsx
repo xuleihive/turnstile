@@ -162,8 +162,8 @@ export function ApplicationClientQuickstart({
     {ready ? <>
       <div className="application-quickstart-controls">
         <label><span>模型</span><Select value={selectedModel?.id ?? null} items={modelOptions} onValueChange={(value) => { if (value) setSelectedModelId(value) }}>
-          <SelectTrigger className="application-quickstart-model-select" aria-label="示例模型"><SelectValue /></SelectTrigger>
-          <SelectContent>{modelOptions.map((model) => <SelectItem key={model.value} value={model.value}>{model.label}</SelectItem>)}</SelectContent>
+          <SelectTrigger className="application-quickstart-model-select" aria-label="示例模型"><SelectValue>{selectedModel && <span data-no-localize title={selectedModel.display_name}>{selectedModel.display_name} · {selectedModel.model_key}</span>}</SelectValue></SelectTrigger>
+          <SelectContent>{modelOptions.map((model) => <SelectItem key={model.value} value={model.value}><span data-no-localize title={model.label}>{model.label}</span></SelectItem>)}</SelectContent>
         </Select></label>
         <label><span>接口</span><Select value={operation} items={operations.map((operation) => ({ value: operation.id, label: operation.label }))} onValueChange={(value) => { if (value) setSelectedOperation(value) }}>
           <SelectTrigger className="application-quickstart-model-select" aria-label="示例接口"><SelectValue /></SelectTrigger>
