@@ -1247,11 +1247,11 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
             ? <span key="all-providers" className="registry-option"><Database size={15} /><span>全部提供方</span></span>
             : (() => {
                 const provider = registry.providers.find((item) => item.id === providerFilter)
-                return provider ? <span key="provider-name" className="registry-option"><ProviderInventoryLogo provider={provider} runtimes={inventoryConnections} size={15} /><span data-no-localize title={providerInventoryName(provider, inventoryConnections)}>{providerInventoryName(provider, inventoryConnections)}</span></span> : null
+                return provider ? <span key="provider-name" className="registry-option"><ProviderInventoryLogo provider={provider} runtimes={inventoryConnections} size={15} />{providerInventoryName(provider, inventoryConnections)}</span> : null
               })()}</SelectValue></SelectTrigger>
           <SelectContent align="end">
             <SelectItem value="all"><span className="registry-option"><Database size={15} /><span>全部提供方</span></span></SelectItem>
-            {providers.map((provider) => <SelectItem key={provider.id} value={provider.id}><span className="registry-option"><ProviderInventoryLogo provider={provider} runtimes={inventoryConnections} size={15} /><span data-no-localize title={providerInventoryName(provider, inventoryConnections)}>{providerInventoryName(provider, inventoryConnections)}</span></span></SelectItem>)}
+            {providers.map((provider) => <SelectItem key={provider.id} value={provider.id}><span className="registry-option"><ProviderInventoryLogo provider={provider} runtimes={inventoryConnections} size={15} />{providerInventoryName(provider, inventoryConnections)}</span></SelectItem>)}
           </SelectContent>
         </Select>}
         <ExpandableSearch key={activeTab} value={search} onChange={setSearch} placeholder={`搜索${addLabel}...`} />
@@ -1298,7 +1298,7 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
           const collapsed = collapsedProviderIds.has(provider.id)
           return <section className="connection-provider-group" role="rowgroup" aria-labelledby={`provider-name-${provider.id}`} key={provider.id}>
             <button className="connection-provider-heading" type="button" aria-expanded={!collapsed} onClick={() => toggleProviderGroup(provider.id)}>
-              <span className="connection-provider-identity"><span className="model-list-icon" data-model-family={providerBrand(provider)}><ProviderInventoryLogo provider={provider} runtimes={providerConnections} /></span><span><b id={`provider-name-${provider.id}`} data-no-localize>{providerInventoryName(provider, providerConnections)}</b><small>{providerKindLabels[provider.provider_kind] ?? provider.provider_kind.replaceAll("_", " ")}</small></span></span>
+              <span className="connection-provider-identity"><span className="model-list-icon" data-model-family={providerBrand(provider)}><ProviderInventoryLogo provider={provider} runtimes={providerConnections} /></span><span><b id={`provider-name-${provider.id}`}>{providerInventoryName(provider, providerConnections)}</b><small>{providerKindLabels[provider.provider_kind] ?? provider.provider_kind.replaceAll("_", " ")}</small></span></span>
               <span className="connection-provider-summary"><b>{connectionCount} 个连接</b><small>{modelCount} 个模型</small></span>
               <span className="model-status-cell"><span className="machine-health"><CircleDashed size={13} />{provider.enabled ? "已启用" : "已停用"}</span></span>
               <span className="connection-provider-chevron"><ChevronRight size={15} /></span>
@@ -1467,7 +1467,10 @@ function providerInventoryVendor(
 
 function providerInventoryName(provider: ModelProvider, runtimes: ModelRuntime[]) {
   const vendor = providerInventoryVendor(provider, runtimes)
-  return vendor ? modelVendorLabel(vendor) : provider.name
+  const name = vendor ? modelVendorLabel(vendor) : provider.name
+  return vendor
+    ? <span key="vendor-label" title={name}>{name}</span>
+    : <span key="provider-name" data-no-localize title={name}>{name}</span>
 }
 
 function ProviderInventoryLogo({ provider, runtimes, size = 16 }: {
