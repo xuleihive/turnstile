@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react"
+import { useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react"
 import { Tabs as TabsPrimitive } from "@base-ui/react/tabs"
+import { Tooltip } from "@base-ui/react/tooltip"
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Building2, ChevronLeft, ChevronRight, Ellipsis, FolderTree, Link2, Mail, PanelLeft,
@@ -104,11 +105,18 @@ function MenuGroupTags({ groups, scopes = [] }: {
 }) {
   const admins = groups.filter((group) => group !== "user")
   return <div className="directory-permission-tags">
-    {(admins.length ? admins : ["user"] as MenuPermissionGroup[]).map((group) =>
-      <Badge key={group} variant="outline"
-        title={scopes.filter((scope) => `${scope.scope_kind}_admin` === group).map((scope) => scope.scope_name).join("、") || undefined}>
-        {menuPermissionGroupNames[group]}
-      </Badge>)}
+    {(admins.length ? admins : ["user"] as MenuPermissionGroup[]).map((group) => {
+      const scopeNames = scopes.filter((scope) => `${scope.scope_kind}_admin` === group)
+        .map((scope) => scope.scope_name).join("、")
+      return scopeNames ? <Tooltip.Provider key={group} delay={200} closeDelay={100}>
+        <Tooltip.Root>
+          <Tooltip.Trigger render={<Badge variant="outline" />}>{menuPermissionGroupNames[group]}</Tooltip.Trigger>
+          <Tooltip.Portal><Tooltip.Positioner side="top" sideOffset={6} className="field-help-positioner">
+            <Tooltip.Popup className="field-help-popup" data-no-localize title={scopeNames}>{scopeNames}</Tooltip.Popup>
+          </Tooltip.Positioner></Tooltip.Portal>
+        </Tooltip.Root>
+      </Tooltip.Provider> : <Badge key={group} variant="outline">{menuPermissionGroupNames[group]}</Badge>
+    })}
   </div>
 }
 
@@ -507,6 +515,7 @@ export function OrganizationManagementPage({
   const { user, refreshProfile } = useAuth()
   const { locale } = useLocale()
   const { timezone } = useTimezone()
+  const labelId = useId()
   const queryClient = useQueryClient()
   const [organizationId, setOrganizationId] = useState(() => new URLSearchParams(location.search).get("directory_org") ?? "")
   const [unitId, setUnitId] = useState(() => new URLSearchParams(location.search).get("directory_unit") ?? "")
@@ -692,11 +701,16 @@ export function OrganizationManagementPage({
               {!selectedUnit && capabilities.can_manage_connections && connections.data && (
                 connections.data.some((item) => item.organization_id === organization.id)
                   ? connections.data.filter((item) => item.organization_id === organization.id).map((item) =>
-                    <Badge key={item.id} className="directory-source-badge" variant="outline" title={item.name}>
+                    <Tooltip.Provider key={item.id} delay={200} closeDelay={100}><Tooltip.Root>
+                    <Tooltip.Trigger render={<Badge className="directory-source-badge" variant="outline" />}>
                       <img src={entraIdIcon} width={14} height={14} alt="" aria-hidden="true" /><span>Microsoft Entra ID</span>
                       <span>{!item.enabled ? "未启用" : item.validated_revision !== item.revision
                         ? "未验证" : item.last_success_at ? "已同步" : "尚未同步"}</span>
-                    </Badge>)
+                    </Tooltip.Trigger>
+                    <Tooltip.Portal><Tooltip.Positioner side="top" sideOffset={6} className="field-help-positioner">
+                      <Tooltip.Popup className="field-help-popup" data-no-localize title={item.name}>{item.name}</Tooltip.Popup>
+                    </Tooltip.Positioner></Tooltip.Portal>
+                    </Tooltip.Root></Tooltip.Provider>)
                   : <Badge variant="outline">未接入外部目录</Badge>
               )}
               {managedDirectoryStatus(selectedUnit?.status ?? organization.status) === "archived" &&
@@ -746,7 +760,7 @@ export function OrganizationManagementPage({
                     <th><span title="账号">账号</span></th><th><span title="来源">来源</span></th><th><span title="状态">状态</span></th><th><span title="操作">操作</span></th>
                   </tr></thead>
                   <tbody>{peoplePending ? <DirectorySkeletonRows columns={peopleColumnMinWidths.length} /> : (people.data?.items ?? []).map((person) => <tr key={person.id}>
-                    <td><strong data-no-localize title={person.display_name}>{person.display_name}</strong><small data-no-localize title={person.governance_user_id}>{person.governance_user_id}</small>
+                    <td><strong id={`${labelId}-name-${person.id}`} data-no-localize title={person.display_name}>{person.display_name}</strong><small data-no-localize title={person.governance_user_id}>{person.governance_user_id}</small>
                       {person.employee_number && <small data-no-localize>{person.employee_number}</small>}</td>
                     <td><span data-no-localize title={person.department_name ?? undefined}>{person.department_name ?? "--"}</span><small data-no-localize>{person.team_ids.map((id) => units.data?.find((unit) => unit.id === id)?.name).filter(Boolean).join("、") || "--"}</small></td>
                     <td><MenuGroupTags groups={person.scope_menu_permission_groups ?? ["user"]}
@@ -767,8 +781,8 @@ export function OrganizationManagementPage({
                     <td><Badge className={person.externally_managed ? "directory-source-badge" : undefined} variant="outline">{person.externally_managed ? <><img src={entraIdIcon} width={14} height={14} alt="" aria-hidden="true" />Entra ID</> : "本地"}</Badge></td>
                     <td><Badge className="directory-person-status" variant={person.status === "active" && !person.source_disabled ? "secondary" : "outline"}>
                       {person.source_disabled ? "来源已停用" : statusNames[managedDirectoryStatus(person.status)]}</Badge></td>
-                    <td>{(owner || (person.department_id && capabilities?.department_capabilities?.[person.department_id]?.includes("directory.edit_people"))) && <DropdownMenu><DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" className="directory-person-trigger"
-                      aria-label={`操作 ${person.display_name}`} title="人员操作" />}><Ellipsis /></DropdownMenuTrigger>
+                    <td>{(owner || (person.department_id && capabilities?.department_capabilities?.[person.department_id]?.includes("directory.edit_people"))) && <><span id={`${labelId}-action-${person.id}`} className="sr-only">操作</span><DropdownMenu><DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" className="directory-person-trigger"
+                      aria-labelledby={`${labelId}-action-${person.id} ${labelId}-name-${person.id}`} title="人员操作" />}><Ellipsis /></DropdownMenuTrigger>
                       <DropdownMenuContent align="end" className="directory-person-menu"><DropdownMenuGroup>
                         <DropdownMenuItem onClick={() => setEditor({ kind: "person", row: person })}><Pencil />编辑</DropdownMenuItem>
                         <DropdownMenuItem onClick={() => setAction({ person, action: "teams" })}><Users />团队成员</DropdownMenuItem>
@@ -781,7 +795,7 @@ export function OrganizationManagementPage({
                           <DropdownMenuItem onClick={() => setAction({ person, action: "status" })}><Shield />人员状态</DropdownMenuItem>
                         </>}
                       </DropdownMenuGroup></DropdownMenuContent>
-                    </DropdownMenu>}</td>
+                    </DropdownMenu></>}</td>
                   </tr>)}</tbody>
                 </ResizableTable></div>
                 {people.data?.total === 0 && <Empty className="directory-empty"><Users size={24} aria-hidden /><EmptyTitle>暂无人员</EmptyTitle></Empty>}

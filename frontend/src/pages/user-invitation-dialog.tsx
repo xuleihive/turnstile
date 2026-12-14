@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react"
+import { useId, useState, type FormEvent } from "react"
 import { useMutation } from "@tanstack/react-query"
 import { Mail, RefreshCw } from "lucide-react"
 
@@ -23,6 +23,7 @@ export function canInvitePerson(person: DirectoryPerson) {
 export function UserInvitationDialog({ people, onClose, onSent }: {
   people: DirectoryPerson[]; onClose: () => void; onSent: () => void
 }) {
+  const labelId = useId()
   const { locale } = useLocale()
   const candidates = people.filter(canInvitePerson)
   const [selected, setSelected] = useState(() => new Set(candidates.map((person) => person.id)))
@@ -63,14 +64,14 @@ export function UserInvitationDialog({ people, onClose, onSent }: {
             const result = results.get(person.id)
             return <div className="invitation-person" key={person.id}>
               <label>
-                <Checkbox aria-label={person.display_name} checked={selected.has(person.id)}
+                <Checkbox aria-labelledby={`${labelId}-name-${person.id}`} checked={selected.has(person.id)}
                   disabled={mutation.isPending} onCheckedChange={(checked) => setSelected((current) => {
                     const next = new Set(current)
                     if (checked) next.add(person.id); else next.delete(person.id)
                     return next
                   })} />
                 <span data-no-localize>
-                  <strong>{person.display_name}</strong>
+                  <strong id={`${labelId}-name-${person.id}`}>{person.display_name}</strong>
                   <small>{person.contact_email || person.governance_user_id}</small>
                 </span>
               </label>

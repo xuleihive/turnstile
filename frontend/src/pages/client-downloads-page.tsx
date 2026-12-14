@@ -132,10 +132,10 @@ export function ClientDownloadsPage({ onToggleSidebar }: { onToggleSidebar: () =
           : <form className="client-downloads-form" action="/api/v1/client-downloads/magpie" method="post" onSubmit={(event) => void download(event)}>
             <div className="client-downloads-body">
             <div className="client-downloads-fields">
-              <label htmlFor="client-subscription">应用订阅<select id="client-subscription" name="subscription_id" value={selected?.subscription_id ?? ""} title={selected ? `${selected.application_name} / ${selected.subscription_name}` : undefined} disabled={busy} onChange={(event) => { setSubscription(event.target.value); setAcknowledged(false); setNotice(""); setError("") }} required>
+              <label htmlFor="client-subscription">应用订阅<select id="client-subscription" name="subscription_id" data-no-localize value={selected?.subscription_id ?? ""} title={selected ? `${selected.application_name} / ${selected.subscription_name}` : undefined} disabled={busy} onChange={(event) => { setSubscription(event.target.value); setAcknowledged(false); setNotice(""); setError("") }} required>
                 {items.map((item) => <option data-no-localize key={item.subscription_id} value={item.subscription_id}>{item.application_name} / {item.subscription_name}</option>)}
               </select></label>
-              <label htmlFor="client-gateway">平台网关<select id="client-gateway" name="gateway_id" value={selected?.gateway_id ?? ""} title={selected?.gateway_name} disabled={busy} required onChange={() => {}}>
+              <label htmlFor="client-gateway">平台网关<select id="client-gateway" name="gateway_id" data-no-localize value={selected?.gateway_id ?? ""} title={selected?.gateway_name} disabled={busy} required onChange={() => {}}>
                 {selected && <option data-no-localize value={selected.gateway_id}>{selected.gateway_name}</option>}
               </select></label>
               <label htmlFor="client-key-kind">订阅密钥<select id="client-key-kind" name="key_kind" value={keyKind} disabled={busy} onChange={(event) => { setKeyKind(event.target.value as "primary" | "secondary"); setAcknowledged(false) }}><option value="primary">主密钥</option><option value="secondary">备用密钥</option></select></label>

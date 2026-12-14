@@ -115,6 +115,13 @@ const graph = await load("components/model-management/model-inventory-graph.tsx"
     "./model-vendor-select": { modelVendorFromMetadata: () => "generic", ModelVendorLogo: "svg" },
   })
 const directory = await load("components/directory-controls.tsx")
+const tooltipParts = Object.fromEntries(["Provider", "Root", "Trigger", "Portal", "Positioner", "Popup"]
+  .map(name => [name, `Tooltip${name}`]))
+const organization = await load("pages/organization-management-page.tsx", ["MenuGroupTags"], {
+  "../api/auth": { menuPermissionGroupNames: { user: "普通用户", department_admin: "部门管理员" } },
+  "@base-ui/react/tooltip": { Tooltip: tooltipParts },
+})
+const invitations = await load("pages/user-invitation-dialog.tsx")
 
 function render(value, parent) {
   if (Array.isArray(value)) { value.forEach(child => render(child, parent)); return }
@@ -157,7 +164,8 @@ async function inEnglish(tree, names, fixed = [], previous) {
   await startPhraseConversion(body, () => false, "en", async () => ({ translate }))
   for (const name of names) {
     const originals = texts.filter(([, value]) => value.includes(name))
-    assert.ok(originals.length, `Business value was not rendered: ${name}`)
+    assert.ok(originals.length || attributes.some(([, , value]) => value.includes(name)),
+      `Business value was not rendered: ${name}`)
     for (const [node, original] of originals) assert.ok(node.data.includes(name), `${original} became ${node.data}`)
     for (const [element, key, original] of attributes.filter(([, , value]) => value.includes(name))) {
       assert.ok(element.getAttribute(key).includes(name), `${key}: ${original} became ${element.getAttribute(key)}`)
@@ -578,4 +586,57 @@ test("Budget personnel selection uses an English action plus the raw person name
     }, { BudgetProgress: "span", budgetLimit: () => 10, budgetStatusLabel: () => "正常",
       formatFullTokens: String })
   assertAccessible(await inEnglish(tree, [names[0]], ["正常"]), names[0], "选择")
+})
+
+test("Directory scope badges preserve their business-name tooltip while permission labels translate", async () => {
+  await inEnglish(organization.MenuGroupTags({ groups: ["department_admin"],
+    scopes: [{ scope_kind: "department", scope_name: names[0] }] }), [names[0]], ["部门管理员"])
+})
+
+test("Directory connection badge tooltips stay raw without freezing the sync status", async () => {
+  const tree = enabled => fragment("pages/organization-management-page.tsx",
+    (code, node) => code.includes('className="directory-source-badge"') && code.includes("item.name")
+      && (node.openingElement.name.name === "Badge" || node.openingElement.name.object?.name === "Tooltip"
+        && node.openingElement.name.property?.name === "Provider"), {
+      item: { id: "connection", name: names[0], enabled, validated_revision: 1, revision: 1, last_success_at: null },
+    }, { Tooltip: tooltipParts })
+  const before = await inEnglish(await tree(false), [names[0]], ["未启用"])
+  await inEnglish(await tree(true), [names[0]], ["尚未同步"], before)
+})
+
+test("Directory personnel actions reference the existing raw name and a translated action label", async () => {
+  const values = { person: { id: "person", display_name: names[0], governance_user_id: "person",
+    employee_number: null }, labelId: "directory", owner: true, capabilities: { can_invite_people: false },
+    setEditor() {}, setAction() {}, setInvitationPeople() {} }
+  const identity = await fragment("pages/organization-management-page.tsx",
+    (code, node) => node.openingElement.name.name === "td" && code.includes("person.display_name")
+      && code.includes("person.governance_user_id"), values)
+  const action = await fragment("pages/organization-management-page.tsx",
+    (code, node) => node.openingElement.name.name === "td" && code.includes("directory-person-trigger"),
+    values, { canInvitePerson: () => false })
+  assertAccessible(await inEnglish([identity, action], [names[0]]), names[0], "操作")
+})
+
+test("Invitation checkboxes use the raw displayed person name as their accessible label", async () => {
+  const person = { id: "person", display_name: names[0], app_user_id: null, status: "active",
+    manual_disabled: false, source_disabled: false, externally_managed: false, department_id: "dept",
+    contact_email: "person@example.test", governance_user_id: "person" }
+  const body = await inEnglish(invitations.UserInvitationDialog({ people: [person], onClose() {}, onSent() {} }),
+    [names[0]], ["发送注册邀请"])
+  const nodes = body.querySelectorAll("*")
+  const checkbox = nodes.find(node => node.tag === "Checkbox")
+  const labelledBy = checkbox.getAttribute("aria-labelledby")
+  assert.ok(labelledBy)
+  assert.equal(nodes.find(node => node.getAttribute("id") === labelledBy)?.textContent, names[0])
+})
+
+test("Native client subscription and gateway select titles preserve raw business names", async () => {
+  const selected = { subscription_id: "subscription", application_name: names[0], subscription_name: names[1],
+    gateway_id: "gateway", gateway_name: names[0] }
+  const tree = await fragment("pages/client-downloads-page.tsx",
+    code => code.startsWith('<div className="client-downloads-fields"'), {
+      selected, items: [selected], busy: false, keyKind: "primary",
+      setSubscription() {}, setAcknowledged() {}, setNotice() {}, setError() {}, setKeyKind() {},
+    })
+  await inEnglish(tree, names, ["应用订阅", "平台网关", "主密钥"])
 })
