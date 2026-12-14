@@ -8,7 +8,8 @@ import type {
   ManagedModel, ModelAvailabilityCommand, ModelAvailabilityList, ModelAvailabilityReadback, ModelRegistry,
 } from "../../data-sources/apim/types"
 import { availabilityPresentation } from "../../lib/model-availability"
-import { runtimeHealthDescription, runtimeHealthLabels, runtimeHealthState } from "../../lib/runtime-health"
+import { runtimeHealthLabels, runtimeHealthState } from "../../lib/runtime-health"
+import { RuntimeHealthTooltip } from "./runtime-health-description"
 import { getIntlLocale } from "../../locales"
 import { useAuth } from "../../providers/auth-provider"
 import { useTimezone } from "../../providers/timezone-provider"
@@ -187,7 +188,7 @@ export function ModelAvailabilityDialog({ model, registry, readback, loading, re
           <div><dt>最后验证状态</dt><dd>{readback?.effective_enabled == null ? reading ? "正在读取状态" : "未验证" : readback.effective_enabled ? "已启用" : "已停用"}</dd></div>
           <div><dt>最后验证版本</dt><dd data-no-localize>{readback?.effective_revision ?? "--"}</dd></div>
           <div><dt>验证时间</dt><dd>{timestamp(readback?.verified_at)}</dd></div>
-          <div><dt>连接健康</dt><dd title={runtime ? runtimeHealthDescription(runtime) : undefined}>{runtime ? runtimeHealthLabels[runtimeHealthState(runtime)] : "未验证"}</dd></div>
+          <div><dt>连接健康</dt><RuntimeHealthTooltip runtime={runtime}><dd>{runtime ? runtimeHealthLabels[runtimeHealthState(runtime)] : "未验证"}</dd></RuntimeHealthTooltip></div>
         </dl>
         {(readError || !readback || readback.reason) && <RegistryNoticeBanner notice={{
           text: reading ? "正在读取状态" : reasonLabels[readback?.reason ?? ""] ?? "网关覆盖尚未验证",

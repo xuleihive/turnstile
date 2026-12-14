@@ -527,7 +527,7 @@ function ApplicationSyncButton({ targets, busy, disabled, title, compact = false
   return <DropdownMenu>
     <DropdownMenuTrigger render={button} />
     <DropdownMenuContent align="end">
-      {targets.map(target => <DropdownMenuItem key={target.id} disabled={disabled || busy} onClick={() => onSync(target.id)}><RefreshCw size={14} /><span>{target.name}</span></DropdownMenuItem>)}
+      {targets.map(target => <DropdownMenuItem key={target.id} disabled={disabled || busy} onClick={() => onSync(target.id)}><RefreshCw size={14} /><span data-no-localize title={target.name}>{target.name}</span></DropdownMenuItem>)}
     </DropdownMenuContent>
   </DropdownMenu>
 }
@@ -713,7 +713,7 @@ function ApplicationDetailView({
         <section className="application-card application-model-card">
           <header className="application-card-head"><div><Layers3 size={14} /><h2>模型访问</h2></div><div className="application-card-actions"><span className={!application.model_policy_configured ? "unrestricted" : modelLabels.length ? "configured" : "denied"}>{!application.model_policy_configured ? "未限制" : modelLabels.length ? `${modelLabels.length} 个模型` : "拒绝全部"}</span>{canManage && <Button type="button" variant="ghost" size="icon-sm" onClick={() => setModelEditorOpen(true)} aria-label="编辑模型访问" title="编辑模型访问"><Edit3 size={14} /></Button>}</div></header>
           {!application.model_policy_configured ? <div className="application-card-empty"><ShieldCheck size={18} />可使用已发布模型</div>
-            : modelLabels.length ? <div className="application-model-list">{modelLabels.map((name) => <span key={name} title={name}>{name}</span>)}</div>
+            : modelLabels.length ? <div className="application-model-list">{modelLabels.map((name) => <span key={name} data-no-localize title={name}>{name}</span>)}</div>
             : <div className="application-card-empty warning"><ShieldAlert size={18} />没有已分配模型</div>}
         </section>
       </div>

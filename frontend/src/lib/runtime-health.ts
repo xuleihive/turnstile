@@ -65,19 +65,28 @@ export function runtimeConfigurationDescription(runtime: ModelRuntime): string |
   return diagnostic.configuration_fingerprint ? "当前配置暂时无法核对" : "历史结果未记录配置版本"
 }
 
-export function runtimeHealthDescription(runtime: ModelRuntime): string {
+export function runtimeHealthDescriptionParts(runtime: ModelRuntime): Array<{ text: string; businessName?: boolean }> {
   const diagnostic = runtimeDiagnostic(runtime)
-  if (!diagnostic) return runtime.health_message?.startsWith(runtimeDiagnosticPrefix)
-    ? "诊断尚未完成" : runtime.health_message ?? "尚无检查结果"
+  if (!diagnostic) return [{ text: runtime.health_message?.startsWith(runtimeDiagnosticPrefix)
+    ? "诊断尚未完成" : runtime.health_message ?? "尚无检查结果" }]
   const outcome = diagnostic.outcome === "passed" ? "所选模型推理成功"
     : diagnostic.outcome === "blocked" ? "检查被权限、预算或网关策略拦截，未确认连接状态"
     : diagnostic.outcome === "configuration_error" ? "系统诊断身份或目标配置未就绪"
     : diagnostic.outcome === "upstream_error" ? "所选调用路径返回服务端错误，不能代表连接内全部模型"
     : "本次检查未确认连接状态"
-  return [outcome, diagnostic.selection?.model_name,
-    diagnostic.selection ? `${diagnostic.selection.gateway_name} (${diagnostic.selection.native_gateway_id})` : null,
-    diagnostic.http_status ? `HTTP ${diagnostic.http_status}` : null, diagnostic.error_code,
-    diagnostic.checked_at, runtimeConfigurationDescription(runtime)].filter(Boolean).join(" · ")
+  return [
+    { text: outcome },
+    { text: diagnostic.selection?.model_name ?? "", businessName: true },
+    { text: diagnostic.selection ? `${diagnostic.selection.gateway_name} (${diagnostic.selection.native_gateway_id})` : "", businessName: true },
+    { text: diagnostic.http_status ? `HTTP ${diagnostic.http_status}` : "" },
+    { text: diagnostic.error_code ?? "" },
+    { text: diagnostic.checked_at },
+    { text: runtimeConfigurationDescription(runtime) ?? "" },
+  ].filter(part => part.text)
+}
+
+export function runtimeHealthDescription(runtime: ModelRuntime): string {
+  return runtimeHealthDescriptionParts(runtime).map(part => part.text).join(" · ")
 }
 
 export function runtimeWithTelemetryHealth(runtime: ModelRuntime, requests: UsageRequestSummary[]): ModelRuntime {

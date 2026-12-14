@@ -116,11 +116,11 @@ function ModelUsageRankingChart({ rows, title, color, height }: { rows: Distribu
               domain={[0, (maximum: number) => Math.max(1, maximum * 1.4)]} tickFormatter={value => compactCount(Number(value))} />
             <YAxis type="category" dataKey="name" interval={0} allowDuplicatedCategory axisLine={false} tickLine={false} tickMargin={8}
               width={labelWidth} tick={<CategoryAxisTick maxWidth={labelWidth - categoryTickGutter} />} />
-            <Tooltip cursor={false} content={<FinOpsChartTooltip nameFormatter={() => "Token"}
+            <Tooltip cursor={false} content={<FinOpsChartTooltip localizeLabel={false} nameFormatter={() => "Token"}
               valueFormatter={(value, _name, payload) => `${fullCount(Number(value))} tokens · ${Number((payload as DistributionItem | undefined)?.share_percent ?? 0).toLocaleString(getIntlLocale(), { maximumFractionDigits: 1 })}%`} />} />
             <Bar dataKey="total_tokens" fill={color} radius={[0, 3, 3, 0]} maxBarSize={22} isAnimationActive={false}
               shape={(props: BarShapeProps) => <Rectangle {...props} data-ranking-id={props.payload.id} data-tokens={props.payload.total_tokens}>
-                <title>{`${props.payload.name}: ${fullCount(props.payload.total_tokens)} tokens`}</title>
+                <title data-no-localize>{`${props.payload.name}: ${fullCount(props.payload.total_tokens)} tokens`}</title>
               </Rectangle>}>
               <LabelList dataKey="total_tokens" position="right" formatter={value => compactCount(Number(value))} fill="var(--muted-foreground)" fontSize={10} />
             </Bar>

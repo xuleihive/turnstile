@@ -280,7 +280,7 @@ function ExecutiveOverview({ filters, costAvailable: configuredCostAvailable }: 
     </section>
     <UsageActivityCard filters={filters} costAvailable={costAvailable} />
     <DistributionRankingPanel className="span-2" title="运行时用量结构" meta={`${runtimes.data?.items.length ?? 0} 个运行时`} items={runtimes.data?.items ?? []} costAvailable={costAvailable} metricMode="auto" emptyTitle="暂无运行时数据" emptyDetail="当前范围暂无用量数据。" />
-    <section className="finops-panel"><PanelTitle title="重点治理信号" meta={`${signals.length} 项`} />{signals.length ? <div className="anomaly-list">{signals.map((item) => <div key={item.id}><span className={`anomaly-dot ${item.severity}`} /><div><b>{item.title}</b><p>{item.description}</p></div><strong>{item.actual_value.toFixed(1)}</strong></div>)}</div> : <EmptyState title="暂无异常" detail="当前范围未触发治理阈值。" />}</section>
+    <section className="finops-panel"><PanelTitle title="重点治理信号" meta={`${signals.length} 项`} />{signals.length ? <div className="anomaly-list">{signals.map((item) => <div key={item.id}><span className={`anomaly-dot ${item.severity}`} /><div><b data-no-localize title={item.title}>{item.title}</b><p>{item.description}</p></div><strong>{item.actual_value.toFixed(1)}</strong></div>)}</div> : <EmptyState title="暂无异常" detail="当前范围未触发治理阈值。" />}</section>
     <DistributionRankingPanel className="overview-distribution-panel" title="部门用量结构" meta={`${departments.data?.items.length ?? 0} 个部门`} items={departments.data?.items ?? []} costAvailable={costAvailable} metricMode="auto" emptyTitle="暂无部门数据" emptyDetail="当前范围暂无用量数据。" />
     <DistributionRankingPanel className="overview-distribution-panel" title="模型用量结构" meta={`${new Set(models.data?.items.map(distributionKey) ?? []).size} 个模型`} items={withConnectionNames(models.data?.items ?? [], registry.data?.models)} costAvailable={costAvailable} metricMode="auto" emptyTitle="暂无模型数据" emptyDetail="当前范围暂无用量数据。" />
     <section className="finops-panel"><PanelTitle title="请求健康度" meta={`P95 ${formatLatency(totals.p95_latency_ms)}`} /><RequestHealthChart totals={totals} /></section>
@@ -587,7 +587,7 @@ function summarizeDistribution(items: DistributionItem[], metric: ModelMixMetric
   const dominant = [...items].sort((left, right) => value(right) - value(left))[0]
   if (!dominant || total === 0) return "暂无模型用量"
   const unit = metric === "tokens" ? "Token" : "调用"
-  return `主导模型 ${dominant.name} · ${(value(dominant) / total * 100).toFixed(1)}% ${unit}`
+  return <>主导模型 <span data-no-localize title={dominant.name}>{dominant.name}</span> · {(value(dominant) / total * 100).toFixed(1)}% {unit}</>
 }
 
 function ModelMixChart({ rows, series, metric }: { rows: ModelMixRow[]; series: ModelSeries[]; metric: ModelMixMetric }) {
@@ -1076,7 +1076,7 @@ function GovernanceSignalTable({ signals, onSelect }: {
   return <>
     <ResizableGridTable className="governance-table" role="table" aria-label="治理信号" headerSelector=".governance-head" minWidths={[220, 120, 90, 90, 140, 24]} columnGap={14} horizontalPadding={36}>
       <div className="governance-head" role="row"><span>信号</span><span>维度</span><span>实际值</span><span>阈值</span><span>时间</span><span /></div>
-      {rows.map((item) => <button type="button" className="governance-signal-row" key={item.id} aria-labelledby={`${labelId}-action-${item.id} ${labelId}-title-${item.id} ${labelId}-name-${item.id}`} onClick={() => onSelect(item)}><span><span id={`${labelId}-action-${item.id}`} className="sr-only">查看信号详情</span><i className={item.severity} /><b id={`${labelId}-title-${item.id}`} data-no-localize title={item.title}>{item.title}</b><small data-no-localize>{item.description}</small></span><span id={`${labelId}-name-${item.id}`} data-no-localize title={item.dimension_name}>{item.dimension_name}</span><span>{item.actual_value.toFixed(2)}</span><span>{item.threshold_value.toFixed(2)}</span><span>{new Date(item.detected_at).toLocaleString(getIntlLocale())}</span><ChevronRight aria-hidden="true" size={16} /></button>)}
+      {rows.map((item) => <button type="button" className="governance-signal-row" key={item.id} aria-labelledby={`${labelId}-action-${item.id} ${labelId}-title-${item.id} ${labelId}-name-${item.id}`} onClick={() => onSelect(item)}><span><span id={`${labelId}-action-${item.id}`} className="sr-only">查看信号详情</span><i className={item.severity} /><b id={`${labelId}-title-${item.id}`} data-no-localize title={item.title}>{item.title}</b><small>{item.description}</small></span><span id={`${labelId}-name-${item.id}`}>{item.dimension === "scope" ? <span key="scope-label">{item.dimension_name}</span> : <span key="dimension-name" data-no-localize title={item.dimension_name}>{item.dimension_name}</span>}</span><span>{item.actual_value.toFixed(2)}</span><span>{item.threshold_value.toFixed(2)}</span><span>{new Date(item.detected_at).toLocaleString(getIntlLocale())}</span><ChevronRight aria-hidden="true" size={16} /></button>)}
     </ResizableGridTable>
     {pageCount > 1 && <div className="people-table-footer">
       {/* Controls on the left, count on the right: the assistant FAB is anchored to the
@@ -1136,7 +1136,7 @@ function GovernanceSignalDialog({ signal, rule, requests, onClose, onOpenRequest
           <dl className="governance-signal-facts">
             <div><dt>触发规则</dt><dd><span data-no-localize>{rule?.name ?? signal.title}</span></dd></div>
             <div><dt>信号类型</dt><dd>{rule ? signalMetricLabels[rule.metric] : signal.dimension}</dd></div>
-            <div><dt>维度</dt><dd data-no-localize>{signal.dimension_name}</dd></div>
+            <div><dt>维度</dt><dd>{signal.dimension === "scope" ? <span key="scope-label">{signal.dimension_name}</span> : <span key="dimension-name" data-no-localize title={signal.dimension_name}>{signal.dimension_name}</span>}</dd></div>
             <div><dt>触发时间</dt><dd>{new Date(signal.detected_at).toLocaleString(getIntlLocale())}</dd></div>
             <div><dt>样本数</dt><dd>{scopedRequests.length.toLocaleString(getIntlLocale())}</dd></div>
             <div><dt>最小样本</dt><dd>{rule?.minimum_sample_size.toLocaleString(getIntlLocale()) ?? "--"}</dd></div>
@@ -1154,7 +1154,7 @@ function GovernanceSignalDialog({ signal, rule, requests, onClose, onOpenRequest
             </dl> : <dl>
               <div><dt>请求数</dt><dd>{scopedRequests.length.toLocaleString(getIntlLocale())}</dd></div>
               <div><dt>失败请求</dt><dd>{failedRequests.toLocaleString(getIntlLocale())}</dd></div>
-              <div><dt>作用范围</dt><dd key={rule?.scope_type === "global" ? "global-label" : "scope-name"} data-no-localize={rule?.scope_type !== "global" || undefined}>{rule?.scope_type === "global" ? "全部范围" : signal.dimension_name}</dd></div>
+              <div><dt>作用范围</dt><dd>{rule?.scope_type === "global" ? <span key="global-label">全部范围</span> : signal.dimension === "scope" ? <span key="scope-label">{signal.dimension_name}</span> : <span key="scope-name" data-no-localize title={signal.dimension_name}>{signal.dimension_name}</span>}</dd></div>
               <div><dt>阈值模式</dt><dd>{rule?.threshold_mode === "percentile" ? "动态百分位" : "固定阈值"}</dd></div>
             </dl>}
           </section>

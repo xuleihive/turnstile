@@ -637,7 +637,7 @@ function CandidateEditor({
         id: candidate.model_id,
         display_name: ref?.display_name ?? candidate.model_id,
         model_key: ref?.model_key ?? candidate.model_id,
-        provider_name: ref ? `${ref.provider_name} · 不可用` : "已移除 · 不可用",
+        provider_name: ref?.provider_name ?? "",
         family_key: ref?.family_key ?? null,
       }
     })
@@ -645,7 +645,7 @@ function CandidateEditor({
   const candidatesById = new Map(node.candidates.map((candidate) => [candidate.model_id, candidate]))
   const normalizedSearch = search.trim().toLocaleLowerCase()
   const visibleModels = allPickerModels.filter((model) => !normalizedSearch
-    || `${model.display_name} ${model.model_key} ${model.provider_name}`.toLocaleLowerCase().includes(normalizedSearch))
+    || `${model.display_name} ${model.model_key} ${model.provider_name}${activeIds.has(model.id) ? "" : displayById.has(model.id) ? " · 不可用" : "已移除 · 不可用"}`.toLocaleLowerCase().includes(normalizedSearch))
   const selectedCount = node.candidates.length
   return <div className="router-candidate-editor">
     <div className="router-candidate-heading"><span className="router-properties-label">候选模型</span><small>{selectedCount} / {candidatePoolModels.length} 已选</small></div>
@@ -653,6 +653,8 @@ function CandidateEditor({
     <div className="router-model-picker">
       {visibleModels.map((model) => {
         const candidate = candidatesById.get(model.id)
+        const unavailable = !activeIds.has(model.id)
+        const removed = unavailable && !displayById.has(model.id)
         return <div className={`router-model-option ${candidate ? "selected" : ""}`} key={model.id}>
           <label>
             <Checkbox
@@ -672,7 +674,7 @@ function CandidateEditor({
               }}
             />
             <span className="router-model-logo"><ModelBrandLogo familyKey={model.family_key} identity={`${model.display_name} ${model.model_key}`} providerName={model.provider_name} size={14} /></span>
-            <span className="router-model-copy" data-no-localize><b>{model.display_name}</b><small>{model.provider_name}</small></span>
+            <span className="router-model-copy"><b data-no-localize>{model.display_name}</b><small>{removed ? <span key="removed-label">已移除</span> : <span key="provider-name" data-no-localize title={model.provider_name}>{model.provider_name}</span>}{unavailable && " · 不可用"}</small></span>
           </label>
         </div>
       })}

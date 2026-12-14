@@ -557,7 +557,7 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
               </div>
               <div>
                 <dt>运行时</dt>
-                <dd>{result.runtime}</dd>
+                <dd data-no-localize title={result.runtime}>{result.runtime}</dd>
               </div>
               <div>
                 <dt>延迟</dt>
