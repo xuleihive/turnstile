@@ -20,7 +20,7 @@ from fastapi import HTTPException
 from pydantic import SecretStr, ValidationError
 
 from backend.services.auth_service import SessionIdentity
-from backend.services.client_user import ClientUserService
+from backend.services.client_user import USER_PLUGIN_VERSION, ClientUserService
 from backend.services.client_user_gateway import (
     gateway_verification_key,
     issue_gateway_user_token,
@@ -634,6 +634,122 @@ def test_gateway_credentials_are_control_plane_only_and_release_only_an_active_u
     projection.verify.assert_called_once_with(state)
 
 
+@pytest.mark.parametrize("image", [False, True])
+def test_jwt_only_credentials_keep_the_existing_identity_and_never_release_a_key(
+    image: bool,
+) -> None:
+    service, _, account = client_service()
+    gateway = gateway_identity()
+    account = replace(account, id=str(gateway.user_id), role=gateway.role)
+    service.settings = service.settings.model_copy(update={
+        "client_gateway_enabled": True, "client_gateway_jwt_only_enabled": True,
+        "client_gateway_issuer": service.origin, "budget_execution_enabled": True,
+        "budget_execution_target_ids": [gateway.gateway_profile_id],
+        "ledger_table_endpoint": "https://ledger.example.com", "database_url": "postgresql:///unit",
+    })
+    installation = Mock()
+    installation.gateway_endpoint = "https://gateway.example.com/api"
+    installation.program.program_sha256 = "a" * 64
+    installation.router_enabled = False
+    signing_id = uuid4()
+    service.store = Mock()
+    service.store.ensure_gateway_binding.return_value = {
+        "status": "active",
+        "jwt_gateway_url": installation.gateway_endpoint + "-users-" + "b" * 24,
+        "jwt_program_digest": "b" * 64, "jwt_source_program_digest": "a" * 64,
+        "jwt_signing_key_id": signing_id,
+        "primary_key_cipher": None, "secondary_key_cipher": None,
+    }
+    service.store.gateway_authorization.return_value = {
+        "user_id": gateway.user_id, "role": gateway.role, "image_revision": 1,
+        "installation_generation": 2,
+    }
+    selected = {
+        "application_id": str(gateway.application_id), "subscription_id": str(uuid4()),
+        "gateway_id": str(gateway.gateway_profile_id), "base_url": installation.gateway_endpoint,
+    }
+    now = datetime.now(UTC)
+    grant = {
+        "id": gateway.grant_id, "credential_version": 2, "selection": selected,
+        "expires_at": now + timedelta(days=30), "refresh_expires_at": now + timedelta(days=7),
+        "image_expires_at": now + timedelta(seconds=60), "image_revision": 1,
+    }
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    state = GatewayUserGrantState(
+        identity=gateway, active=True, expires_at=now + timedelta(seconds=60), image_revision=1,
+    )
+    projection = Mock()
+    projection.__enter__ = Mock(return_value=projection)
+    projection.__exit__ = Mock(return_value=False)
+    with (
+        patch.object(service, "selected", return_value=selected),
+        patch.object(service, "platform_subscription", return_value=selected),
+        patch("backend.services.client_user.gateway_user_program_ready", return_value=True),
+        patch("backend.services.client_user.gateway_user_installation", return_value=installation),
+        patch("backend.services.client_user.load_gateway_signer",
+              return_value=(private, str(signing_id), {})),
+        patch("backend.services.client_user.resolve_gateway_user_authorization",
+              return_value=(state, "original-source")),
+        patch("backend.services.client_user.GatewayUserGrantProjection", return_value=projection),
+        patch.object(service.cipher, "decrypt") as decrypt,
+    ):
+        result = service.gateway_credentials(grant, account, image=image, jwt_only=True)
+        decrypt.assert_not_called()
+    service.store.ensure_gateway_binding.assert_called_once_with(
+        grant["id"], None, None, authorization_kind="platform_default", credential_version=2,
+    )
+    assert "subscription_key" not in result and result["credential_version"] == 2
+    assert result["generation"] == 2
+    assert result["gateway_url"] == (
+        service.store.ensure_gateway_binding.return_value["jwt_gateway_url"]
+    )
+    claims = jwt.decode(
+        result["access_token"], private.public_key(), algorithms=["RS256"],
+        audience=gateway_token_audience(
+            gateway.gateway_profile_id, jwt_only=True, gateway_url=result["gateway_url"],
+        ),
+        issuer=service.origin,
+    )
+    assert claims["person_id"] == gateway.person_id
+    assert claims["application_id"] == str(gateway.application_id)
+    assert claims["credential_version"] == "2"
+    if image:
+        image_expiry = grant["image_expires_at"]
+        assert isinstance(image_expiry, datetime)
+        assert claims["exp"] == int(image_expiry.timestamp())
+    else:
+        assert claims["exp"] - claims["iat"] == 900
+    assert claims["scp"] == ("Model.Invoke.Images" if image else "Model.Invoke")
+    projection.publish_application_binding.assert_called_once_with(gateway, "original-source")
+    with pytest.raises(HTTPException, match="credential contract"):
+        service.gateway_credentials(grant, account)
+
+
+def test_jwt_only_download_has_configuration_but_no_bootstrap_credentials_or_grant() -> None:
+    service, _, account = client_service()
+    service.settings = service.settings.model_copy(update={
+        "client_gateway_enabled": True, "client_gateway_jwt_only_enabled": True,
+    })
+    service.store = Mock()
+    installation = Mock(gateway_endpoint="https://gateway.example.com/api")
+    installation.program.scope.gateway_id = "managed"
+    with patch("backend.services.client_user.gateway_user_installation", return_value=installation):
+        archive = service.package(account)
+    service.store.issue_download.assert_not_called()
+    service.store.activate.assert_not_called()
+    with ZipFile(BytesIO(archive)) as package:
+        prefix = service.package_filename(account).removesuffix(".zip") + "/"
+        config = json.loads(package.read(prefix + "aigateway-user.config.json"))
+        assert config["version"] == 6 and "authorization" not in config
+        assert config["selection"]["gateway_url"] == installation.gateway_endpoint
+        service.store.gateway_binding.assert_not_called()
+        for name in package.namelist():
+            if name.endswith((".json", ".mjs")):
+                assert b'"access_token":' not in package.read(name)
+                assert b'"refresh_token":' not in package.read(name)
+        assert prefix + "secure-auth.mjs" in package.namelist()
+
+
 def test_user_gateway_requires_an_active_registered_fixed_program() -> None:
     from tests.backend.model_platform.test_apim_onboarding import (
         onboarding_configuration,
@@ -664,6 +780,31 @@ def test_user_gateway_requires_an_active_registered_fixed_program() -> None:
     assert gateway_user_program_ready(repository, plan.request.gateway_profile_id)
     publication["status"] = "queued"
     assert not gateway_user_program_ready(repository, plan.request.gateway_profile_id)
+
+
+@pytest.mark.parametrize("binding", ["missing", "foreign", "legacy"])
+def test_active_jwt_catalog_requires_its_prepared_program_endpoint(binding: str) -> None:
+    service, _, identity = client_service()
+    selected = service.default_subscription(identity)
+    service.settings.client_gateway_enabled = True
+    service.settings.client_gateway_jwt_only_enabled = True
+    service.store = Mock()
+    service.store.gateway_binding.return_value = None if binding == "missing" else {
+        "status": "active", "jwt_gateway_url": (
+            "https://foreign.example.com/api-users-" + "b" * 24
+            if binding == "foreign" else selected["base_url"] + "-users"
+        ),
+    }
+    installation = Mock(gateway_endpoint=selected["base_url"])
+    installation.program.scope.gateway_id = "managed"
+    with (
+        patch("backend.services.client_user.gateway_user_installation", return_value=installation),
+        pytest.raises(HTTPException, match="Prepare and verify"),
+    ):
+        service.catalog({
+            "id": uuid4(), "selection": selected, "activated": True, "credential_version": 2,
+        }, identity)
+    service.store.activate.assert_not_called()
 
 
 def test_gateway_user_token_binds_identity_without_a_per_request_model_or_key() -> None:
@@ -699,6 +840,40 @@ def test_gateway_user_token_binds_identity_without_a_per_request_model_or_key() 
     assert "model" not in claims and "request_id" not in claims
     assert "subscription_key" not in claims
     assert issued.access_token.get_secret_value() not in repr(issued)
+
+
+def test_jwt_only_token_cannot_be_replayed_on_another_program_endpoint() -> None:
+    identity = gateway_identity()
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(UTC)
+    endpoint = "https://gateway.example.com/api-users-" + "a" * 24
+    other_endpoint = "https://gateway.example.com/api-users-" + "b" * 24
+    issued = issue_gateway_user_token(
+        private_key, "test-key", "https://platform.example.com", identity,
+        now=now, session_expires_at=now + timedelta(hours=1),
+        jwt_only=True, gateway_url=endpoint,
+    )
+    token = issued.access_token.get_secret_value()
+    claims = jwt.decode(
+        token, private_key.public_key(),
+        audience=gateway_token_audience(
+            identity.gateway_profile_id, jwt_only=True, gateway_url=endpoint,
+        ), algorithms=["RS256"], issuer="https://platform.example.com",
+    )
+    assert claims["credential_version"] == "2"
+    assert claims["exp"] - claims["iat"] == 900
+    with pytest.raises(jwt.InvalidAudienceError):
+        jwt.decode(
+            token, private_key.public_key(),
+            audience=gateway_token_audience(
+                identity.gateway_profile_id, jwt_only=True, gateway_url=other_endpoint,
+            ), algorithms=["RS256"], issuer="https://platform.example.com",
+        )
+    with pytest.raises(ValueError, match="prepared gateway endpoint"):
+        issue_gateway_user_token(
+            private_key, "test-key", "https://platform.example.com", identity,
+            now=now, session_expires_at=now + timedelta(hours=1), jwt_only=True,
+        )
 
 
 @pytest.mark.parametrize("denial", ["gateway", "issuer", "signature", "algorithm"])
@@ -1002,7 +1177,10 @@ def client_service() -> tuple[ClientUserService, InMemoryRepository, SessionIden
     "assigned", "revoked", "creator_revoked", "disabled", "role_denied", "application_denied",
     "unpublished_candidate", "legacy_program", "foreign_gateway",
 ])
-def test_personal_catalog_and_gateway_grant_agree_on_native_router_access(access: str) -> None:
+@pytest.mark.parametrize("jwt_only", [False, True])
+def test_personal_catalog_and_gateway_grant_agree_on_native_router_access(
+    access: str, jwt_only: bool,
+) -> None:
     from tests.platform.api.test_model_router_api import valid_definition
 
     service, repo, identity = client_service()
@@ -1049,12 +1227,38 @@ def test_personal_catalog_and_gateway_grant_agree_on_native_router_access(access
             "target_id": str(uuid4()),
         }
     service.settings.client_gateway_enabled = True
-    data = service.catalog({"id": uuid4(), "selection": selected}, identity, fresh=True)
-    if access == "assigned":
+    service.settings.client_gateway_jwt_only_enabled = jwt_only
+    installation = Mock()
+    installation.router_enabled = True
+    installation.gateway_endpoint = selected["base_url"]
+    installation.program.scope.gateway_id = "managed"
+    installation.program.program_sha256 = "a" * 64
+    bound_endpoint = selected["base_url"] + "-users-" + "b" * 24
+    with (
+        patch("backend.services.client_user.gateway_user_installation", return_value=(
+            None if access == "foreign_gateway" else installation
+        )),
+        patch.object(service.store, "gateway_binding", create=True, return_value={
+            "status": "active", "jwt_gateway_url": bound_endpoint,
+        }),
+    ):
+        if jwt_only and access == "foreign_gateway":
+            with pytest.raises(HTTPException):
+                service.catalog({
+                    "id": uuid4(), "selection": selected, "credential_version": 2,
+                    "activated": True,
+                }, identity, fresh=True)
+            return
+        data = service.catalog({
+            "id": uuid4(), "selection": selected, "activated": True,
+            "credential_version": 2 if jwt_only else 1,
+        }, identity, fresh=True)
+    allowed = access == "assigned" or (jwt_only and access == "legacy_program")
+    if allowed:
         assert set(data["models"]) == {str(router_id)}
         exported = data["models"][str(router_id)]
         assert exported["name"] == router["name"]
-        assert exported["provider"]["api"] == selected["base_url"]
+        assert exported["provider"]["api"] == (bound_endpoint if jwt_only else selected["base_url"])
         assert exported["provider"]["npm"] == "@ai-sdk/openai-compatible"
         assert exported["cost"] is None
         assert exported["limit"]["context"] > 0
@@ -1074,16 +1278,20 @@ def test_personal_catalog_and_gateway_grant_agree_on_native_router_access(access
         patch("turnstile_core.services.client_gateway_authorization.catalog_for"),
         patch("turnstile_core.services.client_gateway_authorization.gateway_user_authorization",
               return_value=state),
+        patch("turnstile_core.services.client_gateway_authorization.gateway_user_installation",
+              return_value=installation),
     ):
         projected, _ = resolve_gateway_user_authorization({
             "user_id": gateway.user_id, "email": identity.email, "role": identity.role,
             "application_id": gateway.application_id,
             "source_subscription_id": UUID(selected["subscription_id"]),
             "gateway_profile_id": gateway.gateway_profile_id,
+            "credential_version": 2 if jwt_only else 1, "jwt_router_enabled": jwt_only,
+            "jwt_source_program_digest": "a" * 64,
             "authorization_kind": "platform_default",
         }, repo, Settings(database_url="postgresql:///isolated"))
-    assert (str(router_id) in projected.role_allowed_models) is (access == "assigned")
-    assert projected.router_allowed_models == ((str(router_id),) if access == "assigned" else ())
+    assert (str(router_id) in projected.role_allowed_models) is allowed
+    assert projected.router_allowed_models == ((str(router_id),) if allowed else ())
 
 
 def test_personal_router_name_collision_preserves_the_physical_catalog_entry() -> None:
@@ -1397,7 +1605,7 @@ def test_personal_package_has_bound_authorization_and_distinct_identity(name: st
         assert "images.mjs" in {name.rsplit("/", 1)[-1] for name in archive.namelist()}
         package = json.loads(archive.read(f"{archive_root}/package.json"))
         assert package["name"].startswith("opencode-aigateway-user-")
-        assert package["version"] == "0.6.0"
+        assert package["version"] == USER_PLUGIN_VERSION
         assert f"{archive_root}/native-images.mjs" in archive.namelist()
         image_source = archive.read(f"{archive_root}/images.mjs").decode()
         assert "isAbsolute(entry.spec)" in image_source

@@ -15,6 +15,55 @@ Existing downloaded packages keep their namespace: refreshing models or signing
 in again does not rename it. Replace the old plugin with a new download explicitly
 and reselect its models in the Agent; do not install both generations as duplicates.
 
+## JWT-only user installations (0.7.0, bootstrap 6)
+
+An operator can enable `CLIENT_GATEWAY_JWT_ONLY_ENABLED` after migrations 056-057 and
+acceptance of the new ingress. This mode currently supports macOS, Magpie's native
+Bun runtime and a managed APIM gateway. Other hosts fail explicitly; they do not
+fall back to plaintext credentials or Server inference.
+
+The ZIP contains configuration and public catalog metadata only. Select
+「重新登录」 on first use to authorize the installation in the system browser.
+If Magpie still displays the pre-login empty vendor list immediately after first
+authorization completes (observed on Magpie `0.1.5453`), click **Fetch models again**
+(or run 「刷新模型」) once to load the authorized model catalog into the host view.
+The plugin returns non-secret `tslocal2_` references to the host account store.
+Actual OAuth access/refresh credentials are stored in macOS Keychain through
+Security.framework, without putting secrets in process arguments. The independent
+image worker reads a separate image-only secure record, never the main refresh token.
+Host account removal invalidates its references and stops renewal. Keychain errors
+are reported rather than silently writing credentials to JSON.
+
+Model calls send only `Authorization: Bearer <JWT>`, to the verified `-users` API.
+JWTs are held in memory, last at most 15 minutes, and renew before expiry. OAuth
+refresh is serialized across plugin processes and preserves the server's stable
+request-ID/30-second recovery contract. Results from an exited, switched or replaced
+account cannot be committed over the current secure state. If recovery is no longer
+safe, sign in again. Repeated model submissions remain separate actual executions.
+
+The gateway retains the original employee/application budget identities and model
+permissions. An image JWT is image-operation-only; text JWTs cannot bypass image
+capability revocation. Authoritative user projections last at most 60 seconds from
+the database read, reserving headroom for the 90-second end-to-end revocation target.
+That target requires live gateway validation. Already admitted streams may finish
+and are still metered.
+
+Reauthorization atomically replaces the installation's old grant; old consumer
+subscriptions and both keys retire separately. Grant-bound legacy gateway caches
+are removed after successful secure adoption. Retired credentials in old downloads
+are not restored. A rollback must support bootstrap 6, JWT-only and Keychain;
+key-only plugin versions are not transparent rollback targets.
+Before that cutover, the plugin waits for a verified, ready JWT-only ingress.
+Preparation failure or timeout leaves the previous grant active; no user JWT is
+issued and no user grant projection is published during preparation.
+Image capability publication is deferred until the secure login reference has
+actually reached the host account store. The post-login hook synchronizes the
+image companion automatically after first login or reauthorization; if the host's
+provider view retains its pre-login empty text model list, use **Fetch models again**
+once to reload the provider's model list.
+
+The remaining instructions describe legacy bootstrap versions 2-5 unless noted.
+
 1. 在 magpie 插件页面添加解压后的同名文件夹，例如 `aigateway-proxy-user-Edwin`。
 2. 下载时已经通过当前平台会话授权，并绑定平台实际默认订阅。首次安装自动导入 OAuth 和本人模型。
 3. 「刷新模型」使用已有授权，直接读取本人最新授权模型；不打开浏览器、不切换订阅。

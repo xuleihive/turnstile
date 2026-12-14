@@ -6,6 +6,18 @@ Never commit `.env`, Azure parameter files with values, publish profiles, certif
 
 Provider credentials are write-only through the API, encrypted before persistence, redacted from reads, and excluded from logs. APIM subscription-key reveal responses are Owner-only and use `Cache-Control: no-store`.
 
+Bootstrap 6 personal plugins keep OAuth credentials in macOS Keychain and return only
+local references to Magpie's account store. Gateway JWTs remain in memory and last at
+most 15 minutes. Image workers receive a separate image-only capability. Unsupported
+hosts or locked/unavailable secure storage produce an explicit error, not a plaintext
+fallback. Native Keychain access can require a user permission prompt.
+
+JWT-only removes a long-lived client subscription key; bearer JWTs and refresh tokens
+still require protection. Keychain is not a guarantee against malware controlling the
+user session. Signed JWT payloads are readable; do not add unnecessary personal data or
+forward full tokens to model suppliers. Reuse employee IDs for accounting. An optional
+employee contact email is directory metadata, not proof of email ownership or authority.
+
 ## Identity and authorization
 
 - Microsoft Entra tokens are signature-, audience-, issuer-, and domain-validated.

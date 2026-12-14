@@ -15,11 +15,13 @@ export default async function AIGatewayUserPlugin(input) {
   const cfg = JSON.parse(await readFile(new URL("./aigateway-user.config.json", import.meta.url), "utf8"));
   const origin = new URL(cfg.platformOrigin);
   const local = origin.protocol === "http:" && ["localhost", "127.0.0.1"].includes(origin.hostname);
-  if (![2, 3, 4, 5].includes(cfg.version) || (origin.protocol !== "https:" && !local) || origin.username || origin.password
+  if (![2, 3, 4, 5, 6].includes(cfg.version) || (origin.protocol !== "https:" && !local) || origin.username || origin.password
       || origin.search || origin.hash || origin.pathname !== "/" || !/^aigateway-user-[\p{L}\p{N}-]+$/u.test(cfg.providerId))
     throw new Error("Invalid user plugin bootstrap");
   const base = origin.origin;
-  const direct = cfg.version === 5;
+  const jwtOnly = cfg.version === 6;
+  const direct = cfg.version >= 5;
+  if (jwtOnly && cfg.authorization) throw new Error("JWT-only downloads must not contain credentials");
   const bindingKeys = ["application_id", "subscription_id", "gateway_id"];
   const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
   const validSelection = value => record(value)
@@ -48,7 +50,7 @@ export default async function AIGatewayUserPlugin(input) {
   try { installation = JSON.parse(await readFile(installPath, "utf8")).id; }
   catch (error) {
     if (error.code !== "ENOENT") throw new Error("User plugin installation state cannot be read");
-    installation = cfg.authorization ? cfg.installationId : randomUUID();
+    installation = cfg.authorization || jwtOnly ? cfg.installationId : randomUUID();
     try {
       const f = await open(installPath, "wx", 0o600);
       try { await f.writeFile(JSON.stringify({ id: installation })); } finally { await f.close(); }
@@ -124,20 +126,37 @@ export default async function AIGatewayUserPlugin(input) {
     }
     return data;
   };
+  const secureAuth = jwtOnly && !pricingWorker
+    ? await (await import("./secure-auth.mjs")).createSecureAuthorization({
+      cfg, directory, installation, settingsDirectory: input.directory, call,
+      onReady: async () => {
+        const current = await secureAuth.current();
+        await syncImages(cached.images, current.access);
+      },
+    }) : null;
+  const invocationAuth = async getAuth => secureAuth ? secureAuth.current() : getAuth();
+  const success = async auth => {
+    if (secureAuth) await secureAuth.assertCurrent(auth);
+    return { ...(secureAuth ? await secureAuth.hostHandles() : auth), type: "success",
+      accountId: userName ?? cfg.userId, uid: cfg.userId };
+  };
   const readQuota = quotaReader((access, fresh) =>
     call("/api/v1/client-runtime/usage" + (fresh ? "?fresh=true" : ""), undefined, access));
   let gatewayAuthorization;
   const readGatewayCredentials = direct
     ? gatewayCredentialCache({ cfg, directory, installation, call, getAuthorization: async () => {
-      const auth = await gatewayAuthorization?.();
+      const auth = secureAuth ? await secureAuth.current() : await gatewayAuthorization?.();
       return auth?.type === "oauth" && auth.access
         ? { access: auth.access, selection: cached.selection ?? cfg.selection } : null;
     } }) : null;
   const method = (label, purpose) => ({
     type: "oauth", label,
     async authorize() {
+      if (jwtOnly && !secureAuth) throw new Error("Authorization is unavailable in a maintenance worker");
+      const expectedHost = secureAuth ? await secureAuth.expectedHost() : null;
       const device = await call("/api/v1/client-auth/device-authorizations", {
         user_id: cfg.userId, binding: cfg.binding, installation_id: installation, purpose,
+        ...(jwtOnly ? { credential_version: 2 } : {}),
       });
       const verify = new URL(device.verification_uri);
       if (verify.origin !== base) throw new Error("Refusing an external platform sign-in URL");
@@ -149,7 +168,23 @@ export default async function AIGatewayUserPlugin(input) {
             await new Promise((resolve) => setTimeout(resolve, wait * 1000));
             try {
               const data = await call("/api/v1/client-auth/token", { grant_type: "device_code", device_code: device.device_code });
-              await updateCatalog(data.access_token, true, true);
+              if (secureAuth) {
+                let prepared = false;
+                while (Date.now() < deadline) {
+                  const ready = await call("/api/v1/client-auth/jwt-credentials", {}, data.access_token);
+                  if (ready.status === "ready" && ready.credential_version === 2
+                      && ready.grant_id === data.grant_id && ready.installation_id === installation
+                      && ready.access_token === undefined && ready.subscription_key === undefined) {
+                    prepared = true;
+                    break;
+                  }
+                  if (ready.status !== "pending") throw new Error("The staged JWT-only gateway is unavailable");
+                  await new Promise(resolve => setTimeout(resolve, 20_000));
+                }
+                if (!prepared) throw new Error("JWT-only gateway preparation timed out; the previous grant was not replaced");
+              }
+              await updateCatalog(data.access_token, true, true, Boolean(secureAuth));
+              if (secureAuth) return { type: "success", ...await secureAuth.adopt(data, expectedHost) };
               return { type: "success", access: data.access_token, refresh: data.refresh_token,
                 expires: Date.now() + data.expires_in * 1000, accountId: userName ?? cfg.userId, uid: cfg.userId,
                 installationId: installation };
@@ -187,7 +222,7 @@ export default async function AIGatewayUserPlugin(input) {
             headers: { Authorization: "Bearer " + ready.nonce }, signal: AbortSignal.timeout(2000),
           }).then(r => r.json());
           if (live.providerId !== cfg.providerId || live.pid !== ready.pid) throw new Error();
-          if (live.bridgeVersion !== (direct ? 5 : 4) || !images.length) {
+          if (live.bridgeVersion !== (jwtOnly ? 6 : direct ? 5 : 4) || !images.length) {
             if (previous?.providerId === cfg.providerId && previous.userId === cfg.userId
                 && previous.platformOrigin === base && previous.capability?.startsWith("tsci_"))
               await call("/api/v1/client-auth/revoke", {}, previous.capability).catch(() => {});
@@ -210,9 +245,18 @@ export default async function AIGatewayUserPlugin(input) {
           return;
         }
         if (!await imagePluginEnabled(scope)) { await removeNativeImages(input, owner); return; }
+        const secureAccount = secureAuth ? await secureAuth.current() : null;
+        if (secureAccount) {
+          if (secureAccount.access !== access) throw expired();
+        }
         const capability = await call("/api/v1/client-runtime/image-capabilities", {}, access);
+        if (secureAccount) {
+          await secureAuth.publishImage(secureAccount, capability);
+        }
         const nonce = ready?.nonce ?? randomUUID() + randomUUID();
-        const state = { ...owner, images, capability: capability.key, nonce, platformOrigin: base,
+        const state = { ...owner, images,
+          ...(secureAccount ? { secure: true, accountReference: secureAccount.reference } : { capability: capability.key }),
+          nonce, platformOrigin: base,
           directGateway: direct, gatewaySelection: direct ? cached.selection : undefined,
           settingsDirectory: input.directory, magpieAddress: process.env.MAGPIE_ADDR ?? "127.0.0.1:3425",
           spec: scope.spec,
@@ -256,7 +300,7 @@ export default async function AIGatewayUserPlugin(input) {
       }
     } finally { imageSync = undefined; }
   };
-  const updateCatalog = async (access, fresh = false, allowRebind = false) => {
+  const updateCatalog = async (access, fresh = false, allowRebind = false, deferImages = false) => {
     const data = await call(fresh ? "/api/v1/client-runtime/refresh-models" : "/api/v1/client-runtime/catalog", fresh ? {} : undefined, access);
     const next = { user: data.user, models: data.models ?? {}, aliases: data.aliases ?? {}, images: data.images ?? [], selection: data.selection ?? null };
     const binding = allowRebind || !validSelection(boundSelection) ? next.selection : boundSelection;
@@ -271,10 +315,15 @@ export default async function AIGatewayUserPlugin(input) {
     await privateJSON(profilePath, { userId: cfg.userId, selection: next.selection });
     boundSelection = binding;
     useCatalog(next);
-    await syncImages(cached.images, access).catch(() => {});
+    if (!deferImages) await syncImages(cached.images, access).catch(() => {});
     return data;
   };
   const refreshAuthorization = async (auth) => {
+    if (secureAuth) {
+      const host = await secureAuth.expectedHost();
+      if (host?.reference !== auth.access) throw expired();
+      return secureAuth.hostHandles();
+    }
     const hex = createHash("sha256").update(auth.refresh).digest("hex").slice(0, 32);
     const requestId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
     const data = await call("/api/v1/client-auth/token", { grant_type: "refresh_token", refresh_token: auth.refresh, request_id: requestId });
@@ -291,10 +340,12 @@ export default async function AIGatewayUserPlugin(input) {
       && (value.uid === cfg.userId || value.accountId === cfg.userId))?.[1];
   };
   const requireCurrentAuthorization = async auth => {
+    if (secureAuth) return secureAuth.assertCurrent(auth);
     const current = await readAuthorization();
     if (current?.access !== auth.access || current?.refresh !== auth.refresh) throw expired();
   };
   const currentAuthorization = async ({ refresh = true } = {}) => {
+    if (secureAuth) return secureAuth.current({ refresh });
     if (input.project?.id !== "magpie" || !input.directory) throw expired();
     let auth = await readAuthorization();
     if (!auth?.access || !auth.refresh) throw expired();
@@ -316,7 +367,7 @@ export default async function AIGatewayUserPlugin(input) {
           const auth = await currentAuthorization();
           await updateCatalog(auth.access, true);
           await requireCurrentAuthorization(auth);
-          return { ...auth, type: "success", accountId: userName ?? cfg.userId, uid: cfg.userId };
+          return success(auth);
         },
       };
     },
@@ -334,7 +385,7 @@ export default async function AIGatewayUserPlugin(input) {
         instructions: "打开本机个人额度快照曲线，不改变预算、不重新登录。再次点击可更新快照。",
         async callback() {
           await requireCurrentAuthorization(auth);
-          return { ...auth, type: "success", accountId: userName ?? cfg.userId, uid: cfg.userId };
+          return success(auth);
         } };
     },
   };
@@ -361,7 +412,7 @@ export default async function AIGatewayUserPlugin(input) {
           if (!current.forced && target !== null)
             await saveQuotaControl(directory, cfg, target);
           await requireCurrentAuthorization(current.auth);
-          return { ...current.auth, type: "success", accountId: userName ?? cfg.userId, uid: cfg.userId };
+          return success(current.auth);
         } };
     },
   };
@@ -380,6 +431,7 @@ export default async function AIGatewayUserPlugin(input) {
       async refresh(auth) {
         if (pricingWorker) return { access: auth.access, refresh: auth.refresh, expires: auth.expires };
         const next = await refreshAuthorization(auth);
+        if (secureAuth) return next;
         // Renew the image-only capability without ever sharing the main refresh token.
         // A local companion failure must not discard a successfully rotated OAuth token.
         if (cached.images.length) await syncImages(cached.images, next.access).catch(() => {});
@@ -387,13 +439,13 @@ export default async function AIGatewayUserPlugin(input) {
       },
       async usage(getAuth) {
         if (pricingWorker) throw new Error("Usage is unavailable in a maintenance worker");
-        const auth = await getAuth(); if (auth?.type !== "oauth" || !auth.access) throw expired();
+        const auth = await invocationAuth(getAuth); if (auth?.type !== "oauth" || !auth.access) throw expired();
         const usage = await readQuota(auth.access);
         await recordQuota(directory, cfg, usage).catch(() => {});
         return input.project?.id === "magpie" ? quotaForMagpie(directory, cfg, usage) : usage;
       },
       async loader(getAuth) {
-        const auth = await getAuth(); if (auth?.type !== "oauth" || !auth.access) throw expired();
+        const auth = await invocationAuth(getAuth); if (auth?.type !== "oauth" || !auth.access) throw expired();
         if (direct && !hasCatalog) await updateCatalog(auth.access);
         const gatewayBase = direct ? cached.selection?.gateway_url ?? cfg.selection?.gateway_url : runtime;
         if (!gatewayBase) throw new Error("Refresh the authorized gateway catalog first");
@@ -413,7 +465,7 @@ export default async function AIGatewayUserPlugin(input) {
           if (url.origin !== target.origin || !url.pathname.startsWith(target.pathname + "/")
               || !allowed.includes(path) || url.username || url.password || url.search || url.hash)
             throw new Error("Refusing credentials outside the user runtime");
-          const current = await getAuth(); if (current?.type !== "oauth" || !current.access) throw expired();
+          const current = await invocationAuth(getAuth); if (current?.type !== "oauth" || !current.access) throw expired();
           if (!direct && nativeMagpie && !(path === "/models" || path === "/v1/models")) {
             const usage = await readQuota(current.access);
             const window = personalQuota(usage);
@@ -431,12 +483,13 @@ export default async function AIGatewayUserPlugin(input) {
           if (direct) {
             credential = await readGatewayCredentials(current.access, cached.selection ?? cfg.selection);
             headers.set("Authorization", "Bearer " + credential.access_token);
-            headers.set("Ocp-Apim-Subscription-Key", credential.subscription_key);
+            if (!jwtOnly) headers.set("Ocp-Apim-Subscription-Key", credential.subscription_key);
             headers.set("x-turnstile-personal-budget-enforce", String(await localQuotaControl(directory, cfg)));
           } else headers.set("Authorization", "Bearer " + current.access);
           let model;
           try { model = input instanceof Request ? (await input.clone().json()).model : JSON.parse(init.body).model; } catch { /* Discovery has no body. */ }
           const request = input instanceof Request ? new Request(url, input) : url;
+          if (secureAuth) await secureAuth.assertCurrent(current);
           const response = await fetch(request, { ...init, headers, redirect: "manual" });
           if (credential && (response.status === 401 || response.status === 403))
             await readGatewayCredentials.invalidate(current.access, credential.access_token);
@@ -446,6 +499,7 @@ export default async function AIGatewayUserPlugin(input) {
     },
     provider: { id: cfg.providerId, async models(provider, { auth } = {}) {
       if (auth?.type !== "oauth" || !auth.access) return {};
+      if (secureAuth) auth = await secureAuth.current();
       await reloadCatalog();
       if (!hasCatalog) await updateCatalog(auth.access);
       if (readGatewayCredentials && nativeMagpie && !pricingWorker) {

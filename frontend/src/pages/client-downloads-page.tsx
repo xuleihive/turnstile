@@ -38,6 +38,7 @@ export function ClientDownloadsPage({ onToggleSidebar }: { onToggleSidebar: () =
     return () => { activeDownload.current?.abort(); activeDownload.current = null }
   }, [user?.id, canDownloadUser, canDownloadSubscription])
   const items = query.data?.items ?? []
+  const jwtOnly = personal.data?.jwt_only === true
   const selected = items.find((item) => item.subscription_id === subscription) ?? items[0]
   async function downloadUser() {
     if (!canDownloadUser || !personal.data?.enabled || !personal.data.budget_configured
@@ -53,7 +54,9 @@ export function ClientDownloadsPage({ onToggleSidebar }: { onToggleSidebar: () =
       link.href = url; link.download = filename
       document.body.append(link); link.click(); link.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-      setNotice("用户版已下载。安装后自动导入授权和默认订阅；需要更新模型时点击「刷新模型」。")
+      setNotice(jwtOnly
+        ? "用户版已下载。首次使用请点击「重新登录」完成授权；模型调用使用短期 JWT。"
+        : "用户版已下载。安装后自动导入授权和默认订阅；需要更新模型时点击「刷新模型」。")
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "下载失败，请重试。")
     } finally {
@@ -104,14 +107,14 @@ export function ClientDownloadsPage({ onToggleSidebar }: { onToggleSidebar: () =
       </>}
       {!catalogLoading && <>
       {canDownloadUser && <section className="client-downloads-card">
-        <div className="client-downloads-heading"><span className="client-downloads-edition-icon"><ShieldCheck size={18} aria-hidden="true" /></span><div><h2>AIGateway-Proxy 用户版</h2><p>使用个人授权和默认订阅，安装后即可使用。</p></div><Badge variant="outline" data-no-localize>{personal.data?.plugin_version ? `v${personal.data.plugin_version}` : "—"}</Badge></div>
+        <div className="client-downloads-heading"><span className="client-downloads-edition-icon"><ShieldCheck size={18} aria-hidden="true" /></span><div><h2>AIGateway-Proxy 用户版</h2><p>{jwtOnly ? "使用个人授权和短期 JWT，首次使用需登录。" : "使用个人授权和默认订阅，安装后即可使用。"}</p></div><Badge variant="outline" data-no-localize>{personal.data?.plugin_version ? `v${personal.data.plugin_version}` : "—"}</Badge></div>
         {personal.data?.budget_configured && <div className="client-downloads-body">
           <dl className="client-downloads-facts">
             <div><dt>当前用户</dt><dd data-no-localize>{personal.data?.user_name ?? user?.name ?? user?.email}</dd></div>
             {personal.data?.default_subscription && <div><dt>平台默认订阅</dt><dd data-no-localize>{personal.data.default_subscription.application_name} / {personal.data.default_subscription.subscription_name}</dd></div>}
           </dl>
           <section className="client-downloads-section"><h3>安装与使用</h3>
-            <ol className="client-user-steps"><li>解压安装包，在客户端「插件」页面添加文件夹。</li><li>首次安装自动导入授权、默认订阅和模型，无需再次选择订阅。</li><li>点击「刷新模型」更新模型目录；点击「重新登录」更新授权及默认订阅。</li></ol>
+            <ol className="client-user-steps"><li>解压安装包，在客户端「插件」页面添加文件夹。</li><li>{jwtOnly ? "首次使用点击「重新登录」完成浏览器授权，入口验证就绪后导入模型。" : "首次安装自动导入授权、默认订阅和模型，无需再次选择订阅。"}</li><li>点击「刷新模型」更新模型目录；点击「重新登录」更新授权及默认订阅。</li></ol>
             <p className="client-downloads-help">解压目录与 ZIP 文件名一致（不含 .zip）。</p>
           </section>
           <section className="client-downloads-section"><h3>文生图接入</h3><p className="client-downloads-help">文生图通过配套 MCP 工具使用；首次需登记插件生成的 images-mcp.json，不会自动改写 Agent 配置。</p></section>
@@ -120,8 +123,8 @@ export function ClientDownloadsPage({ onToggleSidebar }: { onToggleSidebar: () =
         {personal.data && !personal.data.enabled && !personal.data.unavailable_reason && <p role="status">当前平台暂未启用用户版。</p>}
         {personal.data?.unavailable_reason && <p role="alert">{personal.data.unavailable_reason}</p>}
         {personal.data?.budget_configured && <div className="client-downloads-footer">
-        <div className="client-downloads-warning" id="client-user-secret-warning"><ShieldCheck size={18} /><p>用户版下载包包含个人登录凭据，不包含 APIM 密钥。请勿分享、上传或提交到仓库。</p></div>
-        <label className="client-downloads-consent"><input type="checkbox" checked={userAcknowledged} disabled={busy} aria-describedby="client-user-secret-warning" onChange={event => setUserAcknowledged(event.target.checked)} /><span>我已了解用户版下载包包含个人登录凭据</span></label>
+        <div className="client-downloads-warning" id="client-user-secret-warning"><ShieldCheck size={18} /><p>{jwtOnly ? "用户版下载包仅含个人配置，不含登录令牌或订阅密钥。登录凭据保存在系统安全存储中。" : "用户版下载包包含个人登录凭据，不包含 APIM 密钥。请勿分享、上传或提交到仓库。"}</p></div>
+        <label className="client-downloads-consent"><input type="checkbox" checked={userAcknowledged} disabled={busy} aria-describedby="client-user-secret-warning" onChange={event => setUserAcknowledged(event.target.checked)} /><span>{jwtOnly ? "我已了解首次使用需要完成个人授权" : "我已了解用户版下载包包含个人登录凭据"}</span></label>
         <Button className="client-downloads-download-button" type="button" onClick={() => void downloadUser()} disabled={busy || !personal.data?.enabled || personal.isError || !userAcknowledged}><Download data-icon="inline-start" />{busy ? "正在生成安装包" : "下载用户版插件"}</Button>
         </div>}
       </section>}

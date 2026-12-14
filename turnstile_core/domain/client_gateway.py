@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import re
 from typing import Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import AwareDatetime, Field
@@ -43,5 +46,29 @@ class GatewayUserGrantState(StrictModel):
     )
 
 
-def gateway_token_audience(gateway_profile_id: UUID) -> str:
-    return f"urn:turnstile:gateway:{gateway_profile_id}"
+def gateway_token_audience(
+    gateway_profile_id: UUID, *, jwt_only: bool = False, gateway_url: str | None = None,
+) -> str:
+    audience = f"urn:turnstile:gateway:{gateway_profile_id}"
+    if not jwt_only:
+        return audience
+    if gateway_url is None:
+        raise ValueError("JWT-only tokens require a prepared gateway endpoint")
+    return audience + ":user:v2:" + hashlib.sha256(gateway_url.encode()).hexdigest()
+
+
+def jwt_only_gateway_url(source: str, fingerprint: str | None = None) -> str:
+    address = urlsplit(source)
+    if (address.scheme != "https" or not address.hostname or address.username or address.password
+        or address.query or address.fragment or not address.path.strip("/")
+        or source.endswith("/") or "%" in address.path or ";" in address.path):
+        raise ValueError("JWT-only access requires the verified HTTPS API endpoint")
+    if fingerprint is not None and re.fullmatch(r"[a-f0-9]{24}", fingerprint) is None:
+        raise ValueError("JWT-only ingress fingerprint is invalid")
+    return source + "-users" + ("-" + fingerprint if fingerprint is not None else "")
+
+
+def is_jwt_only_gateway_url(source: str, candidate: object) -> bool:
+    return isinstance(candidate, str) and re.fullmatch(
+        re.escape(jwt_only_gateway_url(source)) + r"-[a-f0-9]{24}", candidate,
+    ) is not None

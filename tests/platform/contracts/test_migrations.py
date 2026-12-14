@@ -81,6 +81,8 @@ def test_migration_chain_preserves_clean_install_and_adds_attempt_identity() -> 
         "053_preserve_legacy_manual_prices.up.sql",
         "054_password_client_revocation.up.sql",
         "055_user_gateway_retirement.up.sql",
+        "056_client_jwt_only.up.sql",
+        "057_client_jwt_preparation.up.sql",
     ]
     assert not list(MIGRATIONS.glob("*.down.sql"))
 

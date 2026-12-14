@@ -481,6 +481,8 @@ def test_observer_budget_headers_are_removed_before_upstream_and_only_fixed_usag
     config = listener["filter_chains"][0]["filters"][0]["typed_config"]
     filters = {item["name"]: item["typed_config"] for item in config["http_filters"]}
     rules = filters["envoy.filters.http.header_to_metadata"]["request_rules"]
+    rule_headers = [rule["header"] for rule in rules]
+    assert len(rule_headers) == len(set(rule_headers))
     for name in ("budget-execution", "gateway-profile-id", "native-gateway-id",
                  "usage-id", "native-gateway-instance-id", "gateway-is-managed",
                  "apim-service-id", "apim-region", "api-revision",
@@ -488,6 +490,21 @@ def test_observer_budget_headers_are_removed_before_upstream_and_only_fixed_usag
                  "display-metadata-encoding"):
         rule = next(rule for rule in rules if rule["header"] == "x-turnstile-" + name)
         assert rule["remove"] is True
+    routes = config["route_config"]["virtual_hosts"][0]["routes"]
+    forward_route = next(route for route in routes if "request_headers_to_remove" in route)
+    removed_headers = {
+        *(rule["header"].lower() for rule in rules if rule.get("remove") is True),
+        *(header.lower() for header in forward_route["request_headers_to_remove"]),
+    }
+    for name in (
+        "x-turnstile-event-schema-version",
+        "x-turnstile-upstream-host",
+        "x-person-id",
+        "x-application-id",
+        "x-organization-id",
+        "x-user-email",
+    ):
+        assert name in removed_headers
     logged = config["access_log"][0]["typed_config"]["log_format"]["json_format"]
     assert logged["display_metadata_encoding"] == (
         "%DYNAMIC_METADATA(turnstile.request:display_metadata_encoding)%"

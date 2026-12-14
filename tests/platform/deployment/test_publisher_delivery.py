@@ -517,6 +517,58 @@ def test_user_gateway_refresh_window_preserves_subscription_retirement_work(
         store.close()
 
 
+@pytest.mark.parametrize("status", ["pending", "ready"])
+def test_unactivated_jwt_candidate_keeps_preparation_work_without_live_projection_polling(
+    pricing_postgres: tuple[str, Event], status: str,
+) -> None:
+    info, _ = pricing_postgres
+    user, installation, grant, application, source, gateway = (uuid4() for _ in range(6))
+    with psycopg.connect(info) as db, db.transaction(force_rollback=True):
+        db.execute("UPDATE directory_control_state SET source='database',phase='fresh_empty_ready'")
+        db.execute("SELECT configure_directory_publisher_work(false,false,true)")
+        db.execute(
+            "INSERT INTO app_user(id,email,role) VALUES (%s,%s,'owner')",
+            (user, str(user) + "@example.test"),
+        )
+        db.execute(
+            "INSERT INTO client_user_installation(user_id,installation_id) VALUES (%s,%s)",
+            (user, installation),
+        )
+        db.execute(
+            "INSERT INTO client_user_grant(id,user_id,installation_id,method,access_digest,"
+            "refresh_digest,access_expires_at,refresh_expires_at,expires_at,credential_version,"
+            "selection,expected_generation) VALUES (%s,%s,%s,'password',%s,%s,"
+            "now()+interval '15 minutes',now()+interval '7 days',now()+interval '30 days',2,%s,0)",
+            (grant, user, installation, str(grant), str(installation), Jsonb({
+                "application_id": str(application), "subscription_id": str(source),
+                "gateway_id": str(gateway),
+            })),
+        )
+        db.execute(
+            "INSERT INTO client_gateway_binding(grant_id,application_id,source_subscription_id,"
+            "subscription_id,gateway_profile_id,apim_subscription_id,credential_version,status,"
+            "jwt_gateway_url,jwt_program_digest,jwt_source_program_digest,jwt_signing_key_id) "
+            "VALUES (%s,%s,%s,%s,%s,%s,2,%s,%s,%s,%s,%s)",
+            (grant, application, source, uuid4(), gateway, "turnstile-user-" + grant.hex, status,
+             "https://gateway.example/api-users", "a" * 64, "b" * 64, uuid4()),
+        )
+        db.execute(
+            "DELETE FROM publisher_work_delivery WHERE kind='user_gateway' AND work_id=%s",
+            (grant,),
+        )
+        db.execute("SELECT schedule_directory_publisher_work('user_gateway',%s,20)", (grant,))
+        scheduled = db.execute(
+            "SELECT available_at>clock_timestamp()+interval '1 day',"
+            "available_at<=clock_timestamp()+interval '20 seconds' "
+            "FROM publisher_work_delivery WHERE kind='user_gateway' AND work_id=%s", (grant,),
+        ).fetchone()
+        assert scheduled == ((False, True) if status == "pending" else (True, False))
+        assert db.execute(
+            "SELECT active_grant,generation FROM client_user_installation "
+            "WHERE user_id=%s AND installation_id=%s", (user, installation),
+        ).fetchone() == (None, 0)
+
+
 @pytest.mark.parametrize("failure", [None, "publisher_start", "lifespan_body"])
 def test_api_lifespan_keeps_directory_and_client_cleanup_with_publisher(
     monkeypatch: pytest.MonkeyPatch, failure: str | None,

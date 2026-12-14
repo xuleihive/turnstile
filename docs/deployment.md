@@ -17,6 +17,25 @@ Apply new numbered migrations without editing applied checksums or resetting usa
 Migration `053_preserve_legacy_manual_prices` records existing unconfigured prices as manual,
 `054_password_client_revocation` revokes desktop authorizations on password changes and resets,
 and `055_user_gateway_retirement` retains cleanup work until native subscriptions are retired.
+`056_client_jwt_only` adds immutable credential contracts, a monotonic installation
+compatibility floor and keyless grant bindings;
+it does not deploy or enable an API, change budgets, or rewrite historical usage.
+`057_client_jwt_preparation` schedules unactivated JWT-only candidates without
+publishing user grants, then keeps a ready candidate until activation or expiration.
+
+For JWT-only rollout, deploy compatible code with the opt-in disabled, validate native
+Keychain lifecycle and the independent managed APIM ingress in an approved test environment,
+and then enable the explicit flag for the approved rollout. Prevalidate the new entry before
+reauthorizing installations. The plugin prepares and verifies the new ingress before
+catalog activation; preparation failure leaves the old grant active. Grant activation
+is the atomic authorization cutover; do not
+wait for later inference acceptance to revoke the old grant. Keep the old/new grant mapping,
+retire only the old grant's consumer subscription and keys, and confirm scoped local cleanup.
+Other installations, original application subscriptions and ordinary key clients stay intact.
+
+The rollback floor is a tested version that supports JWT-only, the new credential contract
+and secure storage. Retired grants and keys cannot be restored by software rollback. Pause
+the rollout and repair or reauthorize if acceptance fails; do not disable authentication.
 
 Legacy installations retain their existing member analysis, budget, invocation, Router,
 load-balancing, release-history and subscription read pages, plus the unassigned-user
@@ -42,6 +61,29 @@ Reuse the target's existing APIM, Publisher identity and probe-subscription para
 explicitly preserve `databricksOAuthEnabled=true` if Databricks OAuth is enabled. Its default
 `false` would remove the six existing `authorizationProviders/*` actions. Review the complete
 role diff before applying; do not update this shared role with only the retirement flag.
+
+JWT-only ingress preparation also requires `userGatewayJwtOnlyEnabled=true` in the
+Publisher RBAC module (or the matching root-template parameter). This explicit,
+default-off permission adds only
+`Microsoft.ApiManagement/service/apis/operations/write` for creating the separate API's
+operations; ordinary model publications retain their existing permissions. Apply the
+reviewed role update before enabling `CLIENT_GATEWAY_JWT_ONLY_ENABLED`, preserving the
+OAuth and retirement flags required by that target. The runtime flag does not update RBAC.
+All grants preparing the same native APIM/API share a database transaction advisory lock
+from initial ingress inspection through activation readback. A busy target is deferred.
+Because the lock alone cannot fence an ARM request already in flight when its database
+connection is lost, each verified source program and signing-key set maps to a separate,
+content-addressed immutable API (`turnstile-users-<24hex>`). All writers for the same
+fingerprint upload identical final policy and operation bytes, rechecking the lock before
+each write and after readback, so a late in-flight PUT cannot drift a successor's live
+program. Program or signing-key changes produce a new fingerprinted API without mutating
+previous ones.
+
+Retries verify a matching active API and all of its policies without writing to it. An
+owned API left with the exact known `503 Preparing` policy is recovered back to its
+deterministic executable policies; unexpected policy or contract changes still fail
+closed. This flow does not grant API deletion or modify the original key-authenticated
+API.
 
 Activation is **forward-only relative to v1.5.4**: its strict fixed-program reader cannot parse
 the persisted `personal_router_enabled` capability. Do not roll back only application packages

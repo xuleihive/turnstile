@@ -95,6 +95,38 @@ version-5 plugin has no inference-proxy fallback: download a new version-4 packa
 direct mode. Reenabling direct mode requires a new sign-in. While direct mode is disabled, retained
 APIM authentication keeps its last issuer and public keys; do not rotate those keys expecting
 the disabled direct-mode refresh to publish them.
+
+`CLIENT_GATEWAY_JWT_ONLY_ENABLED=false` is a separate opt-in. Migration
+`056_client_jwt_only` and `057_client_jwt_preparation` must be applied first, with
+matched API and Publisher versions.
+The runtime deployment mirrors this explicit flag to the Publisher; it is never enabled
+automatically. Bootstrap 6 downloads contain no access credentials and require first-use
+authorization. The supported initial matrix is macOS, native Magpie/Bun and managed APIM.
+The Publisher verifies the original fixed program, creates an independent content-addressed
+`-users-<fingerprint>` JWT-only API, validates all executable policies/operations and reads
+back the verified API. Original APIs keep their subscription requirements.
+The approved device grant remains unactivated while the Publisher prepares the API.
+Readiness returns no JWT; catalog activation requires the current source/signing proof.
+Only then is the old grant atomically replaced. Preparing an ingress publishes no live
+user authorization and creates no new consumer keys.
+The JWT-only ingress compiles its own authenticated Router stages even when the
+original API has no legacy personal-client bindings. Router decision admission and
+catalog lookup run after signature/live-grant validation, use no subscription key,
+and preserve the original application/person scopes. Prepared bindings record this
+Router capability so assigned-Router catalogs and live grants agree.
+
+Product policies with custom controls and unkeyed rate/quota limits block publication
+until an explicit equivalent-control migration is supplied; they are never dropped
+silently. The new ingress uses the same original program, employee/application ledger
+scopes and model grants. JWT-only grant bindings hold no consumer keys. Source program
+changes require a verified new ingress and reauthorization, rather than reusing an
+unverified old program. Disabling the opt-in rejects new JWT-only issuance and retires
+its grants; it does not transparently revert clients to key authentication.
+
+JWT-only projections use a 60-second bound from the database observation, not the time
+an old snapshot is finally published. The end-to-end 90-second revocation target includes
+projection races, clock error and gateway caches and remains a live acceptance gate.
+External directory synchronization latency is separate. Already admitted requests can finish.
 Directory synchronization and identity projection use their
 durable connection and instance identities. The Control-plane Function App has no timer triggers.
 

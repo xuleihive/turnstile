@@ -385,6 +385,7 @@ class ApplicationSubscriptionTransport(httpx.MockTransport):
         self.api_path = "turnstile/llm"
         self.catalog_operation = {"method": "GET", "urlTemplate": "/v1/models"}
         self.catalog_policy = '<policies><inbound><base /><return-response /></inbound></policies>'
+        self.parent_policy = admission_policy(APIM_ID)
         self.root = ("/subscriptions/00000000-0000-0000-0000-000000000001/"
                      "resourceGroups/rg-finops/providers/Microsoft.ApiManagement/service/apim-finops")
         self.current: dict[str, Any] | None = None if initial_state == "missing" else {
@@ -423,7 +424,7 @@ class ApplicationSubscriptionTransport(httpx.MockTransport):
         if request.url.path.endswith("/operations/anthropic-models"):
             return httpx.Response(200, json={"properties": self.catalog_operation})
         if request.url.path.endswith("/policies/policy"):
-            return httpx.Response(200, json={"properties": {"value": admission_policy(APIM_ID)}})
+            return httpx.Response(200, json={"properties": {"value": self.parent_policy}})
         if request.url.path == self.root + "/apis/turnstile-llm":
             return httpx.Response(200, json={"properties": {"path": self.api_path}})
         if request.method == "HEAD" and "/products/" in request.url.path:
@@ -703,6 +704,74 @@ def test_application_authentication_accepts_only_bound_router_catalog(
         assert [request.headers.get("Ocp-Apim-Subscription-Key") for request in probes] == [
             "primary-unit-key", None,
         ]
+
+
+@pytest.mark.parametrize("problem", [
+    None, "parent_guard", "catalog_guard", "parent_profile", "anonymous",
+])
+@pytest.mark.parametrize("compact", [False, True])
+def test_application_authentication_accepts_verified_user_gateway_router_catalog(
+    compact: bool, problem: str | None,
+) -> None:
+    from tests.backend.model_platform.test_client_jwt_gateway import router_source_program
+    from turnstile_core.integrations.apim_policy_components import parse_policy, serialize_policy
+    from turnstile_core.integrations.apim_storage_routes import (
+        compact_fixed_policy,
+        models_operation,
+    )
+
+    _, _, _, _, spec = provision_fixture()
+    program = router_source_program(legacy=True)
+    binding = program.binding.model_copy(update={
+        "scope": program.binding.scope.model_copy(update={"target_id": str(APIM_ID)}),
+    })
+    parent = program.parent_policy.replace(program.binding.scope.target_id, str(APIM_ID))
+    catalog = parse_policy(models_operation(binding, user_gateway_policy=parent))
+    if problem == "parent_guard":
+        root = parse_policy(parent)
+        guard = root.find(".//set-variable[@name='gatewayUserGrantAllowed']")
+        assert guard is not None
+        guard.set("value", "@(true)")
+        parent = serialize_policy(root)
+    elif problem == "catalog_guard":
+        guard = catalog.find(".//set-variable[@name='gatewayUserGrantAllowed']")
+        assert guard is not None
+        guard.set("value", "@(true)")
+    elif problem == "parent_profile":
+        base, configuration = split_verified_gateway_user_policy(parent)
+        assert configuration is not None
+        parent = compose_gateway_user_policy(
+            base, **{**configuration, "gateway_profile_id": UUID(int=999)},
+        )
+    source = serialize_policy(catalog)
+    transport = ApplicationSubscriptionTransport(spec, "primary-unit-key", "secondary-unit-key")
+    transport.parent_policy = compact_fixed_policy(parent) if compact else parent
+    transport.catalog_policy = compact_fixed_policy(source) if compact else source
+    if problem == "anonymous":
+        transport.anonymous_status = 200
+    settings = publisher_settings().model_copy(update={
+        "ledger_table_endpoint": program.binding.ledger_table_endpoint,
+        "ledger_table_name": program.binding.ledger_table_name,
+    })
+    client = AzureApimPublisherClient(
+        settings, StubTokenProvider(), httpx.Client(transport=transport),
+    )
+    if problem in {"parent_guard", "catalog_guard", "parent_profile"}:
+        with pytest.raises(PolicyCompilationError):
+            client.activate_application_subscription(spec, "primary-unit-key", "secondary-unit-key")
+        assert all(request.method == "GET" and request.url.host == "management.azure.com"
+                   for request in transport.requests)
+        return
+    if problem == "anonymous":
+        with pytest.raises(PolicyCompilationError, match="anonymous_catalog_access"):
+            client.activate_application_subscription(spec, "primary-unit-key", "secondary-unit-key")
+    else:
+        client.activate_application_subscription(spec, "primary-unit-key", "secondary-unit-key")
+    probes = [request for request in transport.requests
+              if request.url.host == "apim-finops.azure-api.net"]
+    assert [request.headers.get("Ocp-Apim-Subscription-Key") for request in probes] == [
+        "primary-unit-key", None,
+    ]
 
 
 @pytest.mark.parametrize("problem", [

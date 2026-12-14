@@ -194,6 +194,12 @@ param gatewayApplicationProvisioningEnabled bool = false
 @description('Enable Databricks OAuth M2M connection support and its scoped Publisher permissions.')
 param databricksOAuthEnabled bool = false
 
+@description('Grant Publisher operation creation for the separate JWT-only user API. Runtime JWT-only access remains a separate opt-in.')
+param userGatewayJwtOnlyEnabled bool = false
+
+@description('Enable JWT-only personal-client credentials. Requires the directory and Publisher JWT-only opt-ins.')
+param clientGatewayJwtOnlyEnabled bool = false
+
 @minValue(1)
 param gatewayApplicationDefaultMonthlyTokenLimit int = 100000
 
@@ -299,6 +305,7 @@ module dataPlane 'modules/data-plane.bicep' = {
     bootstrapOwnerPasswordHash: bootstrapOwnerPasswordHash
     directoryEmptyInitializationAllowed: directoryEmptyInitializationAllowed
     directoryExpectedCoreDigest: directoryExpectedCoreDigest
+    clientGatewayJwtOnlyEnabled: clientGatewayJwtOnlyEnabled
   }
 }
 
@@ -398,6 +405,7 @@ module controlPlaneApimRbac 'modules/control-plane-apim-rbac.bicep' = if (provis
     controlPlanePrincipalId: controlPlane!.outputs.principalId
     databricksOAuthEnabled: databricksOAuthEnabled
     userGatewayRetirementEnabled: directoryEmptyInitializationAllowed
+    userGatewayJwtOnlyEnabled: userGatewayJwtOnlyEnabled
   }
 }
 

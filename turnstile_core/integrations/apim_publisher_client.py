@@ -8,6 +8,7 @@ import json
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
@@ -32,6 +33,7 @@ from ..domain.application_access import (
     GatewayApplicationSubscriptionProvisionSpec,
 )
 from ..domain.billable_requests import BillableRequestOutcome
+from ..domain.client_gateway import jwt_only_gateway_url
 from ..domain.control_plane import (
     COUNT_TOKENS_REJECTIONS,
     PUBLICATION_OBSERVER_ACTIONS,
@@ -65,7 +67,12 @@ from ..domain.model_availability import (
     ModelAvailabilityTargetResult,
     ModelAvailabilityUnavailable,
 )
-from ..domain.storage_routes import ConnectionRevision, ProgramCapabilityProof, document_digest
+from ..domain.storage_routes import (
+    ConnectionRevision,
+    FixedProgramInstallation,
+    ProgramCapabilityProof,
+    document_digest,
+)
 from ..integrations.reconciliation import ManagedIdentityTokenProvider
 from .apim_control_plane_contract import (
     PUBLICATION_OAUTH_ACTIONS,
@@ -103,7 +110,7 @@ from .apim_policy_components import (
     validate_policy_upload,
 )
 from .apim_self_hosted_gateway import AzureSelfHostedGatewayManagementMixin
-from .apim_storage_routes import FixedProgramVerifier
+from .apim_storage_routes import FixedProgramVerifier, fixed_policy_digest, fixed_program_digest
 from .ledger import TableStorageLedger
 from .model_availability_verifier import ModelAvailabilityGatewayVerifier
 
@@ -236,6 +243,7 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
         json_body: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
         allow_not_found: bool = False,
+        allow_precondition_failure: bool = False,
         api_version: str | None = None,
     ) -> httpx.Response:
         headers = self._headers()
@@ -257,6 +265,8 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
             follow_redirects=False,
         )
         if allow_not_found and response.status_code == 404:
+            return response
+        if allow_precondition_failure and response.status_code == 412:
             return response
         if response.status_code == 429 or response.status_code >= 500:
             raise RetryablePublicationError(
@@ -3720,6 +3730,178 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
             activate=False,
         )
 
+    def ensure_user_gateway_jwt_api(
+        self, *, installation: FixedProgramInstallation, signing_key_id: UUID,
+        public_key: dict[str, Any],
+        publication_guard: Callable[[str], AbstractContextManager[Callable[[], None]]],
+    ) -> tuple[str, str]:
+        target_api = self._resource_id_base + "/apis/" + self._settings.apim_api_id + "-users"
+        with publication_guard(target_api) as check_writer:
+            return self._ensure_user_gateway_jwt_api(
+                installation=installation, signing_key_id=signing_key_id,
+                public_key=public_key, check_writer=check_writer,
+            )
+
+    def _ensure_user_gateway_jwt_api(
+        self, *, installation: FixedProgramInstallation, signing_key_id: UUID,
+        public_key: dict[str, Any], check_writer: Callable[[], None],
+    ) -> tuple[str, str]:
+        from .client_jwt_gateway_policy import (
+            compile_jwt_only_operations,
+            compose_jwt_only_parent,
+            validate_jwt_only_policy_upload,
+        )
+
+        def put(path: str, properties: dict[str, Any]) -> None:
+            check_writer()
+            self._request(
+                "PUT", path, extra_headers={"If-Match": "*"},
+                json_body={"properties": properties},
+            )
+
+        profile = UUID(installation.program.scope.target_id)
+        ledger_endpoint = self._settings.ledger_table_endpoint
+        ledger_table = self._settings.ledger_table_name
+        if (installation.program.scope.api_id != self._settings.apim_api_id
+            or installation.program.scope.gateway_id != "managed"
+            or public_key.get("kid") != str(signing_key_id)
+            or self._settings.apim_probe_subscription_key is None
+            or not ledger_endpoint or not ledger_table):
+            raise PolicyCompilationError("JWT-only access requires a verified managed API and signing key")
+        FixedProgramVerifier(
+            installation, self, self._settings.apim_probe_subscription_key, self._client,
+        ).verify()
+        source_path = f"/apis/{quote(self._settings.apim_api_id, safe='')}"
+        source = self._request("GET", source_path).json().get("properties") or {}
+        source_url = urlparse(installation.gateway_endpoint)
+        if source_url.path.strip("/") != str(source.get("path", "")).strip("/"):
+            raise PolicyCompilationError("JWT-only source endpoint does not match the verified API")
+        global_policy = self._policy_value("/policies/policy?format=rawxml")
+        for product in self._list_all(source_path + "/products", max_items=100, max_pages=10):
+            product_path = "/products/" + quote(self._resource_name(product), safe="")
+            policy = self._policy_value(product_path + "/policies/policy?format=rawxml")
+            if policy is not None and any(
+                node.tag != "base"
+                for section in parse_policy(policy) for node in section
+                if isinstance(node.tag, str)
+            ):
+                raise PolicyCompilationError(
+                    "JWT-only access requires an explicit migration of Product-level controls",
+                )
+        source_parent = self.revision_api_policy(installation.program.api_revision)
+        operations = self.route_program_operations(installation.program.api_revision)
+        def compile_policies(endpoint: str) -> tuple[str, dict[str, str]]:
+            return compose_jwt_only_parent(
+                source_parent, source_api_id=self._settings.apim_api_id,
+                gateway_profile_id=profile, issuer=self._settings.client_gateway_issuer,
+                public_keys=[public_key], ledger_endpoint=ledger_endpoint,
+                ledger_table=ledger_table, global_policy=global_policy,
+                source_api_revision=installation.program.api_revision,
+                personal_router_enabled=installation.router_enabled, gateway_url=endpoint,
+            ), compile_jwt_only_operations(
+                source_parent, operations, installation, issuer=self._settings.client_gateway_issuer,
+                public_keys=[public_key], ledger_endpoint=ledger_endpoint,
+                ledger_table=ledger_table, gateway_url=endpoint,
+            )
+
+        contracts = tuple(
+            (name, *contract) for name, contract in sorted(installation.operation_contracts.items())
+        )
+        blueprint_parent, blueprint_operations = compile_policies(
+            jwt_only_gateway_url(installation.gateway_endpoint),
+        )
+        display_name = str(source.get("displayName", self._settings.apim_api_id))
+        fingerprint = document_digest({
+            "version": "jwt-only-immutable-1", "source": installation.gateway_endpoint,
+            "displayName": display_name,
+            "program": fixed_program_digest(blueprint_parent, blueprint_operations, contracts),
+        })[:24]
+        endpoint = jwt_only_gateway_url(installation.gateway_endpoint, fingerprint)
+        parent, adapted = compile_policies(endpoint)
+        if any(len(policy.encode("utf-8")) > 512 * 1024 for policy in [parent, *adapted.values()]):
+            raise PolicyCompilationError("JWT-only executable policies exceed APIM's size limit")
+        digest = fixed_program_digest(parent, adapted, contracts)
+        api_path = "/apis/turnstile-users-" + fingerprint
+        properties = {
+            "displayName": display_name + " users " + fingerprint[:8],
+            "description": f"Turnstile JWT-only {profile} {digest}",
+            "path": urlparse(endpoint).path.strip("/"), "protocols": ["https"],
+            "apiRevision": "1", "subscriptionRequired": False,
+        }
+        staging_policy = (
+            '<policies><inbound><return-response><set-status code="503" reason="Preparing"/>'
+            "</return-response></inbound><backend><base/></backend><outbound><base/></outbound>"
+            "<on-error><base/></on-error></policies>"
+        )
+        artifacts = [(api_path, parent)] + [
+            (api_path + "/operations/" + quote(name, safe=""), adapted[name])
+            for name in operations
+        ]
+        for path, policy in artifacts:
+            validate_jwt_only_policy_upload(
+                policy, gateway_profile_id=profile, api_id=self._settings.apim_api_id,
+                api_revision=installation.program.api_revision,
+                table_endpoint=self._settings.ledger_table_endpoint,
+                table_name=self._settings.ledger_table_name, gateway_url=endpoint,
+                operation_id=path.rsplit("/", 1)[-1] if "/operations/" in path else None,
+            )
+        current_api = self._request("GET", api_path, allow_not_found=True)
+        existing_operations: dict[str, tuple[str, str]] = {}
+        observed_policies: dict[str, str | None] = {}
+        if current_api.status_code != 404:
+            observed_api = current_api.json().get("properties") or {}
+            if any(observed_api.get(name) != value for name, value in properties.items()):
+                raise PolicyCompilationError("The JWT-only API is not owned by this target")
+            for row in self._list_all(api_path + "/operations", max_items=100, max_pages=10):
+                name = self._resource_name(row)
+                expected = installation.operation_contracts.get(name)
+                observed_contract = (
+                    (row.get("properties") or {}).get("method"),
+                    (row.get("properties") or {}).get("urlTemplate"),
+                )
+                if expected is None or expected != observed_contract:
+                    raise PolicyCompilationError("The JWT-only ingress contract changed")
+                existing_operations[name] = expected
+            for path, policy in artifacts:
+                observed = self._policy_value(path + "/policies/policy?format=rawxml")
+                observed_policies[path] = observed
+                if observed is not None and fixed_policy_digest(observed) not in {
+                    fixed_policy_digest(policy), fixed_policy_digest(staging_policy),
+                }:
+                    raise PolicyCompilationError("The JWT-only API differs from its approved program")
+            if existing_operations and observed_policies[api_path] is None:
+                raise PolicyCompilationError("The JWT-only API parent is missing after operation creation")
+        else:
+            put(api_path, properties)
+        # All writers for this fingerprint upload identical final bytes. Install the
+        # authentication parent before any operation can become callable.
+        for path, policy in artifacts:
+            if "/operations/" in path:
+                name = path.rsplit("/", 1)[-1]
+                if name not in existing_operations:
+                    method, template, _ = operations[name]
+                    put(path, {"displayName": name, "method": method, "urlTemplate": template})
+            previous = observed_policies.get(path)
+            if previous is None or fixed_policy_digest(previous) != fixed_policy_digest(policy):
+                put(path + "/policies/policy", {"format": "xml", "value": policy})
+            observed = self._policy_value(path + "/policies/policy?format=rawxml")
+            if observed is None or fixed_policy_digest(observed) != fixed_policy_digest(policy):
+                raise RetryablePublicationError("JWT-only executable policy readback changed")
+        observed_operations = self._list_all(api_path + "/operations", max_items=100, max_pages=10)
+        observed_contracts = {
+            self._resource_name(row): (
+                (row.get("properties") or {}).get("method"),
+                (row.get("properties") or {}).get("urlTemplate"),
+            ) for row in observed_operations
+        }
+        if observed_contracts != installation.operation_contracts:
+            raise PolicyCompilationError("JWT-only API operation set differs from its verified source")
+        readback = self._request("GET", api_path).json().get("properties") or {}
+        if any(readback.get(name) != value for name, value in properties.items()):
+            raise RetryablePublicationError("JWT-only API activation readback is incomplete")
+        check_writer()
+        return endpoint, digest
+
     def activate_user_gateway_subscription(
         self, *, gateway_profile_id: UUID, grant_id: UUID, signing_key_id: UUID,
         primary_key: str, secondary_key: str,
@@ -3916,11 +4098,21 @@ class AzureApimPublisherClient(AzureSelfHostedGatewayManagementMixin):
                 and self._settings.ledger_table_name is not None):
             from .apim_router_global_policy import fixed_router_catalog_stage
 
-            router_catalog_digest = component_digest(fixed_router_catalog_stage(
-                self._settings.ledger_table_endpoint, self._settings.ledger_table_name,
-                self._settings.apim_api_id, str(self._settings.apim_gateway_profile_id),
-                "/v1/models",
-            ), normalize_text_defaults=False)
+            parent_policy = self._policy_value(f"{api_path}/policies/policy?format=rawxml")
+            if parent_policy is None:
+                raise PolicyCompilationError(
+                    "Application model catalog parent authentication is unavailable"
+                )
+            try:
+                router_catalog_digest = component_digest(fixed_router_catalog_stage(
+                    self._settings.ledger_table_endpoint, self._settings.ledger_table_name,
+                    self._settings.apim_api_id, str(self._settings.apim_gateway_profile_id),
+                    "/v1/models", user_gateway_policy=parent_policy,
+                ), normalize_text_defaults=False)
+            except (ElementTree.ParseError, ValueError) as error:
+                raise PolicyCompilationError(
+                    "Application model catalog user authentication integrity changed"
+                ) from error
         identity_variables = {
             "availabilitySurfaceDigest", "availabilityTargetId", "availabilityApiId",
             "availabilityApiRevision", "availabilitySurfaceKind", "availabilityCapabilityDigest",

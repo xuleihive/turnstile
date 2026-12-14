@@ -224,6 +224,7 @@ def _header(parent: ET.Element, name: str, value: str) -> None:
 
 def gateway_user_authentication(
     issuer: str, gateway_profile_id: UUID, public_keys: Sequence[dict[str, Any]],
+    *, jwt_only: bool = False, gateway_url: str | None = None,
 ) -> tuple[ET.Element, ET.Element]:
     if not public_keys:
         raise ValueError("User gateway authentication requires a public signing key")
@@ -258,7 +259,9 @@ def gateway_user_authentication(
     for public in public_keys:
         ET.SubElement(signing, "key", {"id": public["kid"], "n": public["n"], "e": public["e"]})
     ET.SubElement(ET.SubElement(validator, "audiences"), "audience").text = (
-        gateway_token_audience(gateway_profile_id)
+        gateway_token_audience(
+            gateway_profile_id, jwt_only=jwt_only, gateway_url=gateway_url,
+        )
     )
     ET.SubElement(ET.SubElement(validator, "issuers"), "issuer").text = issuer
     required = ET.SubElement(validator, "required-claims")
@@ -267,6 +270,11 @@ def gateway_user_authentication(
         ET.SubElement(scope, "value").text = value
     claim = ET.SubElement(required, "claim", {"name": "gateway_profile_id", "match": "all"})
     ET.SubElement(claim, "value").text = str(gateway_profile_id)
+    if jwt_only:
+        claim = ET.SubElement(
+            required, "claim", {"name": "credential_version", "match": "all"},
+        )
+        ET.SubElement(claim, "value").text = "2"
     verification = ET.Element("choose")
     denied = ET.SubElement(verification, "when", {"condition": GATEWAY_USER_TOKEN_INVALID})
     rejection = ET.SubElement(denied, "return-response")

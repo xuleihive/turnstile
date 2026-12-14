@@ -6,10 +6,15 @@ param controlPlanePrincipalId string
 param probeSubscriptionId string = ''
 param databricksOAuthEnabled bool = false
 param userGatewayRetirementEnabled bool = false
+@description('Grant operation creation only when preparing the separate JWT-only user API. This does not enable the runtime feature.')
+param userGatewayJwtOnlyEnabled bool = false
 
 var roleNameSuffix = uniqueString(resourceGroup().id)
 var userGatewayActions = userGatewayRetirementEnabled ? [
   'Microsoft.ApiManagement/service/subscriptions/delete'
+] : []
+var jwtOnlyActions = userGatewayJwtOnlyEnabled ? [
+  'Microsoft.ApiManagement/service/apis/operations/write'
 ] : []
 var oauthActions = databricksOAuthEnabled ? [
   'Microsoft.ApiManagement/service/authorizationProviders/read'
@@ -63,7 +68,7 @@ resource publisherRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
           'Microsoft.ApiManagement/service/read'
           'Microsoft.ApiManagement/service/subscriptions/read'
           'Microsoft.ApiManagement/service/subscriptions/write'
-        ], oauthActions, userGatewayActions)
+        ], oauthActions, userGatewayActions, jwtOnlyActions)
         notActions: []
         dataActions: []
         notDataActions: []

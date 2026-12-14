@@ -6201,7 +6201,9 @@ def test_program_promotion_records_before_send_and_never_replays(fault: str | No
     assert writes == (0 if fault in {"before", "persist", "foreign-intent"} else 1)
 
 
-@pytest.mark.parametrize("fault", [None, "fresh", "verification", "writer-busy", "concurrent"])
+@pytest.mark.parametrize(
+    "fault", [None, "expiring-soon", "fresh", "verification", "writer-busy", "concurrent"],
+)
 def test_program_renewal_factory_only_checks_the_scope_of_the_model_publication(
     fault: str | None, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6231,8 +6233,10 @@ def test_program_renewal_factory_only_checks_the_scope_of_the_model_publication(
             "Availability proof writer is busy",
         )
     current = proof.model_copy(update={"issued_epoch": 1000, "expires_epoch": 1099})
-    if fault == "fresh":
-        current = proof.model_copy(update={"issued_epoch": 1000, "expires_epoch": 1101})
+    if fault == "expiring-soon":
+        current = proof.model_copy(update={"issued_epoch": 1000, "expires_epoch": 1130})
+    elif fault == "fresh":
+        current = proof.model_copy(update={"issued_epoch": 1000, "expires_epoch": 1131})
     fresh = proof.model_copy(update={"issued_epoch": 1100, "expires_epoch": 1220})
     port.projection.read_program_proof.return_value = (current, 'W/"proof"')
     if fault == "concurrent":
@@ -6255,7 +6259,7 @@ def test_program_renewal_factory_only_checks_the_scope_of_the_model_publication(
         port.projection.publish_program_proof.assert_not_called()
     else:
         factory._ensure_model_scope_proofs(port, (installation,), config)
-        if fault is None:
+        if fault in {None, "expiring-soon"}:
             port.projection.publish_program_proof.assert_called_once_with(fresh, program,
                                                                           'W/"proof"', 1100)
         else:
@@ -6271,6 +6275,141 @@ def test_program_renewal_factory_only_checks_the_scope_of_the_model_publication(
     repository.activate_gateway_publication.assert_not_called()
     port.probe_changed.assert_not_called()
     port.projection.activate.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["renewed", "still-expired"])
+def test_prepare_model_scope_renews_proof_expiring_during_dependency_preparation(
+    outcome: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+
+    from tests.backend.model_platform.control_plane_support import (
+        APIM_ID,
+        GatewayControlPlaneService,
+        foundry_publication,
+    )
+    from turnstile_core.domain.budget_counting import BudgetPublicationContracts
+    from turnstile_core.domain.runtime_models import ProviderTarget
+    from turnstile_core.integrations.apim_control_plane_contract import (
+        RetryablePublicationError,
+    )
+    from turnstile_core.persistence.in_memory import InMemoryRepository
+    from turnstile_core.services.route_publication import (
+        _binding_route_contract,
+        _binding_route_origin,
+    )
+    from turnstile_core.services.storage_route_publisher import (
+        FixedProgramInstallation,
+        FixedRoutePublisherFactory,
+    )
+
+    snapshot, program, proof = snapshot_fixture()
+    target_scope = program.scope.model_copy(update={"target_id": str(APIM_ID)})
+    program = program.model_copy(update={"scope": target_scope})
+    proof = proof.model_copy(update={"identity": program})
+    now = [1100]
+    initial_proof = proof.model_copy(update={"issued_epoch": 1030, "expires_epoch": 1150})
+    renewed_proof = proof.model_copy(update={"issued_epoch": 1155, "expires_epoch": 1275})
+    stored_proof: list[Any] = [(initial_proof, 'W/"p1"')]
+
+    installation = FixedProgramInstallation(
+        program=program, target_identity_sha256="b" * 64,
+        storage_endpoint="https://unitstore.table.core.windows.net", storage_table="Routes",
+        gateway_endpoint="https://unit.azure-api.net/llm",
+        publisher_subscription_id="unit-publisher", parent_policy_sha256="a" * 64,
+        operation_policies_sha256={"chat-completions": "c" * 64},
+        operation_contracts={"chat-completions": ("POST", "/chat/completions")},
+        supported_profiles=("openai-v1",),
+    )
+    repository = InMemoryRepository()
+    request = foundry_publication("unit-proof-expiry-during-prepare")
+    request.provider = ProviderTarget(existing_id=next(
+        row["id"] for row in repository.providers if row["brand_key"] == "microsoft_foundry"
+    ))
+    base_publication = GatewayControlPlaneService(
+        repository, apim_principal_id=str(UUID(int=706)),
+    ).publish(request, "unit-owner")
+    binding = base_publication.desired_spec.bindings[-1]
+    alias = binding.model.model_key
+    discovery = next(
+        item for item in base_publication.desired_spec.discovery_models if item.id == alias
+    )
+    single_spec = base_publication.desired_spec.model_copy(
+        update={"bindings": [binding], "discovery_models": [discovery]},
+    )
+    publication = base_publication.model_copy(update={
+        "id": UUID(int=707), "base_release_id": base_publication.id,
+        "desired_spec": single_spec,
+        "resource_manifest": {
+            "model_route_addition": {
+                "version": 1, "program_release_id": str(base_publication.id), "alias": alias,
+            },
+        },
+    })
+    _, paths, credential = _binding_route_contract(binding)
+    connection = snapshot.routes[0].connection.model_copy(
+        update={
+            "scope": target_scope,
+            "origin": _binding_route_origin(binding),
+            "path": next(iter(paths.values())),
+            "protocol_paths": paths,
+            "credential": credential,
+        },
+    )
+    approval = snapshot.members[0].connection_approval.model_copy(
+        update={"connection": connection, "issued_epoch": 1000, "expires_epoch": 2000},
+    )
+    budget_contracts = BudgetPublicationContracts.capture(
+        publication, repository.registry(),
+        {"protocol_version": 2, "mode": "active", "gateway_profile_id": str(APIM_ID),
+         "epoch": str(UUID(int=710)), "model_contracts": {}},
+        base_publication,
+    )
+
+    mock_repo, port = Mock(), Mock()
+    mock_repo.model_availability_proof_guard.return_value = nullcontext()
+    port.projection.read_model_active.return_value = None
+    port.projection.read_program_proof.side_effect = lambda _: stored_proof[0]
+    port._verifier.verify.return_value = renewed_proof
+
+    def publish_proof(next_proof: Any, *_args: Any) -> None:
+        if outcome == "renewed":
+            stored_proof[0] = (next_proof, 'W/"p2"')
+
+    port.projection.publish_program_proof.side_effect = publish_proof
+    factory = FixedRoutePublisherFactory(
+        mock_repo, Mock(), active_fence=lambda _: {}, availability_projector=Mock(),
+        clock=lambda: now[0],
+    )
+    monkeypatch.setattr(factory, "_preflight_dependencies", lambda *_a, **_kw: None)
+    monkeypatch.setattr(factory, "_open", lambda *_a, **_kw: nullcontext((port, Mock())))
+    monkeypatch.setattr(factory, "_connection_source", lambda *_a, **_kw: (base_publication, None))
+    monkeypatch.setattr(factory, "_validate_deployment", lambda *_a, **_kw: None)
+    monkeypatch.setattr(factory, "_prepare_credentials", lambda pub, *_a, **_kw: (pub, {}))
+    monkeypatch.setattr(factory, "_prepare_oauth", lambda pub, *_a, **_kw: pub)
+
+    def slow_connections(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        now[0] = 1155
+        return {alias: approval}
+
+    monkeypatch.setattr(factory, "approved_connections", slow_connections)
+    monkeypatch.setattr(factory, "_budget_contracts", lambda *_a, **_kw: budget_contracts)
+    if outcome == "still-expired":
+        with pytest.raises(RetryablePublicationError, match="proof"):
+            factory._prepare_model_scope(
+                publication, base_publication, (installation,), Mock(), {},
+                "unit-worker", lambda: None, credentials=None, scope_only=False,
+            )
+    else:
+        _, task, _, _ = factory._prepare_model_scope(
+            publication, base_publication, (installation,), Mock(), {},
+            "unit-worker", lambda: None, credentials=None, scope_only=False,
+        )
+        assert task.plan.planned_epoch == 1155
+        assert task.plan.changed_aliases == (alias,)
+        port.projection.publish_program_proof.assert_called_once_with(
+            renewed_proof, program, 'W/"p1"', 1155,
+        )
 
 
 @pytest.mark.parametrize("fault", [

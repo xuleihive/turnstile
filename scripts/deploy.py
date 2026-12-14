@@ -1272,9 +1272,13 @@ def runtime_release_parameters(
         personal_client_enabled and api_settings.get("DIRECTORY_SOURCE") == "database"
         and bool(client_origin),
     ))
+    client_jwt_only_enabled = TypeAdapter(bool).validate_python(
+        api_settings.get("CLIENT_GATEWAY_JWT_ONLY_ENABLED", "false"),
+    )
     for current in (api_settings, control_plane_settings):
         current.update({
             "CLIENT_GATEWAY_ENABLED": str(client_gateway_enabled).lower(),
+            "CLIENT_GATEWAY_JWT_ONLY_ENABLED": str(client_jwt_only_enabled).lower(),
             "CLIENT_GATEWAY_ISSUER": client_origin if client_gateway_enabled else "",
         })
     fixed_parameters: JsonObject = {}
@@ -1298,30 +1302,40 @@ def runtime_release_parameters(
             trust[target] = delegation.model_dump(mode="json")
             current["BUDGET_EXECUTION_TARGET_IDS"] = json.dumps(selected)
             current["BUDGET_DELEGATION_TRUST"] = json.dumps(trust)
-    if fixed_descriptor is not None:
-        directory_settings = {
-            "DIRECTORY_EXPECTED_CORE_DIGEST": core_runtime_digest(),
-        } if api_settings.get("DIRECTORY_SOURCE") == "database" else {}
-        api_settings.update({
-            **directory_settings,
-            "APIM_PROBE_SUBSCRIPTION_KEY": secrets_.values["apimProbeSubscriptionKey"],
-            "APIM_PROBE_SUBSCRIPTION_ID": str(
-                fixed_descriptor["registration"]["probe_subscription_id"]
-            ),
-            "BUDGET_EXECUTION_ENABLED": "true",
-            "BUDGET_SETTLEMENT_ENABLED": "true",
-        })
-        control_plane_settings.update({
-            **directory_settings,
-            "BUDGET_EXECUTION_ENABLED": "true",
-            "TURNSTILE_FIXED_BOOTSTRAP_DESCRIPTOR": json.dumps(fixed_descriptor),
-        })
-        telemetry_settings = {
-            **dict(current_telemetry_settings or {}),
-            **directory_settings,
-            "BUDGET_EXECUTION_ENABLED": "true",
-            "BUDGET_SETTLEMENT_ENABLED": "true",
+    if fixed_descriptor is not None or any(
+        values.get("DIRECTORY_SOURCE") == "database"
+        for values in (api_settings, control_plane_settings)
+    ):
+        telemetry_settings = dict(current_telemetry_settings or {})
+        directory_runtime = {
+            "api": api_settings, "control-plane": control_plane_settings,
+            "telemetry": telemetry_settings,
         }
+        if any(values.get("DIRECTORY_SOURCE") == "database"
+               for values in directory_runtime.values()):
+            validate_directory_runtime_release(
+                directory_runtime,
+                expected_core_digest=api_settings.get("DIRECTORY_EXPECTED_CORE_DIGEST", ""),
+            )
+            for values in directory_runtime.values():
+                values["DIRECTORY_EXPECTED_CORE_DIGEST"] = core_runtime_digest()
+        if fixed_descriptor is not None:
+            api_settings.update({
+                "APIM_PROBE_SUBSCRIPTION_KEY": secrets_.values["apimProbeSubscriptionKey"],
+                "APIM_PROBE_SUBSCRIPTION_ID": str(
+                    fixed_descriptor["registration"]["probe_subscription_id"]
+                ),
+                "BUDGET_EXECUTION_ENABLED": "true",
+                "BUDGET_SETTLEMENT_ENABLED": "true",
+            })
+            control_plane_settings.update({
+                "BUDGET_EXECUTION_ENABLED": "true",
+                "TURNSTILE_FIXED_BOOTSTRAP_DESCRIPTOR": json.dumps(fixed_descriptor),
+            })
+            telemetry_settings.update({
+                "BUDGET_EXECUTION_ENABLED": "true",
+                "BUDGET_SETTLEMENT_ENABLED": "true",
+            })
         validate_directory_runtime_release({
             "api": api_settings, "control-plane": control_plane_settings,
             "telemetry": telemetry_settings,
@@ -2617,11 +2631,15 @@ def verify_initial_fixed_program(
             http.post("/api/v1/auth/logout")
 
 
-def validate_directory_runtime_release(settings: Mapping[str, Mapping[str, Any]]) -> None:
+def validate_directory_runtime_release(
+    settings: Mapping[str, Mapping[str, Any]], *, expected_core_digest: str | None = None,
+) -> None:
     if not any(values.get("DIRECTORY_SOURCE") == "database" for values in settings.values()):
         return
-    expected = core_runtime_digest()
-    if set(settings) != {"api", "telemetry", "control-plane"} or any(
+    expected = core_runtime_digest() if expected_core_digest is None else expected_core_digest
+    if re.fullmatch(r"[a-f0-9]{64}", expected) is None or (
+        set(settings) != {"api", "telemetry", "control-plane"}
+    ) or any(
         values.get("DIRECTORY_SOURCE") != "database"
         or values.get("DIRECTORY_EXPECTED_CORE_DIGEST") != expected
         for values in settings.values()
@@ -2707,6 +2725,7 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
     release_template = REPOSITORY_ROOT / "infra" / "runtime-release.bicep"
     publisher_template = REPOSITORY_ROOT / "infra" / "publisher-work-upgrade.bicep"
     publisher_parameters = None
+    directory_runtime_update = False
     if saved_outputs is None or pending_installation or complete_installation:
         base_parameters = deployment_parameters(
             inputs,
@@ -2763,19 +2782,13 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
                 inputs,
                 _output_string(platform_outputs, "controlPlaneFunctionName"),
             )
+            telemetry_settings = None
             if (
                 api_settings.get("DIRECTORY_SOURCE") == "database"
                 or control_plane_settings.get("DIRECTORY_SOURCE") == "database"
             ):
-                validate_directory_runtime_release(
-                    {
-                        "api": api_settings,
-                        "control-plane": control_plane_settings,
-                        "telemetry": current_app_settings(
-                            runner, inputs,
-                            _output_string(platform_outputs, "telemetryFunctionName"),
-                        ),
-                    }
+                telemetry_settings = current_app_settings(
+                    runner, inputs, _output_string(platform_outputs, "telemetryFunctionName"),
                 )
             release_parameters = runtime_release_parameters(
                 secrets_,
@@ -2783,6 +2796,10 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
                 platform_outputs,
                 api_settings,
                 control_plane_settings,
+                current_telemetry_settings=telemetry_settings,
+            )
+            directory_runtime_update = telemetry_settings is not None and (
+                api_settings.get("DIRECTORY_EXPECTED_CORE_DIGEST") != core_runtime_digest()
             )
             what_if_resource_group(
                 runner,
@@ -2846,9 +2863,11 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
     wait_for_observer_health(_output_string(observer_outputs, "webAppUrl"))
     deploy_packages(
         runner, inputs, platform_outputs, packages,
-        defer_api_health=pending_installation and inputs.parameters.get(
-            "directoryEmptyInitializationAllowed",
-        ) is True,
+        defer_api_health=directory_runtime_update or (
+            pending_installation and inputs.parameters.get(
+                "directoryEmptyInitializationAllowed",
+            ) is True
+        ),
     )
 
     api_settings = current_app_settings(runner, inputs, _output_string(platform_outputs, "apiName"))
@@ -2869,6 +2888,10 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
         fixed_descriptor = initialize_fixed_program(
             runner, inputs, {**platform_outputs, **observer_outputs}, api_settings, delegation,
         )
+    if fixed_descriptor is not None or any(
+        values.get("DIRECTORY_SOURCE") == "database"
+        for values in (api_settings, control_plane_settings)
+    ):
         telemetry_settings = current_app_settings(
             runner, inputs, _output_string(platform_outputs, "telemetryFunctionName"),
         )

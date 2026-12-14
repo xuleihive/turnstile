@@ -114,6 +114,7 @@ class Settings(BaseSettings):
     # is read on the inference path.
     control_plane_enabled: bool = False
     client_gateway_enabled: bool = False
+    client_gateway_jwt_only_enabled: bool = False
     client_gateway_issuer: str = ""
     publisher_queue_origin: str | None = None
     publisher_api_origin: str | None = None
@@ -258,6 +259,8 @@ class Settings(BaseSettings):
             )
         if self.control_plane_enabled and not observer_url and not self.apim_usage_observers:
             raise ValueError("The enabled control plane requires an APIM usage observer")
+        if self.client_gateway_jwt_only_enabled and not self.client_gateway_enabled:
+            raise ValueError("JWT-only user access requires CLIENT_GATEWAY_ENABLED")
         if self.client_gateway_enabled:
             issuer = urlsplit(self.client_gateway_issuer)
             if (self.directory_source != "database" or not self.database_url

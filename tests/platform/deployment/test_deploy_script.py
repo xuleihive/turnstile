@@ -473,23 +473,30 @@ def test_runtime_release_user_gateway_origin_is_normalized(
     origin: str, preference: str | None, enabled: bool,
     personal_enabled: str, directory_source: str,
 ) -> None:
-    from turnstile_core.config import Settings
+    from turnstile_core.config import Settings, core_runtime_digest
+
+    directory = {
+        "DIRECTORY_SOURCE": "database",
+        "DIRECTORY_EXPECTED_CORE_DIGEST": core_runtime_digest(),
+    } if directory_source == "database" else {}
 
     api = {
         "CLIENT_USER_ENABLED": personal_enabled,
         "DIRECTORY_SOURCE": directory_source,
         "CLIENT_PLATFORM_ORIGIN": origin,
         "keep": "api",
+        **directory,
     }
     if preference is not None:
         api["CLIENT_GATEWAY_ENABLED"] = preference
     original = dict(api)
-    publisher = {"keep": "publisher"}
+    publisher = {"keep": "publisher", **directory}
     values = runtime_release_parameters(
         SecretMaterial({"apimSubscriptionKey": "test-key"}, None),
         {
             "apiName": "api-test",
             "controlPlaneFunctionName": "publisher-test",
+            "telemetryFunctionName": "telemetry-test",
             "gatewayApiPath": "https://gateway.example.test/llm",
         },
         {
@@ -498,6 +505,7 @@ def test_runtime_release_user_gateway_origin_is_normalized(
         },
         api,
         publisher,
+        current_telemetry_settings=directory if directory else None,
     )["parameters"]
     for name in ("currentApiSettings", "currentControlPlaneSettings"):
         current = values[name]["value"]
@@ -517,11 +525,12 @@ def test_runtime_release_user_gateway_origin_is_normalized(
     assert values["currentApiSettings"]["value"]["keep"] == "api"
     assert values["currentControlPlaneSettings"]["value"]["keep"] == "publisher"
     assert api == original
-    assert publisher == {"keep": "publisher"}
+    assert publisher == {"keep": "publisher", **directory}
 
 
-def test_fixed_installation_binds_database_directory_digest_to_all_three_packages(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("fixed_installation", [False, True])
+def test_database_directory_runtime_binds_matching_digest_to_all_three_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixed_installation: bool,
 ) -> None:
     from scripts import deploy
     from turnstile_core.config import core_runtime_digest
@@ -532,15 +541,21 @@ def test_fixed_installation_binds_database_directory_digest_to_all_three_package
         tmp_path, monkeypatch, False, "StandardV2",
     )
     arguments = list(observed.call_args.args)
+    if not fixed_installation:
+        arguments[5] = None
     old = {"DIRECTORY_SOURCE": "database", "DIRECTORY_EXPECTED_CORE_DIGEST": "d" * 64}
     for index in (3, 4, 6):
         arguments[index] = {**arguments[index], **old, "keep": "unchanged"}
+        if not fixed_installation:
+            arguments[index]["BUDGET_EXECUTION_ENABLED"] = "false"
     values = deploy.runtime_release_parameters(*arguments)["parameters"]
     for name in ("currentApiSettings", "currentControlPlaneSettings", "currentTelemetrySettings"):
         settings = values[name]["value"]
         assert settings["DIRECTORY_EXPECTED_CORE_DIGEST"] == core_runtime_digest()
         assert settings["DIRECTORY_SOURCE"] == "database"
         assert settings["keep"] == "unchanged"
+        if not fixed_installation:
+            assert settings["BUDGET_EXECUTION_ENABLED"] == "false"
     assert all(arguments[index]["DIRECTORY_EXPECTED_CORE_DIGEST"] == "d" * 64
                for index in (3, 4, 6))
     arguments[4] = {**arguments[4], "DIRECTORY_SOURCE": "legacy"}
@@ -550,6 +565,11 @@ def test_fixed_installation_binds_database_directory_digest_to_all_three_package
     arguments[3] = {**arguments[3], "DIRECTORY_SOURCE": "legacy"}
     with pytest.raises(DeploymentError, match="compatible three-package"):
         deploy.runtime_release_parameters(*arguments)
+    arguments[3] = {**arguments[3], "DIRECTORY_SOURCE": "database"}
+    for bad_digest in ("e" * 64, ""):
+        arguments[6] = {**arguments[6], "DIRECTORY_EXPECTED_CORE_DIGEST": bad_digest}
+        with pytest.raises(DeploymentError, match="compatible three-package"):
+            deploy.runtime_release_parameters(*arguments)
 
 
 @pytest.mark.parametrize("initialization", [False, True])
@@ -901,17 +921,28 @@ def test_delivery_settings_bind_only_the_scoped_preflight_function(tmp_path: Pat
 
 
 @pytest.mark.parametrize("action", ["plan", "deploy"])
+@pytest.mark.parametrize("core_changed", [False, True])
 def test_existing_directory_runtime_never_replays_empty_initialization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    action: str,
+    action: str, core_changed: bool,
 ) -> None:
-    monkeypatch.setattr("scripts.deploy.core_runtime_digest", lambda: "d" * 64)
+    monkeypatch.setattr(
+        "scripts.deploy.core_runtime_digest", lambda: ("e" if core_changed else "d") * 64,
+    )
     test_deployment_initializes_fixed_program_only_for_a_new_platform(
         tmp_path, monkeypatch, existing=True, complete_installation=False,
         failure_stage="plan" if action == "plan" else None, capsys=capsys,
         directory_active=True, directory_initialization=True,
     )
     execute.__globals__["deployment_parameters"].assert_not_called()
+    runtime = execute.__globals__["runtime_release_parameters"]
+    assert runtime.call_args_list[0].kwargs["current_telemetry_settings"] == {
+        "DIRECTORY_SOURCE": "database", "DIRECTORY_EXPECTED_CORE_DIGEST": "d" * 64,
+    }
+    if action == "deploy":
+        assert execute.__globals__["deploy_packages"].call_args.kwargs[
+            "defer_api_health"
+        ] is core_changed
 
 
 def test_existing_installation_still_rejects_empty_directory_initialization(tmp_path: Path) -> None:
@@ -4278,6 +4309,7 @@ def test_repository_parameter_example_and_generated_documents_match_bicep(
     assert release_document["parameters"]["currentApiSettings"]["value"] == {
         "EXISTING_API_SETTING": "preserved",
         "CLIENT_GATEWAY_ENABLED": "false",
+        "CLIENT_GATEWAY_JWT_ONLY_ENABLED": "false",
         "CLIENT_GATEWAY_ISSUER": "",
     }
 

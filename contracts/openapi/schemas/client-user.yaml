@@ -30,6 +30,11 @@ schemas:
         - reauth
         title: Purpose
         default: login
+      credential_version:
+        type: integer
+        enum: [1, 2]
+        title: Credential Version
+        default: 1
     additionalProperties: false
     type: object
     required:

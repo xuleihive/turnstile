@@ -3874,7 +3874,8 @@ class FixedRoutePublisherFactory:
         due = [node for node in programs if not (
             (current := port.projection.read_program_proof(node.program)) is not None
             and current[0].identity == node.program
-            and current[0].issued_epoch <= now < current[0].expires_epoch
+            and current[0].issued_epoch <= now
+            and current[0].expires_epoch > now + 30
         )]
         if not due:
             return
@@ -3887,7 +3888,8 @@ class FixedRoutePublisherFactory:
                         current = node_port.projection.read_program_proof(node.program)
                         now = self._clock()
                         if (current is not None and current[0].identity == node.program
-                            and current[0].issued_epoch <= now < current[0].expires_epoch):
+                            and current[0].issued_epoch <= now
+                            and current[0].expires_epoch > now + 30):
                             continue
                         proof = node_port._verifier.verify()
                         node_port.projection.publish_program_proof(
@@ -3952,11 +3954,22 @@ class FixedRoutePublisherFactory:
                 "connections": {key: value.model_dump(mode="json")
                                 for key, value in connections.items()},
             }
+            task_now = self._clock()
+            if not (proof.issued_epoch <= task_now and proof.expires_epoch > task_now + 30):
+                self._ensure_model_scope_proofs(port, programs, config)
+                observed = port.projection.read_program_proof(installed.program)
+                task_now = self._clock()
+                if (observed is None or observed[0].identity != installed.program
+                        or not observed[0].issued_epoch <= task_now < observed[0].expires_epoch):
+                    raise RetryablePublicationError(
+                        "Installed program proof is not current; wait for independent renewal",
+                    )
+                proof = observed[0]
             task = build_route_publication_task(
                 publication, installed.program, proof, None, (),
                 self._budget_contracts(publication, previous, registry), connections,
                 installed.storage_endpoint, installed.storage_table,
-                installed.target_identity_sha256, self._clock(), credential_bindings=credentials,
+                installed.target_identity_sha256, task_now, credential_bindings=credentials,
                 configuration_only=True, scope_only=scope_only,
             )
             if installed.native_gateway_scope:

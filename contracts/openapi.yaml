@@ -69,6 +69,12 @@ paths:
     $ref: ./openapi/paths/client-user.yaml#/paths/~1api~1v1~1client-auth~1gateway-credentials
   /api/v1/client-auth/image-gateway-credentials:
     $ref: ./openapi/paths/client-user.yaml#/paths/~1api~1v1~1client-auth~1image-gateway-credentials
+  /api/v1/client-auth/session-state:
+    $ref: ./openapi/paths/client-user.yaml#/paths/~1api~1v1~1client-auth~1session-state
+  /api/v1/client-auth/jwt-credentials:
+    $ref: ./openapi/paths/client-user.yaml#/paths/~1api~1v1~1client-auth~1jwt-credentials
+  /api/v1/client-auth/image-jwt-credentials:
+    $ref: ./openapi/paths/client-user.yaml#/paths/~1api~1v1~1client-auth~1image-jwt-credentials
   /api/v1/client-runtime/catalog:
     $ref: ./openapi/paths/client-user.yaml#/paths/~1api~1v1~1client-runtime~1catalog
   /api/v1/client-runtime/refresh-models:
