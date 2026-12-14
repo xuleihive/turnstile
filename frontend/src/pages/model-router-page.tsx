@@ -1,6 +1,7 @@
 import {
   type CSSProperties,
   useEffect,
+  useId,
   useMemo,
   useState,
 } from "react"
@@ -271,6 +272,7 @@ function RouterAccessDialog({
   onClose: () => void
   onSave: (write: ModelRouterBulkAssignmentWrite) => void
 }) {
+  const labelId = useId()
   const [search, setSearch] = useState("")
   const [debouncedSearch, setDebouncedSearch] = useState("")
   const [selectedDeptId, setSelectedDeptId] = useState<string>("all")
@@ -462,6 +464,7 @@ function RouterAccessDialog({
   const allVisibleAssigned =
     pageItems.length > 0 && pageItems.every((person) => isPersonAssigned(person))
   const anyVisibleAssigned = pageItems.some((person) => isPersonAssigned(person))
+  const selectedDepartment = departments.find((dept) => dept.id === selectedDeptId)
   const pageStart = total === 0 ? 0 : offset + 1
   const pageEnd = Math.min(offset + limit, total)
 
@@ -491,11 +494,11 @@ function RouterAccessDialog({
           <div className="router-access-toolbar">
             {departments.length > 0 && <Select value={selectedDeptId} onValueChange={(value) => value && setSelectedDeptId(value)}>
               <SelectTrigger aria-label="所属部门" className="router-access-dept-select">
-                <SelectValue>{selectedDeptId === "all" ? "全部部门" : departments.find((dept) => dept.id === selectedDeptId)?.name ?? "选择部门"}</SelectValue>
+                <SelectValue>{selectedDeptId === "all" ? "全部部门" : selectedDepartment ? <span data-no-localize title={selectedDepartment.name}>{selectedDepartment.name}</span> : "选择部门"}</SelectValue>
               </SelectTrigger>
               <SelectContent align="start" alignItemWithTrigger={false}>
                 <SelectItem value="all">全部部门</SelectItem>
-                {departments.map((dept) => <SelectItem key={dept.id} value={dept.id}>{dept.name}</SelectItem>)}
+                {departments.map((dept) => <SelectItem key={dept.id} value={dept.id}><span data-no-localize title={dept.name}>{dept.name}</span></SelectItem>)}
               </SelectContent>
             </Select>}
             <label className="people-model-search router-access-search"><Search size={14} /><Input autoFocus value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索姓名或邮箱" aria-label="搜索路由器人员" /></label>
@@ -540,16 +543,17 @@ function RouterAccessDialog({
               const collapsed = collapsedDepts.has(group.id) && !debouncedSearch
               return <div className="router-access-dept-group" key={group.id}>
                 <div className="router-access-dept-header">
+                  <span id={`${labelId}-select-${group.id}`} className="sr-only">选择整个部门</span>
                   <Checkbox
                     checked={allDeptAssigned}
                     indeterminate={someDeptAssigned}
                     disabled={busy}
-                    aria-label={`${group.name} · 选择整个部门`}
+                    aria-labelledby={`${labelId}-name-${group.id} ${labelId}-select-${group.id}`}
                     onCheckedChange={(checked) => toggleEntireDept(group.id, checked === true)}
                   />
                   <button type="button" className="router-access-dept-toggle" onClick={() => toggleDeptCollapse(group.id)} aria-expanded={!collapsed}>
                     <Building2 size={13} />
-                    <b data-no-localize>{group.name}</b>
+                    <b id={`${labelId}-name-${group.id}`} data-no-localize>{group.name}</b>
                     <small>{deptAssignedCount.toLocaleString(getIntlLocale())} / {deptTotal.toLocaleString(getIntlLocale())} 已分配</small>
                     <ChevronDown className={collapsed ? "collapsed" : ""} size={14} />
                   </button>

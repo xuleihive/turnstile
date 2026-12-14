@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useId, useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   AlertTriangle,
@@ -524,13 +524,16 @@ function RemoveBudgetConfirm({ name, onCancel, onConfirm }: {
 }
 
 function BudgetProgress({ item }: { item: TokenBudgetItem }) {
+  const labelId = useId()
   const progress = Math.min(100, Math.max(0, item.usage_percent ?? 0))
   const usageStatus = item.usage_percent == null ? item.status
     : item.usage_percent >= 100 ? "exceeded"
     : item.usage_percent >= item.warning_threshold_percent ? "warning" : "healthy"
   return <div className="budget-progress-cell" data-label="已使用">
     <div><strong>{item.budget_mode === "usd" ? budgetUsdMetric(item, "used_usd") : formatFullTokens(item.used_tokens)}</strong><span>{item.usage_percent == null ? "--" : `${item.usage_percent}%`}</span></div>
-    <span className="budget-progress-track" data-status={usageStatus} role="progressbar" aria-label={`${item.scope_name} 已使用`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={item.usage_percent == null ? undefined : progress}><i style={{ width: `${progress}%` }} /></span>
+    <span id={`${labelId}-name`} className="sr-only" data-no-localize>{item.scope_name}</span>
+    <span id={`${labelId}-usage`} className="sr-only">已使用</span>
+    <span className="budget-progress-track" data-status={usageStatus} role="progressbar" aria-labelledby={`${labelId}-name ${labelId}-usage`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={item.usage_percent == null ? undefined : progress}><i style={{ width: `${progress}%` }} /></span>
   </div>
 }
 
@@ -567,6 +570,7 @@ function BudgetRow({
   enforcementBusy?: boolean
   onToggleEnforcement?: (mode: EnforcementMode) => void
 }) {
+  const labelId = useId()
   const ScopeIcon = item.scope_type === "organization"
     ? Building2
     : item.scope_type === "department"
@@ -579,7 +583,7 @@ function BudgetRow({
         ? <button type="button" className="budget-tree-toggle" onClick={onToggle} aria-label={expanded ? "折叠" : "展开"}>{expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</button>
         : <span className="budget-tree-spacer" />}
       <span className="budget-scope-icon"><ScopeIcon size={14} /></span>
-      <span><strong data-no-localize>{item.scope_name}</strong><small>{scopeLabels[item.scope_type]}</small></span>
+      <span><strong id={`${labelId}-name`} data-no-localize>{item.scope_name}</strong><small>{scopeLabels[item.scope_type]}</small></span>
     </div>
     <div className="budget-number-cell" data-label="预算"><strong>{item.budget_mode === "usd" ? formatBudgetUsd(item.usd_limit) : item.token_limit == null ? "--" : formatFullTokens(item.token_limit)}</strong><small>{budgetLimit(item) == null ? "尚未分配" : `预警 ${item.warning_threshold_percent}%`}</small></div>
     <BudgetProgress item={item} />
@@ -587,11 +591,12 @@ function BudgetRow({
     <div className="budget-number-cell" data-label="月底预测"><strong>{item.budget_mode === "usd" ? budgetUsdMetric(item, "forecast_usd") : formatFullTokens(item.forecast_tokens)}</strong><small>{item.forecast_percent == null ? item.budget_mode === "usd" && item.usd_limit != null ? "预测待计算" : "未设置预算" : `${item.forecast_percent}% 预计使用`}</small></div>
     <div className="budget-status-cell"><span data-status={item.status}>{budgetStatusLabel(item)}</span></div>
     <div className="budget-enforce-cell" data-label="拦截">
+      <span id={`${labelId}-enforcement`} className="sr-only">{enforcement?.mode === "block" ? "改为仅告警" : "改为拦截"}</span>
       {enforcement
         ? canManage ? <Switch
           checked={enforcement.mode === "block"}
           disabled={enforcementBusy}
-          aria-label={`${item.scope_name} ${enforcement.mode === "block" ? "改为仅告警" : "改为拦截"}`}
+          aria-labelledby={`${labelId}-name ${labelId}-enforcement`}
           title={enforcement.mode === "block" ? "拦截中：额度用尽的人员会被网关拒绝" : "仅告警：完整记账，不拦截"}
           onCheckedChange={(checked: boolean) => onToggleEnforcement?.(checked ? "block" : "audit")}
         /> : <span
@@ -605,8 +610,9 @@ function BudgetRow({
         : <span className="budget-enforce-na">--</span>}
     </div>
     <div className="budget-row-actions">
+      <span id={`${labelId}-actions`} className="sr-only">操作</span>
       {canManage && <DropdownMenu>
-        <DropdownMenuTrigger render={<Button type="button" variant="ghost" size="icon-sm" className="budget-row-menu-trigger" aria-label={`${item.scope_name} 操作`} title="更多操作" />}>
+        <DropdownMenuTrigger render={<Button type="button" variant="ghost" size="icon-sm" className="budget-row-menu-trigger" aria-labelledby={`${labelId}-name ${labelId}-actions`} title="更多操作" />}>
           <MoreHorizontal size={15} />
           <span className="sr-only">更多操作</span>
         </DropdownMenuTrigger>
@@ -919,6 +925,7 @@ function PeopleBudgetWorkspace({
   departmentId: string
   onDepartmentChange: (departmentId: string) => void
 }) {
+  const labelId = useId()
   const queryClient = useQueryClient()
   const [search, setSearch] = useState("")
   const [debouncedSearch, setDebouncedSearch] = useState("")
@@ -1007,6 +1014,7 @@ function PeopleBudgetWorkspace({
   const total = people.data?.total ?? 0
   const pageStart = total === 0 ? 0 : offset + 1
   const pageEnd = Math.min(offset + limit, total)
+  const selectedDepartment = departments.find((item) => item.scope_id === departmentId)
   return <section className="finops-panel people-budget-panel">
     <div className="people-budget-heading">
       <div><h2>人员预算与模型</h2><p>月度预算与长期模型访问分开管理；列表按需加载。</p></div>
@@ -1014,7 +1022,7 @@ function PeopleBudgetWorkspace({
     </div>
     <div className="people-budget-toolbar">
       <Select value={departmentId} onValueChange={(value) => value && onDepartmentChange(value)}>
-        <SelectTrigger aria-label="人员预算部门" className="people-department-trigger"><SelectValue>{departmentId ? <span data-no-localize title={departments.find((item) => item.scope_id === departmentId)?.scope_name}>{departments.find((item) => item.scope_id === departmentId)?.scope_name}</span> : "选择部门"}</SelectValue></SelectTrigger>
+        <SelectTrigger aria-label="人员预算部门" className="people-department-trigger"><SelectValue>{selectedDepartment ? <span data-no-localize title={selectedDepartment.scope_name}>{selectedDepartment.scope_name}</span> : "选择部门"}</SelectValue></SelectTrigger>
         <SelectContent align="start" alignItemWithTrigger={false}>{departments.map((item) => <SelectItem key={item.scope_id} value={item.scope_id}><span data-no-localize title={item.scope_name}>{item.scope_name}</span></SelectItem>)}</SelectContent>
       </Select>
       <label className="people-search"><Search size={14} /><Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索姓名或邮箱" aria-label="搜索人员" /></label>
@@ -1031,8 +1039,8 @@ function PeopleBudgetWorkspace({
       {people.isLoading && <div className="people-table-state"><RefreshCw className="spin" size={16} />正在加载人员</div>}
       {!people.isLoading && pageItems.length === 0 && <div className="people-table-state"><UserRound size={18} />没有符合条件的人员</div>}
       {!people.isLoading && pageItems.map((item) => <div className="people-table-row" role="row" key={item.scope_id}>
-        {canManage ? <Checkbox checked={selectedIds.has(item.scope_id) || allMatching} disabled={allMatching} onCheckedChange={(checked) => togglePerson(item.scope_id, checked === true)} aria-label={`选择 ${item.scope_name}`} /> : <span />}
-        <div className="people-name-cell"><strong data-no-localize title={item.scope_name}>{item.scope_name}</strong>{item.scope_id !== item.scope_name && <small data-no-localize>{item.scope_id}</small>}</div>
+        {canManage ? <><span id={`${labelId}-select-${item.scope_id}`} className="sr-only">选择</span><Checkbox checked={selectedIds.has(item.scope_id) || allMatching} disabled={allMatching} onCheckedChange={(checked) => togglePerson(item.scope_id, checked === true)} aria-labelledby={`${labelId}-select-${item.scope_id} ${labelId}-name-${item.scope_id}`} /></> : <span />}
+        <div className="people-name-cell"><strong id={`${labelId}-name-${item.scope_id}`} data-no-localize title={item.scope_name}>{item.scope_name}</strong>{item.scope_id !== item.scope_name && <small data-no-localize>{item.scope_id}</small>}</div>
         <div className="people-model-cell">{item.model_policy_configured
           ? item.allowed_model_ids.length > 0
             ? <><strong key={models.some((model) => model.id === item.allowed_model_ids[0]) ? "model-name" : "assigned-label"} data-no-localize={models.some((model) => model.id === item.allowed_model_ids[0]) || undefined} title={item.allowed_model_ids.map((id) => models.find((model) => model.id === id)?.display_name ?? id).join("、")}>{models.find((model) => model.id === item.allowed_model_ids[0])?.display_name ?? "已分配模型"}</strong><small>{item.allowed_model_ids.length > 1 ? `另有 ${item.allowed_model_ids.length - 1} 个` : "长期有效"}</small></>
@@ -1158,10 +1166,14 @@ function BudgetHistory({ data, models }: { data: TokenBudgetResponse; models: Ma
           if (event.event_type === "model_access") {
             const previous = modelAccessValue(event.previous_model_ids, models, "0 个模型", event.previous_model_names)
             const next = modelAccessValue(event.new_model_ids, models, "禁止全部", event.new_model_names)
+            const nameTransition = typeof previous !== "string" && typeof next !== "string"
+              ? `${previous.props.title} → ${next.props.title}` : null
             return <div key={event.id}>
               <span data-action="model_access">模型</span>
               <div><strong data-no-localize>{event.user_name}</strong><small>模型访问{" · "}<span data-no-localize>{event.changed_by}</span></small></div>
-              <p>{previous} → {next}</p>
+              {nameTransition
+                ? <p key="model-names" data-no-localize title={nameTransition}>{previous} → {next}</p>
+                : <p key="model-access-summary" title="模型访问">{previous} → {next}</p>}
               <time>{formatDateTime(event.changed_at)}</time>
             </div>
           }

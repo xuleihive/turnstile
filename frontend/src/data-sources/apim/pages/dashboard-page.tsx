@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useId, useMemo, useRef, useState } from "react"
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Activity,
@@ -292,8 +292,8 @@ function ExecutiveOverview({ filters, costAvailable: configuredCostAvailable }: 
   </div>
 }
 
-function Kpi({ label, value, change, comparison = "较上期", note, icon: Icon }: { label: string; value: string; change: number | null; comparison?: string; note?: string; icon: typeof Activity }) {
-  return <div><span className="finops-kpi-icon"><Icon size={16} /></span><label>{label}</label><strong>{value}</strong><small className={change != null && change > 0 ? "up" : ""}>{note ?? (change == null ? "无上期数据" : `${change > 999 ? "> 999" : `${change > 0 ? "+" : ""}${change.toFixed(2)}`}% ${comparison}`)}</small></div>
+function Kpi({ label, value, change, comparison = "较上期", note, icon: Icon, localizeValue = true }: { label: string; value: string; change: number | null; comparison?: string; note?: string; icon: typeof Activity; localizeValue?: boolean }) {
+  return <div><span className="finops-kpi-icon"><Icon size={16} /></span><label>{label}</label><strong>{localizeValue ? value : <span data-no-localize>{value}</span>}</strong><small className={change != null && change > 0 ? "up" : ""}>{note ?? (change == null ? "无上期数据" : `${change > 999 ? "> 999" : `${change > 0 ? "+" : ""}${change.toFixed(2)}`}% ${comparison}`)}</small></div>
 }
 
 function RankingLimitSelect({ value, onChange, label }: { value: RankingLimit; onChange: (value: RankingLimit) => void; label: string }) {
@@ -518,6 +518,7 @@ function DistributionBars({ items, costAvailable, metricMode = "auto", color, li
         <Tooltip
           cursor={false}
           content={<FinOpsChartTooltip
+            localizeLabel={false}
             nameFormatter={() => useRequests ? "调用次数" : useCost ? "费用" : "Token"}
             valueFormatter={(value, _name, payload) => useRequests
               ? `${Number(value).toLocaleString(getIntlLocale())} 次`
@@ -595,14 +596,14 @@ function ModelMixChart({ rows, series, metric }: { rows: ModelMixRow[]; series: 
   const visibleSeries = series.filter((item) => !hiddenSeries.includes(item.key))
   const labelWidth = categoryAxisWidth(rows.map((item) => item.name), chartWidth)
   return <div ref={chartRef} className="model-mix-chart finops-chart-surface" style={{ minHeight: Math.max(260, rows.length * 34 + 82) }}>
-    <ChartSeriesLegend className="model-mix-legend" items={series} hiddenSeries={hiddenSeries} onToggle={toggleSeries} />
+    <ChartSeriesLegend className="model-mix-legend" items={series} hiddenSeries={hiddenSeries} onToggle={toggleSeries} localizeLabels={false} />
     <div className="model-mix-canvas">
       <ResponsiveContainer key={chartWidth} width="100%" height="100%">
         <BarChart data={rows} layout="vertical" barCategoryGap="22%" margin={{ left: 0, right: 16, top: 4, bottom: 0 }}>
           <CartesianGrid horizontal={false} stroke="var(--border)" />
           <XAxis type="number" tickLine={false} axisLine={false} tickMargin={8} allowDecimals={metric === "tokens"} tickFormatter={(value) => metric === "tokens" ? compact.format(Number(value)) : String(value)} />
           <YAxis type="category" dataKey="name" interval={0} tick={<CategoryAxisTick maxWidth={labelWidth - categoryTickGutter} />} tickLine={false} axisLine={false} tickMargin={8} width={labelWidth} />
-          <Tooltip cursor={false} content={<FinOpsChartTooltip valueFormatter={(value) => metric === "tokens" ? `${Number(value).toLocaleString(getIntlLocale())} tokens` : `${Number(value).toLocaleString(getIntlLocale())} 次`} />} />
+          <Tooltip cursor={false} content={<FinOpsChartTooltip localizeLabel={false} localizeNames={false} valueFormatter={(value) => metric === "tokens" ? `${Number(value).toLocaleString(getIntlLocale())} tokens` : `${Number(value).toLocaleString(getIntlLocale())} 次`} />} />
           {visibleSeries.map((item, index) => <Bar key={item.key} dataKey={item.key} name={item.label} stackId="models" fill={item.color} radius={index === visibleSeries.length - 1 ? [0, 3, 3, 0] : 0} isAnimationActive={false} maxBarSize={26} />)}
         </BarChart>
       </ResponsiveContainer>
@@ -726,7 +727,7 @@ function HorizontalMetricChart({ rows, limit = 5, valueLabel, valueFormatter, co
         <CartesianGrid horizontal={false} stroke="var(--border)" />
         <XAxis type="number" domain={domain} tickLine={false} axisLine={false} tickMargin={8} tickFormatter={(value) => valueFormatter(Number(value))} />
         <YAxis type="category" dataKey="name" interval={0} tick={<CategoryAxisTick maxWidth={labelWidth - categoryTickGutter} />} tickLine={false} axisLine={false} tickMargin={8} width={labelWidth} />
-        <Tooltip cursor={false} content={<FinOpsChartTooltip nameFormatter={() => valueLabel} valueFormatter={(value) => valueFormatter(Number(value))} />} />
+        <Tooltip cursor={false} content={<FinOpsChartTooltip localizeLabel={false} nameFormatter={() => valueLabel} valueFormatter={(value) => valueFormatter(Number(value))} />} />
         <Bar dataKey="value" fill={color} radius={[0, 3, 3, 0]} isAnimationActive={false} maxBarSize={20} />
       </BarChart>
     </ResponsiveContainer>
@@ -828,16 +829,17 @@ function UsageTrends({ filters }: { filters: UsageFilters }) {
       <Kpi label={`总${trendMetricLabels[metric]}`} value={formatTrendMetric(metric, total)} change={null} note={`${(totals?.total_requests ?? 0).toLocaleString(getIntlLocale())} 次调用`} icon={Activity} />
       <Kpi label={averageLabel} value={formatTrendMetric(metric, average)} change={null} note={metric === "calls" ? `${buckets.length} 个活跃时段` : "当前筛选范围"} icon={Zap} />
       <Kpi label="峰值时段" value={formatTrendBucket(peak.bucket, interval)} change={null} note={formatTrendMetric(metric, peak.value)} icon={Clock3} />
-      <Kpi label={`主要${trendDimensionLabels[dimension]}`} value={topContributor.name} change={null} note={`${decimal.format(topContributor.share)}% 用量占比`} icon={Workflow} />
+      <Kpi label={`主要${trendDimensionLabels[dimension]}`} value={topContributor.name} change={null} note={`${decimal.format(topContributor.share)}% 用量占比`} icon={Workflow} localizeValue={dimension === "none"} />
       <Kpi label="请求成功率" value={`${decimal.format(successRate)}%`} change={null} note={`P95 ${formatLatency(p95Latency)}`} icon={ShieldAlert} />
     </section>
     <section className="finops-panel span-3 trend-main-panel">
       <PanelTitle title="用量趋势" meta={`按${trendDimensionLabels[dimension]}对比`} />
       <ChartSeriesLegend
         className="trend-series-legend"
-        items={series.map((key, index) => ({ key, label: key, color: trendSeriesColor(key, index) }))}
+        items={series.map((key, index) => ({ key, label: key, color: trendSeriesColor(key, index), localize: key === "其他" }))}
         hiddenSeries={hiddenTrendSeries}
         onToggle={toggleTrendSeries}
+        localizeLabels={dimension === "none"}
       />
       <div className="trend-main-chart finops-chart-surface">
         <ResponsiveContainer width="100%" height="100%">
@@ -845,7 +847,7 @@ function UsageTrends({ filters }: { filters: UsageFilters }) {
             <CartesianGrid vertical={false} stroke="var(--border)" />
             <XAxis dataKey="day" axisLine={false} tickLine={false} tickMargin={8} interval="preserveStartEnd" />
             <YAxis axisLine={false} tickLine={false} tickMargin={8} width={56} tickFormatter={(value) => compact.format(Number(value))} />
-            <Tooltip cursor={false} content={<FinOpsChartTooltip valueFormatter={(value) => formatTrendMetric(metric, Number(value), true)} />} />
+            <Tooltip cursor={false} content={<FinOpsChartTooltip localizeNames={dimension === "none" ? true : name => name === "其他"} valueFormatter={(value) => formatTrendMetric(metric, Number(value), true)} />} />
             {visibleTrendSeries.map((entry, index) => <Bar key={entry.key} dataKey={entry.key} stackId="usage" fill={entry.color} isAnimationActive={false} maxBarSize={54} radius={index === visibleTrendSeries.length - 1 ? [3, 3, 0, 0] : 0} />)}
           </BarChart>
         </ResponsiveContainer>
@@ -922,7 +924,7 @@ function TrendContributionChart({ rows, metric, limit }: { rows: TrendContributi
         <CartesianGrid horizontal={false} stroke="var(--border)" />
         <XAxis type="number" axisLine={false} tickLine={false} tickMargin={8} tickFormatter={(value) => compact.format(Number(value))} />
         <YAxis type="category" dataKey="name" interval={0} tick={<CategoryAxisTick maxWidth={labelWidth - categoryTickGutter} />} axisLine={false} tickLine={false} tickMargin={8} width={labelWidth} />
-        <Tooltip cursor={false} content={<FinOpsChartTooltip nameFormatter={() => trendMetricLabels[metric]} valueFormatter={(value) => formatTrendMetric(metric, Number(value), true)} />} />
+        <Tooltip cursor={false} content={<FinOpsChartTooltip localizeLabel={false} nameFormatter={() => trendMetricLabels[metric]} valueFormatter={(value) => formatTrendMetric(metric, Number(value), true)} />} />
         <Bar dataKey="value" fill="var(--chart-1)" radius={[0, 3, 3, 0]} maxBarSize={22} isAnimationActive={false} />
       </BarChart>
     </ResponsiveContainer>
@@ -1058,6 +1060,7 @@ function GovernanceSignalTable({ signals, onSelect }: {
   signals: UsageAnomaly[]
   onSelect: (signal: UsageAnomaly) => void
 }) {
+  const labelId = useId()
   const [page, setPage] = useState(0)
   const pageCount = Math.max(1, Math.ceil(signals.length / SIGNALS_PER_PAGE))
   // Changing a filter can shrink the list under the current page, which would otherwise
@@ -1073,7 +1076,7 @@ function GovernanceSignalTable({ signals, onSelect }: {
   return <>
     <ResizableGridTable className="governance-table" role="table" aria-label="治理信号" headerSelector=".governance-head" minWidths={[220, 120, 90, 90, 140, 24]} columnGap={14} horizontalPadding={36}>
       <div className="governance-head" role="row"><span>信号</span><span>维度</span><span>实际值</span><span>阈值</span><span>时间</span><span /></div>
-      {rows.map((item) => <button type="button" className="governance-signal-row" key={item.id} title={`查看信号详情：${item.title}`} aria-label={`查看信号详情：${item.title}，${item.dimension_name}`} onClick={() => onSelect(item)}><span><i className={item.severity} /><b>{item.title}</b><small>{item.description}</small></span><span data-no-localize>{item.dimension_name}</span><span>{item.actual_value.toFixed(2)}</span><span>{item.threshold_value.toFixed(2)}</span><span>{new Date(item.detected_at).toLocaleString(getIntlLocale())}</span><ChevronRight aria-hidden="true" size={16} /></button>)}
+      {rows.map((item) => <button type="button" className="governance-signal-row" key={item.id} aria-labelledby={`${labelId}-action-${item.id} ${labelId}-title-${item.id} ${labelId}-name-${item.id}`} onClick={() => onSelect(item)}><span><span id={`${labelId}-action-${item.id}`} className="sr-only">查看信号详情</span><i className={item.severity} /><b id={`${labelId}-title-${item.id}`}>{item.title}</b><small>{item.description}</small></span><span id={`${labelId}-name-${item.id}`} data-no-localize title={item.dimension_name}>{item.dimension_name}</span><span>{item.actual_value.toFixed(2)}</span><span>{item.threshold_value.toFixed(2)}</span><span>{new Date(item.detected_at).toLocaleString(getIntlLocale())}</span><ChevronRight aria-hidden="true" size={16} /></button>)}
     </ResizableGridTable>
     {pageCount > 1 && <div className="people-table-footer">
       {/* Controls on the left, count on the right: the assistant FAB is anchored to the

@@ -339,6 +339,7 @@ function CostCenterRequestForm({ organization }: { organization: string }) {
   const [reason, setReason] = useState("")
   const activeOptions = options.data?.filter((option) => option.state === "active") ?? []
   const selected = costCenterId || activeOptions[0]?.id || ""
+  const selectedCenter = activeOptions.find((option) => option.id === selected)
   const create = useMutation({
     mutationFn: () => copilotApi.createCostCenterRequest({
       organization,
@@ -354,7 +355,7 @@ function CostCenterRequestForm({ organization }: { organization: string }) {
     <div className="finops-panel-title"><h2>申请成本中心</h2><span className="finops-panel-title-meta">Owner 审批后生效</span></div>
     <form className="copilot-budget-form" onSubmit={(event) => { event.preventDefault(); if (selected) create.mutate() }}>
       <label><span>目标成本中心</span><Select value={selected} onValueChange={(value) => value && setCostCenterId(value)}>
-        <SelectTrigger aria-label="目标成本中心"><SelectValue>{selected ? <span data-no-localize title={activeOptions.find((option) => option.id === selected)?.name}>{activeOptions.find((option) => option.id === selected)?.name}</span> : "选择成本中心"}</SelectValue></SelectTrigger>
+        <SelectTrigger aria-label="目标成本中心"><SelectValue>{selectedCenter ? <span data-no-localize title={selectedCenter.name}>{selectedCenter.name}</span> : "选择成本中心"}</SelectValue></SelectTrigger>
         <SelectContent>{activeOptions.map((option) => <SelectItem value={option.id} key={option.id}><span data-no-localize title={option.name}>{option.name}</span></SelectItem>)}</SelectContent>
       </Select></label>
       <label><span>申请说明</span><Textarea value={reason} maxLength={1000} rows={3} placeholder="说明项目、团队或费用归属" onChange={(event) => setReason(event.target.value)} /></label>

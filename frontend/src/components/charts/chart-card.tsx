@@ -76,7 +76,7 @@ function CategoryAxisTick({ x = 0, y = 0, payload }: {
 }) {
   const value = String(payload?.value ?? "")
   const label = ellipsizeCategoryTick(value, Math.max(0, x - categoryTickInset))
-  return <g>
+  return <g data-no-localize>
     <title>{value}</title>
     <text
       x={x}
@@ -99,7 +99,7 @@ function ChartBody({ chart, fill = false }: { chart: ChartSpec; fill?: boolean }
   if (chart.kind === "kpi") {
     return <div className="assistant-kpi-strip">
       {chart.rows.map((row) => <div className="assistant-kpi" key={String(row[chart.category_key])}>
-        <span>{String(row[chart.category_key])}</span>
+        <span data-no-localize>{String(row[chart.category_key])}</span>
         <b>{formatValue(Number(row.value), String(row.unit ?? ""))}</b>
       </div>)}
     </div>
@@ -116,7 +116,7 @@ function ChartBody({ chart, fill = false }: { chart: ChartSpec; fill?: boolean }
         </thead>
         <tbody>
           {chart.rows.map((row) => <tr key={String(row[chart.category_key])}>
-            <td>{String(row[chart.category_key])}</td>
+            <td data-no-localize>{String(row[chart.category_key])}</td>
             {chart.series.map((series) => <td key={series.key}>
               {formatValue(Number(row[series.key] ?? 0), chart.unit)}
             </td>)}
@@ -156,6 +156,7 @@ function ChartBody({ chart, fill = false }: { chart: ChartSpec; fill?: boolean }
           <Tooltip
             cursor={false}
             content={<FinOpsChartTooltip
+              localizeLabel={false}
               valueFormatter={(value) => formatValue(Number(value), chart.unit)}
             />}
           />
@@ -187,6 +188,7 @@ function ChartBody({ chart, fill = false }: { chart: ChartSpec; fill?: boolean }
         <Tooltip
           cursor={false}
           content={<FinOpsChartTooltip
+            localizeLabel={false}
             labelFormatter={(value) => bucketLabel(String(value))}
             valueFormatter={(value) => formatValue(Number(value), chart.unit)}
           />}

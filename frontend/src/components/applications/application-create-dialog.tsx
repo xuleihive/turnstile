@@ -144,7 +144,7 @@ export function ApplicationCreateDialog({ gateways, inventory, inventoryError, a
       <form className="registry-editor application-create-form" onSubmit={(event) => void submit(event)}>
         <DialogHeader className="registry-editor-header">
           <DialogTitle>{accepted ? "订阅创建进度" : "添加订阅"}</DialogTitle>
-          <DialogDescription>{accepted ? displayName : "独立的 APIM 订阅、调用密钥和预算。"}</DialogDescription>
+          <DialogDescription>{accepted ? <span data-no-localize>{displayName}</span> : "独立的 APIM 订阅、调用密钥和预算。"}</DialogDescription>
         </DialogHeader>
         <button type="button" className="registry-editor-close" onClick={close} disabled={submitting || copying} aria-label="关闭"><X size={16} /></button>
 
