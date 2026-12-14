@@ -4256,6 +4256,7 @@ def test_repository_parameter_example_and_generated_documents_match_bicep(
     assert release_document["parameters"]["currentApiSettings"]["value"] == {
         "EXISTING_API_SETTING": "preserved",
         "CLIENT_GATEWAY_ENABLED": "false",
+        "CLIENT_GATEWAY_JWT_ONLY_ENABLED": "false",
         "CLIENT_GATEWAY_ISSUER": "",
     }
 

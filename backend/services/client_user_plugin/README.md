@@ -24,6 +24,9 @@ fall back to plaintext credentials or Server inference.
 
 The ZIP contains configuration and public catalog metadata only. Select
 「重新登录」 on first use to authorize the installation in the system browser.
+If Magpie still displays the pre-login empty vendor list immediately after first
+authorization completes (observed on Magpie `0.1.5453`), click **Fetch models again**
+(or run 「刷新模型」) once to load the authorized model catalog into the host view.
 The plugin returns non-secret `tslocal2_` references to the host account store.
 Actual OAuth access/refresh credentials are stored in macOS Keychain through
 Security.framework, without putting secrets in process arguments. The independent
@@ -55,8 +58,9 @@ Preparation failure or timeout leaves the previous grant active; no user JWT is
 issued and no user grant projection is published during preparation.
 Image capability publication is deferred until the secure login reference has
 actually reached the host account store. The post-login hook synchronizes the
-companion after first login or reauthorization without requiring another model
-enumeration or a manual catalog refresh.
+image companion automatically after first login or reauthorization; if the host's
+provider view retains its pre-login empty text model list, use **Fetch models again**
+once to reload the provider's model list.
 
 The remaining instructions describe legacy bootstrap versions 2-5 unless noted.
 

@@ -102,9 +102,9 @@ matched API and Publisher versions.
 The runtime deployment mirrors this explicit flag to the Publisher; it is never enabled
 automatically. Bootstrap 6 downloads contain no access credentials and require first-use
 authorization. The supported initial matrix is macOS, native Magpie/Bun and managed APIM.
-The Publisher verifies the original fixed program, creates an independent `-users` API
-revision, validates all executable policies/operations and then activates the JWT-only
-revision. Original APIs keep their subscription requirements.
+The Publisher verifies the original fixed program, creates an independent content-addressed
+`-users-<fingerprint>` JWT-only API, validates all executable policies/operations and reads
+back the verified API. Original APIs keep their subscription requirements.
 The approved device grant remains unactivated while the Publisher prepares the API.
 Readiness returns no JWT; catalog activation requires the current source/signing proof.
 Only then is the old grant atomically replaced. Preparing an ingress publishes no live

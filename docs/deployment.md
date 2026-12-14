@@ -71,18 +71,19 @@ reviewed role update before enabling `CLIENT_GATEWAY_JWT_ONLY_ENABLED`, preservi
 OAuth and retirement flags required by that target. The runtime flag does not update RBAC.
 All grants preparing the same native APIM/API share a database transaction advisory lock
 from initial ingress inspection through activation readback. A busy target is deferred.
-The lock alone cannot fence an ARM request already in flight when its database connection
-is lost. Each preparation therefore creates a fresh, attempt-specific revision; no worker
-restages another attempt's revision. Activation conditionally updates the single owned
-`turnstile-jwt-users` release using its observed ETag (or create-only semantics if absent),
-so a late activation cannot replace a successor's release. A precondition conflict defers
-the grant for a fresh read rather than overwriting the new release.
+Because the lock alone cannot fence an ARM request already in flight when its database
+connection is lost, each verified source program and signing-key set maps to a separate,
+content-addressed immutable API (`turnstile-users-<24hex>`). All writers for the same
+fingerprint upload identical final policy and operation bytes, rechecking the lock before
+each write and after readback, so a late in-flight PUT cannot drift a successor's live
+program. Program or signing-key changes produce a new fingerprinted API without mutating
+previous ones.
 
-Retries verify a matching active program without writing to it. An active revision left
-with the exact known `503 Preparing` policy by an older publisher is recovered by preparing
-and activating a fresh revision; unexpected policy changes still fail closed. Failed or
-interrupted attempts may leave inactive revisions for separately reviewed cleanup. This
-flow does not grant revision deletion or modify the original key-authenticated API.
+Retries verify a matching active API and all of its policies without writing to it. An
+owned API left with the exact known `503 Preparing` policy is recovered back to its
+deterministic executable policies; unexpected policy or contract changes still fail
+closed. This flow does not grant API deletion or modify the original key-authenticated
+API.
 
 Activation is **forward-only relative to v1.5.4**: its strict fixed-program reader cannot parse
 the persisted `personal_router_enabled` capability. Do not roll back only application packages

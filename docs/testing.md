@@ -146,8 +146,8 @@ node --test tests/platform/frontend/client-jwt-only.test.mjs \
   tests/platform/frontend/client-user-plugin.test.mjs
 ```
 
-These cover independent revision activation, original budget scopes, key-client
-compatibility, atomic grant cutover and the non-downgradable credential floor,
+These cover content-addressed immutable JWT-only API activation, original budget scopes,
+key-client compatibility, atomic grant cutover and the non-downgradable credential floor,
 cross-process refresh coordination, stale account results, keyless image dispatch
 and observation-bounded projections. C# tests execute the adapted grant and budget
 expressions without a native subscription. They do not prove a deployed API.
@@ -158,15 +158,16 @@ cannot force an early cutover. Native lock/login cases require Bun on macOS.
 Publisher tests check actual write actions against the configured base role plus its
 explicit JWT-only permission. The owned PostgreSQL fixture also interleaves two independently
 leased grants at the shared API's staging boundary: only one may publish, the other must
-defer and then read the activated revision without restaging it. Verify lock release after
-failure and independence of different API targets. Also close the owned lock connection
-after a remote write has passed its local check, complete a successor publication, and only
-then apply the old write. Cover candidate creation, parent/operation staging, subscription
-activation, and release creation/update. The successor must remain active with its verified
-policies, a stale release update must fail its remote precondition, and a normal retry must
-be read-only. Verify recovery of the exact old staging policy through a new revision, while
-unexpected active-policy changes remain explicit failures. Local connection checks alone
-are not evidence for this in-flight-write guarantee. Run the CI-pinned contract check too:
+defer and then read the activated immutable API without rewriting it. Verify lock release
+after failure and independence of different API targets. Also close the owned lock
+connection after a remote write has passed its local check, complete a successor
+publication, and only then apply the old write. Cover API creation and parent/operation
+policy writes: the successor must remain active with its identical verified policies, the
+old writer must fail its next lock check, and a normal retry must be read-only. Verify
+recovery of the exact known `503 Preparing` policy back to the deterministic executable
+policies, while unexpected active-policy changes remain explicit failures. Local
+connection checks alone are not evidence for this in-flight-write guarantee. Run the
+CI-pinned contract check too:
 
 ```bash
 npx --yes @redocly/cli@2.38.0 lint contracts/openapi.yaml
