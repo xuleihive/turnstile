@@ -425,7 +425,10 @@ test("availability details use the selected timezone and historical diagnostic h
   const facts = content.filter(node => node.type === "dd")
   assert.equal(facts[4].props.children, new Date(current.verified_at).toLocaleString("en-US", { timeZone: "Asia/Shanghai" }))
   assert.equal(facts[5].props.children, "当前配置待验证")
-  assert.ok(facts[5].props.title.includes("历史结果不代表当前配置"))
+  assert.equal(facts[5].props.title, undefined)
+  const tooltip = content.find(node => node.type === "RuntimeHealthTooltip")
+  assert.equal(tooltip.props.runtime, runtime)
+  assert.match(runtimeHealth.runtimeHealthDescription(tooltip.props.runtime), /历史结果不代表当前配置/)
 })
 
 test("a disabled default blocks automatic invocation selection but not an explicit enabled model", () => {

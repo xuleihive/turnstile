@@ -213,8 +213,8 @@ export function ModelInventoryFilterChips({ filters, connections, gateways, apim
           </span>}
           <span className="model-filter-chip-value">
             {(key === "connection" || key === "apim") && selected.length === 1
-              ? <span data-no-localize title={selectedLabels[0]}>{selectedLabels[0]}</span>
-              : <span title={key === "connection" || key === "apim" ? undefined : selectedLabels.join(", ")}>{selected.length === 1 ? selectedLabels[0] : `${selected.length} 项`}</span>}
+              ? <span key="business-name" data-no-localize title={selectedLabels[0]}>{selectedLabels[0]}</span>
+              : <span key="selection-summary" title={key === "connection" || key === "apim" ? undefined : selectedLabels.join(", ")}>{selected.length === 1 ? selectedLabels[0] : `${selected.length} 项`}</span>}
           </span>
           <button
             type="button"

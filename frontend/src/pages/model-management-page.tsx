@@ -110,7 +110,8 @@ import { ConnectionDialog } from "../components/model-management/connection-dial
 import { ModelEditDialog } from "../components/model-management/model-edit-dialog"
 import { ModelPriceSyncDialog } from "../components/model-management/model-price-sync-dialog"
 import { RuntimeDiagnosticDialog, useRuntimeDiagnostics } from "../components/model-management/runtime-diagnostic-dialog"
-import { runtimeDiagnostic, runtimeHealthDescription, runtimeHealthLabels, runtimeHealthState, runtimeWithTelemetryHealth, type RuntimeHealthState } from "../lib/runtime-health"
+import { runtimeDiagnostic, runtimeHealthLabels, runtimeHealthState, runtimeWithTelemetryHealth, type RuntimeHealthState } from "../lib/runtime-health"
+import { RuntimeHealthDescription, RuntimeHealthTooltip } from "../components/model-management/runtime-health-description"
 import { ModelAvailabilityDialog, ModelAvailabilityStatus, ModelAvailabilitySwitch, useModelAvailabilityCommand } from "../components/model-management/model-availability"
 import { ModelInventoryFilterChips, ModelInventoryFilterMenu } from "../components/model-management/model-inventory-filter-menu"
 import { ModelInventoryGraph } from "../components/model-management/model-inventory-graph"
@@ -911,7 +912,7 @@ function RuntimeDetailView({ canManage, runtime, registry, busy, checking, onEdi
               <label>最近诊断</label><RuntimeDetailHealth state={checking ? "checking" : healthState} />
               <div className="diagnostic-divider" />
               <label>最近检查</label><p>{effectiveRuntime.last_checked_at ? formatRuntimeTimestamp(effectiveRuntime.last_checked_at, timezone) : "尚未检查"}</p>
-              {effectiveRuntime.health_message && <><label>检查结果</label><p>{runtimeHealthDescription(effectiveRuntime)}</p></>}
+              {effectiveRuntime.health_message && <><label>检查结果</label><p><RuntimeHealthDescription runtime={effectiveRuntime} /></p></>}
               {runtimeDiagnostic(effectiveRuntime)?.correlation_id && <><label>Correlation ID</label><p data-no-localize>{runtimeDiagnostic(effectiveRuntime)?.correlation_id}</p></>}
               <div className="diagnostic-divider" />
               {canManage && <>
@@ -1276,14 +1277,14 @@ function ModelWorkspace({ readOnly, canManage, registry, tab, notice, error, bus
         </Select>}
         {activeTab === "connections" && <Select value={providerFilter} onValueChange={(value) => setProviderFilter(value ?? "all")}>
           <SelectTrigger className="connection-provider-filter" aria-label="按提供方筛选"><SelectValue>{providerFilter === "all"
-            ? <span className="registry-option"><Database size={15} /><span>全部提供方</span></span>
+            ? <span key="all-providers" className="registry-option"><Database size={15} /><span>全部提供方</span></span>
             : (() => {
                 const provider = registry.providers.find((item) => item.id === providerFilter)
-                return provider ? <span className="registry-option"><ProviderInventoryLogo provider={provider} runtimes={inventoryConnections} size={15} /><span>{providerInventoryName(provider, inventoryConnections)}</span></span> : null
+                return provider ? <span key="provider-name" className="registry-option"><ProviderInventoryLogo provider={provider} runtimes={inventoryConnections} size={15} /><span data-no-localize title={providerInventoryName(provider, inventoryConnections)}>{providerInventoryName(provider, inventoryConnections)}</span></span> : null
               })()}</SelectValue></SelectTrigger>
           <SelectContent align="end">
             <SelectItem value="all"><span className="registry-option"><Database size={15} /><span>全部提供方</span></span></SelectItem>
-            {providers.map((provider) => <SelectItem key={provider.id} value={provider.id}><span className="registry-option"><ProviderInventoryLogo provider={provider} runtimes={inventoryConnections} size={15} /><span>{providerInventoryName(provider, inventoryConnections)}</span></span></SelectItem>)}
+            {providers.map((provider) => <SelectItem key={provider.id} value={provider.id}><span className="registry-option"><ProviderInventoryLogo provider={provider} runtimes={inventoryConnections} size={15} /><span data-no-localize title={providerInventoryName(provider, inventoryConnections)}>{providerInventoryName(provider, inventoryConnections)}</span></span></SelectItem>)}
           </SelectContent>
         </Select>}
         <ExpandableSearch key={activeTab} value={search} onChange={setSearch} placeholder={`搜索${addLabel}...`} />
@@ -1537,7 +1538,7 @@ function ConnectionRow({ canManage, runtime, sharedName, models, profiles, topol
     <article className="model-list-row connection-list-row" role="row" data-runtime-id={runtime.id}>
       <div className="model-primary-cell connection-primary-cell"><span className="connection-branch" aria-hidden="true" /><div><a className="connection-name-link" data-no-localize href={runtimeRouteHref(runtime.id)} onClick={openRuntimeRoute(runtime.id)} title={runtime.name}><b>{runtime.name}</b></a><span>{models.length} 个模型{sharedNameTarget && <> · <span data-no-localize>{sharedNameTarget}</span></>}</span></div>{runtime.is_default && <em>默认</em>}</div>
       <ConnectionTargetGatewayCell runtime={runtime} models={models} profiles={profiles} topology={topology} busy={busy} checking={checking} checkingGatewayDeploymentId={checkingGatewayDeploymentId} onCheck={onCheck} />
-      <div className="model-status-cell" title={primaryChecking ? runtimeHealthLabels.checking : diagnosticMatches ? runtimeHealthDescription(runtime) : "尚无此 Gateway 的诊断结果"} aria-busy={primaryChecking || undefined}>{awaitingFirstModel && !checking ? <span className="connection-pending-status" role="status" aria-label="等待首次模型验证" title="等待首次模型验证"><span className="connection-pending-primary"><CircleDashed size={12} /><b>待验证</b></span><small>添加首个模型</small></span> : <RuntimeHealth state={primaryState} checkedAt={primaryChecking || !diagnosticMatches ? undefined : diagnostic?.checked_at} />}</div>
+      <RuntimeHealthTooltip runtime={primaryChecking || !diagnosticMatches ? undefined : runtime}><div className="model-status-cell" title={primaryChecking ? runtimeHealthLabels.checking : diagnosticMatches ? undefined : "尚无此 Gateway 的诊断结果"} aria-busy={primaryChecking || undefined}>{awaitingFirstModel && !checking ? <span className="connection-pending-status" role="status" aria-label="等待首次模型验证" title="等待首次模型验证"><span className="connection-pending-primary"><CircleDashed size={12} /><b>待验证</b></span><small>添加首个模型</small></span> : <RuntimeHealth state={primaryState} checkedAt={primaryChecking || !diagnosticMatches ? undefined : diagnostic?.checked_at} />}</div></RuntimeHealthTooltip>
       {canManage && <div className="model-row-actions"><button className="connection-health-action" title={primaryChecking ? "正在检查" : hasEnabledModel ? "连接诊断" : "添加启用模型后可检查"} disabled={busy || !runtime.enabled || !hasEnabledModel} onClick={() => onCheck(hasGatewayChildren ? primaryGateway.id : undefined)}><RefreshCw className={primaryChecking ? "spin" : ""} size={14} /></button><button className="model-edit-action" title="编辑" disabled={busy || checking} onClick={onEdit}><Edit3 size={14} /></button><button className="model-delete-action" title={deleteDisabledReason ?? "删除连接"} disabled={busy || checking || Boolean(deleteDisabledReason)} onClick={onDelete}><Trash2 size={14} /></button><Toggle checked={runtime.enabled} disabled={busy || checking} onChange={onToggle} /></div>}
     </article>
     {hasGatewayChildren && target.gateways.filter(gateway => gateway.id !== primaryGateway.id).map(gateway => <ConnectionGatewayChildRow
@@ -1593,9 +1594,9 @@ function ConnectionGatewayChildRow({ canManage, gateway, apimName, modelCount, r
   return <article className="model-list-row connection-list-row connection-gateway-child-row" role="row" data-parent-runtime-id={runtime.id} data-gateway-deployment-id={gateway.id}>
     <div role="cell" />
     <div className="model-target-cell connection-gateway-child-target" role="cell"><div className="connection-gateway-child-copy" data-deployment-id={gateway.id}><b id={`${labelId}-name`} data-no-localize title={gateway.name}>{gateway.name}</b><span><span>{gateway.kind === "managed" ? "托管" : "自托管"}</span> · <span data-no-localize>{apimName}</span></span></div></div>
-    <div className="model-status-cell" title={diagnosticMatches ? runtimeHealthDescription(runtime) : "尚无此 Gateway 的诊断结果"} aria-busy={checking && checkingGatewayDeploymentId === gateway.id || undefined}>
+    <RuntimeHealthTooltip runtime={diagnosticMatches ? runtime : undefined}><div className="model-status-cell" title={diagnosticMatches ? undefined : "尚无此 Gateway 的诊断结果"} aria-busy={checking && checkingGatewayDeploymentId === gateway.id || undefined}>
       <RuntimeHealth state={state} checkedAt={diagnosticMatches ? diagnostic?.checked_at : undefined} />
-    </div>
+    </div></RuntimeHealthTooltip>
     {canManage && <div className="model-row-actions connection-gateway-child-actions">
       <button type="button" className="connection-gateway-diagnostic" title="诊断" aria-labelledby={`${labelId}-action ${labelId}-name`} disabled={disabled || checking || modelCount === 0} onClick={onCheck}>
         <span className="sr-only" id={`${labelId}-action`}>诊断</span>

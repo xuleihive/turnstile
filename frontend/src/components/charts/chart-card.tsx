@@ -99,7 +99,7 @@ function ChartBody({ chart, fill = false }: { chart: ChartSpec; fill?: boolean }
   if (chart.kind === "kpi") {
     return <div className="assistant-kpi-strip">
       {chart.rows.map((row) => <div className="assistant-kpi" key={String(row[chart.category_key])}>
-        <span data-no-localize>{String(row[chart.category_key])}</span>
+        <span>{String(row[chart.category_key])}</span>
         <b>{formatValue(Number(row.value), String(row.unit ?? ""))}</b>
       </div>)}
     </div>

@@ -82,8 +82,8 @@ export function ImageGenerationResult({ result, pending, available }: {
       }} onError={() => setInvalid(true)} /> : <RefreshCw className="spin" size={24} />}
     </figure>
     <dl className="invoke-result-facts">
-      <div className="invoke-image-identity"><dt>模型</dt><dd title={result.model}>{result.model}</dd></div>
-      <div className="invoke-image-identity"><dt>运行时</dt><dd title={result.runtime}>{result.runtime}</dd></div>
+      <div className="invoke-image-identity"><dt>模型</dt><dd data-no-localize title={result.model}>{result.model}</dd></div>
+      <div className="invoke-image-identity"><dt>运行时</dt><dd data-no-localize title={result.runtime}>{result.runtime}</dd></div>
       <div><dt>图像尺寸</dt><dd>{result.size}</dd></div>
       <div><dt>图像质量</dt><dd>{result.quality ?? "—"}</dd></div>
       <div><dt>文件格式</dt><dd>{result.output_format.toUpperCase()}</dd></div>

@@ -9,7 +9,8 @@ import { useAuth } from "../../providers/auth-provider"
 import { Button } from "../ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select"
-import { runtimeDiagnosticPrefix, runtimeDiagnosticReason, runtimeHealthDescription, runtimeHealthLabels, runtimeHealthState } from "../../lib/runtime-health"
+import { runtimeDiagnosticPrefix, runtimeDiagnosticReason, runtimeHealthLabels, runtimeHealthState } from "../../lib/runtime-health"
+import { RuntimeHealthDescription } from "./runtime-health-description"
 
 const runtimeDiagnosticMutationKey = ["model-platform", "runtime-diagnostic"] as const
 
@@ -171,7 +172,7 @@ export function RuntimeDiagnosticDialog({ runtime, supported, busy, error, resul
         {error && <div className="smh-notice infrastructure-error-notice" role="alert"><TriangleAlert size={14} /><div className="smh-notice-copy">{error}</div></div>}
         {result && <div className="runtime-diagnostic-result" data-state={resultState} role="status">
           <strong>{runtimeHealthLabels[resultState]}</strong>
-          <p>{runtimeHealthDescription({ ...runtime, diagnostic: result })}</p>
+          <p><RuntimeHealthDescription runtime={{ ...runtime, diagnostic: result }} /></p>
           {result.request_id && <code data-no-localize>{result.request_id}</code>}
         </div>}
       </div>

@@ -110,6 +110,10 @@ const traces = await load("data-sources/apim/pages/dashboard-page.tsx", ["TraceF
 const tooltips = await load("components/finops/chart-tooltip.tsx")
 const legends = await load("components/finops/chart-legend.tsx")
 const charts = await load("components/charts/chart-card.tsx", ["ChartBody", "CategoryAxisTick"])
+const healthLogic = await load("lib/runtime-health.ts")
+const healthCopy = await load("components/model-management/runtime-health-description.tsx", [], {
+  "../../lib/runtime-health": healthLogic, "@base-ui/react/tooltip": { Tooltip: primitives },
+})
 const graphContext = {
   projection: {
     gateways: [{ id: "gateway", name: "发布网关（复核）", apimName: "组织网关", entry: { deployment: { id: "gateway" } } }],
@@ -174,8 +178,7 @@ async function inEnglish(tree, names, fixed = [], previous) {
   await startPhraseConversion(body, () => false, "en", async () => ({ translate }))
   for (const name of names) {
     const originals = texts.filter(([, value]) => value.includes(name))
-    assert.ok(originals.length || attributes.some(([, , value]) => value.includes(name)),
-      `Business value was not rendered: ${name}`)
+    assert.ok(originals.length, `Business value was not rendered: ${name}`)
     for (const [node, original] of originals) assert.ok(node.data.includes(name), `${original} became ${node.data}`)
     for (const [element, key, original] of attributes.filter(([, , value]) => value.includes(name))) {
       assert.ok(element.getAttribute(key).includes(name), `${key}: ${original} became ${element.getAttribute(key)}`)
@@ -223,7 +226,8 @@ async function fragment(path, matches, values, globals = {}) {
   const exports = {}
   try {
     runInNewContext((await bundle.generate({ format: "cjs" })).output[0].code, {
-      exports, require, ...imports, BusinessNameText, BUSINESS_NAME_TOKEN: messages.BUSINESS_NAME_TOKEN, ...globals,
+      exports, require, ...imports, BusinessNameText, BUSINESS_NAME_TOKEN: messages.BUSINESS_NAME_TOKEN,
+      ...healthCopy, ...globals,
     })
   } finally { await bundle.close() }
   return exports.Fragment(values)
@@ -557,11 +561,12 @@ test("Created applications retain their entered name in the confirmation descrip
   await inEnglish(await tree(false), [], ["独立的 APIM 订阅、调用密钥和预算。"])
 })
 
-test("Assistant and report chart category ticks, KPI labels and table cells preserve business data", async () => {
+test("Assistant charts preserve business categories while KPI metric names remain localizable", async () => {
   const chart = { category_key: "category", category_label: "部门", rows: [{ category: names[0], value: 1 }],
     series: [{ key: "value", label: "已使用" }], unit: "tokens" }
   await inEnglish(charts.CategoryAxisTick({ x: 1000, payload: { value: names[0] } }), [names[0]])
-  await inEnglish(charts.ChartBody({ chart: { ...chart, kind: "kpi" } }), [names[0]])
+  await inEnglish(charts.ChartBody({ chart: { ...chart, kind: "kpi", rows: [{ category: "请求数", value: 1 }] } }),
+    [], ["请求数"])
   await inEnglish(charts.ChartBody({ chart: { ...chart, kind: "table" } }), [names[0]], ["部门", "已使用"])
 })
 
@@ -944,11 +949,13 @@ test("Published gateway cells leave kind labels English and APIM service tooltip
   }
 })
 
-test("Router canvas edge labels preserve stored branch names", async () => {
+test("Router canvas system edge labels remain localizable", async () => {
   const edges = await load("components/model-router/router-edge.tsx", [], {
     "@xyflow/react": { BaseEdge: "svg", EdgeLabelRenderer: "span", getBezierPath: () => ["", 0, 0] },
   })
-  await inEnglish(edges.RouterEdge({ id: "edge", label: expandedName }), [expandedName])
+  for (const label of ["正常输出", "异常策略"]) {
+    await inEnglish(edges.RouterEdge({ id: "edge", label }), [], [label])
+  }
 })
 
 test("Trace Gantt model names stay raw while stage and rule summaries translate after state changes", async () => {
@@ -1022,4 +1029,165 @@ test("PR35 missing team objects preserve the English fallback without changing t
     })
   const before = await inEnglish(await tree(true), [expandedName])
   await inEnglish(await tree(false), [], ["全部团队"], before)
+})
+
+test("Governance signal rows translate backend descriptions and scope placeholders after name transitions", async () => {
+  const tree = dimension => fragment("data-sources/apim/pages/dashboard-page.tsx",
+    code => code.startsWith('<button type="button" className="governance-signal-row"'), {
+      item: { id: "signal", title: expandedName, description: dimension === "scope"
+        ? "1 / 2 次调用失败。" : "单次请求延迟达到规则阈值。",
+        dimension, dimension_name: dimension === "scope" ? "当前筛选范围" : expandedName,
+        actual_value: 1, threshold_value: 2, detected_at: "2026-12-14" },
+      labelId: "signal", onSelect() {}, timezone: "UTC",
+    }, { getIntlLocale: () => "en-US", formatUsageTimestamp: () => "" })
+  const before = await inEnglish(await tree("request"), [expandedName], ["单次请求延迟达到规则阈值。"])
+  const after = await inEnglish(await tree("scope"), [expandedName],
+    ["当前筛选范围", "1 / 2 次调用失败。"], before)
+  assertAccessible(after, expandedName, "查看信号详情")
+})
+
+test("Governance signal dialog dimensions distinguish a fixed scope from a business name", async () => {
+  for (const section of ["维度", "作用范围"]) {
+    const tree = dimension => fragment("data-sources/apim/pages/dashboard-page.tsx",
+      code => code.startsWith(`<div><dt>${section}</dt>`), {
+        signal: { dimension, dimension_name: dimension === "scope" ? "当前筛选范围" : expandedName },
+        rule: { scope_type: "department" },
+      })
+    const before = await inEnglish(await tree("request"), [expandedName])
+    await inEnglish(await tree("scope"), [], ["当前筛选范围"], before)
+  }
+})
+
+test("Overview governance cards protect rule names while retaining translated fallback descriptions", async () => {
+  await inEnglish(await fragment("data-sources/apim/pages/dashboard-page.tsx",
+    code => code.startsWith('<div className="anomaly-list"'), {
+      signals: [{ id: "rule", title: expandedName, description: "单次请求延迟达到规则阈值。",
+        severity: "warning", actual_value: 1 }],
+    }), [expandedName], ["单次请求延迟达到规则阈值。"])
+})
+
+test("Leading model summaries preserve model names and translate metric and empty copy", async () => {
+  const dashboard = await load("data-sources/apim/pages/dashboard-page.tsx", ["summarizeDistribution"])
+  for (const metric of ["tokens", "requests"]) {
+    await inEnglish(dashboard.summarizeDistribution([
+      { name: expandedName, total_tokens: 10, total_requests: 1 },
+    ], metric), [expandedName], ["主导模型"])
+  }
+  await inEnglish(dashboard.summarizeDistribution([], "tokens"), [], ["暂无模型用量"])
+})
+
+test("Candidate providers preserve names while unavailable and removed status suffixes translate", async () => {
+  const canvas = await load("components/model-router/router-canvas.tsx", ["CandidateEditor"])
+  const props = { node: { candidates: [{ model_id: "model" }] }, onChange() {} }
+  const model = { id: "model", display_name: expandedName, model_key: "model-key", provider_name: expandedName,
+    capabilities: [], status: "available" }
+  const before = await inEnglish(canvas.CandidateEditor({ ...props, models: [model] }), [expandedName])
+  const unavailable = await inEnglish(canvas.CandidateEditor({ ...props, models: [], displayModels: [model] }),
+    [expandedName], ["不可用"], before)
+  await inEnglish(canvas.CandidateEditor({ ...props, models: [], displayModels: [] }),
+    [], ["已移除", "不可用"], unavailable)
+})
+
+test("Inventory filter chips replace a raw name with a translated multi-selection count", async () => {
+  const inventory = await load("components/model-management/model-inventory-filter-menu.tsx", [], {
+    "../../lib/model-inventory-filters": { emptyModelFilters: () => ({}), modelInventoryPlatform: () => "generic" },
+  })
+  const tree = connection => inventory.ModelInventoryFilterChips({
+    filters: { family: [], platform: [], capability: [], apim: [], connection, status: [] },
+    connections: [{ id: "one", name: expandedName }, { id: "two", name: names[1] }],
+    gateways: [], apimInstances: [], onChange() {},
+  })
+  const before = await inEnglish(tree(["one"]), [expandedName])
+  await inEnglish(tree(["one", "two"]), [], ["2 项"], before)
+})
+
+test("Application sync targets and model-access chips retain raw names and titles", async () => {
+  await inEnglish(await fragment("pages/applications-page.tsx",
+    code => code.startsWith("<DropdownMenuItem key={target.id}"), {
+      target: { id: "gateway", name: expandedName }, busy: false, disabled: false, onSync() {},
+    }), [expandedName])
+  await inEnglish(await fragment("pages/applications-page.tsx",
+    code => code.startsWith('<div className="application-model-list"'),
+    { modelLabels: [expandedName] }), [expandedName])
+})
+
+test("Provider filters protect user-defined provider names in current values and options", async () => {
+  const tree = providerFilter => fragment("pages/model-management-page.tsx",
+    code => code.startsWith("<Select value={providerFilter}"), {
+      providerFilter, registry: { providers: [{ id: "provider", name: expandedName }] },
+      providers: [{ id: "provider", name: expandedName }], inventoryConnections: [], setProviderFilter() {},
+    }, { providerInventoryName: value => value.name, ProviderInventoryLogo: "svg" })
+  const before = await inEnglish(await tree("provider"), [expandedName], ["全部提供方"])
+  await inEnglish(await tree("all"), [expandedName], ["全部提供方"], before)
+})
+
+test("Text and image invocation results preserve original connection identities", async () => {
+  await inEnglish(await fragment("data-sources/apim/pages/dashboard-invocation.tsx",
+    code => /^<div>\s*<dt>运行时<\/dt>/.test(code), { result: { runtime: expandedName } }),
+  [expandedName], ["运行时"])
+  await inEnglish(await fragment("data-sources/apim/pages/image-generation-result.tsx",
+    code => code.startsWith('<div className="invoke-image-identity"><dt>运行时</dt>'),
+    { result: { runtime: expandedName } }), [expandedName], ["运行时"])
+})
+
+test("Model usage ranking tooltips and SVG titles preserve business categories", async () => {
+  const tooltip = await fragment("components/model-management/model-usage-detail.tsx",
+    code => code.startsWith("<Tooltip cursor={false}") && code.includes("nameFormatter"), {},
+    { fullCount: String, getIntlLocale: () => "en-US" })
+  const body = await inEnglish(tooltips.FinOpsChartTooltip({ ...tooltip.props.content.props,
+    active: true, label: expandedName, payload: [{ name: "value", value: 10 }] }), [expandedName])
+  assert.ok(body.textContent.includes("Token"))
+  await inEnglish(await fragment("components/model-management/model-usage-detail.tsx",
+    code => code.startsWith("<Rectangle {...props} data-ranking-id"), {
+      props: { payload: { id: "department", name: expandedName, total_tokens: 10 } },
+    }, { fullCount: String }), [expandedName])
+})
+
+const namedHealthRuntime = () => ({ id: "runtime", enabled: true, health_message: "recorded", diagnostic: {
+  runtime_id: "runtime", status: "available", outcome: "passed", checked_at: "2026-01-01T00:00:00Z",
+  configuration_status: "current", selection: { model_name: expandedName, gateway_name: names[1],
+    gateway_deployment_id: "gateway", native_gateway_id: "edge" }, http_status: 200,
+} })
+
+test("Runtime diagnostic and connection detail text translate outcomes without translating model or gateway names", async () => {
+  const runtime = namedHealthRuntime()
+  await inEnglish(await fragment("components/model-management/runtime-diagnostic-dialog.tsx",
+    (code, node) => node.openingElement.name.name === "p" && code.includes("result"), {
+      runtime, result: runtime.diagnostic,
+    }, { runtimeHealthDescription: healthLogic.runtimeHealthDescription }),
+  [expandedName, names[1]], ["所选模型推理成功", "与检查时记录的调用配置一致"])
+  await inEnglish(await fragment("pages/model-management-page.tsx",
+    (code, node) => node.openingElement.name.name === "p" && code.includes("effectiveRuntime")
+      && /runtimeHealthDescription|RuntimeHealthDescription/.test(code), {
+      effectiveRuntime: runtime,
+    }, { runtimeHealthDescription: healthLogic.runtimeHealthDescription }),
+  [expandedName, names[1]], ["所选模型推理成功"])
+})
+
+test("Runtime health hover details preserve names in both connection rows and model availability", async () => {
+  const runtime = namedHealthRuntime()
+  const common = { runtime, diagnosticMatches: true, checking: false, primaryChecking: false,
+    awaitingFirstModel: false, primaryState: "online", diagnostic: runtime.diagnostic, state: "online",
+    checkingGatewayDeploymentId: null, gateway: { id: "gateway" } }
+  const globals = { runtimeHealthDescription: healthLogic.runtimeHealthDescription,
+    runtimeHealthLabels: healthLogic.runtimeHealthLabels, RuntimeHealth: "span",
+    runtimeHealthState: healthLogic.runtimeHealthState }
+  for (const selector of ["primaryChecking", "diagnosticMatches"]) {
+    await inEnglish(await fragment("pages/model-management-page.tsx",
+      code => code.startsWith(`<RuntimeHealthTooltip runtime={${selector}`)
+        || code.startsWith(`<div className="model-status-cell" title={${selector}`)
+          && code.includes("runtimeHealthDescription("),
+      common, globals), [expandedName, names[1]], ["所选模型推理成功"])
+  }
+  await inEnglish(await fragment("components/model-management/model-availability.tsx",
+    code => code.startsWith("<div><dt>连接健康</dt>"), { runtime }, globals),
+  [expandedName, names[1]], ["连接健康", "所选模型推理成功"])
+})
+
+test("Runtime health name segments yield to translated pending copy after a diagnostic is removed", async () => {
+  const before = await inEnglish(healthCopy.RuntimeHealthDescription({ runtime: namedHealthRuntime() }),
+    [expandedName, names[1]], ["所选模型推理成功"])
+  await inEnglish(healthCopy.RuntimeHealthDescription({ runtime: { id: "runtime",
+    health_message: `${healthLogic.runtimeDiagnosticPrefix}pending:operation` } }),
+  [], ["诊断尚未完成"], before)
 })
