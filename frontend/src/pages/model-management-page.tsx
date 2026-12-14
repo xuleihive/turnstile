@@ -813,7 +813,7 @@ function RuntimeDetailView({ runtime, registry, busy, checking, onEdit, onEditMo
           <section className="runtime-detail-hero">
             <div className="runtime-detail-identity">
               <span className="runtime-detail-logo"><RuntimeLogo runtime={runtime} size={20} /></span>
-              <div><h2 title={runtime.name}>{runtime.name}</h2><RuntimeDetailHealth state={healthState} /><small>{usage.isLoading ? "正在加载调用记录" : latestRequestTimestamp ? `最近调用 ${formatRuntimeTimestamp(latestRequestTimestamp, timezone)}` : "所选范围暂无调用"}</small></div>
+              <div><h2 data-no-localize title={runtime.name}>{runtime.name}</h2><RuntimeDetailHealth state={healthState} /><small>{usage.isLoading ? "正在加载调用记录" : latestRequestTimestamp ? `最近调用 ${formatRuntimeTimestamp(latestRequestTimestamp, timezone)}` : "所选范围暂无调用"}</small></div>
             </div>
             <dl className="runtime-detail-facts">
               <RuntimeDetailFact label="提供方">{runtime.provider_name}</RuntimeDetailFact>
@@ -1039,7 +1039,7 @@ function CredentialRotationDialog({ model, oauth = false, busy, error, onClose, 
       <form className="registry-editor simple-model-form" onSubmit={(event) => { event.preventDefault(); if (apiKey.trim()) onSave(apiKey.trim()) }}>
         <DialogHeader className="registry-editor-header">
           <DialogTitle>{oauth ? "更新 OAuth Secret" : "更新 API Key"}</DialogTitle>
-          <DialogDescription>{model.display_name}</DialogDescription>
+          <DialogDescription data-no-localize>{model.display_name}</DialogDescription>
         </DialogHeader>
         <DialogClose render={<Button type="button" variant="ghost" size="icon-sm" className="registry-editor-close" disabled={busy} />}><X size={16} /><span className="sr-only">关闭</span></DialogClose>
         <div className="registry-editor-body simple-model-body">
@@ -1415,7 +1415,7 @@ function ModelRow({ model, runtime, target, availability, availabilityLoading, o
     ? modelVendorFromMetadata(runtime.config, `${model.model_key} ${model.display_name} ${runtime.name}`)
     : null
   return <article className="model-list-row" role="row" data-model-id={model.id}>
-    <div className="model-primary-cell"><span className="model-list-icon" data-model-family={runtimeVendor ?? family} title={decision ? "Microsoft" : foundryRouter ? "Microsoft Foundry" : runtimeVendor ? modelVendorLabel(runtimeVendor) : modelFamilyLabel(family)}>{decision ? <MicrosoftLogo size={16} /> : foundryRouter ? <FoundryLogo size={16} /> : runtimeVendor ? <ModelVendorLogo value={runtimeVendor} size={18} /> : <ModelFamilyLogo family={family} />}</span><div><a className="connection-name-link model-name-link" href={modelDetailHref(model.id)} onClick={openModelDetailLink}><b title={model.display_name}>{model.display_name}</b></a><code title={model.model_key}>{model.model_key}</code></div>{model.is_default && <em>默认</em>}</div>
+    <div className="model-primary-cell"><span className="model-list-icon" data-model-family={runtimeVendor ?? family} title={decision ? "Microsoft" : foundryRouter ? "Microsoft Foundry" : runtimeVendor ? modelVendorLabel(runtimeVendor) : modelFamilyLabel(family)}>{decision ? <MicrosoftLogo size={16} /> : foundryRouter ? <FoundryLogo size={16} /> : runtimeVendor ? <ModelVendorLogo value={runtimeVendor} size={18} /> : <ModelFamilyLogo family={family} />}</span><div><a className="connection-name-link model-name-link" href={modelDetailHref(model.id)} onClick={openModelDetailLink}><b data-no-localize title={model.display_name}>{model.display_name}</b></a><code title={model.model_key}>{model.model_key}</code></div>{model.is_default && <em>默认</em>}</div>
     <div className="model-runtime-cell model-runtime-identity"><span className="model-list-icon" aria-hidden="true">{runtime ? <RuntimeLogo runtime={runtime} size={16} /> : <Cpu size={16} />}</span><div className="model-runtime-copy"><b title={model.runtime_name}>{model.runtime_name}</b><span>{runtimeVendor ? modelVendorLabel(runtimeVendor) : model.provider_name}</span></div></div>
     <ModelTargetGatewayCell target={target} />
     <div className="model-pricing-cell"><b>{model.context_window?.toLocaleString() ?? "—"}</b>{model.context_price_tiers?.length
@@ -1500,7 +1500,7 @@ function ConnectionRow({ runtime, sharedName, models, profiles, topology, busy, 
   const sharedNameTarget = sharedName ? profiles.find((profile) => profile.id === runtime.gateway_profile_id)?.name : undefined
   return <>
     <article className="model-list-row connection-list-row" role="row" data-runtime-id={runtime.id}>
-      <div className="model-primary-cell connection-primary-cell"><span className="connection-branch" aria-hidden="true" /><div><a className="connection-name-link" href={runtimeRouteHref(runtime.id)} onClick={openRuntimeRoute(runtime.id)} title={runtime.name}><b>{runtime.name}</b></a><span>{models.length} 个模型{sharedNameTarget && <> · <span data-no-localize>{sharedNameTarget}</span></>}</span></div>{runtime.is_default && <em>默认</em>}</div>
+      <div className="model-primary-cell connection-primary-cell"><span className="connection-branch" aria-hidden="true" /><div><a className="connection-name-link" data-no-localize href={runtimeRouteHref(runtime.id)} onClick={openRuntimeRoute(runtime.id)} title={runtime.name}><b>{runtime.name}</b></a><span>{models.length} 个模型{sharedNameTarget && <> · <span data-no-localize>{sharedNameTarget}</span></>}</span></div>{runtime.is_default && <em>默认</em>}</div>
       <ConnectionTargetGatewayCell runtime={runtime} models={models} profiles={profiles} topology={topology} busy={busy} checking={checking} checkingGatewayDeploymentId={checkingGatewayDeploymentId} onCheck={onCheck} />
       <div className="model-status-cell" title={primaryChecking ? runtimeHealthLabels.checking : diagnosticMatches ? runtimeHealthDescription(runtime) : "尚无此 Gateway 的诊断结果"} aria-busy={primaryChecking || undefined}>{awaitingFirstModel && !checking ? <span className="connection-pending-status" role="status" aria-label="等待首次模型验证" title="等待首次模型验证"><span className="connection-pending-primary"><CircleDashed size={12} /><b>待验证</b></span><small>添加首个模型</small></span> : <RuntimeHealth state={primaryState} checkedAt={primaryChecking || !diagnosticMatches ? undefined : diagnostic?.checked_at} />}</div>
       <div className="model-row-actions"><button className="connection-health-action" title={primaryChecking ? "正在检查" : hasEnabledModel ? "连接诊断" : "添加启用模型后可检查"} disabled={busy || !runtime.enabled || !hasEnabledModel} onClick={() => onCheck(hasGatewayChildren ? primaryGateway.id : undefined)}><RefreshCw className={primaryChecking ? "spin" : ""} size={14} /></button><button className="model-edit-action" title="编辑" disabled={busy || checking} onClick={onEdit}><Edit3 size={14} /></button><button className="model-delete-action" title={deleteDisabledReason ?? "删除连接"} disabled={busy || checking || Boolean(deleteDisabledReason)} onClick={onDelete}><Trash2 size={14} /></button><Toggle checked={runtime.enabled} disabled={busy || checking} onChange={onToggle} /></div>
@@ -1581,7 +1581,7 @@ function GatewayCompatibilityRow({ gateway, runtimeCount, busy, onEdit, onToggle
       ? "请先移除该 Managed APIM 下的全部连接"
       : null
   return <article className="model-list-row gateway-api-row" role="row">
-    <div className="model-primary-cell"><span className="model-list-icon" data-model-family={gatewayBrand(gateway)}><GatewayBrandLogo brand={gatewayBrand(gateway)} /></span><div><b title={gateway.name}>{gateway.name}</b><code>managed</code></div>{gateway.is_default && <em>默认</em>}</div>
+    <div className="model-primary-cell"><span className="model-list-icon" data-model-family={gatewayBrand(gateway)}><GatewayBrandLogo brand={gatewayBrand(gateway)} /></span><div><b data-no-localize title={gateway.name}>{gateway.name}</b><code>managed</code></div>{gateway.is_default && <em>默认</em>}</div>
     <div className="model-runtime-cell"><b>Managed APIM</b><span>Inventory unavailable</span></div>
     <div className="model-pricing-cell"><b>{gateway.base_url ?? "Endpoint 未配置"}</b><span>{`${runtimeCount} 个运行时 · API 关联未读取`}</span></div>
     <div className="model-status-cell"><GatewayReadiness state={gateway.enabled && gateway.base_url ? "ready" : "unavailable"} label={gateway.enabled && gateway.base_url ? "Configured" : "Unavailable"} detail="Managed APIM" /></div>

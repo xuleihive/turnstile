@@ -967,7 +967,7 @@ export function CopilotDashboardPage({
     </header>
     <div className="finops-filterbar copilot-filterbar">
       <FilterMenuField label="时间范围" icon={CalendarRange} value={String(days)} active={days !== 28} allowAll={false} options={[{ value: "7", label: "近 7 天" }, { value: "14", label: "近 14 天" }, { value: "28", label: "近 28 天" }]} onChange={(next) => next && setDays(Number(next))} />
-      {(status.data?.connections.length ?? 0) > 0 && <FilterMenuField label="GitHub 组织" icon={Building2} value={selectedOrganization} active={Boolean(organization)} allowAll={false} options={status.data?.connections.map((connection) => ({ value: connection.organization, label: connection.display_name })) ?? []} onChange={(next) => next && setOrganization(next)} />}
+      {(status.data?.connections.length ?? 0) > 0 && <FilterMenuField label="GitHub 组织" localizeOptions={false} icon={Building2} value={selectedOrganization} active={Boolean(organization)} allowAll={false} options={status.data?.connections.map((connection) => ({ value: connection.organization, label: connection.display_name })) ?? []} onChange={(next) => next && setOrganization(next)} />}
       {activeFilterCount > 0 && <Button variant="ghost" size="sm" className="finops-clear" onClick={() => { setDays(28); setOrganization(undefined) }}>重置</Button>}
     </div>
     <div className="finops-scroll-region">

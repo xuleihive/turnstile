@@ -783,10 +783,10 @@ export function ModelPublicationDialog({
               <span className="registry-field-label">目标网关</span>
               <Select value={gatewayId} items={apimGateways.map((gateway) => ({ value: gateway.id, label: gateway.name }))} onValueChange={chooseGateway} disabled={publishing}>
                 <SelectTrigger className="registry-select-trigger" aria-label="目标网关">
-                  <SelectValue>{selectedGateway ? <span className="registry-option"><GatewayBrandLogo brand={gatewayBrandFromIdentity(`${selectedGateway.name} ${selectedGateway.implementation}`)} size={15} /><span>{selectedGateway.name}</span></span> : "选择目标网关"}</SelectValue>
+                  <SelectValue>{selectedGateway ? <span className="registry-option"><GatewayBrandLogo brand={gatewayBrandFromIdentity(`${selectedGateway.name} ${selectedGateway.implementation}`)} size={15} /><span data-no-localize>{selectedGateway.name}</span></span> : "选择目标网关"}</SelectValue>
                 </SelectTrigger>
                 <SelectContent align="start" alignItemWithTrigger={false}>
-                  {apimGateways.map((gateway) => <SelectItem key={gateway.id} value={gateway.id}><span className="registry-option"><GatewayBrandLogo brand={gatewayBrandFromIdentity(`${gateway.name} ${gateway.implementation}`)} size={15} /><span>{gateway.name}</span></span></SelectItem>)}
+                  {apimGateways.map((gateway) => <SelectItem key={gateway.id} value={gateway.id}><span className="registry-option"><GatewayBrandLogo brand={gatewayBrandFromIdentity(`${gateway.name} ${gateway.implementation}`)} size={15} /><span data-no-localize>{gateway.name}</span></span></SelectItem>)}
                 </SelectContent>
               </Select>
             </div> : selectedGateway ? <div className="publication-target-summary">

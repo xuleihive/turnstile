@@ -338,7 +338,7 @@ function ApplicationBudgetDialog({ application, open, writeAvailable, onOpenChan
   return <Dialog open={open} onOpenChange={(next) => { if (!mutation.isPending) onOpenChange(next) }}>
     <DialogContent className="registry-editor-dialog application-governance-dialog application-budget-dialog" finalFocus={false}>
       <form className="registry-editor" onSubmit={(event) => { event.preventDefault(); if (writeAvailable && valid && !mutation.isPending) mutation.mutate() }}>
-        <DialogHeader className="registry-editor-header"><DialogTitle>编辑订阅额度</DialogTitle><DialogDescription>{application.display_name}</DialogDescription></DialogHeader>
+        <DialogHeader className="registry-editor-header"><DialogTitle>编辑订阅额度</DialogTitle><DialogDescription data-no-localize>{application.display_name}</DialogDescription></DialogHeader>
         <button type="button" className="registry-editor-close" onClick={() => onOpenChange(false)} disabled={mutation.isPending} aria-label="关闭"><X size={16} /></button>
         <div className="registry-editor-body application-governance-form application-budget-form">
           {!writeAvailable && <div className="application-governance-unavailable"><AlertTriangle size={14} />此环境尚未发布编辑 API，部署新后端后可保存。</div>}
@@ -403,7 +403,7 @@ function ApplicationOrganizationDialog({ application, onClose, onSaved }: {
   return <Dialog open onOpenChange={(open) => { if (!open && !mutation.isPending) onClose() }}>
     <DialogContent className="registry-editor-dialog application-governance-dialog" finalFocus={false}>
       <form className="registry-editor" onSubmit={(event) => { event.preventDefault(); if (valid && !entities.isPending && !entities.isError && !mutation.isPending) mutation.mutate() }}>
-        <DialogHeader className="registry-editor-header"><DialogTitle>{personSupported ? "编辑订阅归属" : departmentSupported ? "编辑组织与部门" : "编辑所属组织"}</DialogTitle><DialogDescription>{application.display_name}</DialogDescription></DialogHeader>
+        <DialogHeader className="registry-editor-header"><DialogTitle>{personSupported ? "编辑订阅归属" : departmentSupported ? "编辑组织与部门" : "编辑所属组织"}</DialogTitle><DialogDescription data-no-localize>{application.display_name}</DialogDescription></DialogHeader>
         <button type="button" className="registry-editor-close" onClick={onClose} disabled={mutation.isPending} aria-label="关闭"><X size={16} /></button>
         <div className="registry-editor-body application-governance-form">
           <div className="registry-field"><span className="registry-field-label">所属组织</span>
@@ -411,7 +411,7 @@ function ApplicationOrganizationDialog({ application, onClose, onSaved }: {
               if ((value ?? "") !== organizationId) { setDepartmentId(""); setPersonId("") }
               setOrganizationId(value ?? "")
             }}>
-              <SelectTrigger aria-label="所属组织"><SelectValue /></SelectTrigger>
+              <SelectTrigger aria-label="所属组织"><SelectValue>{organizationId ? <span data-no-localize title={organizations.find(item => item.id === organizationId)?.name}>{organizations.find(item => item.id === organizationId)?.name ?? organizationId}</span> : "未分配"}</SelectValue></SelectTrigger>
               <SelectContent><SelectItem value="">未分配</SelectItem>{organizations.map(item => <SelectItem key={item.id} value={item.id}><span data-no-localize>{item.name}</span></SelectItem>)}</SelectContent>
             </Select>
           </div>
@@ -420,13 +420,13 @@ function ApplicationOrganizationDialog({ application, onClose, onSaved }: {
               if ((value ?? "") !== departmentId) setPersonId("")
               setDepartmentId(value ?? "")
             }}>
-              <SelectTrigger aria-label="所属部门"><SelectValue /></SelectTrigger>
+              <SelectTrigger aria-label="所属部门"><SelectValue>{departmentId ? <span data-no-localize title={departments.find(item => item.id === departmentId)?.name}>{departments.find(item => item.id === departmentId)?.name ?? departmentId}</span> : "未分配"}</SelectValue></SelectTrigger>
               <SelectContent><SelectItem value="">未分配</SelectItem>{departments.map(item => <SelectItem key={item.id} value={item.id}><span data-no-localize>{item.name}</span></SelectItem>)}</SelectContent>
             </Select>
           </div>}
           {personSupported && <div className="registry-field"><span className="registry-field-label">归属人员</span>
             <Select value={personId} items={[{ value: "", label: "未分配" }, ...people.map(item => ({ value: item.id, label: item.name }))]} disabled={!departmentId || entities.isPending || entities.isError || mutation.isPending} onValueChange={value => setPersonId(value ?? "")}>
-              <SelectTrigger aria-label="归属人员"><SelectValue /></SelectTrigger>
+              <SelectTrigger aria-label="归属人员"><SelectValue>{personId ? <span data-no-localize title={people.find(item => item.id === personId)?.name}>{people.find(item => item.id === personId)?.name ?? personId}</span> : "未分配"}</SelectValue></SelectTrigger>
               <SelectContent><SelectItem value="">未分配</SelectItem>{people.map(item => <SelectItem key={item.id} value={item.id}><span data-no-localize>{item.name}</span></SelectItem>)}</SelectContent>
             </Select>
           </div>}
@@ -474,7 +474,7 @@ function ApplicationModelAccessDialog({ application, models, open, writeAvailabl
   return <Dialog open={open} onOpenChange={(next) => { if (!mutation.isPending) onOpenChange(next) }}>
     <DialogContent className="registry-editor-dialog application-governance-dialog" finalFocus={false}>
       <form className="registry-editor" onSubmit={(event) => { event.preventDefault(); mutation.mutate() }}>
-        <DialogHeader className="registry-editor-header"><DialogTitle>编辑模型访问</DialogTitle><DialogDescription>{application.display_name}</DialogDescription></DialogHeader>
+        <DialogHeader className="registry-editor-header"><DialogTitle>编辑模型访问</DialogTitle><DialogDescription data-no-localize>{application.display_name}</DialogDescription></DialogHeader>
         <button type="button" className="registry-editor-close" onClick={() => onOpenChange(false)} disabled={mutation.isPending} aria-label="关闭"><X size={16} /></button>
         <div className="registry-editor-body application-governance-form">
           {!writeAvailable && <div className="application-governance-unavailable"><AlertTriangle size={14} />此环境尚未发布编辑 API，部署新后端后可保存。</div>}
@@ -504,7 +504,7 @@ function ApplicationInventoryRow({ application, timezone }: {
   >
     <div className="model-primary-cell application-primary-cell">
       <ApplicationAvatar application={application} showStatus />
-      <div><b title={application.display_name}>{application.display_name}</b><code data-no-localize>{application.slug}</code></div>
+      <div><b data-no-localize title={application.display_name}>{application.display_name}</b><code data-no-localize>{application.slug}</code></div>
       {application.system_managed && <em>系统</em>}
     </div>
     <div className="model-runtime-cell"><b>{application.system_managed ? "系统管理" : "消费对象"}</b><span>{application.active_subscription_count} / {application.subscription_count} 个订阅</span></div>
@@ -648,7 +648,7 @@ function ApplicationDetailView({
           <header className="application-detail-head">
             <ApplicationAvatarEditor application={application} canManage={canManage} writeAvailable={canEditAvatar} />
             <div className="application-identity">
-              <div><h2 title={application.display_name}>{application.display_name}</h2><ApplicationStatus application={application} /></div>
+              <div><h2 data-no-localize title={application.display_name}>{application.display_name}</h2><ApplicationStatus application={application} /></div>
               <p><span>{application.system_managed ? "系统订阅" : "APIM 订阅"}</span><i>·</i><code data-no-localize>{application.slug}</code></p>
             </div>
           </header>
@@ -875,7 +875,7 @@ export function ApplicationsPage() {
         <nav className="application-breadcrumb-trail" aria-label="订阅">
           <a href={applicationRouteHref(null)} onClick={openApplicationRoute(null)}>订阅</a>
           <ChevronRight size={13} aria-hidden="true" />
-          <span className="application-breadcrumb-current" title={detail.data?.display_name} aria-current="page">{detail.data?.display_name ?? applicationId}</span>
+          <span className="application-breadcrumb-current" data-no-localize title={detail.data?.display_name} aria-current="page">{detail.data?.display_name ?? applicationId}</span>
         </nav>
       </div>
     </header>

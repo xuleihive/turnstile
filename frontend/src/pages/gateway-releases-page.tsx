@@ -212,7 +212,7 @@ function ReleaseListRow({ release, selected, onSelect }: {
     <span className="gateway-release-list-leading" data-role={release.role} role={statusLabel ? "img" : undefined} aria-label={statusLabel} title={statusLabel}><History size={15} aria-hidden="true" /></span>
     <span className="gateway-release-list-copy">
       <span><b>{publicationKindLabels[release.publication_kind]} <span data-no-localize>#{release.generation}</span></b></span>
-      <small title={release.display_name}><span data-no-localize>{release.display_name}</span></small>
+      <small data-no-localize title={release.display_name}><span data-no-localize>{release.display_name}</span></small>
     </span>
   </button>
 }
@@ -749,8 +749,8 @@ export function GatewayReleasesPage({
               setExecutionModel("")
               executionMutation.reset()
             }}>
-              <SelectTrigger aria-label="Application" title={selectedApplication?.display_name}><SelectValue placeholder={executionApplications.isLoading ? "正在加载应用" : applicationOptions.length ? "选择应用" : "暂无可用应用"} /></SelectTrigger>
-              <SelectContent align="start" alignItemWithTrigger={false}>{applicationOptions.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
+              <SelectTrigger aria-label="Application"><SelectValue placeholder={executionApplications.isLoading ? "正在加载应用" : applicationOptions.length ? "选择应用" : "暂无可用应用"}>{selectedApplication ? <span data-no-localize title={selectedApplication.display_name}>{selectedApplication.display_name}</span> : undefined}</SelectValue></SelectTrigger>
+              <SelectContent align="start" alignItemWithTrigger={false}>{applicationOptions.map(option => <SelectItem key={option.value} value={option.value}><span data-no-localize title={option.label}>{option.label}</span></SelectItem>)}</SelectContent>
             </Select>
           </label>
           <label className="registry-field"><span className="registry-field-label">模型</span>
@@ -758,8 +758,8 @@ export function GatewayReleasesPage({
               setExecutionModel(value ?? "")
               executionMutation.reset()
             }}>
-              <SelectTrigger aria-label="模型" title={modelOptions.find(option => option.value === executionModel)?.label}><SelectValue placeholder={!executionApplication || modelOptions.length ? "选择模型" : "暂无可用模型"} /></SelectTrigger>
-              <SelectContent align="start" alignItemWithTrigger={false}>{modelOptions.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectContent>
+              <SelectTrigger aria-label="模型"><SelectValue placeholder={!executionApplication || modelOptions.length ? "选择模型" : "暂无可用模型"}>{executionModel ? <span data-no-localize title={modelOptions.find(option => option.value === executionModel)?.label}>{modelOptions.find(option => option.value === executionModel)?.label}</span> : undefined}</SelectValue></SelectTrigger>
+              <SelectContent align="start" alignItemWithTrigger={false}>{modelOptions.map(option => <SelectItem key={option.value} value={option.value}><span data-no-localize title={option.label}>{option.label}</span></SelectItem>)}</SelectContent>
             </Select>
           </label>
           <div className="gateway-budget-limit"><span>最大输出 Tokens</span><strong>32</strong></div>

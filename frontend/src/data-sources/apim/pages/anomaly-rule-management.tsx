@@ -373,9 +373,9 @@ export function AnomalyRuleManagement({ rules, entities, models }: {
       <ResizableGridTable className="anomaly-rule-list" role="table" aria-label="异常规则列表" headerSelector=".anomaly-rule-list-head" minWidths={[180, 120, 140, 72, 64, 42]} columnGap={10} horizontalPadding={28}>
         <div className="anomaly-rule-list-head" role="row"><span>规则</span><span>条件</span><span>作用范围</span><span>级别</span><span>状态</span><span /></div>
         {rules.map((rule) => <div className="anomaly-rule-row" role="row" key={rule.id} data-enabled={rule.enabled}>
-          <div className="anomaly-rule-primary"><i data-severity={rule.severity} /><span><strong>{rule.name}</strong><small>{metricLabels[rule.metric]} · {sampleLabel(rule)}</small></span></div>
+          <div className="anomaly-rule-primary"><i data-severity={rule.severity} /><span><strong data-no-localize>{rule.name}</strong><small>{metricLabels[rule.metric]} · {sampleLabel(rule)}</small></span></div>
           <div><strong>{conditionLabel(rule)}</strong><small>{rule.threshold_mode === "percentile" ? "随当前窗口动态计算" : "固定阈值"}</small></div>
-          <div><strong>{scopeLabels[rule.scope_type]}</strong><small title={scopeName(rule, entities, models)}>{scopeName(rule, entities, models)}</small></div>
+          <div><strong>{scopeLabels[rule.scope_type]}</strong><small data-no-localize={rule.scope_type !== "global" || undefined} title={scopeName(rule, entities, models)}>{scopeName(rule, entities, models)}</small></div>
           <div><span className="anomaly-rule-severity" data-severity={rule.severity}>{rule.severity === "critical" ? "严重" : "警告"}</span></div>
           <div className="anomaly-rule-switch-cell"><Switch checked={rule.enabled} disabled={busy || !canManage} aria-label={`${rule.name} ${rule.enabled ? "停用" : "启用"}`} onCheckedChange={(checked) => save.mutate({ id: rule.id, write: { ...toWrite(rule), enabled: checked }, close: false })} /></div>
           {canManage ? <Button type="button" variant="ghost" size="icon-sm" className="anomaly-rule-edit" aria-label={`编辑 ${rule.name}`} title="编辑规则" disabled={busy} onClick={() => { save.reset(); remove.reset(); setEditing(rule) }}><Pencil size={14} /></Button> : <span />}

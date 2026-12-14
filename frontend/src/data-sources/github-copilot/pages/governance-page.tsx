@@ -354,8 +354,8 @@ function CostCenterRequestForm({ organization }: { organization: string }) {
     <div className="finops-panel-title"><h2>申请成本中心</h2><span className="finops-panel-title-meta">Owner 审批后生效</span></div>
     <form className="copilot-budget-form" onSubmit={(event) => { event.preventDefault(); if (selected) create.mutate() }}>
       <label><span>目标成本中心</span><Select value={selected} onValueChange={(value) => value && setCostCenterId(value)}>
-        <SelectTrigger aria-label="目标成本中心"><SelectValue>{activeOptions.find((option) => option.id === selected)?.name ?? "选择成本中心"}</SelectValue></SelectTrigger>
-        <SelectContent>{activeOptions.map((option) => <SelectItem value={option.id} key={option.id}>{option.name}</SelectItem>)}</SelectContent>
+        <SelectTrigger aria-label="目标成本中心"><SelectValue>{selected ? <span data-no-localize title={activeOptions.find((option) => option.id === selected)?.name}>{activeOptions.find((option) => option.id === selected)?.name}</span> : "选择成本中心"}</SelectValue></SelectTrigger>
+        <SelectContent>{activeOptions.map((option) => <SelectItem value={option.id} key={option.id}><span data-no-localize title={option.name}>{option.name}</span></SelectItem>)}</SelectContent>
       </Select></label>
       <label><span>申请说明</span><Textarea value={reason} maxLength={1000} rows={3} placeholder="说明项目、团队或费用归属" onChange={(event) => setReason(event.target.value)} /></label>
       <div className="copilot-budget-form-footer"><small>提交申请不会直接修改 GitHub。</small><Button type="submit" disabled={!selected || create.isPending}><Send size={14} />{create.isPending ? "正在提交" : "提交申请"}</Button></div>
@@ -480,8 +480,8 @@ export function CopilotGovernancePage({ view, onToggleSidebar }: {
     </header>
     <div className="finops-filterbar copilot-filterbar">
       {(status.data?.connections.length ?? 0) > 1 && <Select value={selectedOrganization} onValueChange={(value) => value && setOrganization(value)}>
-        <SelectTrigger aria-label="GitHub 组织"><SelectValue>{selectedOrganization}</SelectValue></SelectTrigger>
-        <SelectContent>{status.data?.connections.map((connection) => <SelectItem key={connection.id} value={connection.organization}>{connection.display_name}</SelectItem>)}</SelectContent>
+        <SelectTrigger aria-label="GitHub 组织"><SelectValue><span data-no-localize title={selectedOrganization}>{selectedOrganization}</span></SelectValue></SelectTrigger>
+        <SelectContent>{status.data?.connections.map((connection) => <SelectItem key={connection.id} value={connection.organization}><span data-no-localize title={connection.display_name}>{connection.display_name}</span></SelectItem>)}</SelectContent>
       </Select>}
       <SearchField value={search} onChange={setSearch} />
       {governance.data && <span className="copilot-governance-mode" data-enabled={governance.data.write_enabled || undefined}>{governance.data.write_enabled ? "允许受控写入" : "只读"}</span>}

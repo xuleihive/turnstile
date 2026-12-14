@@ -414,12 +414,15 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
               disabled={isInvoking || !modelPolicies.isSuccess}
               onValueChange={(next) => { setInvocationTarget(next ?? DEFAULT_MODEL_OPTION); setImageOptions(null); setGatewaySelection({ targetId: null, deploymentId: null }); if (mode === "chat" && !prompt.trim()) setPrompt(CHAT_PROMPT_SAMPLE); }}
             >
-              <SelectTrigger aria-label="调用目标" title={modelPolicyStatus ?? (selectedModelUnavailable ? "所选模型不可用" : selectedRouter?.name ?? selectedModel?.display_name ?? "默认可用模型")}>
+              <SelectTrigger aria-label="调用目标" title={modelPolicyStatus ?? (selectedModelUnavailable ? "所选模型不可用" : selectedRouter || selectedModel ? undefined : "默认可用模型")}>
                 <SelectValue>
                   {modelPolicyStatus ?? (selectedModel && !selectedModelUnavailable ? <span className="invoke-model-option">
                     <InvocationModelLogo model={selectedModel} runtime={registry.data?.runtimes.find(runtime => runtime.id === selectedModel.runtime_id)} />
-                    <span>{selectedModel.display_name}</span>
-                  </span> : selectedModelUnavailable ? "所选模型不可用" : selectedRouter ? `${selectedRouter.name} · Router v${selectedRouter.version}` : (decisionMode ? "选择 Decision 模型" : imageMode ? "选择图片模型" : "默认可用模型"))}
+                    <span data-no-localize title={selectedModel.display_name}>{selectedModel.display_name}</span>
+                  </span>
+                    : selectedModelUnavailable ? "所选模型不可用"
+                      : selectedRouter ? <span data-no-localize title={selectedRouter.name}>{selectedRouter.name} · Router v{selectedRouter.version}</span>
+                        : (decisionMode ? "选择 Decision 模型" : imageMode ? "选择图片模型" : "默认可用模型"))}
                 </SelectValue>
               </SelectTrigger>
               <SelectContent className="invoke-target-menu" align="start" alignItemWithTrigger={false}>
@@ -431,14 +434,14 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
                   <SelectItem key={model.id} value={`${MODEL_TARGET_PREFIX}${model.id}`}>
                     <span className="invoke-model-option">
                       <InvocationModelLogo model={model} runtime={registry.data?.runtimes.find(runtime => runtime.id === model.runtime_id)} />
-                      <span>{model.display_name}</span>
+                      <span data-no-localize title={model.display_name}>{model.display_name}</span>
                       {models.some((other) => other.id !== model.id && other.display_name === model.display_name) && <small data-no-localize>{model.model_key}</small>}
                     </span>
                   </SelectItem>
                 ))}</SelectGroup>
                 {mode === "chat" && (assignedRouters.data?.items.length ?? 0) > 0 && <><SelectSeparator /><SelectGroup><SelectLabel>模型路由器</SelectLabel>{assignedRouters.data!.items.map((router) => (
                   <SelectItem key={router.id} value={`${ROUTER_TARGET_PREFIX}${router.id}`}>
-                    {router.name} · v{router.version}
+                    <span data-no-localize title={router.name}>{router.name} · v{router.version}</span>
                   </SelectItem>
                 ))}</SelectGroup></>}
               </SelectContent>
@@ -457,19 +460,19 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
                 setGatewaySelection({ targetId, deploymentId: first?.deploymentId ?? null });
                 setInvokeError(null);
               }}>
-                <SelectTrigger aria-label="APIM 实例"><SelectValue>{explicitGateway ? registry.data?.gateways.find(item => item.id === gatewaySelection.targetId)?.name ?? "选择 APIM 实例" : "默认路由"}</SelectValue></SelectTrigger>
+                <SelectTrigger aria-label="APIM 实例"><SelectValue>{explicitGateway ? <span data-no-localize>{registry.data?.gateways.find(item => item.id === gatewaySelection.targetId)?.name}</span> : "默认路由"}</SelectValue></SelectTrigger>
                 <SelectContent align="start" alignItemWithTrigger={false}>
                   <SelectItem value={DEFAULT_MODEL_OPTION}>默认路由</SelectItem>
-                  {registry.data?.gateways.filter(target => invocationGateways.some(choice => choice.targetId === target.id)).map(target => <SelectItem value={target.id} key={target.id}>{target.name}</SelectItem>)}
+                  {registry.data?.gateways.filter(target => invocationGateways.some(choice => choice.targetId === target.id)).map(target => <SelectItem value={target.id} key={target.id}><span data-no-localize title={target.name}>{target.name}</span></SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
             {explicitGateway && <div className="invoke-select">
               <span>Gateway</span>
               <Select value={gatewaySelection.deploymentId} disabled={isInvoking || topology.isLoading || Boolean(topology.error)} onValueChange={value => setGatewaySelection(current => ({ ...current, deploymentId: value }))}>
-                <SelectTrigger aria-label="Gateway"><SelectValue>{selectedGateway?.name ?? "选择 Gateway API"}</SelectValue></SelectTrigger>
+                <SelectTrigger aria-label="Gateway"><SelectValue>{selectedGateway ? <span data-no-localize title={selectedGateway.name}>{selectedGateway.name}</span> : "选择 Gateway API"}</SelectValue></SelectTrigger>
                 <SelectContent align="start" alignItemWithTrigger={false}>
-                  {invocationGateways.filter(choice => choice.targetId === gatewaySelection.targetId).map(choice => <SelectItem key={choice.value} value={choice.deploymentId!} disabled={!choice.selectable} title={choice.reason ?? choice.endpoint ?? undefined}>{choice.name}</SelectItem>)}
+                  {invocationGateways.filter(choice => choice.targetId === gatewaySelection.targetId).map(choice => <SelectItem key={choice.value} value={choice.deploymentId!} disabled={!choice.selectable} title={choice.reason ?? choice.endpoint ?? undefined}><span data-no-localize title={choice.name}>{choice.name}</span></SelectItem>)}
                 </SelectContent>
               </Select>
             </div>}
@@ -540,16 +543,16 @@ export function AgentInvocation({ entities }: { entities: EnterpriseEntityCatalo
             <dl className="invoke-result-facts">
               {"router_name" in result && result.router_name && <div>
                 <dt>模型路由器</dt>
-                <dd>{result.router_name} · v{result.router_version}</dd>
+                <dd data-no-localize>{result.router_name} · v{result.router_version}</dd>
               </div>}
               <div>
                 <dt>网关</dt>
                 <dd>{result.native_gateway_id ?? result.gateway.toUpperCase()}</dd>
               </div>
-              {result.gateway_profile_id && <div><dt>APIM 实例</dt><dd>{registry.data?.gateways.find(item => item.id === result.gateway_profile_id)?.name ?? result.gateway_profile_id}</dd></div>}
+              {result.gateway_profile_id && <div><dt>APIM 实例</dt><dd data-no-localize>{registry.data?.gateways.find(item => item.id === result.gateway_profile_id)?.name ?? result.gateway_profile_id}</dd></div>}
               <div>
                 <dt>{"router_name" in result && result.router_name ? "最终模型" : "模型"}</dt>
-                <dd>{"selected_model_name" in result ? result.selected_model_name ?? result.model : result.model}</dd>
+                <dd data-no-localize>{"selected_model_name" in result ? result.selected_model_name ?? result.model : result.model}</dd>
               </div>
               <div>
                 <dt>运行时</dt>

@@ -154,7 +154,7 @@ export function ApplicationCreateDialog({ gateways, inventory, inventoryError, a
             <div className="registry-field"><span className="registry-field-label">目标网关</span>
               <Select value={gateway?.id ?? null} items={availableGateways.map((item) => ({ value: item.id, label: item.name }))} disabled={submitting || availableGateways.length < 2} onValueChange={(value) => { if (value) { setGatewayId(value); setFormError(null) } }}>
                 <SelectTrigger className="registry-select-trigger" aria-label="目标网关"><SelectValue>{gateway ? <span className="registry-option"><GatewayBrandLogo brand={gatewayBrandFromIdentity(`${gateway.name} ${gateway.implementation}`)} size={15} /><span data-no-localize>{gateway.name}</span></span> : "没有可用的 Azure API Management 网关。"}</SelectValue></SelectTrigger>
-                <SelectContent align="start" alignItemWithTrigger={false}>{availableGateways.map((item) => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent>
+                <SelectContent align="start" alignItemWithTrigger={false}>{availableGateways.map((item) => <SelectItem key={item.id} value={item.id}><span data-no-localize title={item.name}>{item.name}</span></SelectItem>)}</SelectContent>
               </Select>
             </div>
             <label className="registry-field"><span className="registry-field-label">订阅名称</span><Input value={displayName} onChange={(event) => { setDisplayName(event.target.value); if (!subscriptionIdEdited) setSubscriptionId(applicationSubscriptionIdFromName(event.target.value)); setFormError(null) }} disabled={submitting} maxLength={100} required placeholder="例如：Invoice Service" /></label>

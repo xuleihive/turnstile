@@ -23,6 +23,7 @@ export function FilterMenuField({
   active,
   showLabel = false,
   showChevron = false,
+  localizeOptions = true,
 }: {
   label: string
   icon: LucideIcon
@@ -33,6 +34,7 @@ export function FilterMenuField({
   active?: boolean
   showLabel?: boolean
   showChevron?: boolean
+  localizeOptions?: boolean
 }) {
   const selected = options.find((option) => option.value === value)
   const isActive = active ?? Boolean(value)
@@ -42,16 +44,16 @@ export function FilterMenuField({
         <Icon size={14} />
         {showLabel ? <>
           <span className="finops-scope-filter-label">{label}</span>
-          {selected ? <span className="finops-scope-filter-value" data-no-localize>{selected.label}</span>
+          {selected ? <span className="finops-scope-filter-value" title={selected.label} data-no-localize={!localizeOptions || undefined}>{selected.label}</span>
             : <span className="finops-scope-filter-value">全部</span>}
-        </> : <span>{selected?.label ?? label}</span>}
+        </> : <span data-no-localize={selected && !localizeOptions || undefined} title={selected?.label}>{selected?.label ?? label}</span>}
         {(showLabel || showChevron) && <ChevronDown size={14} aria-hidden="true" />}
       </Button>} />
       <DropdownMenuContent align="start" className="finops-filter-menu-options">
         <DropdownMenuGroup><DropdownMenuLabel>{label}</DropdownMenuLabel></DropdownMenuGroup>
         <DropdownMenuRadioGroup value={value ?? ALL_OPTION} onValueChange={(next) => onChange(next === ALL_OPTION ? undefined : next)}>
           {allowAll && <DropdownMenuRadioItem value={ALL_OPTION}><Icon size={16} />全部</DropdownMenuRadioItem>}
-          {options.map((option) => <DropdownMenuRadioItem key={option.value} value={option.value}><Icon size={16} />{option.label}</DropdownMenuRadioItem>)}
+          {options.map((option) => <DropdownMenuRadioItem key={option.value} value={option.value}><Icon size={16} /><span data-no-localize={!localizeOptions || undefined} title={option.label}>{option.label}</span></DropdownMenuRadioItem>)}
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
     </DropdownMenu>

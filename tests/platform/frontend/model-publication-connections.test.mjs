@@ -449,7 +449,7 @@ test("scope filters keep muted labels beside selected values and disclosure icon
     : Object.fromEntries(parts.map(part => [part, part])) })
   const nodes = node => [node, ...frontendRequire("react").Children.toArray(node?.props?.children).flatMap(nodes)]
   const changes = []
-  const props = { label: "组织", icon: "UnitIcon", options: [{ value: "unit-org", label: "Unit organization" }], onChange: value => changes.push(value) }
+  const props = { label: "组织", icon: "UnitIcon", localizeOptions: false, options: [{ value: "unit-org", label: "Unit organization" }], onChange: value => changes.push(value) }
   for (const [value, expected] of [[undefined, "全部"], ["unit-org", "Unit organization"]]) {
     const tree = exports.FilterMenuField({ ...props, value, showLabel: true })
     const button = nodes(tree).find(node => node?.type === "DropdownMenuTrigger").props.render
@@ -468,14 +468,14 @@ test("scope filters keep muted labels beside selected values and disclosure icon
   const regularButton = nodes(regular).find(node => node?.type === "DropdownMenuTrigger").props.render
   assert.equal(regularButton.props.className, "finops-filter-menu-trigger")
   assert.equal(nodes(regularButton).filter(node => node?.type === "ChevronDown").length, 0)
-  const period = exports.FilterMenuField({ ...props, label: "时间范围", value: "month", allowAll: false,
+  const period = exports.FilterMenuField({ ...props, label: "时间范围", localizeOptions: true, value: "month", allowAll: false,
     options: [{ value: "month", label: "本月" }], showChevron: true })
   const periodButton = nodes(period).find(node => node?.type === "DropdownMenuTrigger").props.render
   assert.equal(nodes(periodButton).filter(node => node?.type === "ChevronDown").length, 1)
   assert.equal(nodes(periodButton).filter(node => node?.props?.className === "finops-scope-filter-label").length, 0)
   assert.ok(nodes(periodButton).some(node => node?.props?.children === "本月"))
   const page = readFileSync(new URL("../../../frontend/src/data-sources/apim/pages/dashboard-page.tsx", import.meta.url), "utf8")
-  assert.equal((page.match(/<FilterMenuField label="(?:组织|部门|智能体|人员)" showLabel icon=/g) ?? []).length, 4)
+  assert.equal((page.match(/<FilterMenuField label="(?:组织|部门|智能体|人员)" showLabel localizeOptions=\{false\} icon=/g) ?? []).length, 4)
   assert.match(page, /label="时间范围" showChevron icon=/)
   const styles = postcss.parse(readFileSync(new URL("../../../frontend/src/styles/finops.css", import.meta.url), "utf8"))
   const activeColors = styles.nodes.filter(rule => rule.selectors?.some(selector => selector.includes(".finops-filter-menu-trigger")

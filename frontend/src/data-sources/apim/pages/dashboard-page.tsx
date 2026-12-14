@@ -186,15 +186,15 @@ export function FinOpsDashboard({
     {tab !== "invoke" && <div className="finops-filterbar">
       <FilterMenuField label="时间范围" showChevron icon={Clock3} value={String(days)} active={days !== "month"} allowAll={false} options={[{ value: "month", label: "本月" }, { value: "7", label: "近 7 天" }, { value: "30", label: "近 30 天" }, { value: "90", label: "近 90 天" }]} onChange={(next) => next && onDaysChange(next === "month" ? next : Number(next))} />
       {entities && <>
-        <FilterMenuField label="组织" showLabel icon={Building2} value={scope.organization_id} options={entities.organizations.map((item) => ({ value: item.id, label: item.name }))} onChange={(organization_id) => updateScope({ organization_id, department_id: undefined, agent_id: undefined, user_id: undefined })} />
-        <FilterMenuField label="部门" showLabel icon={Users} value={scope.department_id} options={entities.departments.map((item) => ({ value: item.id, label: item.name }))} onChange={(department_id) => updateScope({ department_id, agent_id: undefined, user_id: undefined })} />
+        <FilterMenuField label="组织" showLabel localizeOptions={false} icon={Building2} value={scope.organization_id} options={entities.organizations.map((item) => ({ value: item.id, label: item.name }))} onChange={(organization_id) => updateScope({ organization_id, department_id: undefined, agent_id: undefined, user_id: undefined })} />
+        <FilterMenuField label="部门" showLabel localizeOptions={false} icon={Users} value={scope.department_id} options={entities.departments.map((item) => ({ value: item.id, label: item.name }))} onChange={(department_id) => updateScope({ department_id, agent_id: undefined, user_id: undefined })} />
         {/* No project filter. It is the one dimension no token carries -- the APIM policy
             writes it as `unattributed` outright -- so 98.8% of production tokens have
             none, and a control that narrows to 1.2% of the spend is a trap rather than a
             tool. `project_id` stays in the API and the schema for callers that do send
             it. */}
-        <FilterMenuField label="智能体" showLabel icon={Bot} value={scope.agent_id} options={agents.map((item) => ({ value: item.id, label: item.name }))} onChange={(agent_id) => updateScope({ agent_id })} />
-        <FilterMenuField label="人员" showLabel icon={UserRound} value={scope.user_id} options={users.map((item) => ({ value: item.id, label: item.name }))} onChange={(user_id) => updateScope({ user_id })} />
+        <FilterMenuField label="智能体" showLabel localizeOptions={false} icon={Bot} value={scope.agent_id} options={agents.map((item) => ({ value: item.id, label: item.name }))} onChange={(agent_id) => updateScope({ agent_id })} />
+        <FilterMenuField label="人员" showLabel localizeOptions={false} icon={UserRound} value={scope.user_id} options={users.map((item) => ({ value: item.id, label: item.name }))} onChange={(user_id) => updateScope({ user_id })} />
       </>}
       {activeFilterCount > 0 && <Button variant="ghost" size="sm" className="finops-clear" onClick={() => { onDaysChange("month"); onScopeChange({}) }}><X size={14} />重置</Button>}
     </div>}
@@ -1073,7 +1073,7 @@ function GovernanceSignalTable({ signals, onSelect }: {
   return <>
     <ResizableGridTable className="governance-table" role="table" aria-label="治理信号" headerSelector=".governance-head" minWidths={[220, 120, 90, 90, 140, 24]} columnGap={14} horizontalPadding={36}>
       <div className="governance-head" role="row"><span>信号</span><span>维度</span><span>实际值</span><span>阈值</span><span>时间</span><span /></div>
-      {rows.map((item) => <button type="button" className="governance-signal-row" key={item.id} title={`查看信号详情：${item.title}`} aria-label={`查看信号详情：${item.title}，${item.dimension_name}`} onClick={() => onSelect(item)}><span><i className={item.severity} /><b>{item.title}</b><small>{item.description}</small></span><span>{item.dimension_name}</span><span>{item.actual_value.toFixed(2)}</span><span>{item.threshold_value.toFixed(2)}</span><span>{new Date(item.detected_at).toLocaleString(getIntlLocale())}</span><ChevronRight aria-hidden="true" size={16} /></button>)}
+      {rows.map((item) => <button type="button" className="governance-signal-row" key={item.id} title={`查看信号详情：${item.title}`} aria-label={`查看信号详情：${item.title}，${item.dimension_name}`} onClick={() => onSelect(item)}><span><i className={item.severity} /><b>{item.title}</b><small>{item.description}</small></span><span data-no-localize>{item.dimension_name}</span><span>{item.actual_value.toFixed(2)}</span><span>{item.threshold_value.toFixed(2)}</span><span>{new Date(item.detected_at).toLocaleString(getIntlLocale())}</span><ChevronRight aria-hidden="true" size={16} /></button>)}
     </ResizableGridTable>
     {pageCount > 1 && <div className="people-table-footer">
       {/* Controls on the left, count on the right: the assistant FAB is anchored to the
@@ -1131,9 +1131,9 @@ function GovernanceSignalDialog({ signal, rule, requests, onClose, onOpenRequest
             <div><small>阈值</small><strong>{signal.threshold_value.toFixed(2)}</strong></div>
           </div>
           <dl className="governance-signal-facts">
-            <div><dt>触发规则</dt><dd>{rule?.name ?? signal.title}</dd></div>
+            <div><dt>触发规则</dt><dd data-no-localize={rule ? true : undefined}>{rule?.name ?? signal.title}</dd></div>
             <div><dt>信号类型</dt><dd>{rule ? signalMetricLabels[rule.metric] : signal.dimension}</dd></div>
-            <div><dt>维度</dt><dd>{signal.dimension_name}</dd></div>
+            <div><dt>维度</dt><dd data-no-localize>{signal.dimension_name}</dd></div>
             <div><dt>触发时间</dt><dd>{new Date(signal.detected_at).toLocaleString(getIntlLocale())}</dd></div>
             <div><dt>样本数</dt><dd>{scopedRequests.length.toLocaleString(getIntlLocale())}</dd></div>
             <div><dt>最小样本</dt><dd>{rule?.minimum_sample_size.toLocaleString(getIntlLocale()) ?? "--"}</dd></div>
@@ -1143,15 +1143,15 @@ function GovernanceSignalDialog({ signal, rule, requests, onClose, onOpenRequest
             <p>{linkedRequest ? "该信号由单个请求触发，可查看完整请求链路、Token 和错误信息。" : "该信号由当前筛选范围内的聚合样本触发。"}</p>
             {linkedRequest ? <dl>
               <div><dt>请求状态</dt><dd>HTTP {linkedRequest.status_code}</dd></div>
-              <div><dt>模型</dt><dd>{linkedRequest.model_name}</dd></div>
-              <div><dt>人员</dt><dd>{linkedRequest.user_name}</dd></div>
+              <div><dt>模型</dt><dd data-no-localize>{linkedRequest.model_name}</dd></div>
+              <div><dt>人员</dt><dd data-no-localize>{linkedRequest.user_name}</dd></div>
               <div><dt>Token</dt><dd>{linkedRequest.total_tokens.toLocaleString(getIntlLocale())}</dd></div>
               <div><dt>请求延迟</dt><dd>{formatLatency(linkedRequest.latency_ms)}</dd></div>
               <div><dt>Request ID</dt><dd><code>{linkedRequest.request_id}</code></dd></div>
             </dl> : <dl>
               <div><dt>请求数</dt><dd>{scopedRequests.length.toLocaleString(getIntlLocale())}</dd></div>
               <div><dt>失败请求</dt><dd>{failedRequests.toLocaleString(getIntlLocale())}</dd></div>
-              <div><dt>作用范围</dt><dd>{rule?.scope_type === "global" ? "全部范围" : signal.dimension_name}</dd></div>
+              <div><dt>作用范围</dt><dd data-no-localize={rule?.scope_type !== "global" || undefined}>{rule?.scope_type === "global" ? "全部范围" : signal.dimension_name}</dd></div>
               <div><dt>阈值模式</dt><dd>{rule?.threshold_mode === "percentile" ? "动态百分位" : "固定阈值"}</dd></div>
             </dl>}
           </section>
@@ -1636,8 +1636,8 @@ function RequestTraceDetail({
   return <div className="trace-detail-content">
     <div className={`trace-detail-hero ${request.router_name ? "has-router" : ""}`}>
       <span className={request.status_code == null ? "" : requestTraceFailed(request) ? "failed" : "success"}>{request.status_code ?? "未知"}</span>
-      {request.router_name && <div className="trace-detail-router"><small>Router</small><b>{request.router_name} · v{request.router_version}</b></div>}
-      <div><b>{request.selected_model_name ?? request.model_name}</b><small>{new Date(request.timestamp).toLocaleString(getIntlLocale())}</small></div>
+      {request.router_name && <div className="trace-detail-router"><small>Router</small><b data-no-localize>{request.router_name} · v{request.router_version}</b></div>}
+      <div><b data-no-localize>{request.selected_model_name ?? request.model_name}</b><small>{new Date(request.timestamp).toLocaleString(getIntlLocale())}</small></div>
       <strong>{formatLatency(request.latency_ms)}</strong>
     </div>
     {errorMessage && <div className="trace-error"><CircleAlert size={15} /><div><b>{request.ingest_source === "policy" ? "策略拒绝" : "请求失败"}</b><span>{errorMessage}</span></div></div>}
@@ -1648,9 +1648,9 @@ function RequestTraceDetail({
       ["Gateway", request.gateway_status_code == null ? request.ingest_source === "platform" ? "网关记录未匹配" : "未知" : String(request.gateway_status_code)],
     ]} />}
     {request.router_name && <section className="trace-detail-section trace-router-decision">
-      <div className="trace-section-heading"><h3>Router 决策链路</h3><strong>{request.router_name} · v{request.router_version}</strong></div>
+      <div className="trace-section-heading"><h3>Router 决策链路</h3><strong data-no-localize>{request.router_name} · v{request.router_version}</strong></div>
       <dl className="trace-router-summary">
-        <div><dt>最终命中模型</dt><dd>{request.selected_model_name ?? request.model_name}</dd></div>
+        <div><dt>最终命中模型</dt><dd data-no-localize>{request.selected_model_name ?? request.model_name}</dd></div>
         <div><dt>决策路径</dt><dd title={effectivePathLabel}>{effectivePathLabel}</dd></div>
         <div><dt>判路由开销</dt><dd>{decisionOverheadLabel}</dd></div>
         <div><dt>模型推理耗时</dt><dd>{formatLatency(routerCandidateLatency || request.latency_ms)}{routerCandidateAttempts.length > 1 ? ` (${routerCandidateAttempts.length} 次尝试)` : ""}</dd></div>
@@ -1734,7 +1734,7 @@ function RequestTraceDetail({
                   <span className={`trace-attempt-role-tag ${isDecisionCall ? "decision" : attempt.outcome === "succeeded" ? "selected" : "candidate"}`}>
                     {isDecisionCall ? "智能判路由" : attempt.outcome === "succeeded" ? "最终执行" : "候选跳过/失败"}
                   </span>
-                  <b>{attempt.model_name}</b>
+                  <b data-no-localize>{attempt.model_name}</b>
                   {!isDecisionCall && attempt.decision_basis && attempt.decision_basis !== "model_based_selection" && routerDecisionLabels[attempt.decision_basis] && <small className="trace-attempt-basis-badge">{routerDecisionLabels[attempt.decision_basis]}</small>}
                   {attempt.sticky_bound_by && stickyBoundByLabels[attempt.sticky_bound_by] && <small className="trace-attempt-protocol-badge" title={attempt.sticky_key ?? undefined}>{stickyBoundByLabels[attempt.sticky_bound_by]}</small>}
                 </div>
@@ -1806,7 +1806,7 @@ function RequestTraceDetail({
       </dl>
       {cacheUsageUnmeasured && <p className="trace-token-note"><CircleAlert size={13} />流式缓存用量未实测；当前 Token 总量与费用均为下限。</p>}
     </section>
-    <TraceFacts title="业务归因" facts={[
+    <TraceFacts title="业务归因" localizeValues={false} facts={[
       ["组织", request.organization_name],
       ["部门", request.department_name],
       ["项目", request.project_name],
@@ -1814,7 +1814,7 @@ function RequestTraceDetail({
       ["人员", request.user_name],
       ["工作流", request.workflow],
     ]} />
-    <TraceFacts title="追踪标识" mono facts={[
+    <TraceFacts title="追踪标识" mono localizeValues={false} facts={[
       ["Request ID", request.request_id],
       ["Correlation ID", request.correlation_id],
       ["Upstream Request ID", request.upstream_request_id],
@@ -1857,11 +1857,11 @@ export function RequestCostCalculation({ request }: { request: UsageRequestDetai
   </div>;
 }
 
-function TraceFacts({ title, facts, mono = false }: { title: string; facts: Array<[string, string | null | undefined]>; mono?: boolean }) {
+function TraceFacts({ title, facts, mono = false, localizeValues = true }: { title: string; facts: Array<[string, string | null | undefined]>; mono?: boolean; localizeValues?: boolean }) {
   return <section className="trace-detail-section">
     <h3>{title}</h3>
     <dl className={`trace-facts ${mono ? "mono" : ""}`}>
-      {facts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value || "—"}</dd></div>)}
+      {facts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd data-no-localize={!localizeValues || undefined}>{value || "—"}</dd></div>)}
     </dl>
   </section>
 }
@@ -1889,7 +1889,7 @@ export function TraceRow({
         {item.status_code ?? "未知"}
       </span>
       <div>
-        <b>{item.router_name ? `${item.router_name} · v${item.router_version} · ${item.selected_model_name ?? item.model_name}` : item.model_name}</b>
+        <b data-no-localize>{item.router_name ? `${item.router_name} · v${item.router_version} · ${item.selected_model_name ?? item.model_name}` : item.model_name}</b>
         <code title={`Correlation ID: ${item.correlation_id ?? "未知"}`}>{attempt && attempt.total > 1 ? `#${attempt.index}/${attempt.total} · ${item.request_id}` : item.request_id}</code>
       </div>
       <small>{state === "measured" ? `${compact.format(item.total_tokens)} tokens` : placeholder}</small>

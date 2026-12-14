@@ -189,7 +189,7 @@ export function CopilotSettingsSection() {
           const unchanged = value.trim().toLowerCase() === (item.github_login ?? "")
           return <div key={item.app_user_id}>
             <span className="copilot-user-avatar">{(item.display_name ?? item.email).charAt(0).toUpperCase()}</span>
-            <span><b>{item.display_name ?? item.email}</b>{item.display_name && <small>{item.email}</small>}</span>
+            <span data-no-localize><b>{item.display_name ?? item.email}</b>{item.display_name && <small>{item.email}</small>}</span>
             <Input value={value} maxLength={39} autoComplete="off" placeholder="GitHub login" aria-label={`${item.email} 的 GitHub login`} onChange={(event) => setLoginDrafts((current) => ({ ...current, [item.app_user_id]: event.target.value }))} />
             <Button variant="outline" size="sm" disabled={!value.trim() || unchanged || saveIdentity.isPending} onClick={() => saveIdentity.mutate({ appUserId: item.app_user_id, githubLogin: value.trim() })}>保存</Button>
           </div>
