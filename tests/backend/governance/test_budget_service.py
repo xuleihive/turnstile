@@ -1,12 +1,20 @@
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from threading import Event
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
+import psycopg
 import pytest
+from psycopg.rows import dict_row
 
 from backend.services.budget_service import BudgetConflictError, TokenBudgetService
+from tests.backend.persistence.test_price_sync_concurrency import (
+    pricing_postgres as pricing_postgres,
+)
 from turnstile_core.domain.data_access import DataAccessScope
 from turnstile_core.domain.enterprise import enterprise_catalog
 from turnstile_core.domain.ledger import BudgetReservationFinalization
@@ -20,6 +28,118 @@ from turnstile_core.persistence.in_memory import InMemoryRepository
 from turnstile_core.persistence.repository import BudgetConstraintViolation
 from turnstile_core.persistence.repository_budgets import PostgreSqlBudgetRepositoryMixin
 from turnstile_core.persistence.repository_support import proportional_budget_tree
+
+
+@pytest.mark.parametrize("rollback_policy", [False, True], ids=["save", "rollback"])
+@pytest.mark.parametrize("directory_mode", [False, True], ids=["legacy", "database"])
+def test_model_only_policy_prepares_current_period_scope_in_postgres(
+    pricing_postgres: tuple[str, Event],
+    monkeypatch: pytest.MonkeyPatch,
+    rollback_policy: bool,
+    directory_mode: bool,
+) -> None:
+    info, _waiting = pricing_postgres
+    user_id = f"model-only-{uuid4()}@example.test"
+    provider_id, runtime_id, model_id, epoch = (uuid4() for _ in range(4))
+    with (
+        psycopg.connect(info, autocommit=True, row_factory=dict_row) as connection,
+        connection.transaction(force_rollback=True),
+    ):
+        connection.execute(
+            "INSERT INTO model_provider(id,name,provider_kind) "
+            "VALUES(%s,%s,'openai_compatible')",
+            (provider_id, str(provider_id)),
+        )
+        connection.execute(
+            "INSERT INTO model_runtime(id,provider_id,name,runtime_kind) "
+            "VALUES(%s,%s,%s,'openai_compatible')",
+            (runtime_id, provider_id, str(runtime_id)),
+        )
+        connection.execute(
+            "INSERT INTO managed_model(id,provider_id,runtime_id,model_key,display_name) "
+            "VALUES(%s,%s,%s,%s,'Model-only assignment')",
+            (model_id, provider_id, runtime_id, str(model_id)),
+        )
+        connection.execute(
+            """INSERT INTO budget_execution_rollout (
+                   epoch, state, gateway_profile_ids, admitted_after,
+                   legacy_fence_verified_at, scope_sync_enabled, prepared_period)
+               VALUES (%s, 'active', %s, now(), now(), TRUE,
+                       date_trunc('month', clock_timestamp() AT TIME ZONE 'UTC')::date)""",
+            (epoch, [uuid4()]),
+        )
+        department_id = "department-platform"
+        if directory_mode:
+            organization_id, department_id = (str(uuid4()) for _ in range(2))
+            person_id = uuid4()
+            connection.execute(
+                "UPDATE directory_control_state SET source='database', phase='active'",
+            )
+            connection.execute(
+                "INSERT INTO directory_organization(id,code,name,updated_by) "
+                "VALUES(%s,%s,'Model-only organization','test')",
+                (organization_id, organization_id),
+            )
+            connection.execute(
+                "INSERT INTO directory_unit(id,organization_id,kind,code,name,updated_by) "
+                "VALUES(%s,%s,'department',%s,'Model-only department','test')",
+                (department_id, organization_id, department_id),
+            )
+            connection.execute(
+                "INSERT INTO directory_person(id,governance_user_id,display_name,"
+                "organization_id,updated_by) VALUES(%s,%s,'Model-only person',%s,'test')",
+                (person_id, user_id, organization_id),
+            )
+            connection.execute(
+                "INSERT INTO directory_membership(person_id,unit_id,organization_id,"
+                "membership_kind) VALUES(%s,%s,%s,'primary_department')",
+                (person_id, department_id, organization_id),
+            )
+        repository = PostgreSqlBudgetRepositoryMixin()
+        monkeypatch.setattr(repository, "_connection", lambda: nullcontext(connection))
+        with connection.transaction(force_rollback=rollback_policy):
+            repository.bulk_upsert_user_budgets(
+                date(2000, 1, 1), department_id, [], 80, "test",
+                selected_user_ids=[user_id], model_ids=[model_id],
+            )
+            scope = connection.execute(
+                """SELECT epoch, state, desired_enabled, desired_enforce
+                   FROM budget_execution_scope
+                   WHERE scope_type='person' AND scope_id=%s AND period_start =
+                     date_trunc('month', clock_timestamp() AT TIME ZONE 'UTC')::date""",
+                (user_id,),
+            ).fetchone()
+            assert scope is not None, "A model-only person needs a current execution scope"
+            assert scope == {
+                "epoch": epoch, "state": "prepared",
+                "desired_enabled": True, "desired_enforce": False,
+            }
+            assert connection.execute(
+                "SELECT model_id FROM user_model_access WHERE user_id=%s", (user_id,),
+            ).fetchall() == [{"model_id": model_id}]
+            assert connection.execute(
+                "SELECT 1 FROM token_budget WHERE scope_type='user' AND scope_id=%s",
+                (user_id,),
+            ).fetchone() is None
+            assert connection.execute(
+                "SELECT 1 FROM token_usage WHERE user_id=%s", (user_id,),
+            ).fetchone() is None
+            repository.bulk_upsert_user_budgets(
+                date(2000, 1, 1), department_id, [], 80, "test",
+                selected_user_ids=[user_id], model_ids=[model_id],
+            )
+            assert connection.execute(
+                "SELECT count(*) AS count FROM budget_execution_scope "
+                "WHERE scope_type='person' AND scope_id=%s", (user_id,),
+            ).fetchone() == {"count": 1}
+        for table, identity in (
+            ("user_model_policy", "user_id"),
+            ("budget_execution_scope", "scope_id"),
+        ):
+            row = connection.execute(
+                f"SELECT 1 FROM {table} WHERE {identity}=%s", (user_id,),
+            ).fetchone()
+            assert (row is None) == rollback_policy
 
 
 def _write_usage(

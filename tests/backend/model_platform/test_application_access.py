@@ -587,8 +587,9 @@ def test_application_model_access_save_projects_only_own_application(
     assert result.model_policy_configured == (mode == "restricted")
 
 
-def test_update_application_organization_reprojects_published_routers(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("update", ["organization", "model_access"])
+def test_update_application_reprojects_published_routers(
+    monkeypatch: pytest.MonkeyPatch, update: str,
 ) -> None:
     from backend.http.service_dependencies import application_access_service
 
@@ -609,14 +610,23 @@ def test_update_application_organization_reprojects_published_routers(
     with (
         patch("backend.http.service_dependencies.get_settings", return_value=settings),
         patch("backend.http.service_dependencies.TableStorageLedger"),
-        patch("backend.http.service_dependencies.RouterTableProjector") as projector_cls,
+        patch(
+            "backend.http.service_dependencies.RouterTableProjector", create=True,
+        ) as projector_cls,
     ):
         service = application_access_service(repository)
-        service.update_application_organization(
-            application_id,
-            GatewayApplicationOrganizationUpdate(organization_id="org-contoso-global"),
-            "owner@example.com",
-        )
+        if update == "organization":
+            service.update_application_organization(
+                application_id,
+                GatewayApplicationOrganizationUpdate(organization_id="org-contoso-global"),
+                "owner@example.com",
+            )
+        else:
+            service.update_application_model_access(
+                application_id,
+                GatewayApplicationModelAccessUpdate(mode="restricted", model_ids=[]),
+                "owner@example.com",
+            )
         projector_cls.assert_called_once_with(
             "https://unit.table.core.windows.net",
             settings.ledger_table_name,

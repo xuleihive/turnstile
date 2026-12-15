@@ -1280,8 +1280,14 @@ test("BudgetKpis keeps Chinese scope names raw and remounts cleanly to fixed fal
   assert.ok(!fallback.querySelectorAll("small")[0].textContent.includes("华东智算"))
 })
 
-test("Request trace processing path protects raw business names with data-no-localize", () => {
+test("Request trace processing path protects raw business names with data-no-localize", async () => {
   const source = readFileSync(new URL("../../../frontend/src/data-sources/apim/pages/dashboard-page.tsx", import.meta.url), "utf8")
   assert.ok(source.includes("<span key={`raw-${step.label}-${index}`} data-no-localize>{step.label}</span>"))
-  assert.ok(source.includes("{ label: \"Cloud API 策略\", raw: false }"))
+  assert.ok(source.includes('{ label: "Cloud API 策略", raw: false }'))
+  const rawNames = [expandedName, names[0], names[1]]
+  const tree = traceSteps => fragment("data-sources/apim/pages/dashboard-page.tsx",
+    code => code.startsWith('<div className="trace-path"'), { traceSteps })
+  const before = await inEnglish(await tree(rawNames.map(label => ({ label, raw: true }))), rawNames)
+  await inEnglish(await tree([{ label: expandedName, raw: true },
+    { label: "Cloud API 策略", raw: false }]), [expandedName], ["Cloud API 策略"], before)
 })

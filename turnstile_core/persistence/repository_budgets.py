@@ -1418,6 +1418,11 @@ class PostgreSqlBudgetRepositoryMixin:
                                updated_at = now(), updated_by = EXCLUDED.updated_by""",
                         [(user_id, changed_by) for user_id in changed_user_ids],
                     )
+                    cursor.executemany(
+                        """SELECT prepare_budget_execution_scope('person', %s,
+                           date_trunc('month', clock_timestamp() AT TIME ZONE 'UTC')::date)""",
+                        [(user_id,) for user_id in changed_user_ids],
+                    )
                 connection.execute(
                     "DELETE FROM user_model_access WHERE user_id = ANY(%s)",
                     (changed_user_ids,),
