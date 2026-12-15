@@ -144,8 +144,10 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
                         row.get("response_type") == "message"
                         and row.get("stop_reason") not in (None, "", "-"))
         elif api_format == "openai_responses":
-            terminal = row.get("response_status") == "completed" and (
-                not streamed or row.get("last_event_type") == "response.completed"
+            terminal = (
+                (row.get("response_status"), row.get("last_event_type")) in {
+                    ("completed", "response.completed"), ("incomplete", "response.incomplete"),
+                } if streamed else row.get("response_status") == "completed"
             )
         else:
             terminal = api_format == "openai_chat"

@@ -177,7 +177,7 @@ class PersistentProbeJournal:
                 requested = body.get("max_completion_tokens", body.get("max_tokens", requested))
             output = requested if requested is not None else contract.output_estimate
             if output is None:
-                output = min(4096, contract.output_ceiling)
+                output = contract.output_ceiling
             if type(output) is not int or output < 1:
                 raise PolicyCompilationError("Route probe output bound is invalid")
             if (

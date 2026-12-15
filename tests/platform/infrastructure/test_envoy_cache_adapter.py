@@ -290,6 +290,50 @@ def test_observer_packaged_runtime_normalizes_execution_without_repository_depen
     assert event["cache_write_tokens"] == 128
 
 
+@pytest.mark.parametrize("status,event_type,streamed,complete", [
+    ("completed", "response.completed", True, True),
+    ("incomplete", "response.incomplete", True, True),
+    ("completed", "response.incomplete", True, False),
+    ("incomplete", "response.completed", True, False),
+    ("incomplete", "response.incomplete", False, False),
+    ("completed", "response.incomplete", False, True),
+])
+def test_observer_responses_accepts_only_matching_stream_terminal_pairs(
+    status: str, event_type: str, streamed: bool, complete: bool,
+) -> None:
+    event = load_shipper().normalize_access_row(execution_row(
+        api_format="openai_responses", response_status=status, last_event_type=event_type,
+        response_content_type="text/event-stream" if streamed else "application/json",
+    ))
+    assert event is not None
+    UsageEvent.model_validate(event)
+    assert event["usage_complete"] is complete and event["estimated"] is not complete
+    if complete:
+        assert event["ingest_error"] is None
+        assert [event[key] for key in ("input_tokens", "cached_tokens", "cache_write_tokens",
+                                      "output_tokens", "tokens_consumed")] == [
+            72, 1128, 128, 30, 1230,
+        ]
+    else:
+        assert event["ingest_error"] == "budget_usage_incomplete"
+        assert event["input_tokens"] is None and event["tokens_consumed"] is None
+
+
+@pytest.mark.parametrize("changes", [
+    {"output_tokens": None}, {"total_tokens": 100}, {"cache_read_tokens": 2000},
+])
+def test_observer_incomplete_terminal_still_rejects_invalid_usage(
+    changes: dict[str, object],
+) -> None:
+    event = load_shipper().normalize_access_row(execution_row(
+        api_format="openai_responses", response_status="incomplete",
+        last_event_type="response.incomplete", **changes,
+    ))
+    assert event is not None and event["usage_complete"] is False
+    assert event["estimated"] is True and event["ingest_error"] == "budget_usage_incomplete"
+    assert event["input_tokens"] is None and event["tokens_consumed"] is None
+
+
 @pytest.mark.parametrize("service,native,correlation", [
     ("unit-service", "managed", "unit-attempt"),
     (" /Subscriptions/UNIT/Service/Example ", " Managed ", " CORRELATION-ID "),

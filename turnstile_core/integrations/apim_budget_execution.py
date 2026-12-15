@@ -627,7 +627,7 @@ PLAN = """@{
         result["error"] = "budget_output_limit_invalid"; return result;
       }
       long output = passthrough ? 0L : requested == null
-        ? legacyEstimate ? (long)contract["output_estimate"] : Math.Min(4096L, (long)contract["output_ceiling"])
+        ? legacyEstimate ? (long)contract["output_estimate"] : (long)contract["output_ceiling"]
         : (long)requested;
       long minimumOutput = 0L;
       foreach (var control in controls.Values<string>()) {

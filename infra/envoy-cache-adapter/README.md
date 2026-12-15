@@ -33,8 +33,9 @@ and decodes marked names once before emitting usage. Unmarked legacy metadata is
 preserved. Update the gateway policies and Observer image together for this contract.
 
 The dedicated App Service Plan defaults to one `P0v3` worker. Use
-`appServicePlanSkuName` and `appServicePlanWorkerCount` to select a larger Premium v3
-worker or scale out. A single worker provides no instance redundancy.
+`appServicePlanSkuName` and `appServicePlanWorkerCount` to set the SKU and worker count.
+The template imposes no SKU allowlist or maximum worker count; Azure validates SKU and
+capacity compatibility at deployment. A single worker provides no instance redundancy.
 
 The image uses Envoy 1.38.0's work-in-progress `sse_to_metadata` filter. This is an
 experiment, not a production recommendation.

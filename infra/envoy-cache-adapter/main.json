@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.47.16.16243",
-      "templateHash": "5165170467777619732"
+      "templateHash": "3230175643462121518"
     }
   },
   "parameters": {
@@ -24,19 +24,12 @@
     },
     "appServicePlanSkuName": {
       "type": "string",
-      "defaultValue": "P0v3",
-      "allowedValues": [
-        "P0v3",
-        "P1v3",
-        "P2v3",
-        "P3v3"
-      ]
+      "defaultValue": "P0v3"
     },
     "appServicePlanWorkerCount": {
       "type": "int",
       "defaultValue": 1,
-      "minValue": 1,
-      "maxValue": 30
+      "minValue": 1
     },
     "webAppName": {
       "type": "string"
@@ -72,6 +65,10 @@
     "adapterKeyNamedValueName": {
       "type": "string",
       "defaultValue": "turnstile-envoy-adapter-key"
+    },
+    "publisherPrincipalId": {
+      "type": "string",
+      "defaultValue": ""
     },
     "adapterSharedKey": {
       "type": "securestring"
@@ -3974,7 +3971,7 @@
             "_generator": {
               "name": "bicep",
               "version": "0.47.16.16243",
-              "templateHash": "17849414219172352526"
+              "templateHash": "4093131384969289954"
             }
           },
           "parameters": {
@@ -3986,19 +3983,12 @@
             },
             "appServicePlanSkuName": {
               "type": "string",
-              "defaultValue": "P0v3",
-              "allowedValues": [
-                "P0v3",
-                "P1v3",
-                "P2v3",
-                "P3v3"
-              ]
+              "defaultValue": "P0v3"
             },
             "appServicePlanWorkerCount": {
               "type": "int",
               "defaultValue": 1,
-              "minValue": 1,
-              "maxValue": 30
+              "minValue": 1
             },
             "webAppName": {
               "type": "string"
@@ -4031,7 +4021,6 @@
               "kind": "linux",
               "sku": {
                 "name": "[parameters('appServicePlanSkuName')]",
-                "tier": "PremiumV3",
                 "size": "[parameters('appServicePlanSkuName')]",
                 "capacity": "[parameters('appServicePlanWorkerCount')]"
               },
@@ -4241,6 +4230,104 @@
           }
         }
       }
+    },
+    {
+      "condition": "[not(empty(parameters('publisherPrincipalId')))]",
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2025-04-01",
+      "name": "[format('envoy-publisher-key-{0}', uniqueString(parameters('resourceGroupName')))]",
+      "resourceGroup": "[parameters('apimResourceGroupName')]",
+      "properties": {
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "mode": "Incremental",
+        "parameters": {
+          "apimName": {
+            "value": "[parameters('apimName')]"
+          },
+          "observerKeyNamedValue": {
+            "value": "[reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, parameters('apimResourceGroupName')), 'Microsoft.Resources/deployments', format('envoy-cache-adapter-apim-{0}', uniqueString(parameters('resourceGroupName')))), '2025-04-01').outputs.namedValueName.value]"
+          },
+          "publisherPrincipalId": {
+            "value": "[parameters('publisherPrincipalId')]"
+          }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "metadata": {
+            "_generator": {
+              "name": "bicep",
+              "version": "0.47.16.16243",
+              "templateHash": "10942664015649101567"
+            }
+          },
+          "parameters": {
+            "apimName": {
+              "type": "string"
+            },
+            "observerKeyNamedValue": {
+              "type": "string"
+            },
+            "publisherPrincipalId": {
+              "type": "string"
+            }
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Authorization/roleDefinitions",
+              "apiVersion": "2022-04-01",
+              "name": "[guid(resourceId('Microsoft.ApiManagement/service/namedValues', parameters('apimName'), parameters('observerKeyNamedValue')), 'turnstile-publisher-observer-key-reader')]",
+              "properties": {
+                "roleName": "[format('Turnstile Publisher Observer Key Reader {0}', uniqueString(resourceId('Microsoft.ApiManagement/service/namedValues', parameters('apimName'), parameters('observerKeyNamedValue'))))]",
+                "description": "Reads the designated Observer key for authenticated Publisher capability checks.",
+                "type": "CustomRole",
+                "permissions": [
+                  {
+                    "actions": [
+                      "Microsoft.ApiManagement/service/namedValues/listValue/action"
+                    ],
+                    "notActions": [],
+                    "dataActions": [],
+                    "notDataActions": []
+                  }
+                ],
+                "assignableScopes": [
+                  "[resourceGroup().id]"
+                ]
+              }
+            },
+            {
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "scope": "[resourceId('Microsoft.ApiManagement/service/namedValues', parameters('apimName'), parameters('observerKeyNamedValue'))]",
+              "name": "[guid(resourceId('Microsoft.ApiManagement/service/namedValues', parameters('apimName'), parameters('observerKeyNamedValue')), parameters('publisherPrincipalId'), resourceId('Microsoft.Authorization/roleDefinitions', guid(resourceId('Microsoft.ApiManagement/service/namedValues', parameters('apimName'), parameters('observerKeyNamedValue')), 'turnstile-publisher-observer-key-reader')))]",
+              "properties": {
+                "principalId": "[parameters('publisherPrincipalId')]",
+                "principalType": "ServicePrincipal",
+                "roleDefinitionId": "[resourceId('Microsoft.Authorization/roleDefinitions', guid(resourceId('Microsoft.ApiManagement/service/namedValues', parameters('apimName'), parameters('observerKeyNamedValue')), 'turnstile-publisher-observer-key-reader'))]"
+              },
+              "dependsOn": [
+                "[resourceId('Microsoft.Authorization/roleDefinitions', guid(resourceId('Microsoft.ApiManagement/service/namedValues', parameters('apimName'), parameters('observerKeyNamedValue')), 'turnstile-publisher-observer-key-reader'))]"
+              ]
+            }
+          ],
+          "outputs": {
+            "observerKeyScope": {
+              "type": "string",
+              "value": "[resourceId('Microsoft.ApiManagement/service/namedValues', parameters('apimName'), parameters('observerKeyNamedValue'))]"
+            },
+            "roleDefinitionId": {
+              "type": "string",
+              "value": "[resourceId('Microsoft.Authorization/roleDefinitions', guid(resourceId('Microsoft.ApiManagement/service/namedValues', parameters('apimName'), parameters('observerKeyNamedValue')), 'turnstile-publisher-observer-key-reader'))]"
+            }
+          }
+        }
+      },
+      "dependsOn": [
+        "[extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, parameters('apimResourceGroupName')), 'Microsoft.Resources/deployments', format('envoy-cache-adapter-apim-{0}', uniqueString(parameters('resourceGroupName'))))]"
+      ]
     }
   ],
   "outputs": {

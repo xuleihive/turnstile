@@ -605,7 +605,7 @@ The command runs these phases in order:
 3. Build the frontend with the configured public Entra client ID.
 4. Install exact Linux x86-64/Python 3.11 dependencies and create deterministic API, telemetry Function, and control-plane Function ZIPs.
 5. Deploy the API and Function packages with short-lived Microsoft Entra authentication. Flex Functions use One Deploy, and SCM basic publishing credentials remain disabled.
-6. Provision a Basic ACR and observer App Service on its own Premium v3 plan, build the image remotely, and restart the observer. The default is one `P0v3` worker; set `observerPlanSkuName` and `observerPlanWorkerCount` in the deployment parameters when additional compute or horizontal capacity is required.
+6. Provision a Basic ACR and observer App Service on its own App Service plan, build the image remotely, and restart the observer. The default is one `P0v3` worker; set `observerPlanSkuName` and `observerPlanWorkerCount` in the deployment parameters when additional compute or horizontal capacity is required. The template imposes no SKU allowlist or maximum worker count; Azure validates SKU and capacity compatibility at deployment.
 7. Run another no-delete what-if and enable the workers with the observer URL and APIM Named Value.
 8. Verify API health, Function indexing, and real password Owner login.
 
