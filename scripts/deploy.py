@@ -116,7 +116,6 @@ DEFAULT_POSTGRES_SKU_NAME = "Standard_B1ms"
 DEFAULT_POSTGRES_TIER = "Burstable"
 DEFAULT_OBSERVER_PLAN_SKU_NAME = "P0v3"
 DEFAULT_OBSERVER_PLAN_WORKER_COUNT = 1
-OBSERVER_PLAN_SKU_NAMES = frozenset({"P0v3", "P1v3", "P2v3", "P3v3"})
 OBSERVER_ORCHESTRATOR_PARAMETERS = {
     "observerPlanSkuName",
     "observerPlanWorkerCount",
@@ -187,17 +186,11 @@ class DeploymentInputs:
         observer_plan_sku_name = _string_parameter(
             parameters, "observerPlanSkuName", DEFAULT_OBSERVER_PLAN_SKU_NAME
         )
-        if observer_plan_sku_name not in OBSERVER_PLAN_SKU_NAMES:
-            raise DeploymentError(
-                "Parameter observerPlanSkuName must be one of: "
-                + ", ".join(sorted(OBSERVER_PLAN_SKU_NAMES))
-            )
         observer_plan_worker_count = _integer_parameter(
             parameters,
             "observerPlanWorkerCount",
             DEFAULT_OBSERVER_PLAN_WORKER_COUNT,
             minimum=1,
-            maximum=30,
         )
         owner_email = _required_string(parameters, "bootstrapOwnerEmail").strip().lower()
         if "@" not in owner_email:
@@ -332,15 +325,12 @@ def _integer_parameter(
     default: int,
     *,
     minimum: int,
-    maximum: int,
 ) -> int:
     value = parameters.get(name, default)
     if isinstance(value, bool) or not isinstance(value, int):
         raise DeploymentError(f"Parameter {name} must be an integer")
-    if value < minimum or value > maximum:
-        raise DeploymentError(
-            f"Parameter {name} must be between {minimum} and {maximum}"
-        )
+    if value < minimum:
+        raise DeploymentError(f"Parameter {name} must be at least {minimum}")
     return value
 
 

@@ -375,14 +375,31 @@ def test_functions_use_separate_flex_consumption_plans() -> None:
             assert incompatible not in template
 
 
-def test_observer_uses_a_configurable_premium_v3_plan() -> None:
+def test_observer_plan_defers_sku_and_capacity_limits_to_azure() -> None:
     assert "param appServicePlanSkuName string = 'P0v3'" in OBSERVER_APP
     assert "param appServicePlanWorkerCount int = 1" in OBSERVER_APP
     assert "name: appServicePlanSkuName" in OBSERVER_APP
-    assert "tier: 'PremiumV3'" in OBSERVER_APP
+    assert "tier:" not in OBSERVER_APP
+    for template in (OBSERVER_APP, OBSERVER_MAIN):
+        assert "@allowed(" not in template
+        assert "@maxValue(30)" not in template
     assert "capacity: appServicePlanWorkerCount" in OBSERVER_APP
     assert "appServicePlanSkuName: appServicePlanSkuName" in OBSERVER_MAIN
     assert "appServicePlanWorkerCount: appServicePlanWorkerCount" in OBSERVER_MAIN
+    compiled = json.loads((ROOT / "infra/envoy-cache-adapter/main.json").read_text())
+    app = next(resource["properties"]["template"] for resource in compiled["resources"]
+               if "appServicePlanSkuName" in resource.get("properties", {}).get(
+                   "template", {},
+               ).get("parameters", {}))
+    for template in (compiled, app):
+        sku = template["parameters"]["appServicePlanSkuName"]
+        workers = template["parameters"]["appServicePlanWorkerCount"]
+        assert sku["defaultValue"] == "P0v3" and "allowedValues" not in sku
+        assert workers["defaultValue"] == 1 and workers["minValue"] == 1
+        assert "maxValue" not in workers
+    plan = next(resource for resource in app["resources"]
+                if resource["type"] == "Microsoft.Web/serverfarms")
+    assert "tier" not in plan["sku"]
 
 
 def test_flex_functions_have_isolated_network_and_deployment_storage() -> None:

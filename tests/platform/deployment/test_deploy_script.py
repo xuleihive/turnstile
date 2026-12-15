@@ -152,9 +152,9 @@ def test_existing_secret_state_does_not_require_or_deploy_management_key(
 @pytest.mark.parametrize(
     ("name", "value", "message"),
     (
-        ("observerPlanSkuName", "B1", "must be one of"),
-        ("observerPlanWorkerCount", 0, "must be between 1 and 30"),
-        ("observerPlanWorkerCount", 31, "must be between 1 and 30"),
+        ("observerPlanSkuName", "", "must be a non-empty string"),
+        ("observerPlanSkuName", False, "must be a non-empty string"),
+        ("observerPlanWorkerCount", 0, "must be at least 1"),
         ("observerPlanWorkerCount", "2", "must be an integer"),
     ),
 )
@@ -2886,12 +2886,19 @@ def test_observer_names_are_stable_and_azure_safe(tmp_path: Path) -> None:
     assert len(observer_plan_name(inputs)) <= 40
 
 
+@pytest.mark.parametrize("sku,workers", [("P0v3", 1), ("B1", 1), ("P0v3", 31)])
 def test_observer_parameters_reuse_apps_but_isolate_the_observer_plan(
-    tmp_path: Path,
+    tmp_path: Path, sku: str, workers: int,
 ) -> None:
+    path = _parameters(tmp_path / "parameters.json")
+    parameters = json.loads(path.read_text())
+    parameters["parameters"].update(
+        observerPlanSkuName={"value": sku}, observerPlanWorkerCount={"value": workers},
+    )
+    path.write_text(json.dumps(parameters))
     inputs = DeploymentInputs.load(
         "subscription",
-        _parameters(tmp_path / "parameters.json"),
+        path,
         tmp_path / "state.json",
     )
     answers = iter(("a-secure-owner-password", "a-secure-owner-password"))
@@ -2930,8 +2937,8 @@ def test_observer_parameters_reuse_apps_but_isolate_the_observer_plan(
         == observer_plan_name(inputs)
     )
     assert document["parameters"]["appServicePlanName"]["value"] != "plan-turnstile-test"
-    assert document["parameters"]["appServicePlanSkuName"]["value"] == "P0v3"
-    assert document["parameters"]["appServicePlanWorkerCount"]["value"] == 1
+    assert document["parameters"]["appServicePlanSkuName"]["value"] == sku
+    assert document["parameters"]["appServicePlanWorkerCount"]["value"] == workers
     assert document["parameters"]["provisionAcr"]["value"] is False
 
 

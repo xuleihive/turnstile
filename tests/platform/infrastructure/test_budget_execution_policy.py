@@ -2484,6 +2484,59 @@ def planned_case(
     }
 
 
+@pytest.mark.parametrize("mode,expected", [
+    ("default", 16000), ("explicit", 6000), ("legacy", 4096), ("passthrough", None),
+])
+def test_responses_forwarded_output_limit_uses_contract_ceiling(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, mode: str, expected: int | None,
+) -> None:
+    body: dict[str, Any] = {"model": "unit-model", "input": "unit"}
+    if mode == "explicit":
+        body["max_output_tokens"] = 6000
+    case = planned_case(body, "responses", legacy=mode == "legacy")
+    fence = json.loads(case["variables"]["budgetExecutionFence"])
+    contract = fence["model_contracts"]["unit-model"]
+    contract.update(output_field="max_output_tokens", output_ceiling=16000)
+    if mode == "passthrough":
+        contract.update(algorithm="request_total_ceiling_v1", request_token_ceiling=32000,
+                        output_field="none")
+    case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == ""
+    forward = next(node.text for node in compiler._admission().iter("set-body")
+                   if 'body[(string)plan["output_field"]]' in (node.text or ""))
+    assert forward is not None
+    forwarded = json.loads(run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(forward), "body": case["body"], "operation": "responses",
+        "variables": {"executionPlan": plan},
+    }])[0])
+    assert forwarded.get("max_output_tokens") == expected
+    if mode == "passthrough":
+        reserved = 32000
+    elif mode == "legacy":
+        reserved = len(case["body"].encode()) + 4096
+    else:
+        assert expected is not None
+        reserved = 10000 + expected
+    assert plan["receipts"][0]["reserved_tokens"] == reserved
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, "6000", 6000.5, 16001])
+def test_responses_output_limit_rejections_remain_strict(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, limit: Any,
+) -> None:
+    case = planned_case({"model": "unit-model", "input": "unit", "max_output_tokens": limit},
+                        "responses")
+    fence = json.loads(case["variables"]["budgetExecutionFence"])
+    fence["model_contracts"]["unit-model"].update(
+        output_field="max_output_tokens", output_ceiling=16000,
+    )
+    case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+    assert run_cases(compiled_expressions, tmp_path, [case])[0]["error"] == (
+        "budget_output_limit_invalid"
+    )
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("unknown", [False, True])
 def test_plan_uses_shared_analysis_and_keeps_complete_byte_estimate(

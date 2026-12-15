@@ -3270,6 +3270,33 @@ def test_route_probe_progress_recovers_completed_evidence_without_replaying(
     recover.assert_called_once_with()
 
 
+@pytest.mark.parametrize("legacy,requested", [(False, None), (False, 6000), (True, None)])
+def test_route_probe_without_output_limit_reserves_contract_ceiling(
+    legacy: bool, requested: int | None,
+) -> None:
+    from turnstile_core.domain.budget_counting import ModelCountContract
+    from turnstile_core.persistence.in_memory import InMemoryRepository
+    from turnstile_core.services.probe_journal import PersistentProbeJournal
+
+    route, _approval = route_fixture()
+    if not legacy:
+        route = route.model_copy(update={"budget": ModelCountContract.model_validate({
+            **route.budget.model_dump(mode="json"), "algorithm": "context_input_ceiling_v1",
+            "input_ceiling": 10000, "output_ceiling": 16000, "output_estimate": None,
+        })})
+    repository = InMemoryRepository()
+    journal = PersistentProbeJournal(repository, "unit-output-ceiling", UUID(int=482))
+    body: dict[str, Any] = {"model": route.alias, "messages": [{"role": "user", "content": "OK"}]}
+    if requested is not None:
+        body["max_completion_tokens"] = requested
+    journal.run_route(route, "chat-completions", "https://unit.example.test/chat/completions",
+                      body, lambda _request_id: {"route_validated": True, "total_tokens": 12})
+    attempt = next(iter(repository.billable_requests.values()))
+    assert attempt.reserved_tokens == (
+        len(canonical_document(body).encode()) + 4096 if legacy else 10000 + (requested or 16000)
+    )
+
+
 @pytest.mark.parametrize("outcome", [
     "exact", "timeout", "invalid", "already-exact", "recover-exact", "recover-missing",
     "wrong-member",
