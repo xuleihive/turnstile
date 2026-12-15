@@ -147,7 +147,7 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
             terminal = (
                 (row.get("response_status"), row.get("last_event_type")) in {
                     ("completed", "response.completed"), ("incomplete", "response.incomplete"),
-                } if streamed else row.get("response_status") == "completed"
+                } if streamed else row.get("response_status") in {"completed", "incomplete"}
             )
         else:
             terminal = api_format == "openai_chat"

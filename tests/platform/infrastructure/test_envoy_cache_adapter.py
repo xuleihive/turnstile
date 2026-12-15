@@ -295,11 +295,12 @@ def test_observer_packaged_runtime_normalizes_execution_without_repository_depen
     ("incomplete", "response.incomplete", True, True),
     ("completed", "response.incomplete", True, False),
     ("incomplete", "response.completed", True, False),
-    ("incomplete", "response.incomplete", False, False),
-    ("completed", "response.incomplete", False, True),
+    ("incomplete", None, False, True),
+    ("completed", None, False, True),
+    ("failed", None, False, False),
 ])
 def test_observer_responses_accepts_only_matching_stream_terminal_pairs(
-    status: str, event_type: str, streamed: bool, complete: bool,
+    status: str, event_type: str | None, streamed: bool, complete: bool,
 ) -> None:
     event = load_shipper().normalize_access_row(execution_row(
         api_format="openai_responses", response_status=status, last_event_type=event_type,
@@ -319,15 +320,18 @@ def test_observer_responses_accepts_only_matching_stream_terminal_pairs(
         assert event["input_tokens"] is None and event["tokens_consumed"] is None
 
 
+@pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize("changes", [
     {"output_tokens": None}, {"total_tokens": 100}, {"cache_read_tokens": 2000},
 ])
 def test_observer_incomplete_terminal_still_rejects_invalid_usage(
-    changes: dict[str, object],
+    changes: dict[str, object], streamed: bool,
 ) -> None:
     event = load_shipper().normalize_access_row(execution_row(
         api_format="openai_responses", response_status="incomplete",
-        last_event_type="response.incomplete", **changes,
+        last_event_type="response.incomplete" if streamed else None,
+        response_content_type="text/event-stream" if streamed else "application/json",
+        **changes,
     ))
     assert event is not None and event["usage_complete"] is False
     assert event["estimated"] is True and event["ingest_error"] == "budget_usage_incomplete"
