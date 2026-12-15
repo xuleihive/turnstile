@@ -945,7 +945,7 @@ section.simple-pricing { padding-top: 16px; }
 .budget-scope-cell small, .budget-number-cell small { color: var(--muted-foreground); font-size: 11px; line-height: 16px; }
 .budget-number-cell { min-width: 0; display: grid; gap: 2px; padding: 11px 14px; }
 .budget-number-cell strong { overflow-wrap: anywhere; font-family: "Geist Mono", "Geist Mono Fallback", ui-monospace, monospace; font-size: 12px; line-height: 18px; font-weight: 500; font-variant-numeric: tabular-nums; }
-.budget-progress-cell { min-width: 0; display: grid; gap: 7px; padding: 11px 14px; }
+.budget-progress-cell { position: relative; min-width: 0; display: grid; gap: 7px; padding: 11px 14px; }
 .budget-progress-cell > div { min-width: 0; display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .budget-progress-cell strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: "Geist Mono", "Geist Mono Fallback", ui-monospace, monospace; font-size: 12px; line-height: 18px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .budget-progress-cell > div span { color: var(--muted-foreground); font-size: 11px; line-height: 16px; }
@@ -981,14 +981,14 @@ section.simple-pricing { padding-top: 16px; }
 .people-budget-notice { min-height: 38px; display: flex; align-items: center; gap: 7px; border-bottom: 1px solid color-mix(in srgb, var(--success) 24%, var(--border)); padding: 7px 0 7px 14px; background: color-mix(in srgb, var(--success) 7%, var(--card)); color: var(--foreground); font-size: 11px; line-height: 16px; }
 .people-budget-notice > svg { color: var(--success); }
 .people-budget-notice button { width: 24px; height: 24px; display: grid; place-items: center; margin-left: auto; border: 0; background: transparent; color: var(--muted-foreground); cursor: pointer; }
-.people-table-scroll { max-height: 620px; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track); }
+.people-table-scroll { position: relative; max-height: 620px; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track); }
 .people-table { min-width: 1040px; }
 .people-table-head, .people-table-row { display: grid; grid-template-columns: var(--resizable-table-columns, 32px 260px minmax(180px, 1.35fr) minmax(110px, 1fr) minmax(100px, 1fr) minmax(100px, 1fr) 90px 42px); align-items: center; gap: 0; }
 .people-table-head { position: sticky; top: 0; z-index: 2; height: 40px; border-bottom: 1px solid var(--border); padding: 0 12px; background: color-mix(in oklch, var(--muted) 65%, var(--card)); color: var(--muted-foreground); font-size: 10px; line-height: 14px; font-weight: 500; }
 .people-table-head .people-name-heading { padding: 0 12px 0 8px; }
 .people-table-head .people-data-heading { padding: 0 10px; }
 .people-table-head .people-status-heading { padding: 0 14px; text-align: center; }
-.people-table-row { min-height: 58px; border-bottom: 1px solid var(--border); padding: 0 12px; background: var(--card); }
+.people-table-row { position: relative; min-height: 58px; border-bottom: 1px solid var(--border); padding: 0 12px; background: var(--card); }
 .people-table-row:last-child { border-bottom: 0; }
 .people-table-row:hover { background: color-mix(in oklch, var(--muted) 36%, var(--card)); }
 .people-budget-edit-button { appearance: none; width: 28px; height: 28px; justify-self: center; border: 0; border-radius: 7px; padding: 0; background: transparent; }

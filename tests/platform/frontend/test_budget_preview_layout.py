@@ -51,3 +51,17 @@ def test_budget_preview_keeps_scrollable_body_and_separate_footer() -> None:
         < editor.index("\n        </div>\n        <DialogClose")
         < editor.index('<DialogFooter className="registry-editor-footer budget-editor-footer"')
     )
+
+
+def test_budget_people_table_contains_sr_only_within_scroll_clip() -> None:
+    styles = read_frontend_styles()
+    for selector in (
+        "\n.budget-progress-cell {",
+        "\n.people-table-scroll {",
+        "\n.people-table-row {",
+    ):
+        rule = styles.split(selector, 1)[1].split("}", 1)[0]
+        assert "position: relative;" in rule, (
+            f"{selector} must establish a positioning containing block so "
+            ".sr-only labels cannot escape overflow clipping on 390px viewports"
+        )

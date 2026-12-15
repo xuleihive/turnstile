@@ -1511,8 +1511,13 @@ function RequestTraceDetail({
     return item.value.toLocaleString(getIntlLocale());
   };
   const traceSteps = request.ingest_source === "policy"
-    ? [request.request_source, "Cloud API 策略"]
-    : [request.request_source, request.provider, request.runtime, request.ingest_source].filter(Boolean);
+    ? [
+        ...(request.request_source ? [{ label: request.request_source, raw: true }] : []),
+        { label: "Cloud API 策略", raw: false },
+      ]
+    : [request.request_source, request.provider, request.runtime, request.ingest_source]
+        .filter((step): step is string => Boolean(step))
+        .map((label) => ({ label, raw: true }));
   const routerTotalLatency = request.router_attempts.reduce(
     (total, attempt) => total + (attempt.latency_ms ?? 0), 0,
   );
@@ -1791,7 +1796,9 @@ function RequestTraceDetail({
     <section className="trace-detail-section">
       <h3>处理链路</h3>
       <div className="trace-path">
-        {traceSteps.map((step, index) => <span key={`${step}-${index}`}>{step}</span>)}
+        {traceSteps.map((step, index) => step.raw
+          ? <span key={`raw-${step.label}-${index}`} data-no-localize>{step.label}</span>
+          : <span key={`fixed-${step.label}-${index}`}>{step.label}</span>)}
       </div>
     </section>
     <section className="trace-detail-section">
