@@ -104,7 +104,7 @@ const filters = await load("components/finops/filter-menu-field.tsx")
 const applications = await load("pages/applications-page.tsx", [
   "ApplicationBudgetDialog", "ApplicationOrganizationDialog", "ApplicationModelAccessDialog",
 ])
-const budgets = await load("data-sources/apim/pages/budget-page.tsx", ["BudgetHistory", "BudgetRiskPanel", "BudgetRow", "BudgetProgress"])
+const budgets = await load("data-sources/apim/pages/budget-page.tsx", ["BudgetHistory", "BudgetRiskPanel", "BudgetRow", "BudgetProgress", "BudgetKpis"])
 const copilotBudgets = await load("data-sources/github-copilot/pages/budget-page.tsx", ["ReviewDialog", "CostCenterReviewDialog"])
 const traces = await load("data-sources/apim/pages/dashboard-page.tsx", ["TraceFacts", "Kpi"])
 const tooltips = await load("components/finops/chart-tooltip.tsx")
@@ -1262,4 +1262,26 @@ test("Connection provider selections retain name origin through real option proj
   assert.equal(labels.length, 2)
   for (const label of labels) assert.equal(label.closest("[data-no-localize],.ignore-opencc"), null)
   await inEnglish(tree("anthropic"), [expandedName], [], fixed)
+})
+
+test("BudgetKpis keeps Chinese scope names raw and remounts cleanly to fixed fallback", async () => {
+  const org = {
+    scope_type: "organization", scope_id: "org-1", scope_name: "华东智算组织",
+    parent_scope_id: null, budget_mode: "tokens", token_limit: 100000, used_tokens: 100,
+    remaining_tokens: 99900, forecast_tokens: 1000, usage_percent: 0.1,
+    warning_threshold_percent: 80, status: "healthy",
+  }
+  const data = { period: "2026-12", coverage: "organization", items: [org], enforcement: [], alerts: [], events: [] }
+  const withScope = await inEnglish(budgets.BudgetKpis({ data, scope: org }), ["华东智算组织"])
+  assert.ok(!withScope.textContent.includes("华东智算Organization"))
+  assert.equal(withScope.querySelectorAll("small")[0].textContent, "华东智算组织")
+  const fallback = await inEnglish(budgets.BudgetKpis({ data, scope: undefined }), [], ["1 个组织已配置"], withScope)
+  assert.equal(fallback.querySelectorAll("small")[0].closest("[data-no-localize],.ignore-opencc"), null)
+  assert.ok(!fallback.querySelectorAll("small")[0].textContent.includes("华东智算"))
+})
+
+test("Request trace processing path protects raw business names with data-no-localize", () => {
+  const source = readFileSync(new URL("../../../frontend/src/data-sources/apim/pages/dashboard-page.tsx", import.meta.url), "utf8")
+  assert.ok(source.includes("<span key={`raw-${step.label}-${index}`} data-no-localize>{step.label}</span>"))
+  assert.ok(source.includes("{ label: \"Cloud API 策略\", raw: false }"))
 })

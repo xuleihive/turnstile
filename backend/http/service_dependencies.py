@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator, Sequence
 from datetime import UTC, date, datetime
 from functools import lru_cache, partial
@@ -29,6 +30,7 @@ from turnstile_core.integrations.ledger import (
     TableStorageLedger,
     application_partition_key,
 )
+from turnstile_core.integrations.router_table_projection import RouterTableProjector
 from turnstile_core.pricing.catalog import CompositeCatalog, build_default_catalog
 from turnstile_core.security import CredentialCipher
 from turnstile_core.services.apim_onboarding import (
@@ -182,12 +184,37 @@ def application_access_service(repository: Repository) -> ApplicationAccessServi
         ) as store:
             return read_application_rate_limit(store, application_id)
 
+    def _sync_published_routers() -> None:
+        list_published = getattr(repository, "list_published_model_routers", None)
+        if (
+            not settings.ledger_table_endpoint
+            or not settings.ledger_table_name
+            or not callable(list_published)
+            or not list_published()
+        ):
+            return
+        try:
+            RouterTableProjector(
+                settings.ledger_table_endpoint,
+                settings.ledger_table_name,
+                timeout=2,
+            ).sync_all_published_routers(repository)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Router Table Storage projection deferred after application update",
+                exc_info=True,
+            )
+
     def project_organization(application_id: UUID) -> int:
         assert settings.ledger_table_endpoint is not None
         with TableStorageLedger(
             settings.ledger_table_endpoint, settings.ledger_table_name, timeout=2,
         ) as store:
-            return LedgerSyncService(repository, store).project_application_mappings(application_id)
+            projected = LedgerSyncService(repository, store).project_application_mappings(
+                application_id
+            )
+        _sync_published_routers()
+        return projected
 
     def project_model_access(application_id: UUID) -> int:
         assert settings.ledger_table_endpoint is not None
@@ -199,7 +226,9 @@ def application_access_service(repository: Repository) -> ApplicationAccessServi
                 policy for policy in service.application_model_access()
                 if policy.application_id == str(application_id)
             ]
-            return service.project_application_model_access(policies)
+            projected = service.project_application_model_access(policies)
+        _sync_published_routers()
+        return projected
 
     def read_execution_budget(
         application_id: UUID, period_start: date, include_counts: bool,

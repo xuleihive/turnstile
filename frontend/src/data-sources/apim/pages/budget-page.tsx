@@ -202,7 +202,8 @@ function BudgetKpis({ data, scope }: { data: TokenBudgetResponse; scope?: TokenB
       label: scope ? scope.scope_type === "department" ? "部门预算" : "组织预算"
         : data.coverage === "department" ? "可见部门预算" : "组织总预算",
       value: allocatedBudget || usdOrganizations.length ? amount(allocatedBudget, "usd_limit") : "未分配",
-      detail: scope?.scope_name ?? `${organizations.filter((item) => budgetLimit(item) != null).length} 个组织已配置`,
+      rawDetail: scope?.scope_name,
+      detail: `${organizations.filter((item) => budgetLimit(item) != null).length} 个组织已配置`,
       icon: WalletCards,
     },
     {
@@ -235,11 +236,11 @@ function BudgetKpis({ data, scope }: { data: TokenBudgetResponse; scope?: TokenB
     },
   ]
   return <><section className="finops-kpis budget-kpis">
-    {kpis.map(({ label, value, detail, icon: Icon }) => <div key={label}>
+    {kpis.map(({ label, value, detail, rawDetail, icon: Icon }) => <div key={label}>
       <span className="finops-kpi-icon"><Icon size={14} /></span>
       <label>{label}</label>
       <strong>{value}</strong>
-      <small className={detail.includes("超过") || detail.includes("关注") ? "up" : ""}>{detail}</small>
+      <small className={!rawDetail && (detail.includes("超过") || detail.includes("关注")) ? "up" : ""}>{rawDetail ? <span key="scope-name" data-no-localize>{rawDetail}</span> : <span key="detail-copy">{detail}</span>}</small>
     </div>)}
   </section>{skippedUsage > 0 && <div className="budget-cost-summary" role="status">
     <Info size={14} aria-hidden="true" /><span>金额仅统计已计费请求；已跳过</span>

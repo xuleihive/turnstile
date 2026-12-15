@@ -587,6 +587,44 @@ def test_application_model_access_save_projects_only_own_application(
     assert result.model_policy_configured == (mode == "restricted")
 
 
+def test_update_application_organization_reprojects_published_routers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.http.service_dependencies import application_access_service
+
+    repository = InMemoryRepository()
+    access = ApplicationAccessService(repository, sync_available=False)
+    access.sync_discovery(_discovery("unit-router-owner", "neighbor"), "worker")
+    application_id = application_id_for(APIM_ID, "unit-router-owner")
+    monkeypatch.setattr(
+        repository,
+        "list_published_model_routers",
+        lambda: [{"id": "00000000-0000-4000-8000-000000000099"}],
+    )
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    settings = Settings(
+        ledger_sync_enabled=True,
+        ledger_table_endpoint="https://unit.table.core.windows.net",
+    )
+    with (
+        patch("backend.http.service_dependencies.get_settings", return_value=settings),
+        patch("backend.http.service_dependencies.TableStorageLedger"),
+        patch("backend.http.service_dependencies.RouterTableProjector") as projector_cls,
+    ):
+        service = application_access_service(repository)
+        service.update_application_organization(
+            application_id,
+            GatewayApplicationOrganizationUpdate(organization_id="org-contoso-global"),
+            "owner@example.com",
+        )
+        projector_cls.assert_called_once_with(
+            "https://unit.table.core.windows.net",
+            settings.ledger_table_name,
+            timeout=2,
+        )
+        projector_cls.return_value.sync_all_published_routers.assert_called_once_with(repository)
+
+
 def test_application_avatar_accepts_bounded_supported_image() -> None:
     value = GatewayApplicationAvatarUpdate(avatar_data_url="data:image/png;base64,iVBORw0KGgo=")
 
