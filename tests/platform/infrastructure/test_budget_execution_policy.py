@@ -2485,7 +2485,7 @@ def planned_case(
 
 
 @pytest.mark.parametrize("mode,expected", [
-    ("default", 16000), ("explicit", 6000), ("legacy", 4096), ("passthrough", None),
+    ("default", 16000), ("explicit", 6000), ("legacy", None), ("passthrough", None),
 ])
 def test_responses_forwarded_output_limit_uses_contract_ceiling(
     compiled_expressions: tuple[Path, str], tmp_path: Path, mode: str, expected: int | None,
@@ -2519,6 +2519,47 @@ def test_responses_forwarded_output_limit_uses_contract_ceiling(
         assert expected is not None
         reserved = 10000 + expected
     assert plan["receipts"][0]["reserved_tokens"] == reserved
+
+
+@pytest.mark.parametrize("operation,field", [
+    ("responses", "max_output_tokens"),
+    ("chat-completions", "max_tokens"),
+    ("chat-completions", "max_completion_tokens"),
+    ("anthropic-messages", "max_tokens"),
+])
+@pytest.mark.parametrize("requested", [None, 6000])
+def test_legacy_output_estimate_is_not_an_openai_forwarded_limit(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    operation: str, field: str, requested: int | None,
+) -> None:
+    body: dict[str, Any] = {"model": "unit-model"}
+    if operation == "responses":
+        body["input"] = "unit"
+    else:
+        body["messages"] = [{"role": "user", "content": "unit"}]
+    if requested is not None:
+        body[field] = requested
+    case = planned_case(body, operation, legacy=True)
+    fence = json.loads(case["variables"]["budgetExecutionFence"])
+    fence["model_contracts"]["unit-model"]["output_field"] = field
+    case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == "" and plan["count_assurance"] == "estimate"
+    output = requested if requested is not None else 4096
+    assert plan["output_limit"] == plan["output_reserve_tokens"] == output
+    assert plan["receipts"][0]["reserved_tokens"] == len(case["body"].encode()) + output
+    inject = requested is not None or operation == "anthropic-messages"
+    assert plan["output_field"] == (field if inject else "")
+    forward = next(node.text for node in compiler._admission().iter("set-body")
+                   if 'body[(string)plan["output_field"]]' in (node.text or ""))
+    assert forward is not None
+    forwarded = json.loads(run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(forward), "body": case["body"], "operation": operation,
+        "variables": {"executionPlan": plan},
+    }])[0])
+    assert forwarded == ({**body, field: output} if inject else body)
+    if not inject:
+        assert not {"max_tokens", "max_completion_tokens", "max_output_tokens"} & forwarded.keys()
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, "6000", 6000.5, 16001])

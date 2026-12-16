@@ -646,6 +646,7 @@ PLAN = """@{
           samples = Math.Max(samples, (long)count);
         }
       }
+      if (legacyEstimate && requested == null && operation != "anthropic-messages") { field = ""; }
       if (normalizedBody != null) {
         if (!string.IsNullOrEmpty(field)) { body[field] = output; }
         normalizedBody = body.ToString(Newtonsoft.Json.Formatting.None);
