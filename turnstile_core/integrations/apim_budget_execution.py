@@ -527,9 +527,13 @@ PLAN = """@{
         || (long)contract["output_ceiling"] <= 0)) {
         result["error"] = "budget_count_bound_unavailable"; return result;
       }
-      if (passthrough && !legacyEstimate && (contract["request_token_ceiling"]?.Type != JTokenType.Integer
-        || (long)contract["request_token_ceiling"] <= 0 || (string)contract["output_field"] != "none")) {
-        result["error"] = "budget_count_bound_unavailable"; return result;
+      long requestTokenCeiling = 0L;
+      if (passthrough && !legacyEstimate) {
+        if (contract["request_token_ceiling"]?.Type != JTokenType.Integer
+          || (long)contract["request_token_ceiling"] <= 0 || (string)contract["output_field"] != "none") {
+          result["error"] = "budget_count_bound_unavailable"; return result;
+        }
+        requestTokenCeiling = (long)contract["request_token_ceiling"];
       }
       var model = Guid.Parse((string)modelContract["model_id"]).ToString();
       var operations = contract["operations"] as JArray ?? new JArray("chat-completions", "responses", "anthropic-messages");
@@ -681,7 +685,7 @@ PLAN = """@{
           inputReserveTokens = contextWindow;
         }
       } else if (passthrough) {
-        inputReserveTokens = (long)contract["request_token_ceiling"];
+        inputReserveTokens = requestTokenCeiling;
       } else if (mediaItemCount > 0 && contract["multimodal_item_ceiling"]?.Type == JTokenType.Integer
         && requiredFeatures.All(feature => feature == "multimodal_input")) {
         inputReserveTokens = Math.Min((long)contract["input_ceiling"], checked(nonMediaBodyBytes + mediaReserveTokens));
@@ -741,6 +745,7 @@ PLAN = """@{
       result["count_assurance"] = legacyEstimate ? "estimate" : "verified_upper_bound";
       result["contract_sha256"] = contract["evidence_sha256"];
       result["input_ceiling"] = contract["input_ceiling"];
+      if (requestTokenCeiling > 0L) { result["request_token_ceiling"] = requestTokenCeiling; }
       result["required_features"] = new JArray(requiredFeatures);
       result["request_controls"] = controls.DeepClone();
       result["request_analysis"] = analysis.DeepClone();
@@ -916,6 +921,10 @@ USD_RESERVATION = """@{
         long output = checked((long)plan["output_limit"] * (long)plan["output_samples"]);
         amount = (input * maxInputRate + output * maxOutputRate) / 100000000000000m;
       } else if ((string)plan["algorithm"] == "request_total_ceiling_v1") {
+        if (plan["request_token_ceiling"]?.Type != JTokenType.Integer
+          || (long)plan["request_token_ceiling"] <= 0) {
+          result["error"] = "budget_count_bound_unavailable"; return result;
+        }
         amount = (long)plan["request_token_ceiling"] * maxAnyRate / 100000000000000m;
       } else if ((string)plan["algorithm"] == "legacy_request_estimate_v1") {
         amount = (long)((JObject)((JArray)plan["receipts"])[0])["reserved_tokens"]
