@@ -487,17 +487,17 @@ PLAN = """@{
       var requestPolicy = contract?["request_policy"] as JObject;
       if (contract?["request_policy"] != null && requestPolicy == null) { return result; }
       if (requestPolicy != null) {
+        var fields = new[] { "version", "operation", "streaming_thinking_display", "output_requirements", "terminal_rejections", "evidence_sha256", "verified_at" };
         if (requestPolicy["version"]?.Type != JTokenType.Integer || !new[] { 1, 2, 3 }.Contains((int)requestPolicy["version"])
           || ((int)requestPolicy["version"] >= 2 ? (string)requestPolicy["operation"] != operation : requestPolicy["operation"] != null)
+          || requestPolicy.Properties().Any(property => !fields.Contains(property.Name))
           || requestPolicy["evidence_sha256"]?.Type != JTokenType.String
           || !System.Text.RegularExpressions.Regex.IsMatch((string)requestPolicy["evidence_sha256"], "^[0-9a-f]{64}$")
           || (requestPolicy["verified_at"]?.Type != JTokenType.String && requestPolicy["verified_at"]?.Type != JTokenType.Date)) { return result; }
         if ((int)requestPolicy["version"] == 3) {
-          var fields = new[] { "version", "operation", "streaming_thinking_display", "output_requirements", "terminal_rejections", "evidence_sha256", "verified_at" };
           if (operation != "anthropic-messages" || !context.Variables.ContainsKey("selectedBudgetCountContract")
             || requestPolicy["streaming_thinking_display"]?.Type != JTokenType.String
             || (string)requestPolicy["streaming_thinking_display"] != "summarized"
-            || requestPolicy.Properties().Any(property => !fields.Contains(property.Name))
             || (requestPolicy["output_requirements"] != null && (!(requestPolicy["output_requirements"] is JObject)
               || ((JObject)requestPolicy["output_requirements"]).Count != 0))) { return result; }
         } else if (requestPolicy["streaming_thinking_display"] != null) { return result; }
