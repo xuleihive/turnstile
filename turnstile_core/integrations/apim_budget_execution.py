@@ -614,13 +614,19 @@ PLAN = """@{
         : (long)requested;
       long minimumOutput = 0L;
       foreach (var control in controls.Values<string>()) {
-        if (requestPolicy == null) { result["error"] = "budget_output_limit_unavailable"; return result; }
-        var requirements = requestPolicy["output_requirements"] as JObject;
-        var requirement = requirements?[control] as JObject;
-        if ((passthrough && algorithm != "request_total_ceiling_v1") || operation != "responses" || requirement == null) {
+        if ((passthrough && algorithm != "request_total_ceiling_v1") || operation != "responses") {
           result["error"] = "budget_output_limit_unavailable"; return result;
         }
-        if (requirement.Properties().Any(property => property.Name != "minimum_output_tokens")
+        if (requestPolicy == null) { continue; }
+        var requirementsToken = requestPolicy["output_requirements"];
+        if (requirementsToken == null) { continue; }
+        var requirements = requirementsToken as JObject;
+        if (requirements == null) { result["error"] = "budget_configuration_invalid"; return result; }
+        var requirementToken = requirements[control];
+        if (requirementToken == null) { continue; }
+        var requirement = requirementToken as JObject;
+        if (requirement == null
+          || requirement.Properties().Any(property => property.Name != "minimum_output_tokens")
           || requirement["minimum_output_tokens"]?.Type != JTokenType.Integer
           || (long)requirement["minimum_output_tokens"] <= 0) {
           result["error"] = "budget_configuration_invalid"; return result;

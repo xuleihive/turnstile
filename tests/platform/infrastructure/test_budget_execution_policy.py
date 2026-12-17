@@ -2578,6 +2578,321 @@ def test_responses_output_limit_rejections_remain_strict(
     )
 
 
+_OMIT_POLICY = object()
+
+
+def _compaction_request_policy(
+    output_requirements: Any = _OMIT_POLICY, *, version: int = 2,
+) -> dict[str, Any]:
+    policy: dict[str, Any] = {
+        "version": version,
+        "evidence_sha256": "b" * 64,
+        "verified_at": "2026-09-21T00:00:00Z",
+    }
+    if version >= 2:
+        policy["operation"] = "responses"
+    if output_requirements is not _OMIT_POLICY:
+        policy["output_requirements"] = output_requirements
+    return policy
+
+
+def _responses_compaction_case(
+    mode: str,
+    *,
+    requested: Any = None,
+    request_policy: Any = _OMIT_POLICY,
+    supports_compaction: bool | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    body: dict[str, Any] = {
+        "model": "unit-model",
+        "input": [{"role": "user", "content": "unit"}, {"type": "compaction_trigger"}],
+    }
+    if requested is not None:
+        body["max_output_tokens"] = requested
+    case = planned_case(body, "responses", legacy=mode == "legacy")
+    fence = json.loads(case["variables"]["budgetExecutionFence"])
+    contract = fence["model_contracts"]["unit-model"]
+    contract.update(output_field="max_output_tokens", output_ceiling=16000)
+    if mode == "passthrough":
+        contract.update(
+            algorithm="request_total_ceiling_v1",
+            request_token_ceiling=32000,
+            output_field="none",
+        )
+    if supports_compaction is None:
+        supports_compaction = mode != "legacy"
+    if supports_compaction:
+        contract["supported_features"].append("compaction")
+    if request_policy is not _OMIT_POLICY:
+        contract["request_policy"] = request_policy
+    case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+    return body, case
+
+
+def _forward_plan_body(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    case: dict[str, Any],
+    plan: dict[str, Any],
+) -> dict[str, Any]:
+    forward = next(
+        node.text
+        for node in compiler._admission().iter("set-body")
+        if 'body[(string)plan["output_field"]]' in (node.text or "")
+    )
+    assert forward is not None
+    raw = run_cases(
+        compiled_expressions,
+        tmp_path,
+        [
+            {
+                "expression": expression_id(forward),
+                "body": case["body"],
+                "operation": case["operation"],
+                "variables": {"executionPlan": plan},
+            }
+        ],
+    )[0]
+    assert isinstance(raw, str)
+    forwarded = json.loads(raw)
+    assert isinstance(forwarded, dict)
+    return forwarded
+
+
+@pytest.mark.parametrize(
+    "mode,policy_state,requested",
+    [
+        ("legacy", "omitted", None),
+        ("legacy", "missing_requirements", None),
+        ("legacy", "empty_requirements", None),
+        ("legacy", "other_control_only", None),
+        ("verified", "omitted", None),
+        ("verified", "empty_requirements", None),
+        ("passthrough", "omitted", None),
+        ("passthrough", "omitted", 6000),
+    ],
+)
+def test_responses_compaction_trigger_allows_missing_output_requirement(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    mode: str,
+    policy_state: str,
+    requested: int | None,
+) -> None:
+    policy_map: dict[str, Any] = {
+        "omitted": _OMIT_POLICY,
+        "missing_requirements": _compaction_request_policy(),
+        "empty_requirements": _compaction_request_policy({}),
+        "other_control_only": _compaction_request_policy(
+            {"other_control": {"minimum_output_tokens": 1000}}, version=1,
+        ),
+    }
+    body, case = _responses_compaction_case(
+        mode, requested=requested, request_policy=policy_map[policy_state],
+    )
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == ""
+    assert plan["request_controls"] == ["compaction_trigger"]
+    assert plan["required_features"] == ["compaction"]
+    forwarded = _forward_plan_body(compiled_expressions, tmp_path, case, plan)
+    if mode == "legacy":
+        assert plan["count_assurance"] == "estimate"
+        assert plan["output_field"] == ""
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == 4096
+        assert plan["receipts"][0]["reserved_tokens"] == len(case["body"].encode()) + 4096
+        assert forwarded == body
+        assert "max_output_tokens" not in forwarded
+    elif mode == "verified":
+        assert plan["count_assurance"] == "verified_upper_bound"
+        assert plan["output_field"] == "max_output_tokens"
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == 16000
+        assert plan["receipts"][0]["reserved_tokens"] == 10000 + 16000
+        assert forwarded == {**body, "max_output_tokens": 16000}
+    else:
+        assert plan["count_assurance"] == "verified_upper_bound"
+        assert plan["output_field"] == ""
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == 0
+        assert plan["receipts"][0]["reserved_tokens"] == 32000
+        assert forwarded == body
+        assert forwarded.get("max_output_tokens") == requested
+
+
+@pytest.mark.parametrize(
+    "mode,minimum,requested,expected_error",
+    [
+        ("legacy", 8000, None, ""),
+        ("legacy", 8000, 6000, "budget_output_limit_invalid"),
+        ("legacy", 8000, 10000, ""),
+        ("verified", 8000, None, ""),
+        ("verified", 8000, 6000, "budget_output_limit_invalid"),
+        ("verified", 20000, None, "budget_output_limit_invalid"),
+        ("passthrough", 8000, None, ""),
+        ("passthrough", 8000, 6000, "budget_output_limit_invalid"),
+        ("passthrough", 8000, 8000, ""),
+    ],
+)
+def test_responses_compaction_trigger_enforces_configured_output_requirement(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    mode: str,
+    minimum: int,
+    requested: int | None,
+    expected_error: str,
+) -> None:
+    policy = _compaction_request_policy(
+        {"compaction_trigger": {"minimum_output_tokens": minimum}},
+    )
+    body, case = _responses_compaction_case(mode, requested=requested, request_policy=policy)
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == expected_error
+    if expected_error:
+        return
+    forwarded = _forward_plan_body(compiled_expressions, tmp_path, case, plan)
+    if mode == "legacy":
+        expected_output = requested if requested is not None else minimum
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == expected_output
+        assert plan["receipts"][0]["reserved_tokens"] == (
+            len(case["body"].encode()) + expected_output
+        )
+        if requested is None:
+            assert plan["output_field"] == ""
+            assert forwarded == body
+            assert "max_output_tokens" not in forwarded
+        else:
+            assert plan["output_field"] == "max_output_tokens"
+            assert forwarded == {**body, "max_output_tokens": requested}
+    elif mode == "verified":
+        assert plan["output_field"] == "max_output_tokens"
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == 16000
+        assert plan["receipts"][0]["reserved_tokens"] == 10000 + 16000
+        assert forwarded == {**body, "max_output_tokens": 16000}
+    else:
+        assert plan["output_field"] == ""
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == 0
+        assert plan["receipts"][0]["reserved_tokens"] == 32000
+        assert forwarded == body
+        assert forwarded.get("max_output_tokens") == requested
+
+
+@pytest.mark.parametrize("mode", ["verified", "passthrough"])
+def test_responses_compaction_trigger_still_requires_verified_capability(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, mode: str,
+) -> None:
+    _, case = _responses_compaction_case(mode, supports_compaction=False)
+    assert run_cases(compiled_expressions, tmp_path, [case])[0]["error"] == (
+        "budget_count_bound_unavailable"
+    )
+
+
+@pytest.mark.parametrize(
+    "request_policy",
+    [
+        None,
+        [],
+        "invalid",
+        _compaction_request_policy(None),
+        _compaction_request_policy([]),
+        _compaction_request_policy("invalid"),
+        _compaction_request_policy(123),
+        _compaction_request_policy(True),
+        _compaction_request_policy({"compaction_trigger": None}),
+        _compaction_request_policy({"compaction_trigger": 8000}),
+        _compaction_request_policy({"compaction_trigger": []}),
+        _compaction_request_policy({"compaction_trigger": "invalid"}),
+        _compaction_request_policy({"compaction_trigger": {}}),
+        _compaction_request_policy({"compaction_trigger": {"minimum_output_tokens": 0}}),
+        _compaction_request_policy({"compaction_trigger": {"minimum_output_tokens": -1}}),
+        _compaction_request_policy({"compaction_trigger": {"minimum_output_tokens": "8000"}}),
+        _compaction_request_policy({"compaction_trigger": {"minimum_output_tokens": True}}),
+        _compaction_request_policy({"compaction_trigger": {"minimum_output_tokens": 8000.5}}),
+        _compaction_request_policy(
+            {"compaction_trigger": {"minimum_output_tokens": 8000, "extra": 1}},
+        ),
+    ],
+)
+def test_responses_compaction_trigger_rejects_invalid_output_requirements(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, request_policy: Any,
+) -> None:
+    _, case = _responses_compaction_case("legacy", request_policy=request_policy)
+    assert run_cases(compiled_expressions, tmp_path, [case])[0]["error"] == (
+        "budget_configuration_invalid"
+    )
+
+
+@pytest.mark.parametrize(
+    "operation,body,injected_controls,expected_error",
+    [
+        (
+            "responses-compact",
+            {"model": "unit-model", "input": [{"type": "compaction_trigger"}]},
+            None,
+            "budget_request_invalid",
+        ),
+        (
+            "responses",
+            {
+                "model": "unit-model",
+                "input": [{"type": "compaction_trigger"}, {"type": "compaction_trigger"}],
+            },
+            None,
+            "budget_request_invalid",
+        ),
+        (
+            "responses",
+            {"model": "unit-model", "input": [{"type": "compaction_trigger", "extra": True}]},
+            None,
+            "budget_request_invalid",
+        ),
+        (
+            "responses",
+            {"model": "unit-model", "input": "unit"},
+            ["unknown_control"],
+            "budget_request_analysis_failed",
+        ),
+        (
+            "chat-completions",
+            {"model": "unit-model", "messages": [{"role": "user", "content": "unit"}]},
+            ["compaction_trigger"],
+            "budget_output_limit_unavailable",
+        ),
+        (
+            "responses-compact",
+            {"model": "unit-model", "input": "unit"},
+            ["compaction_trigger"],
+            "budget_output_limit_unavailable",
+        ),
+    ],
+)
+def test_responses_compaction_trigger_protocol_and_control_rejections_remain_strict(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    operation: str,
+    body: dict[str, Any],
+    injected_controls: list[str] | None,
+    expected_error: str,
+) -> None:
+    case = planned_case(body, operation, legacy=True)
+    fence = json.loads(case["variables"]["budgetExecutionFence"])
+    contract = fence["model_contracts"]["unit-model"]
+    contract["output_field"] = (
+        "none" if operation == "responses-compact"
+        else "max_output_tokens" if operation == "responses"
+        else "max_tokens"
+    )
+    case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+    if injected_controls is not None:
+        case["steps"] = []
+        case["variables"]["executionRequestAnalysis"] = {
+            "error": "",
+            "version": 1,
+            "complete": True,
+            "remote_content": False,
+            "required_features": ["compaction"],
+            "request_controls": injected_controls,
+        }
+    assert run_cases(compiled_expressions, tmp_path, [case])[0]["error"] == expected_error
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("unknown", [False, True])
 def test_plan_uses_shared_analysis_and_keeps_complete_byte_estimate(
