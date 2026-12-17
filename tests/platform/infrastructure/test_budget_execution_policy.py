@@ -2400,6 +2400,25 @@ def test_unknown_structure_is_incomplete_not_plain_text(
     assert result["error"] == "" and result["complete"] is False
 
 
+def test_request_analysis_distinguishes_malformed_json_from_unknown_operation(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+) -> None:
+    expression = expression_id(compiler.REQUEST_ANALYSIS)
+    results = run_cases(
+        compiled_expressions,
+        tmp_path,
+        [
+            {"expression": expression, "operation": "responses", "body": "{", "variables": {}},
+            {"expression": expression, "operation": "unknown", "body": "{}", "variables": {}},
+        ],
+    )
+    assert results == [
+        {"error": "budget_request_invalid"},
+        {"error": "budget_request_analysis_failed"},
+    ]
+
+
 @pytest.mark.parametrize(
     "body",
     [

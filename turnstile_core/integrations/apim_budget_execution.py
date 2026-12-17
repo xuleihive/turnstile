@@ -41,15 +41,16 @@ def _rejection_rule_condition(value: str, version: str) -> str:
           && new[] {{ "error_type", "error_code" }}.Any(ruleField => (string){value}[ruleField]["state"] == "value")))"""
 
 REQUEST_ANALYSIS = """@{
-    var result = new JObject(new JProperty("error", "budget_request_analysis_failed"));
+    var analysisFailed = "budget_request_analysis_failed";
+    var result = new JObject(new JProperty("error", "budget_request_invalid"));
     try {
       JToken parsed;
       var requestText = context.Request.Body.As<string>(preserveContent: true);
       try {
         parsed = JsonConvert.DeserializeObject<JToken>(requestText);
-      } catch { result["error"] = "budget_request_invalid"; return result; }
+      } catch { return result; }
       var body = parsed as JObject;
-      if (body == null) { result["error"] = "budget_request_invalid"; return result; }
+      if (body == null) { return result; }
       var operation = context.Operation.Id;
       var anthropic = operation == "anthropic-messages";
       var chat = operation == "chat-completions";
@@ -59,39 +60,39 @@ REQUEST_ANALYSIS = """@{
         var questions = body["questions"] as JObject;
         if (body.Property("state") == null || questions == null || questions.Count == 0
           || body.Properties().Any(property => !new[] { "model", "state", "questions" }.Contains(property.Name))) {
-          result["error"] = "budget_request_invalid"; return result;
+          return result;
         }
         foreach (var entry in questions.Properties()) {
           var question = entry.Value as JObject;
           if (question == null || question["type"]?.Type != JTokenType.String
             || question["instructions"]?.Type != JTokenType.String || string.IsNullOrEmpty((string)question["instructions"])
             || question.Properties().Any(property => !new[] { "type", "instructions", "criteria" }.Contains(property.Name))) {
-            result["error"] = "budget_request_invalid"; return result;
+            return result;
           }
           var kind = (string)question["type"];
           var criteria = question["criteria"];
           if (kind == "noul") {
             if (criteria != null && (!(criteria is JObject) || ((JObject)criteria).Properties().Any(property =>
               !new[] { "true", "false" }.Contains(property.Name) || property.Value.Type != JTokenType.String))) {
-              result["error"] = "budget_request_invalid"; return result;
+              return result;
             }
           } else if (kind == "choice") {
             if (!(criteria is JObject) || ((JObject)criteria).Count < 2 || ((JObject)criteria).Properties().Any(property =>
               property.Value.Type != JTokenType.String || string.IsNullOrEmpty((string)property.Value))) {
-              result["error"] = "budget_request_invalid"; return result;
+              return result;
             }
           } else if (kind == "score") {
             if (!(criteria is JArray) || ((JArray)criteria).Count < 2 || ((JArray)criteria).Any(value =>
               value.Type != JTokenType.String || string.IsNullOrEmpty((string)value))) {
-              result["error"] = "budget_request_invalid"; return result;
+              return result;
             }
-          } else { result["error"] = "budget_request_invalid"; return result; }
+          } else { return result; }
         }
         return new JObject(new JProperty("error", ""), new JProperty("version", 1),
           new JProperty("complete", true), new JProperty("remote_content", false),
           new JProperty("required_features", new JArray()), new JProperty("request_controls", new JArray()));
       }
-      if (!anthropic && !chat && !responses && !images) { return result; }
+      if (!anthropic && !chat && !responses && !images) { result["error"] = analysisFailed; return result; }
       var features = new HashSet<string>();
       var controls = new HashSet<string>();
       var mediaSources = new HashSet<string>();
@@ -115,26 +116,26 @@ REQUEST_ANALYSIS = """@{
       var pending = new Queue<KeyValuePair<string, JToken>>();
       if (!images && body["stream"] != null && body["stream"].Type != JTokenType.Null
         && body["stream"].Type != JTokenType.Boolean) {
-        result["error"] = "budget_request_invalid"; return result;
+        return result;
       }
       if (responses) {
         if (body["previous_response_id"] != null && body["previous_response_id"].Type != JTokenType.Null) {
-          if (body["previous_response_id"].Type != JTokenType.String) { result["error"] = "budget_request_invalid"; return result; }
+          if (body["previous_response_id"].Type != JTokenType.String) { return result; }
           features.Add("conversation_state");
         }
         if (body["conversation"] != null && body["conversation"].Type != JTokenType.Null) {
           if (body["conversation"].Type != JTokenType.String && !(body["conversation"] is JObject)) {
-            result["error"] = "budget_request_invalid"; return result;
+            return result;
           }
           features.Add("conversation_state"); remote = true;
         }
         if (body["prompt"] != null && body["prompt"].Type != JTokenType.Null) {
           var prompt = body["prompt"] as JObject;
-          if (prompt == null || prompt["id"]?.Type != JTokenType.String) { result["error"] = "budget_request_invalid"; return result; }
+          if (prompt == null || prompt["id"]?.Type != JTokenType.String) { return result; }
           features.Add("conversation_state"); remote = true;
           if (prompt["variables"] != null && prompt["variables"].Type != JTokenType.Null) {
             var variables = prompt["variables"] as JObject;
-            if (variables == null) { result["error"] = "budget_request_invalid"; return result; }
+            if (variables == null) { return result; }
             foreach (var variable in variables.Properties()) {
               if (variable.Value.Type != JTokenType.String && variable.Value.Type != JTokenType.Date) {
                 pending.Enqueue(new KeyValuePair<string, JToken>("response-block", variable.Value));
@@ -143,7 +144,7 @@ REQUEST_ANALYSIS = """@{
           }
         }
         if (operation == "responses" && body["background"] != null && body["background"].Type != JTokenType.Null) {
-          if (body["background"].Type != JTokenType.Boolean) { result["error"] = "budget_request_invalid"; return result; }
+          if (body["background"].Type != JTokenType.Boolean) { return result; }
           if ((bool)body["background"]) { features.Add("background"); }
         }
         pending.Enqueue(new KeyValuePair<string, JToken>("response-input", body["input"]));
@@ -153,7 +154,7 @@ REQUEST_ANALYSIS = """@{
         pending.Enqueue(new KeyValuePair<string, JToken>(anthropic ? "anthropic-tools" : "chat-tools", body["tools"]));
         if (anthropic) { pending.Enqueue(new KeyValuePair<string, JToken>("anthropic-content", body["system"])); }
         if (chat && body["web_search_options"] != null && body["web_search_options"].Type != JTokenType.Null) {
-          if (!(body["web_search_options"] is JObject)) { result["error"] = "budget_request_invalid"; return result; }
+          if (!(body["web_search_options"] is JObject)) { return result; }
           features.Add("server_tools");
         }
       }
@@ -163,7 +164,7 @@ REQUEST_ANALYSIS = """@{
         var kind = entry.Key;
         if (kind == "required-text") {
           if (node == null || (node.Type != JTokenType.String && node.Type != JTokenType.Date)) {
-            result["error"] = "budget_request_invalid"; result["error_path"] = kind; return result;
+            result["error_path"] = kind; return result;
           }
           continue;
         }
@@ -178,7 +179,7 @@ REQUEST_ANALYSIS = """@{
             && (textNode || (kind == "chat-content" && node.Type == JTokenType.Null))) { continue; }
           if (kind.EndsWith("-tools", StringComparison.Ordinal) && node.Type == JTokenType.Null) { continue; }
           var items = node as JArray;
-          if (items == null) { result["error"] = "budget_request_invalid"; return result; }
+          if (items == null) { return result; }
           var childKind = kind == "anthropic-messages" ? "anthropic-message"
             : kind == "chat-messages" ? "chat-message" : kind == "response-input" ? "response-item"
             : kind == "chat-calls" ? "chat-call" : kind.Replace("-content", "-block").Replace("-tools", "-tool");
@@ -186,7 +187,7 @@ REQUEST_ANALYSIS = """@{
           continue;
         }
         var value = node as JObject;
-        if (value == null) { result["error"] = "budget_request_invalid"; return result; }
+        if (value == null) { return result; }
         if (kind == "anthropic-message" || kind == "chat-message") {
           pending.Enqueue(new KeyValuePair<string, JToken>(kind == "anthropic-message" ? "anthropic-content" : "chat-content", value["content"]));
           if (kind == "chat-message") {
@@ -202,7 +203,7 @@ REQUEST_ANALYSIS = """@{
         }
         var typeValue = value["type"];
         if (typeValue != null && typeValue.Type != JTokenType.Null
-          && typeValue.Type != JTokenType.String && typeValue.Type != JTokenType.Date) { result["error"] = "budget_request_invalid"; return result; }
+          && typeValue.Type != JTokenType.String && typeValue.Type != JTokenType.Date) { return result; }
         var type = typeValue != null && typeValue.Type != JTokenType.Null ? (string)typeValue : "";
         if (kind.EndsWith("-tool", StringComparison.Ordinal)) {
           if (kind == "anthropic-tool" && (type == "" || type == "custom")) { continue; }
@@ -216,13 +217,13 @@ REQUEST_ANALYSIS = """@{
           }
           if ((kind == "chat-tool" || kind == "response-tool") && (type == "function" || type == "custom")) { continue; }
           if (kind == "response-tool" && type == "namespace") {
-            if (!(value["tools"] is JArray)) { result["error"] = "budget_request_invalid"; return result; }
+            if (!(value["tools"] is JArray)) { return result; }
             pending.Enqueue(new KeyValuePair<string, JToken>("response-tools", value["tools"])); continue;
           }
           if (kind == "response-tool" && new[] { "computer", "computer_use_preview", "local_shell", "apply_patch" }.Contains(type)) { continue; }
           if (kind == "response-tool" && type == "tool_search") {
             var execution = value["execution"];
-            if (execution != null && execution.Type != JTokenType.String) { result["error"] = "budget_request_invalid"; return result; }
+            if (execution != null && execution.Type != JTokenType.String) { return result; }
             if ((string)execution == "client") { continue; }
             if ((string)execution == "server") { features.Add("server_tools"); continue; }
             complete = false; continue;
@@ -230,7 +231,7 @@ REQUEST_ANALYSIS = """@{
           if (kind == "response-tool" && type == "shell") {
             var environment = value["environment"] as JObject;
             if (environment == null) { complete = false; continue; }
-            if (environment["type"]?.Type != JTokenType.String) { result["error"] = "budget_request_invalid"; return result; }
+            if (environment["type"]?.Type != JTokenType.String) { return result; }
             if ((string)environment["type"] == "local") { continue; }
             if (new[] { "container_auto", "container_reference" }.Contains((string)environment["type"])) {
               features.Add("server_tools"); continue;
@@ -250,7 +251,7 @@ REQUEST_ANALYSIS = """@{
         if (kind == "response-item") {
           if (type == "compaction_trigger") {
             if (operation != "responses" || value.Properties().Any(property => property.Name != "type")
-              || !controls.Add(type)) { result["error"] = "budget_request_invalid"; return result; }
+              || !controls.Add(type)) { return result; }
             features.Add("compaction"); continue;
           }
           if (type == "message" || (type == "" && value["role"]?.Type == JTokenType.String)) {
@@ -261,7 +262,7 @@ REQUEST_ANALYSIS = """@{
           if (type == "additional_tools") { pending.Enqueue(new KeyValuePair<string, JToken>("response-tools", value["tools"])); continue; }
           if (type == "tool_search_call" || type == "tool_search_output") {
             var execution = value["execution"];
-            if (execution != null && execution.Type != JTokenType.String) { result["error"] = "budget_request_invalid"; return result; }
+            if (execution != null && execution.Type != JTokenType.String) { return result; }
             if ((string)execution == "server") { features.Add("server_tools"); }
             else if ((string)execution != "client") { complete = false; }
             if (type == "tool_search_output") { pending.Enqueue(new KeyValuePair<string, JToken>("response-tools", value["tools"])); }
@@ -270,7 +271,7 @@ REQUEST_ANALYSIS = """@{
           if (type == "shell_call") {
             var environment = value["environment"] as JObject;
             if (environment == null) { complete = false; continue; }
-            if (environment["type"]?.Type != JTokenType.String) { result["error"] = "budget_request_invalid"; return result; }
+            if (environment["type"]?.Type != JTokenType.String) { return result; }
             if ((string)environment["type"] == "local") { continue; }
             if ((string)environment["type"] == "container_reference") { features.Add("server_tools"); continue; }
             complete = false; continue;
@@ -281,7 +282,7 @@ REQUEST_ANALYSIS = """@{
           if (type == "reasoning" || type == "compaction" || type == "context_compaction") {
             var encrypted = value["encrypted_content"];
             if (encrypted != null && encrypted.Type != JTokenType.Null && encrypted.Type != JTokenType.String) {
-              result["error"] = "budget_request_invalid"; return result;
+              return result;
             }
             if (type != "reasoning" || (encrypted != null && encrypted.Type != JTokenType.Null)) { features.Add("opaque_state"); }
             continue;
@@ -304,14 +305,14 @@ REQUEST_ANALYSIS = """@{
           if (type == "redacted_thinking" || type == "compaction") { features.Add("opaque_state"); continue; }
           if (type == "server_tool_use") { features.Add("server_tools"); continue; }
           if (type == "image" || type == "document") {
-            if (!(value["source"] is JObject)) { result["error"] = "budget_request_invalid"; return result; }
+            if (!(value["source"] is JObject)) { return result; }
             features.Add("multimodal_input"); pending.Enqueue(new KeyValuePair<string, JToken>("anthropic-source", value["source"])); continue;
           }
           complete = false; continue;
         }
         if (kind == "anthropic-source") {
           if (type == "url") {
-            if (value["url"]?.Type != JTokenType.String) { result["error"] = "budget_request_invalid"; return result; }
+            if (value["url"]?.Type != JTokenType.String) { return result; }
             remote = true;
             remoteMediaCount = checked(remoteMediaCount + 1L);
             remoteMediaBytes = checked(remoteMediaBytes + Encoding.UTF8.GetByteCount((string)value["url"]));
@@ -343,7 +344,7 @@ REQUEST_ANALYSIS = """@{
           if (type == "image_url") {
             features.Add("multimodal_input");
             var image = value["image_url"] as JObject;
-            if (image == null || image["url"]?.Type != JTokenType.String) { result["error"] = "budget_request_invalid"; return result; }
+            if (image == null || image["url"]?.Type != JTokenType.String) { return result; }
             var imageUrl = (string)image["url"];
             if (imageUrl.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) {
               inlineMediaCount = checked(inlineMediaCount + 1L);
@@ -359,7 +360,7 @@ REQUEST_ANALYSIS = """@{
           }
           if (type == "input_audio") {
             var audio = value["input_audio"] as JObject;
-            if (audio == null) { result["error"] = "budget_request_invalid"; return result; }
+            if (audio == null) { return result; }
             if (audio["data"]?.Type == JTokenType.String) {
               inlineMediaCount = checked(inlineMediaCount + 1L);
               inlineMediaBytes = checked(inlineMediaBytes + Encoding.UTF8.GetByteCount((string)audio["data"]));
@@ -371,7 +372,7 @@ REQUEST_ANALYSIS = """@{
           if (type == "file") {
             features.Add("multimodal_input");
             var file = value["file"] as JObject;
-            if (file == null) { result["error"] = "budget_request_invalid"; return result; }
+            if (file == null) { return result; }
             if (file["file_id"] != null && file["file_id"].Type != JTokenType.Null) {
               remote = true;
               remoteMediaCount = checked(remoteMediaCount + 1L);
@@ -381,7 +382,7 @@ REQUEST_ANALYSIS = """@{
               mediaSources.Add("file_id");
             }
             if (file["file_data"] != null && file["file_data"].Type != JTokenType.Null) {
-              if (file["file_data"].Type != JTokenType.String) { result["error"] = "budget_request_invalid"; return result; }
+              if (file["file_data"].Type != JTokenType.String) { return result; }
               var fileData = (string)file["file_data"];
               inlineMediaCount = checked(inlineMediaCount + 1L);
               inlineMediaBytes = checked(inlineMediaBytes + Encoding.UTF8.GetByteCount(fileData));
@@ -409,7 +410,7 @@ REQUEST_ANALYSIS = """@{
             foreach (var field in new[] { "image_url", "file_url", "file_id" }) {
               var reference = value[field];
               if (reference == null || reference.Type == JTokenType.Null) { continue; }
-              if (reference.Type != JTokenType.String) { result["error"] = "budget_request_invalid"; return result; }
+              if (reference.Type != JTokenType.String) { return result; }
               var refText = (string)reference;
               if (field == "file_id") {
                 remote = true;
@@ -431,7 +432,7 @@ REQUEST_ANALYSIS = """@{
           }
           complete = false; continue;
         }
-        return result;
+        result["error"] = analysisFailed; return result;
       }
       result["error"] = ""; result.Remove("error_path");
       result["version"] = 1; result["complete"] = complete; result["remote_content"] = remote;
@@ -445,7 +446,7 @@ REQUEST_ANALYSIS = """@{
         result["media_sources"] = new JArray(mediaSources.OrderBy(source => source, StringComparer.Ordinal));
       }
       return result;
-    } catch { return result; }
+    } catch { result["error"] = analysisFailed; return result; }
 }"""
 
 PLAN = """@{
