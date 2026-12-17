@@ -2820,6 +2820,126 @@ def test_responses_compaction_trigger_rejects_invalid_output_requirements(
 
 
 @pytest.mark.parametrize(
+    "request_policy,include_trigger,requested,expected_error",
+    [
+        (
+            {
+                **_compaction_request_policy(version=1),
+                "terminal_rejections": [
+                    {
+                        "status_code": 400,
+                        "error_type": "invalid_request_error",
+                        "error_code": "context_length_exceeded",
+                    }
+                ],
+            },
+            True,
+            6000,
+            "",
+        ),
+        (
+            {
+                **_compaction_request_policy({}, version=2),
+                "terminal_rejections": [
+                    {
+                        "status_code": 400,
+                        "error_type": {"state": "value", "value": "invalid_request_error"},
+                        "error_code": {"state": "absent"},
+                        "error_param": {"state": "null"},
+                    }
+                ],
+            },
+            True,
+            6000,
+            "",
+        ),
+        (
+            _compaction_request_policy(
+                {"compaction_trigger": {"minimum_output_tokens": 8000}}, version=1,
+            ),
+            True,
+            6000,
+            "budget_output_limit_invalid",
+        ),
+        (
+            _compaction_request_policy(
+                {"compaction_trigger": {"minimum_output_tokens": 8000}}, version=2,
+            ),
+            True,
+            6000,
+            "budget_output_limit_invalid",
+        ),
+        (
+            {
+                **_compaction_request_policy(version=2),
+                "output_requirement": {"compaction_trigger": {"minimum_output_tokens": 8000}},
+            },
+            True,
+            6000,
+            "budget_configuration_invalid",
+        ),
+        (
+            {
+                **_compaction_request_policy(version=1),
+                "output_requirement": {"compaction_trigger": {"minimum_output_tokens": 8000}},
+            },
+            True,
+            6000,
+            "budget_configuration_invalid",
+        ),
+        (
+            {**_compaction_request_policy(version=2), "unknown": None},
+            True,
+            6000,
+            "budget_configuration_invalid",
+        ),
+        (
+            {
+                **_compaction_request_policy(
+                    {"compaction_trigger": {"minimum_output_tokens": 8000}}, version=2,
+                ),
+                "extra": 1,
+            },
+            True,
+            8000,
+            "budget_configuration_invalid",
+        ),
+        (
+            {
+                **_compaction_request_policy(version=2),
+                "output_requirement": {"compaction_trigger": {"minimum_output_tokens": 8000}},
+            },
+            False,
+            6000,
+            "budget_configuration_invalid",
+        ),
+    ],
+)
+def test_request_policy_outer_fields_reject_unknown_and_keep_v1_v2_compatible(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    request_policy: dict[str, Any],
+    include_trigger: bool,
+    requested: int,
+    expected_error: str,
+) -> None:
+    body, case = _responses_compaction_case(
+        "legacy", requested=requested, request_policy=request_policy,
+    )
+    if not include_trigger:
+        body = {"model": "unit-model", "input": "unit", "max_output_tokens": requested}
+        case["body"] = json.dumps(body)
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == expected_error
+    if not expected_error:
+        assert plan["rejection_policy"]["version"] == request_policy["version"]
+        if request_policy["version"] >= 2:
+            assert plan["rejection_policy"]["operation"] == "responses"
+        forwarded = _forward_plan_body(compiled_expressions, tmp_path, case, plan)
+        assert forwarded == {**body, "max_output_tokens": requested}
+
+
+@pytest.mark.parametrize(
     "operation,body,injected_controls,expected_error",
     [
         (
