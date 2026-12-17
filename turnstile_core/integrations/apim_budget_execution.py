@@ -504,17 +504,17 @@ PLAN = """@{
       var requestPolicy = contract?["request_policy"] as JObject;
       if (contract?["request_policy"] != null && requestPolicy == null) { return result; }
       if (requestPolicy != null) {
+        var fields = new[] { "version", "operation", "streaming_thinking_display", "output_requirements", "terminal_rejections", "evidence_sha256", "verified_at" };
         if (requestPolicy["version"]?.Type != JTokenType.Integer || !new[] { 1, 2, 3 }.Contains((int)requestPolicy["version"])
           || ((int)requestPolicy["version"] >= 2 ? (string)requestPolicy["operation"] != operation : requestPolicy["operation"] != null)
+          || requestPolicy.Properties().Any(property => !fields.Contains(property.Name))
           || requestPolicy["evidence_sha256"]?.Type != JTokenType.String
           || !System.Text.RegularExpressions.Regex.IsMatch((string)requestPolicy["evidence_sha256"], "^[0-9a-f]{64}$")
           || (requestPolicy["verified_at"]?.Type != JTokenType.String && requestPolicy["verified_at"]?.Type != JTokenType.Date)) { return result; }
         if ((int)requestPolicy["version"] == 3) {
-          var fields = new[] { "version", "operation", "streaming_thinking_display", "output_requirements", "terminal_rejections", "evidence_sha256", "verified_at" };
           if (operation != "anthropic-messages" || !context.Variables.ContainsKey("selectedBudgetCountContract")
             || requestPolicy["streaming_thinking_display"]?.Type != JTokenType.String
             || (string)requestPolicy["streaming_thinking_display"] != "summarized"
-            || requestPolicy.Properties().Any(property => !fields.Contains(property.Name))
             || (requestPolicy["output_requirements"] != null && (!(requestPolicy["output_requirements"] is JObject)
               || ((JObject)requestPolicy["output_requirements"]).Count != 0))) { return result; }
         } else if (requestPolicy["streaming_thinking_display"] != null) { return result; }
@@ -544,9 +544,13 @@ PLAN = """@{
         || (long)contract["output_ceiling"] <= 0)) {
         result["error"] = "budget_count_bound_unavailable"; return result;
       }
-      if (passthrough && !legacyEstimate && (contract["request_token_ceiling"]?.Type != JTokenType.Integer
-        || (long)contract["request_token_ceiling"] <= 0 || (string)contract["output_field"] != "none")) {
-        result["error"] = "budget_count_bound_unavailable"; return result;
+      long requestTokenCeiling = 0L;
+      if (passthrough && !legacyEstimate) {
+        if (contract["request_token_ceiling"]?.Type != JTokenType.Integer
+          || (long)contract["request_token_ceiling"] <= 0 || (string)contract["output_field"] != "none") {
+          result["error"] = "budget_count_bound_unavailable"; return result;
+        }
+        requestTokenCeiling = (long)contract["request_token_ceiling"];
       }
       var model = Guid.Parse((string)modelContract["model_id"]).ToString();
       var operations = contract["operations"] as JArray ?? new JArray("chat-completions", "responses", "anthropic-messages");
@@ -631,13 +635,19 @@ PLAN = """@{
         : (long)requested;
       long minimumOutput = 0L;
       foreach (var control in controls.Values<string>()) {
-        if (requestPolicy == null) { result["error"] = "budget_output_limit_unavailable"; return result; }
-        var requirements = requestPolicy["output_requirements"] as JObject;
-        var requirement = requirements?[control] as JObject;
-        if ((passthrough && algorithm != "request_total_ceiling_v1") || operation != "responses" || requirement == null) {
+        if ((passthrough && algorithm != "request_total_ceiling_v1") || operation != "responses") {
           result["error"] = "budget_output_limit_unavailable"; return result;
         }
-        if (requirement.Properties().Any(property => property.Name != "minimum_output_tokens")
+        if (requestPolicy == null) { continue; }
+        var requirementsToken = requestPolicy["output_requirements"];
+        if (requirementsToken == null) { continue; }
+        var requirements = requirementsToken as JObject;
+        if (requirements == null) { result["error"] = "budget_configuration_invalid"; return result; }
+        var requirementToken = requirements[control];
+        if (requirementToken == null) { continue; }
+        var requirement = requirementToken as JObject;
+        if (requirement == null
+          || requirement.Properties().Any(property => property.Name != "minimum_output_tokens")
           || requirement["minimum_output_tokens"]?.Type != JTokenType.Integer
           || (long)requirement["minimum_output_tokens"] <= 0) {
           result["error"] = "budget_configuration_invalid"; return result;
@@ -692,7 +702,7 @@ PLAN = """@{
           inputReserveTokens = contextWindow;
         }
       } else if (passthrough) {
-        inputReserveTokens = checked((long)contract["request_token_ceiling"] * samples);
+        inputReserveTokens = checked(requestTokenCeiling * samples);
       } else if (mediaItemCount > 0 && contract["multimodal_item_ceiling"]?.Type == JTokenType.Integer
         && requiredFeatures.All(feature => feature == "multimodal_input")) {
         inputReserveTokens = Math.Min((long)contract["input_ceiling"], checked(nonMediaBodyBytes + mediaReserveTokens));
@@ -928,6 +938,10 @@ USD_RESERVATION = """@{
         long output = checked((long)plan["output_limit"] * (long)plan["output_samples"]);
         amount = (input * maxInputRate + output * maxOutputRate) / 100000000000000m;
       } else if ((string)plan["algorithm"] == "request_total_ceiling_v1") {
+        if (plan["request_token_ceiling"]?.Type != JTokenType.Integer
+          || (long)plan["request_token_ceiling"] <= 0) {
+          result["error"] = "budget_count_bound_unavailable"; return result;
+        }
         amount = (long)plan["request_token_ceiling"] * maxAnyRate / 100000000000000m;
       } else { result["error"] = "budget_count_bound_unavailable"; return result; }
       amount = Math.Ceiling(amount * 100000000000000m) / 100000000000000m;

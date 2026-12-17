@@ -4215,6 +4215,1062 @@ def test_responses_output_limit_rejections_remain_strict(
     )
 
 
+_OMIT_POLICY = object()
+
+
+def _compaction_request_policy(
+    output_requirements: Any = _OMIT_POLICY, *, version: int = 2,
+) -> dict[str, Any]:
+    policy: dict[str, Any] = {
+        "version": version,
+        "evidence_sha256": "b" * 64,
+        "verified_at": "2026-09-21T00:00:00Z",
+    }
+    if version >= 2:
+        policy["operation"] = "responses"
+    if output_requirements is not _OMIT_POLICY:
+        policy["output_requirements"] = output_requirements
+    return policy
+
+
+def _responses_compaction_case(
+    mode: str,
+    *,
+    requested: Any = None,
+    request_policy: Any = _OMIT_POLICY,
+    supports_compaction: bool | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    body: dict[str, Any] = {
+        "model": "unit-model",
+        "input": [{"role": "user", "content": "unit"}, {"type": "compaction_trigger"}],
+    }
+    if requested is not None:
+        body["max_output_tokens"] = requested
+    case = planned_case(body, "responses", legacy=mode == "legacy")
+    fence = json.loads(case["variables"]["budgetExecutionFence"])
+    contract = fence["model_contracts"]["unit-model"]
+    contract.update(output_field="max_output_tokens", output_ceiling=16000)
+    if mode == "passthrough":
+        contract.update(
+            algorithm="request_total_ceiling_v1",
+            request_token_ceiling=32000,
+            output_field="none",
+        )
+    if supports_compaction is None:
+        supports_compaction = mode != "legacy"
+    if supports_compaction:
+        contract["supported_features"].append("compaction")
+    if request_policy is not _OMIT_POLICY:
+        contract["request_policy"] = request_policy
+    case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+    return body, case
+
+
+def _forward_plan_body(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    case: dict[str, Any],
+    plan: dict[str, Any],
+) -> dict[str, Any]:
+    forward = next(
+        node.text
+        for node in compiler._admission().iter("set-body")
+        if 'body[(string)plan["output_field"]]' in (node.text or "")
+    )
+    assert forward is not None
+    raw = run_cases(
+        compiled_expressions,
+        tmp_path,
+        [
+            {
+                "expression": expression_id(forward),
+                "body": case["body"],
+                "operation": case["operation"],
+                "variables": {"executionPlan": plan},
+            }
+        ],
+    )[0]
+    assert isinstance(raw, str)
+    forwarded = json.loads(raw)
+    assert isinstance(forwarded, dict)
+    return forwarded
+
+
+@pytest.mark.parametrize(
+    "mode,policy_state,requested",
+    [
+        ("legacy", "omitted", None),
+        ("legacy", "missing_requirements", None),
+        ("legacy", "empty_requirements", None),
+        ("legacy", "other_control_only", None),
+        ("verified", "omitted", None),
+        ("verified", "empty_requirements", None),
+        ("passthrough", "omitted", None),
+        ("passthrough", "omitted", 6000),
+    ],
+)
+def test_responses_compaction_trigger_allows_missing_output_requirement(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    mode: str,
+    policy_state: str,
+    requested: int | None,
+) -> None:
+    policy_map: dict[str, Any] = {
+        "omitted": _OMIT_POLICY,
+        "missing_requirements": _compaction_request_policy(),
+        "empty_requirements": _compaction_request_policy({}),
+        "other_control_only": _compaction_request_policy(
+            {"other_control": {"minimum_output_tokens": 1000}}, version=1,
+        ),
+    }
+    body, case = _responses_compaction_case(
+        mode, requested=requested, request_policy=policy_map[policy_state],
+    )
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == ""
+    assert plan["request_controls"] == ["compaction_trigger"]
+    assert plan["required_features"] == ["compaction"]
+    forwarded = _forward_plan_body(compiled_expressions, tmp_path, case, plan)
+    if mode == "legacy":
+        assert plan["count_assurance"] == "estimate"
+        assert plan["output_field"] == ""
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == 4096
+        assert plan["receipts"][0]["reserved_tokens"] == len(case["body"].encode()) + 4096
+        assert forwarded == body
+        assert "max_output_tokens" not in forwarded
+    elif mode == "verified":
+        assert plan["count_assurance"] == "verified_upper_bound"
+        assert plan["output_field"] == "max_output_tokens"
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == 16000
+        assert plan["receipts"][0]["reserved_tokens"] == 10000 + 16000
+        assert forwarded == {**body, "max_output_tokens": 16000}
+    else:
+        assert plan["count_assurance"] == "verified_upper_bound"
+        assert plan["output_field"] == ""
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == 0
+        assert plan["receipts"][0]["reserved_tokens"] == 32000
+        assert forwarded == body
+        assert forwarded.get("max_output_tokens") == requested
+
+
+@pytest.mark.parametrize(
+    "mode,minimum,requested,expected_error",
+    [
+        ("legacy", 8000, None, ""),
+        ("legacy", 8000, 6000, "budget_output_limit_invalid"),
+        ("legacy", 8000, 10000, ""),
+        ("verified", 8000, None, ""),
+        ("verified", 8000, 6000, "budget_output_limit_invalid"),
+        ("verified", 20000, None, "budget_output_limit_invalid"),
+        ("passthrough", 8000, None, ""),
+        ("passthrough", 8000, 6000, "budget_output_limit_invalid"),
+        ("passthrough", 8000, 8000, ""),
+    ],
+)
+def test_responses_compaction_trigger_enforces_configured_output_requirement(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    mode: str,
+    minimum: int,
+    requested: int | None,
+    expected_error: str,
+) -> None:
+    policy = _compaction_request_policy(
+        {"compaction_trigger": {"minimum_output_tokens": minimum}},
+    )
+    body, case = _responses_compaction_case(mode, requested=requested, request_policy=policy)
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == expected_error
+    if expected_error:
+        return
+    forwarded = _forward_plan_body(compiled_expressions, tmp_path, case, plan)
+    if mode == "legacy":
+        expected_output = requested if requested is not None else minimum
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == expected_output
+        assert plan["receipts"][0]["reserved_tokens"] == (
+            len(case["body"].encode()) + expected_output
+        )
+        if requested is None:
+            assert plan["output_field"] == ""
+            assert forwarded == body
+            assert "max_output_tokens" not in forwarded
+        else:
+            assert plan["output_field"] == "max_output_tokens"
+            assert forwarded == {**body, "max_output_tokens": requested}
+    elif mode == "verified":
+        assert plan["output_field"] == "max_output_tokens"
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == 16000
+        assert plan["receipts"][0]["reserved_tokens"] == 10000 + 16000
+        assert forwarded == {**body, "max_output_tokens": 16000}
+    else:
+        assert plan["output_field"] == ""
+        assert plan["output_limit"] == plan["output_reserve_tokens"] == 0
+        assert plan["receipts"][0]["reserved_tokens"] == 32000
+        assert forwarded == body
+        assert forwarded.get("max_output_tokens") == requested
+
+
+@pytest.mark.parametrize("mode", ["verified", "passthrough"])
+def test_responses_compaction_trigger_still_requires_verified_capability(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, mode: str,
+) -> None:
+    _, case = _responses_compaction_case(mode, supports_compaction=False)
+    assert run_cases(compiled_expressions, tmp_path, [case])[0]["error"] == (
+        "budget_count_bound_unavailable"
+    )
+
+
+@pytest.mark.parametrize(
+    "request_policy",
+    [
+        None,
+        [],
+        "invalid",
+        _compaction_request_policy(None),
+        _compaction_request_policy([]),
+        _compaction_request_policy("invalid"),
+        _compaction_request_policy(123),
+        _compaction_request_policy(True),
+        _compaction_request_policy({"compaction_trigger": None}),
+        _compaction_request_policy({"compaction_trigger": 8000}),
+        _compaction_request_policy({"compaction_trigger": []}),
+        _compaction_request_policy({"compaction_trigger": "invalid"}),
+        _compaction_request_policy({"compaction_trigger": {}}),
+        _compaction_request_policy({"compaction_trigger": {"minimum_output_tokens": 0}}),
+        _compaction_request_policy({"compaction_trigger": {"minimum_output_tokens": -1}}),
+        _compaction_request_policy({"compaction_trigger": {"minimum_output_tokens": "8000"}}),
+        _compaction_request_policy({"compaction_trigger": {"minimum_output_tokens": True}}),
+        _compaction_request_policy({"compaction_trigger": {"minimum_output_tokens": 8000.5}}),
+        _compaction_request_policy(
+            {"compaction_trigger": {"minimum_output_tokens": 8000, "extra": 1}},
+        ),
+    ],
+)
+def test_responses_compaction_trigger_rejects_invalid_output_requirements(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, request_policy: Any,
+) -> None:
+    _, case = _responses_compaction_case("legacy", request_policy=request_policy)
+    assert run_cases(compiled_expressions, tmp_path, [case])[0]["error"] == (
+        "budget_configuration_invalid"
+    )
+
+
+@pytest.mark.parametrize(
+    "request_policy,include_trigger,requested,expected_error",
+    [
+        (
+            {
+                **_compaction_request_policy(version=1),
+                "terminal_rejections": [
+                    {
+                        "status_code": 400,
+                        "error_type": "invalid_request_error",
+                        "error_code": "context_length_exceeded",
+                    }
+                ],
+            },
+            True,
+            6000,
+            "",
+        ),
+        (
+            {
+                **_compaction_request_policy({}, version=2),
+                "terminal_rejections": [
+                    {
+                        "status_code": 400,
+                        "error_type": {"state": "value", "value": "invalid_request_error"},
+                        "error_code": {"state": "absent"},
+                        "error_param": {"state": "null"},
+                    }
+                ],
+            },
+            True,
+            6000,
+            "",
+        ),
+        (
+            _compaction_request_policy(
+                {"compaction_trigger": {"minimum_output_tokens": 8000}}, version=1,
+            ),
+            True,
+            6000,
+            "budget_output_limit_invalid",
+        ),
+        (
+            _compaction_request_policy(
+                {"compaction_trigger": {"minimum_output_tokens": 8000}}, version=2,
+            ),
+            True,
+            6000,
+            "budget_output_limit_invalid",
+        ),
+        (
+            {
+                **_compaction_request_policy(version=2),
+                "output_requirement": {"compaction_trigger": {"minimum_output_tokens": 8000}},
+            },
+            True,
+            6000,
+            "budget_configuration_invalid",
+        ),
+        (
+            {
+                **_compaction_request_policy(version=1),
+                "output_requirement": {"compaction_trigger": {"minimum_output_tokens": 8000}},
+            },
+            True,
+            6000,
+            "budget_configuration_invalid",
+        ),
+        (
+            {**_compaction_request_policy(version=2), "unknown": None},
+            True,
+            6000,
+            "budget_configuration_invalid",
+        ),
+        (
+            {
+                **_compaction_request_policy(
+                    {"compaction_trigger": {"minimum_output_tokens": 8000}}, version=2,
+                ),
+                "extra": 1,
+            },
+            True,
+            8000,
+            "budget_configuration_invalid",
+        ),
+        (
+            {
+                **_compaction_request_policy(version=2),
+                "output_requirement": {"compaction_trigger": {"minimum_output_tokens": 8000}},
+            },
+            False,
+            6000,
+            "budget_configuration_invalid",
+        ),
+    ],
+)
+def test_request_policy_outer_fields_reject_unknown_and_keep_v1_v2_compatible(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    request_policy: dict[str, Any],
+    include_trigger: bool,
+    requested: int,
+    expected_error: str,
+) -> None:
+    body, case = _responses_compaction_case(
+        "legacy", requested=requested, request_policy=request_policy,
+    )
+    if not include_trigger:
+        body = {"model": "unit-model", "input": "unit", "max_output_tokens": requested}
+        case["body"] = json.dumps(body)
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == expected_error
+    if not expected_error:
+        assert plan["rejection_policy"]["version"] == request_policy["version"]
+        if request_policy["version"] >= 2:
+            assert plan["rejection_policy"]["operation"] == "responses"
+        forwarded = _forward_plan_body(compiled_expressions, tmp_path, case, plan)
+        assert forwarded == {**body, "max_output_tokens": requested}
+
+
+@pytest.mark.parametrize(
+    "operation,body,injected_controls,expected_error",
+    [
+        (
+            "responses-compact",
+            {"model": "unit-model", "input": [{"type": "compaction_trigger"}]},
+            None,
+            "budget_request_invalid",
+        ),
+        (
+            "responses",
+            {
+                "model": "unit-model",
+                "input": [{"type": "compaction_trigger"}, {"type": "compaction_trigger"}],
+            },
+            None,
+            "budget_request_invalid",
+        ),
+        (
+            "responses",
+            {"model": "unit-model", "input": [{"type": "compaction_trigger", "extra": True}]},
+            None,
+            "budget_request_invalid",
+        ),
+        (
+            "responses",
+            {"model": "unit-model", "input": "unit"},
+            ["unknown_control"],
+            "budget_request_analysis_failed",
+        ),
+        (
+            "chat-completions",
+            {"model": "unit-model", "messages": [{"role": "user", "content": "unit"}]},
+            ["compaction_trigger"],
+            "budget_output_limit_unavailable",
+        ),
+        (
+            "responses-compact",
+            {"model": "unit-model", "input": "unit"},
+            ["compaction_trigger"],
+            "budget_output_limit_unavailable",
+        ),
+    ],
+)
+def test_responses_compaction_trigger_protocol_and_control_rejections_remain_strict(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    operation: str,
+    body: dict[str, Any],
+    injected_controls: list[str] | None,
+    expected_error: str,
+) -> None:
+    case = planned_case(body, operation, legacy=True)
+    fence = json.loads(case["variables"]["budgetExecutionFence"])
+    contract = fence["model_contracts"]["unit-model"]
+    contract["output_field"] = (
+        "none" if operation == "responses-compact"
+        else "max_output_tokens" if operation == "responses"
+        else "max_tokens"
+    )
+    case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+    if injected_controls is not None:
+        case["steps"] = []
+        case["variables"]["executionRequestAnalysis"] = {
+            "error": "",
+            "version": 1,
+            "complete": True,
+            "remote_content": False,
+            "required_features": ["compaction"],
+            "request_controls": injected_controls,
+        }
+    assert run_cases(compiled_expressions, tmp_path, [case])[0]["error"] == expected_error
+
+
+def _admission_receipt_expression() -> str:
+    node = compiler._admission().find(".//set-variable[@name='executionReceipt']")
+    assert node is not None
+    return node.attrib["value"]
+
+
+def _responses_usd_case(
+    mode: str,
+    *,
+    include_trigger: bool,
+    requested: int | None = None,
+    request_policy: Any = _OMIT_POLICY,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    body, case = _responses_compaction_case(
+        mode, requested=requested, request_policy=request_policy,
+    )
+    if not include_trigger:
+        body = {"model": "unit-model", "input": [{"role": "user", "content": "unit"}]}
+        if requested is not None:
+            body["max_output_tokens"] = requested
+        case["body"] = json.dumps(body)
+    return body, case
+
+
+_UNIT_MODEL_ID = UUID("90000000-0000-4000-8000-000000000003")
+
+
+def _unit_usd_price_projection(
+    *,
+    model_id: UUID = _UNIT_MODEL_ID,
+    price: ModelPrice | None = None,
+    updated_at: datetime = NOW,
+) -> BudgetPriceProjection:
+    resolved = price if price is not None else ModelPrice(
+        input_price_per_million=1,
+        cached_price_per_million=1,
+        cache_write_price_per_million=1,
+        output_price_per_million=10,
+    )
+    return BudgetPriceProjection.create(model_id, resolved, updated_at)
+
+
+def _usd_policy_chain_case(
+    plan_case: dict[str, Any],
+    summary_state: LedgerSummary,
+    price_response: dict[str, Any],
+    *,
+    include_dispatch: bool = False,
+) -> dict[str, Any]:
+    steps: list[dict[str, str]] = [
+        *plan_case["steps"],
+        {"expression": expression_id(compiler.PLAN), "variable": "executionPlan"},
+    ]
+    variables: dict[str, Any] = {
+        **plan_case["variables"],
+        "executionSummaryRead": stored_response(summary_state.model_dump(mode="json")),
+        "executionPriceProjectionRead": price_response,
+    }
+    if include_dispatch:
+        dispatch_node = compiler._admission().find(".//set-variable[@name='executionDispatch']")
+        assert dispatch_node is not None
+        variables["callerRequestId"] = "req-total-ceiling-usd"
+        steps.append(
+            {
+                "expression": expression_id(dispatch_node.attrib["value"]),
+                "variable": "executionDispatch",
+            }
+        )
+    steps.extend(
+        [
+            {
+                "expression": expression_id(_admission_receipt_expression()),
+                "variable": "executionReceipt",
+            },
+            {
+                "expression": expression_id(compiler.USD_PRICE_PROJECTION),
+                "variable": "executionPriceProjection",
+            },
+            {
+                "expression": expression_id(compiler.USD_RESERVATION),
+                "variable": "executionUsdReservation",
+            },
+        ]
+    )
+    return {
+        **plan_case,
+        "expression": expression_id(compiler.RESERVATION),
+        "variables": variables,
+        "steps": steps,
+    }
+
+
+def _application_scope(period_start: Any = None) -> LedgerScope:
+    return LedgerScope.model_validate(
+        {
+            "scope_type": "application",
+            "scope_id": "90000000-0000-4000-8000-000000000004",
+            "period_start": period_start or identity().scope.period_start,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,include_trigger,requested,minimum_output,expected_tokens,expected_usd,expected_forwarded",
+    [
+        ("passthrough", False, None, None, 32000, Decimal("0.32"), None),
+        ("passthrough", False, 6000, None, 32000, Decimal("0.32"), 6000),
+        ("passthrough", True, None, None, 32000, Decimal("0.32"), None),
+        ("passthrough", True, 6000, None, 32000, Decimal("0.32"), 6000),
+        ("passthrough", True, None, 8000, 32000, Decimal("0.32"), None),
+        ("passthrough", True, 8000, 8000, 32000, Decimal("0.32"), 8000),
+        ("legacy", True, None, None, None, None, None),
+        ("verified", True, None, None, 26000, Decimal("0.17"), 16000),
+    ],
+)
+def test_request_total_ceiling_usd_reservation_chain_and_neighbors(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+    mode: str,
+    include_trigger: bool,
+    requested: int | None,
+    minimum_output: int | None,
+    expected_tokens: int | None,
+    expected_usd: Decimal | None,
+    expected_forwarded: int | None,
+) -> None:
+    policy: Any = _OMIT_POLICY
+    if minimum_output is not None:
+        policy = _compaction_request_policy(
+            {"compaction_trigger": {"minimum_output_tokens": minimum_output}},
+        )
+    body, case = _responses_usd_case(
+        mode, include_trigger=include_trigger, requested=requested, request_policy=policy,
+    )
+    tokens = (
+        expected_tokens
+        if expected_tokens is not None
+        else len(case["body"].encode()) + 4096
+    )
+    usd = (
+        expected_usd
+        if expected_usd is not None
+        else Decimal(tokens) * Decimal("10") / Decimal(1_000_000)
+    )
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == ""
+    assert plan["receipts"][0]["reserved_tokens"] == tokens
+
+    forwarded = _forward_plan_body(compiled_expressions, tmp_path, case, plan)
+    assert forwarded.get("max_output_tokens") == expected_forwarded
+    if mode != "verified":
+        assert forwarded == body
+
+    projection = _unit_usd_price_projection().model_dump(mode="json")
+    scope = _application_scope()
+    usd_state = summary(
+        limit=0,
+        scope=scope,
+        budget_mode="usd",
+        usd_limit=Decimal("5"),
+        require_verified_bound=mode != "legacy",
+    )
+    usd_reserved = run_cases(
+        compiled_expressions,
+        tmp_path,
+        [_usd_policy_chain_case(case, usd_state, stored_response(projection))],
+    )[0]
+    if mode == "legacy":
+        assert usd_reserved["error"] == "budget_count_bound_unavailable"
+        assert "attempt" not in usd_reserved
+    else:
+        assert usd_reserved["error"] == ""
+        assert usd_reserved["attempt"]["budget_mode"] == "usd"
+        assert usd_reserved["attempt"]["reserved_tokens"] == tokens
+        assert Decimal(usd_reserved["attempt"]["reserved_usd"]) == usd
+        assert Decimal(usd_reserved["summary"]["active_reserved_usd"]) == usd
+        assert usd_reserved["attempt"]["price_snapshot"] == projection
+        assert usd_reserved["attempt"]["price_etag"] == 'W/"unit"'
+
+    if mode == "passthrough":
+        assert plan["algorithm"] == "request_total_ceiling_v1"
+        assert plan["request_token_ceiling"] == 32000
+        assert plan["output_field"] == "" and plan["output_limit"] == 0
+        assert plan["count_assurance"] == "verified_upper_bound"
+    else:
+        assert "request_token_ceiling" not in plan
+
+    token_state = summary(
+        limit=40000,
+        scope=scope,
+        require_verified_bound=mode != "legacy",
+    )
+    token_case = {
+        **case,
+        "expression": expression_id(compiler.RESERVATION),
+        "variables": {
+            **case["variables"],
+            "executionSummaryRead": stored_response(token_state.model_dump(mode="json")),
+        },
+        "steps": [
+            *case["steps"],
+            {"expression": expression_id(compiler.PLAN), "variable": "executionPlan"},
+            {
+                "expression": expression_id(_admission_receipt_expression()),
+                "variable": "executionReceipt",
+            },
+        ],
+    }
+    token_reserved = run_cases(compiled_expressions, tmp_path, [token_case])[0]
+    assert token_reserved["error"] == ""
+    assert token_reserved["summary"]["active_reserved_tokens"] == tokens
+    assert token_reserved["attempt"]["reserved_tokens"] == tokens
+
+
+def test_request_total_ceiling_usd_reservation_uses_highest_applicable_rate(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+) -> None:
+    from turnstile_core.domain.models import ModelPriceTier
+
+    _, case = _responses_usd_case("passthrough", include_trigger=True)
+    tiered_price = ModelPrice(
+        input_price_per_million=1,
+        cached_price_per_million=1,
+        cache_write_price_per_million=1,
+        output_price_per_million=10,
+        context_tiers=[
+            ModelPriceTier(
+                key="base",
+                min_input_tokens=0,
+                max_input_tokens=127999,
+                input_price_per_million=1,
+                cached_price_per_million=1,
+                cache_write_price_per_million=1,
+                output_price_per_million=10,
+            ),
+            ModelPriceTier(
+                key="long",
+                min_input_tokens=128000,
+                max_input_tokens=None,
+                input_price_per_million=2,
+                cached_price_per_million=1,
+                cache_write_price_per_million=12.5,
+                output_price_per_million=10,
+            ),
+        ],
+    )
+    projection = _unit_usd_price_projection(price=tiered_price).model_dump(mode="json")
+    usd_state = summary(
+        limit=0,
+        scope=_application_scope(),
+        budget_mode="usd",
+        usd_limit=Decimal("5"),
+        require_verified_bound=True,
+    )
+    reserved = run_cases(
+        compiled_expressions,
+        tmp_path,
+        [_usd_policy_chain_case(case, usd_state, stored_response(projection))],
+    )[0]
+    assert reserved["error"] == ""
+    assert Decimal(reserved["attempt"]["reserved_usd"]) == Decimal("0.40")
+    assert Decimal(reserved["summary"]["active_reserved_usd"]) == Decimal("0.40")
+
+
+def test_request_total_ceiling_usd_reservation_rejections_remain_strict(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+) -> None:
+    _, case = _responses_usd_case("passthrough", include_trigger=True)
+    scope = _application_scope()
+    valid_projection = _unit_usd_price_projection().model_dump(mode="json")
+
+    balance_cases = [
+        (
+            summary(limit=0, scope=scope, budget_mode="usd", usd_limit=Decimal("0.31")),
+            "budget_request_bound_exceeds_balance",
+        ),
+        (
+            summary(
+                limit=0,
+                scope=scope,
+                budget_mode="usd",
+                usd_limit=Decimal("0.50"),
+                active_reserved_usd=Decimal("0.30"),
+            ),
+            "budget_temporarily_reserved",
+        ),
+        (
+            summary(
+                limit=0,
+                scope=scope,
+                budget_mode="usd",
+                usd_limit=Decimal("0.50"),
+                confirmed_usd=Decimal("0.50"),
+            ),
+            "budget_exhausted",
+        ),
+    ]
+    balance_results = run_cases(
+        compiled_expressions,
+        tmp_path,
+        [
+            _usd_policy_chain_case(case, state, stored_response(valid_projection))
+            for state, _ in balance_cases
+        ],
+    )
+    for result, (_, expected_error) in zip(balance_results, balance_cases, strict=True):
+        assert result["error"] == expected_error
+
+    usd_state = summary(limit=0, scope=scope, budget_mode="usd", usd_limit=Decimal("5"))
+    missing_price_response = {"__response": True, "status": 404, "headers": {}, "body": "{}"}
+    null_price_doc = BudgetPriceProjection.create(
+        UUID("90000000-0000-4000-8000-000000000003"), None, NOW,
+    ).model_dump(mode="json")
+    negative_rate_doc = json.loads(json.dumps(valid_projection))
+    negative_rate_doc["rate_schedules"][0]["output_rate_units"] = -1
+    wrong_model_doc = _unit_usd_price_projection(
+        model_id=UUID("90000000-0000-4000-8000-000000000099"),
+    ).model_dump(mode="json")
+    future_price_doc = _unit_usd_price_projection(
+        updated_at=datetime.now(UTC) + timedelta(days=365),
+    ).model_dump(mode="json")
+    price_responses = [
+        missing_price_response,
+        stored_response(null_price_doc),
+        stored_response(negative_rate_doc),
+        stored_response(wrong_model_doc),
+        stored_response(future_price_doc),
+        stored_response(valid_projection, etag="*"),
+    ]
+    price_results = run_cases(
+        compiled_expressions,
+        tmp_path,
+        [_usd_policy_chain_case(case, usd_state, response) for response in price_responses],
+    )
+    assert [result["error"] for result in price_results] == [
+        "budget_price_unavailable"
+    ] * len(price_responses)
+
+    invalid_ceilings: list[Any] = [None, 0, -1, "32000", True]
+    invalid_plan_cases = []
+    for bad_ceiling in invalid_ceilings:
+        _, bad_case = _responses_usd_case("passthrough", include_trigger=True)
+        fence = json.loads(bad_case["variables"]["budgetExecutionFence"])
+        fence["model_contracts"]["unit-model"]["request_token_ceiling"] = bad_ceiling
+        bad_case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+        invalid_plan_cases.append(bad_case)
+    invalid_plan_results = run_cases(compiled_expressions, tmp_path, invalid_plan_cases)
+    assert [result["error"] for result in invalid_plan_results] == [
+        "budget_count_bound_unavailable"
+    ] * len(invalid_ceilings)
+
+    tampered_usd_cases = []
+    for bad_ceiling in ["__omit__", None, 0, -1, "32000", True, 32000.5]:
+        tampered_plan: dict[str, Any] = {
+            "algorithm": "request_total_ceiling_v1",
+            "model_id": "90000000-0000-4000-8000-000000000003",
+        }
+        if bad_ceiling != "__omit__":
+            tampered_plan["request_token_ceiling"] = bad_ceiling
+        tampered_usd_cases.append(
+            {
+                "body": "{}",
+                "operation": "responses",
+                "expression": expression_id(compiler.USD_RESERVATION),
+                "variables": {
+                    "executionPlan": tampered_plan,
+                    "executionPriceProjection": {
+                        "error": "",
+                        "document": valid_projection,
+                        "etag": 'W/"unit"',
+                    },
+                },
+            }
+        )
+    tampered_results = run_cases(compiled_expressions, tmp_path, tampered_usd_cases)
+    assert [result["error"] for result in tampered_results] == [
+        "budget_count_bound_unavailable"
+    ] * len(tampered_usd_cases)
+
+
+def test_request_total_ceiling_usd_admission_and_settlement_preserve_snapshot_semantics(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+) -> None:
+    from turnstile_core.domain.budget_counting import ModelCountContract
+
+    now = datetime.now(UTC)
+    period_start = now.date().replace(day=1)
+    _, case = _responses_usd_case("passthrough", include_trigger=True)
+    fence = json.loads(case["variables"]["budgetExecutionFence"])
+    raw_protocol = {
+        "algorithm": "request_total_ceiling_v1",
+        "request_token_ceiling": 32000,
+        "output_field": "none",
+        "supported_features": ["compaction"],
+        "operations": ["responses"],
+        "evidence_sha256": "a" * 64,
+        "verified_at": "2026-09-21T00:00:00Z",
+    }
+    model_contract = ModelCountContract.model_validate(
+        {
+            "model_id": "90000000-0000-4000-8000-000000000003",
+            **raw_protocol,
+            "protocols": {"responses": raw_protocol},
+        }
+    ).model_dump(mode="json")
+    case["variables"]["selectedBudgetCountContract"] = json.dumps(
+        {
+            "version": 1,
+            "epoch": fence["epoch"],
+            "gateway_profile_id": fence["gateway_profile_id"],
+            "model_key": "unit-model",
+            "contract": model_contract,
+        }
+    )
+    fence["model_contracts"] = {}
+    case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+    case["variables"]["requestStarted"] = now.isoformat().replace("+00:00", "Z")
+    projection = _unit_usd_price_projection()
+    price_doc = projection.model_dump(mode="json")
+    scope = _application_scope(period_start=period_start)
+    initial = summary(
+        limit=0,
+        scope=scope,
+        budget_mode="usd",
+        usd_limit=Decimal("5"),
+        require_verified_bound=True,
+    )
+    reserved = run_cases(
+        compiled_expressions,
+        tmp_path,
+        [
+            _usd_policy_chain_case(
+                case, initial, stored_response(price_doc), include_dispatch=True,
+            )
+        ],
+    )[0]
+    assert reserved["error"] == ""
+    current = LedgerSummary.model_validate(reserved["summary"])
+    attempt = LedgerAttempt.model_validate(reserved["attempt"])
+    assert current.active_reserved_usd == Decimal("0.32")
+    assert attempt.budget_mode == "usd"
+    assert attempt.reserved_tokens == 32000
+    assert attempt.reserved_usd == Decimal("0.32")
+    assert attempt.price_snapshot == projection
+
+    receipt = LedgerAdmissionReceipt(
+        identity=attempt.identity,
+        epoch=EPOCH,
+        reserved_tokens=attempt.reserved_tokens,
+        budget_mode="usd",
+        reserved_usd=attempt.reserved_usd,
+        price_snapshot=projection,
+    )
+    native = {
+        "input_tokens": 1000,
+        "output_tokens": 500,
+        "total_tokens": 1500,
+        "input_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 100},
+    }
+    expected_actual = Decimal("0.006")
+    usage = run_cases(
+        compiled_expressions,
+        tmp_path,
+        [
+            {
+                "expression": expression_id(compiler.COMPLETE_USAGE),
+                "body": "{}",
+                "operation": "responses",
+                "response": json.dumps({"status": "completed", "usage": native}),
+                "variables": {
+                    "executionDispatch": {"receipts": [receipt.model_dump(mode="json")]},
+                    "executionPlan": {"model_id": str(projection.model_id)},
+                },
+            }
+        ],
+    )[0]
+    assert usage["usage_complete"] is True
+    assert Decimal(usage["usd_cost"]) == expected_actual
+    assert usage["budget_price_projection"] == price_doc
+
+    completion_case: dict[str, Any] = {
+        "expression": expression_id(compiler.COMPLETION),
+        "body": "{}",
+        "operation": "responses",
+        "variables": {
+            "usagePayload": usage,
+            "executionReceipt": receipt.model_dump(mode="json"),
+            "executionSummaryRead": stored_response(current.model_dump(mode="json")),
+            "executionAttemptRead": stored_response(attempt.model_dump(mode="json")),
+        },
+    }
+    completed = run_cases(compiled_expressions, tmp_path, [completion_case])[0]
+    assert completed["error"] == "" and completed["already_settled"] is False
+    settled_summary = LedgerSummary.model_validate(completed["summary"])
+    settled_attempt = LedgerAttempt.model_validate(completed["attempt"])
+    assert settled_summary.active_reserved_usd == Decimal("0")
+    assert settled_summary.confirmed_usd == expected_actual
+    assert settled_attempt.actual_tokens == 1500
+    assert settled_attempt.actual_usd == expected_actual
+    assert settled_attempt.reserved_usd == Decimal("0.32")
+
+    completion_case["variables"]["executionSummaryRead"] = stored_response(completed["summary"])
+    completion_case["variables"]["executionAttemptRead"] = stored_response(completed["attempt"])
+    replay = run_cases(compiled_expressions, tmp_path, [completion_case])[0]
+    assert replay["already_settled"] is True
+
+    formal = LedgerCharge(
+        identity=attempt.identity,
+        epoch=EPOCH,
+        revision=1,
+        evidence_rank=3,
+        evidence_key="observer:request-total-ceiling-usd",
+        total_tokens=1500,
+        budget_mode="usd",
+        actual_usd=expected_actual,
+        price_snapshot=projection,
+    )
+    again_summary, again_attempt = settle_ledger(
+        settled_summary, settled_attempt, formal, settled_summary.updated_at,
+    )
+    assert again_summary is settled_summary and again_attempt is settled_attempt
+    with pytest.raises(LedgerProtocolConflict, match="conflicting amount"):
+        settle_ledger(
+            settled_summary,
+            settled_attempt,
+            formal.model_copy(update={"actual_usd": expected_actual + Decimal("0.000001")}),
+            settled_summary.updated_at,
+        )
+    with pytest.raises(LedgerProtocolConflict, match="admitted price snapshot"):
+        settle_ledger(
+            settled_summary,
+            settled_attempt,
+            formal.model_copy(
+                update={"price_snapshot": projection.model_copy(update={"price_sha256": "f" * 64})},
+            ),
+            settled_summary.updated_at,
+        )
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+def test_request_total_ceiling_policy_refresh_compatible_across_tiers(
+    tier: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from turnstile_core.domain.gateway_targets import self_hosted_gateway_capability_for_tier
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_onboarding_policy import (
+        onboarding_canonical_parent,
+        render_onboarding_fixed_program,
+    )
+    from turnstile_core.integrations.apim_policy_components import component_digest
+    from turnstile_core.integrations.apim_storage_routes import (
+        refresh_fixed_budget_execution_policy,
+        upgrade_fixed_pool_program,
+    )
+
+    plan = onboarding_plan(service_tier=tier)
+    capability = self_hosted_gateway_capability_for_tier(plan.service_tier)
+    template = (ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    current = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template, self_hosted_gateway=capability,
+    )
+    current_plan_var = parse_policy(current.parent_policy).find(
+        ".//set-variable[@name='executionPlan']"
+    )
+    assert current_plan_var is not None
+    assert 'result["request_token_ceiling"]' in current_plan_var.attrib["value"]
+
+    pre_fix_line = (
+        '      if (algorithm == "request_total_ceiling_v1") '
+        '{ result["request_token_ceiling"] = bound; }\n'
+    )
+    pre_fix_usd_guard = (
+        '        if (plan["request_token_ceiling"]?.Type != JTokenType.Integer\n'
+        '          || (long)plan["request_token_ceiling"] <= 0) {\n'
+        '          result["error"] = "budget_count_bound_unavailable"; return result;\n'
+        '        }\n'
+    )
+    assert pre_fix_line in compiler.PLAN
+    assert pre_fix_usd_guard in compiler.USD_RESERVATION
+    with monkeypatch.context() as patched:
+        patched.setattr(compiler, "PLAN", compiler.PLAN.replace(pre_fix_line, "", 1))
+        patched.setattr(
+            compiler,
+            "USD_RESERVATION",
+            compiler.USD_RESERVATION.replace(pre_fix_usd_guard, "", 1),
+        )
+        installed = render_onboarding_fixed_program(
+            plan.request, onboarding_configuration(), template, self_hosted_gateway=capability,
+        )
+    assert installed.parent_policy != current.parent_policy
+
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+    refreshed = upgrade_fixed_pool_program(
+        refresh_fixed_budget_execution_policy(
+            installed.parent_policy, installed.binding, canonical,
+        ),
+        installed.binding,
+    )
+    again = upgrade_fixed_pool_program(
+        refresh_fixed_budget_execution_policy(
+            refreshed.parent_policy, refreshed.binding, canonical,
+        ),
+        refreshed.binding,
+    )
+    assert component_digest(parse_policy(refreshed.parent_policy)) == component_digest(
+        parse_policy(current.parent_policy)
+    )
+    assert refreshed.operation_policies == current.operation_policies
+    assert again.parent_policy == refreshed.parent_policy
+    assert again.operation_policies == refreshed.operation_policies
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("unknown", [False, True])
 def test_plan_uses_shared_analysis_and_keeps_complete_byte_estimate(
