@@ -222,6 +222,7 @@ def test_model_renames_aggregate_in_parent_and_child_groups(
     }
 
 
+@pytest.mark.parametrize("split_by", [None, "model"])
 @pytest.mark.parametrize("dimension,identity_field,label_field", [
     ("organization", "organization_id", "organization"),
     ("department", "department_id", "department"),
@@ -231,7 +232,7 @@ def test_model_renames_aggregate_in_parent_and_child_groups(
     ("runtime", "runtime", "runtime"),
 ])
 def test_other_dimension_snapshot_contracts_are_unchanged(
-    dimension: str, identity_field: str, label_field: str
+    dimension: str, identity_field: str, label_field: str, split_by: str | None
 ) -> None:
     repository = InMemoryRepository()
     for name in ("First", "Second"):
@@ -239,11 +240,14 @@ def test_other_dimension_snapshot_contracts_are_unchanged(
             _usage(name, **{identity_field: "same", label_field: name})
         )
 
-    rows = repository.distribution(START, END, dimension, UsageFilters(), 50)
+    rows = repository.distribution(START, END, dimension, UsageFilters(), 50, split_by)
 
     assert {row["name"] for row in rows} == {"First", "Second"}
     assert sum(row["total_tokens"] for row in rows) == 46
     assert sum(row["estimated_cost"] for row in rows) == 0.25
+    if split_by is not None:
+        assert all(len(row["breakdown"]) == 1 for row in rows)
+        assert all(row["breakdown"][0]["total_tokens"] == 23 for row in rows)
 
 
 def test_model_aggregation_preserves_window_filters_and_stored_usage() -> None:
@@ -377,7 +381,10 @@ def test_sql_distribution_groups_model_identity_without_grouping_known_snapshot(
     child = {"id": "model-a", "name": "Alpha", "total_tokens": 46, "total_requests": 2}
     results = [[parent]]
     if split_by is not None:
-        results.append([{**child, "parent_id": parent_id, "parent_name": ""}])
+        results.append([{
+            **child, "parent_id": parent_id,
+            "parent_name": "" if dimension == "model" else "Alpha",
+        }])
     repository, recording = _recording_repository(monkeypatch, results)
 
     rows = repository.distribution(

@@ -170,6 +170,12 @@ param bootstrapOwnerEmail string
 @secure()
 param bootstrapOwnerPasswordHash string
 
+@description('Explicit opt-in for a new, empty business database only. Existing installations use the directory upgrade CLI.')
+param directoryEmptyInitializationAllowed bool = false
+
+@description('Matching core runtime SHA-256; the deploy runner supplies it for explicit empty-directory installations.')
+param directoryExpectedCoreDigest string = ''
+
 @description('Provision the isolated APIM publication Function with publishing disabled until explicitly enabled.')
 param provisionControlPlane bool = false
 
@@ -187,6 +193,12 @@ param gatewayApplicationProvisioningEnabled bool = false
 
 @description('Enable Databricks OAuth M2M connection support and its scoped Publisher permissions.')
 param databricksOAuthEnabled bool = false
+
+@description('Grant Publisher operation creation for the separate JWT-only user API. Runtime JWT-only access remains a separate opt-in.')
+param userGatewayJwtOnlyEnabled bool = false
+
+@description('Enable JWT-only personal-client credentials. Requires the directory and Publisher JWT-only opt-ins.')
+param clientGatewayJwtOnlyEnabled bool = false
 
 @minValue(1)
 param gatewayApplicationDefaultMonthlyTokenLimit int = 100000
@@ -224,7 +236,19 @@ resource platformResourceGroup 'Microsoft.Resources/resourceGroups@2024-11-01' =
 }
 
 var effectiveApimResourceGroupName = provisionApimService ? platformResourceGroup.name : existingApimResourceGroupName
-var provisionApimOutboundNetwork = provisionApimService
+
+module platformNetwork 'modules/platform-network.bicep' = {
+  name: 'turnstile-platform-network'
+  scope: platformResourceGroup
+  params: {
+    location: location
+    virtualNetworkName: 'vnet-${resourcePrefix}-${suffix}'
+    provisionApimNetwork: provisionApimService
+    apimSkuName: apimSkuName
+    resourcePrefix: resourcePrefix
+    suffix: suffix
+  }
+}
 
 module apim 'modules/apim-service.bicep' = if (provisionApimService) {
   name: 'turnstile-apim'
@@ -236,6 +260,7 @@ module apim 'modules/apim-service.bicep' = if (provisionApimService) {
     publisherName: apimPublisherName
     skuName: apimSkuName
     capacity: apimCapacity
+    outboundSubnetResourceId: platformNetwork.outputs.apimSubnetId
   }
 }
 
@@ -249,8 +274,7 @@ module dataPlane 'modules/data-plane.bicep' = {
   scope: platformResourceGroup
   params: {
     location: location
-    provisionApimOutboundNetwork: provisionApimOutboundNetwork
-    apimSkuName: apimSkuName
+    virtualNetworkName: platformNetwork.outputs.virtualNetworkName
     postgresLocation: postgresLocation
     resourcePrefix: resourcePrefix
     suffix: suffix
@@ -279,29 +303,15 @@ module dataPlane 'modules/data-plane.bicep' = {
     entraAllowedEmailDomains: entraAllowedEmailDomains
     bootstrapOwnerEmail: bootstrapOwnerEmail
     bootstrapOwnerPasswordHash: bootstrapOwnerPasswordHash
-  }
-}
-
-module apimOutboundNetwork 'modules/apim-service.bicep' = if (provisionApimOutboundNetwork) {
-  name: 'turnstile-apim-outbound-network'
-  scope: platformResourceGroup
-  params: {
-    name: effectiveApimName
-    location: location
-    publisherEmail: apimPublisherEmail
-    publisherName: apimPublisherName
-    skuName: apimSkuName
-    capacity: apimCapacity
-    outboundSubnetResourceId: dataPlane.outputs.apimOutboundSubnetId
+    directoryEmptyInitializationAllowed: directoryEmptyInitializationAllowed
+    directoryExpectedCoreDigest: directoryExpectedCoreDigest
+    clientGatewayJwtOnlyEnabled: clientGatewayJwtOnlyEnabled
   }
 }
 
 module apimIntegration 'modules/apim-integration.bicep' = if (deployApimBootstrap) {
   name: 'turnstile-apim-integration-${take(suffix, 13)}'
   scope: resourceGroup(effectiveApimResourceGroupName)
-  dependsOn: [
-    apimOutboundNetwork
-  ]
   params: {
     apimName: effectiveApimName
     apiId: apimApiId
@@ -381,6 +391,8 @@ module controlPlane 'modules/control-plane-function.bicep' = if (provisionContro
     ledgerStorageName: dataPlane.outputs.ledgerStorageName
     ledgerTableName: ledgerTableName
     ledgerTableEndpoint: dataPlane.outputs.ledgerTableEndpoint
+    directorySource: directoryEmptyInitializationAllowed ? 'database' : 'legacy'
+    directoryExpectedCoreDigest: directoryExpectedCoreDigest
     apiPrincipalId: dataPlane.outputs.apiPrincipalId
   }
 }
@@ -392,6 +404,8 @@ module controlPlaneApimRbac 'modules/control-plane-apim-rbac.bicep' = if (provis
     apimName: effectiveApimName
     controlPlanePrincipalId: controlPlane!.outputs.principalId
     databricksOAuthEnabled: databricksOAuthEnabled
+    userGatewayRetirementEnabled: directoryEmptyInitializationAllowed
+    userGatewayJwtOnlyEnabled: userGatewayJwtOnlyEnabled
   }
 }
 

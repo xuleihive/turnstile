@@ -172,6 +172,19 @@ class InMemoryPublicationRepositoryMixin:
             ),
             None,
         )
+        if existing is None and publication_kind == "model_add" and any(
+            binding["model"].get("price_source") == "models_dev"
+            and binding["model"].get("price_source_snapshot") is not None
+            for binding in desired_spec["bindings"]
+        ):
+            existing = next((item for item in reversed(self.gateway_publications)
+                if item["gateway_profile_id"] == gateway_profile_id
+                and item["publication_kind"] == "model_add"
+                and item["status"] not in {"superseded", "rolled_back"}
+                and item["desired_spec_sha256"] in _publication_idempotency_digests(
+                    desired_spec, desired_spec_sha256, publication_kind, initial_manifest,
+                    legacy_spec=item["desired_spec"],
+                )), None)
         if existing is not None and model_addition and existing["status"] == "active":
             removed = next((item for item in reversed(self.gateway_publications)
                 if item["gateway_profile_id"] == gateway_profile_id
@@ -208,7 +221,12 @@ class InMemoryPublicationRepositoryMixin:
                  or preparation_failed)
             and existing["status"] == "failed"
                 and existing.get("base_release_id") == expected_base_release_id
-                and existing.get("desired_spec") == dict(desired_spec)
+                 and (existing.get("desired_spec") == dict(desired_spec)
+                     or publication_kind == "model_add"
+                     and existing["desired_spec_sha256"] in _publication_idempotency_digests(
+                        desired_spec, desired_spec_sha256, publication_kind, initial_manifest,
+                        legacy_spec=existing["desired_spec"],
+                     ))
                 and (existing.get("resource_manifest") == manifest
                      or (preparation_failed and not manifest))
                 and existing.get("apim_revision") is None
@@ -2134,6 +2152,7 @@ class InMemoryPublicationRepositoryMixin:
                     "allowed_roles": ["owner", "admin", "member"],
                 },
             )
+        model_spec = {**model_spec, **(model_spec.get("price_configuration") or {})}
         logical_model_id = (
             UUID(str(binding["logical_model_id"]))
             if binding.get("logical_model_id") is not None
@@ -2226,11 +2245,14 @@ class InMemoryPublicationRepositoryMixin:
                         "list_cache_write_cost_per_million"
                     ),
                     "price_synced_at": publication["created_at"]
-                    if model_spec.get("price_source", "manual") != "manual" else None,
+                    if model_spec.get("price_source", "manual") != "manual"
+                    and model_spec.get("price_reference") else None,
                     "price_sync_status": "ok"
-                    if model_spec.get("price_source", "manual") != "manual" else None,
+                    if model_spec.get("price_source", "manual") != "manual"
+                    and model_spec.get("price_reference") else None,
                     "allowed_roles": model_spec["allowed_roles"],
                     "publication_id": publication_id,
+                    **(model_spec.get("price_configuration") or {}),
                 },
             )
             model["publication_id"] = publication_id

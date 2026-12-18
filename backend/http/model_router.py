@@ -75,7 +75,7 @@ def list_model_routers(
 def get_model_router_catalog(
     service: ModelRouterServiceDependency, identity: CurrentSession
 ) -> ModelRouterModelCatalog:
-    return service.catalog(identity.email, identity.role)
+    return service.catalog(identity.effective_user_id, identity.role)
 
 
 @router.post(
@@ -104,11 +104,10 @@ def trial_model_router_decision(
     identity: CurrentSession,
 ) -> ModelRouterDecisionTrialResult:
     try:
-        service._assert_models_allowed(write.definition, identity.email, identity.role)
-        available = service._available_model_ids(identity.email, identity.role)
+        available = service.decision_model_access(write.definition)
         return execution.trial_decision(
             write,
-            identity.email,
+            identity.effective_user_id,
             available_model_ids=available,
         )
     except ModelRouterConflictError as error:
@@ -126,7 +125,7 @@ def list_assigned_model_routers(
     settings: Config,
     user_id: Annotated[str | None, Query(min_length=1, max_length=320)] = None,
 ) -> ModelRouterAssignedList:
-    if user_id and user_id != identity.email:
+    if user_id and user_id not in {identity.email, identity.effective_user_id}:
         catalog = merge_application_owners(
             merge_observed_users(enterprise_catalog(), repository.observed_users()),
             repository.application_owners(),
@@ -141,7 +140,7 @@ def list_assigned_model_routers(
             )
         assignee = user_id
     else:
-        assignee = identity.email
+        assignee = identity.effective_user_id
     return service.assigned(assignee)
 
 

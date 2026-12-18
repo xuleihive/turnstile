@@ -5,13 +5,12 @@ import time
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 from uuid import UUID
 
 import httpx
 
 from ..domain.budget_completion import rejection_completion, validate_terminal_observation
-from ..domain.enterprise import enterprise_catalog
 from ..domain.ledger import (
     BudgetPriceProjection,
     BudgetReservationResolution,
@@ -29,13 +28,17 @@ from ..domain.ledger import (
     LedgerSettlementTask,
     LedgerSummary,
 )
-from ..domain.models import ModelPrice
+from ..domain.models import ModelPrice, ReservationTerminalEvidence
 from ..integrations.atomic_ledger import AtomicTableLedger, LedgerUnavailable
 from ..integrations.ledger import (
+    RESERVATION_RECOVERY_LAG,
     ROLL_FORWARD_ACTOR,
     application_partition_key,
     partition_key,
 )
+from ..integrations.reconciliation import ReservationTerminalLog
+from ..persistence.directory_catalog import catalog_for
+from ..persistence.repository_contract import QueryRepository
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +97,9 @@ class BudgetScopeService:
         if rollout["prepared_period"] != period:
             self._repository.roll_forward_budgets(period, ROLL_FORWARD_ACTOR)
             self._repository.roll_forward_gateway_application_budgets(period, ROLL_FORWARD_ACTOR)
+            catalog = catalog_for(cast(QueryRepository, self._repository))
             self._repository.prepare_budget_execution_period(
-                rollout["epoch"], period, [person.id for person in enterprise_catalog().users],
+                rollout["epoch"], period, [person.id for person in catalog.users],
             )
         candidates = self._repository.budget_scope_seed_candidates(application_id=application_id)
         if application_id is not None and not candidates:
@@ -289,6 +293,7 @@ class BudgetRecoveryRepository(BudgetPriceRepository, Protocol):
         self,
         receipt: LedgerAdmissionReceipt,
         completion: dict[str, Any] | None,
+        *, terminal_usage: ReservationTerminalEvidence | None = None,
     ) -> None: ...
 
     def pending_budget_policies(self, limit: int = 16) -> list[LedgerPolicyUpdate]: ...
@@ -303,8 +308,12 @@ class BudgetRecoveryRepository(BudgetPriceRepository, Protocol):
 
 
 class BudgetRecoveryService:
-    def __init__(self, repository: BudgetRecoveryRepository, ledger: AtomicTableLedger) -> None:
+    def __init__(
+        self, repository: BudgetRecoveryRepository, ledger: AtomicTableLedger,
+        *, terminal_log: ReservationTerminalLog | None = None,
+    ) -> None:
         self._repository, self._ledger = repository, ledger
+        self._terminal_log = terminal_log
 
     def recover(self, *, seconds: float = 15, scopes: int = 16) -> int:
         started, recovered = time.monotonic(), 0
@@ -355,7 +364,9 @@ class BudgetRecoveryService:
         self, *, limit: int = 8, seconds: float = 10, usage_id: str | None = None,
     ) -> int:
         recovered, started = 0, time.monotonic()
-        for receipt in self._repository.pending_budget_completions(limit, usage_id=usage_id):
+        pending = self._repository.pending_budget_completions(limit, usage_id=usage_id)
+        terminals: dict[str, ReservationTerminalEvidence] | None = None
+        for receipt in pending:
             if time.monotonic() - started >= seconds:
                 break
             try:
@@ -379,6 +390,30 @@ class BudgetRecoveryService:
                         if decision is not None:
                             _, retained = self._ledger.complete(receipt, decision)
                             evidence = retained.completion_evidence or retained.rejection_evidence
+                if (evidence is None and self._terminal_log is not None
+                        and attempt.state not in {"cancelled", "released"}
+                        and (attempt.state != "settled" or attempt.evidence_rank < 3)):
+                    if terminals is None:
+                        terminals = {}
+                        gateway_observations = self._terminal_log.fetch_correlations(
+                            [item.identity.correlation_id for item in pending],
+                            min(item.identity.admitted_at for item in pending)
+                            - RESERVATION_RECOVERY_LAG,
+                            datetime.now(UTC),
+                        )
+                        terminals = {item.correlation_id: item for item in gateway_observations}
+                    terminal_observed = terminals.get(receipt.identity.correlation_id)
+                    if (terminal_observed is not None
+                            and receipt.identity.admitted_at <= terminal_observed.observed_at
+                            <= datetime.now(UTC)
+                            and (terminal_observed.is_pre_dispatch_failure
+                                 or receipt.budget_mode == "tokens"
+                                 and terminal_observed.has_dispatched_usage)):
+                        self._repository.record_budget_completion(
+                            receipt, None, terminal_usage=terminal_observed,
+                        )
+                        recovered += 1
+                        continue
                 self._repository.record_budget_completion(receipt, evidence)
                 recovered += int(evidence is not None)
             except Exception as error:

@@ -172,7 +172,9 @@ test("entry hot updates reuse one React root and query client", async () => {
   const load = hot => runInNewContext(code, {
     require: name => imports[name] ?? new Proxy({}, { get: (_target, key) => key }),
     __testHot: hot,
-    window: { location: { hostname: "localhost" } },
+    URLSearchParams,
+    sessionStorage: { getItem: () => null },
+    window: { location: { hostname: "localhost", search: "" } },
     document: { getElementById: id => { assert.equal(id, "root"); return container } },
   })
   const hot = { data: {} }
@@ -187,4 +189,92 @@ test("entry hot updates reuse one React root and query client", async () => {
   assert.deepEqual({ roots, clients, renders }, { roots: 1, clients: 1, renders: 2 })
   load(undefined)
   assert.deepEqual({ roots, clients, renders }, { roots: 2, clients: 2, renders: 3 })
+})
+
+const providerCode = await compile("../../../frontend/src/providers/auth-provider.tsx")
+
+function profileRefresh(before, profiles) {
+  const { QueryClient } = frontendRequire("@tanstack/react-query")
+  const client = new QueryClient()
+  const slots = ["authenticated", before, null, null, null]
+  const refs = [{ current: 0 }, { current: before }]
+  let slot = 0
+  let ref = 0
+  const exports = {}
+  runInNewContext(providerCode, {
+    exports, __testHot: undefined,
+    window: { location: { origin: "http://localhost:5191" } },
+    require: name => ({
+      react: {
+        createContext: () => ({}),
+        useState: () => {
+          const index = slot++
+          return [slots[index], value => { slots[index] = value }]
+        },
+        useRef: () => refs[ref++],
+        useCallback: callback => callback,
+        useMemo: callback => callback(),
+        useEffect: () => {},
+      },
+      "react/jsx-runtime": frontendRequire("react/jsx-runtime"),
+      "@azure/msal-browser": { PublicClientApplication: class {} },
+      "@tanstack/react-query": { useQueryClient: () => client },
+      "../api/auth": { authApi: { profile: async () => await profiles.shift() } },
+      "../api/client": {},
+    })[name],
+  })
+  const context = exports.AuthProvider({ children: null }).props.value
+  return { client, context, slots }
+}
+
+const scopedProfile = {
+  id: "member", role: "member", method: "password", email: "member@example.test",
+  menu_permission_group: "team_admin", menu_permission_groups: ["team_admin"],
+  menu_administrator_scopes: [{ scope_kind: "team", scope_id: "team" }],
+  menu_permissions: ["user-settings", "finops-invoke", "organization-management"],
+  download_permissions: ["user-plugin"], governance_user_id: "member@example.test",
+  directory_scope_key: "team-members", directory_permission_revision: 10,
+}
+
+test("unrelated permission revisions retain authorized cache data and refresh it in place", async () => {
+  for (const role of ["owner", "member"]) {
+    const before = { ...scopedProfile, role }
+    const next = { ...before, directory_permission_revision: 11 }
+    const view = profileRefresh(before, [next])
+    view.client.setQueryData(["directory", "people", "team-members"], ["authorized-person"])
+    await view.context.refreshProfile()
+    assert.deepEqual(view.client.getQueryData(["directory", "people", "team-members"]), ["authorized-person"])
+    assert.equal(view.client.getQueryState(["directory", "people", "team-members"]).isInvalidated, true)
+    assert.equal(view.slots[1].directory_permission_revision, 11)
+    view.client.clear()
+  }
+})
+
+test("scope changes, revoked menus and administrator assignments remove old cached data", async () => {
+  for (const patch of [
+    { directory_scope_key: "personal-only" },
+    { menu_permissions: ["user-settings", "finops-invoke"] },
+    { menu_administrator_scopes: [] },
+    { id: "different-user" },
+  ]) {
+    const next = { ...scopedProfile, ...patch, directory_permission_revision: 11 }
+    const view = profileRefresh(scopedProfile, [next])
+    view.client.setQueryData(["directory", "people"], ["previously-authorized-person"])
+    await view.context.refreshProfile()
+    assert.equal(view.client.getQueryData(["directory", "people"]), undefined)
+  }
+})
+
+test("a stale in-flight profile cannot restore authority after a newer revocation", async () => {
+  let resolveOld
+  const old = new Promise(resolve => { resolveOld = resolve })
+  const revoked = { ...scopedProfile, directory_scope_key: "personal-only", directory_permission_revision: 11 }
+  const view = profileRefresh(scopedProfile, [old, revoked])
+  view.client.setQueryData(["directory", "people"], ["old-team-person"])
+  const pending = view.context.refreshProfile()
+  await view.context.refreshProfile()
+  resolveOld(scopedProfile)
+  await pending
+  assert.equal(view.slots[1].directory_scope_key, "personal-only")
+  assert.equal(view.client.getQueryData(["directory", "people"]), undefined)
 })

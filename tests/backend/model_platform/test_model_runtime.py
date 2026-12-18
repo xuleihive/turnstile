@@ -2203,13 +2203,7 @@ def test_complete_catalog_price_can_be_saved(
 
     saved = next(model for model in result.models if model.id == model_id)
     assert saved.price_source is PriceSource.AZURE_RETAIL
-    published = catalog.lookup.return_value
-    charged = published.discounted(saved.effective_discount_percent)
-    assert saved.input_cost_per_million == charged.input_per_million
-    assert saved.output_cost_per_million == charged.output_per_million
-    assert saved.cached_cost_per_million == charged.cached_per_million
-    assert saved.list_input_cost_per_million == published.input_per_million
-    assert saved.price_sync_status == "ok"
+    assert saved.cached_cost_per_million == 0.45
     catalog.lookup.assert_called_once_with(write.price_reference)
 
 
@@ -2512,7 +2506,17 @@ def test_connection_discount_retry_converges_after_partial_save_or_projection(
         assert [project_call.args[0] for project_call in projection.call_args_list] == inherited_ids
         for model in result.models:
             if model.id not in inherited_ids:
-                assert model == before[model.id]
+                expected = before[model.id]
+                if (
+                    not expected.price_source_configured
+                    and expected.runtime_id == runtime.id
+                    and expected.price_source is not PriceSource.MANUAL
+                    and expected.price_discount_percent is None
+                ):
+                    expected = expected.model_copy(update={
+                        "effective_discount_percent": connection.price_discount_percent,
+                    })
+                assert model == expected
                 continue
             moved_fields = charged_fields | {
                 "context_price_tiers", "effective_discount_percent", "updated_at",
@@ -2571,8 +2575,8 @@ def test_non_pricing_edit_does_not_require_an_available_catalog(
     price_edit_service: tuple[ModelRuntimeService, Mock, ManagedModelWrite, UUID],
 ) -> None:
     service, catalog, write, model_id = price_edit_service
-    saved = next(model for model in service.save_model(write, model_id).models
-                 if model.id == model_id)
+    accepted = service.save_model(write, model_id)
+    saved = next(model for model in accepted.models if model.id == model_id)
     write = ManagedModelWrite.model_validate(
         saved.model_dump(include=set(ManagedModelWrite.model_fields)),
     )

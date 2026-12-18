@@ -31,7 +31,112 @@ The frontend uses the Microsoft `organizations` authority. Tenant admission is e
 
 Delegated invocation does not change the authenticated session. A Member remains the recorded actor, while the configured tester becomes the effective `x-user-id` used for model access, budget enforcement, and Request Trace. The tester must exist in the enterprise directory and belong to the selected department; arbitrary or cross-department identities are rejected by the API.
 
+## Organization management
+
+Persistent organization and permission management require `DIRECTORY_SOURCE=database` and
+`DATABASE_URL`. Enable `ORGANIZATION_MANAGEMENT_ENABLED` for the management UI,
+`DIRECTORY_SYNC_ENABLED` for reviewed Entra synchronization and
+`DIRECTORY_IDENTITY_PROJECTION_ENABLED` for Gateway identity projection. Apply the complete
+compatible migration chain before enabling these capabilities. Missing database configuration
+returns an unavailable response; it does not select an implicit local database.
+
+`DIRECTORY_EXPECTED_CORE_DIGEST` binds the API, Control-plane and Telemetry packages to the same
+shared core. Update all three packages and the digest together during a coordinated maintenance
+window. Do not remove the check to publish one incompatible package.
+
+Entra synchronization preserves an existing primary billing department, including manually
+assigned membership. A changed or cleared source department remains a visible, deferred conflict;
+applying the other reviewed changes does not move budgets or override the existing department.
+Source-account disablement still applies to a deferred row, and unrelated profile updates and
+approved missing-account changes continue. Identity ownership and duplicate-identity conflicts
+are skipped per object and stay visible in the reviewed job.
+`summary.skipped_conflicts` reports these unresolved objects; `succeeded` does not mean they were
+resolved. Skipped objects do not create or update people, memberships, login links or source
+freshness. An object already bound to this connection still applies its reviewed source-account
+enabled/disabled state to that binding; other binding data remains unchanged.
+Other valid changes, including new people and approved missing-person
+disablement, can still apply. Incomplete profiles and invalid mappings continue to block approval.
+No retired transfer endpoint is required, and no product workflow changes an existing primary
+billing department.
+
+When replacing a departed person's source identity, explicitly authorize console sign-in if that
+person already has a verified login identity. This retires the obsolete login identity and ends
+all sessions of its linked account in the same transaction. Only login identities attached to
+the replaced source bindings are retired; other verified identities on the account are retained.
+If the replacement identity signed in first, an ordinary source binding reports the account
+conflict. Select **Authorize This Entra Identity to Sign In to the Linked Account** only after reviewing
+the person and account: an unlinked, enabled member account with exactly that identity and no
+password can be transferred to the person's existing account. The temporary account is disabled
+and its sessions end; linked accounts, Owners and accounts with other credentials are never
+automatically taken over. The person's governance identity and budgets remain unchanged.
+
+If an existing source object and its console account point to different people, an Owner can
+first archive the original person through **Person Status**, then select the person already
+linked to that console account in **Link Source Person**, leaving the sign-in checkbox unchecked.
+Source disablement alone is insufficient: moving the disabled binding must never reactivate the
+original person. If the login account is unlinked, associate it with the replacement person after
+archiving the original person. Account linking rejects identities owned by another active person.
+Reassignment closes only the original person's team memberships from this connection, preserving
+manual memberships, both people's primary billing departments, budgets and historical usage.
+The replacement person becomes source-managed; later reviewed changes can update that person's
+source profile, and the gateway identity uses the replacement governance ID. The archived person
+remains archived. The login account, credentials and sessions are not transferred by a source-only
+reassignment. The cross-person reassignment audit is Owner-only. An unlinked Owner login does
+not trigger member-account auto-linking or block unrelated reviewed source changes.
+
+Personal client authorization additionally requires `CLIENT_USER_ENABLED`,
+`CLIENT_GATEWAY_ENABLED`, a trusted HTTPS `CLIENT_GATEWAY_ISSUER`, the existing ledger and an
+approved fixed Gateway program. Gateway tokens remain short-lived; authorization projection
+freshness is not extended to avoid work. Projection polling stops when issued-token windows expire,
+while durable work remains scheduled for grant expiration and native-subscription retirement.
+The retirement worker requires the separately reviewed, APIM-scoped subscription-delete permission.
+Disabling `CLIENT_GATEWAY_ENABLED` retires the bindings and native subscriptions. An installed
+version-5 plugin has no inference-proxy fallback: download a new version-4 package after disabling
+direct mode. Reenabling direct mode requires a new sign-in. While direct mode is disabled, retained
+APIM authentication keeps its last issuer and public keys; do not rotate those keys expecting
+the disabled direct-mode refresh to publish them.
+
+`CLIENT_GATEWAY_JWT_ONLY_ENABLED=false` is a separate opt-in. Migration
+`056_client_jwt_only` and `057_client_jwt_preparation` must be applied first, with
+matched API and Publisher versions.
+The runtime deployment mirrors this explicit flag to the Publisher; it is never enabled
+automatically. Bootstrap 6 downloads contain no access credentials and require first-use
+authorization. The supported initial matrix is macOS, native Magpie/Bun and managed APIM.
+The Publisher verifies the original fixed program, creates an independent content-addressed
+`-users-<fingerprint>` JWT-only API, validates all executable policies/operations and reads
+back the verified API. Original APIs keep their subscription requirements.
+The approved device grant remains unactivated while the Publisher prepares the API.
+Readiness returns no JWT; catalog activation requires the current source/signing proof.
+Only then is the old grant atomically replaced. Preparing an ingress publishes no live
+user authorization and creates no new consumer keys.
+The JWT-only ingress compiles its own authenticated Router stages even when the
+original API has no legacy personal-client bindings. Router decision admission and
+catalog lookup run after signature/live-grant validation, use no subscription key,
+and preserve the original application/person scopes. Prepared bindings record this
+Router capability so assigned-Router catalogs and live grants agree.
+
+Product policies with custom controls and unkeyed rate/quota limits block publication
+until an explicit equivalent-control migration is supplied; they are never dropped
+silently. The new ingress uses the same original program, employee/application ledger
+scopes and model grants. JWT-only grant bindings hold no consumer keys. Source program
+changes require a verified new ingress and reauthorization, rather than reusing an
+unverified old program. Disabling the opt-in rejects new JWT-only issuance and retires
+its grants; it does not transparently revert clients to key authentication.
+
+JWT-only projections use a 60-second bound from the database observation, not the time
+an old snapshot is finally published. The end-to-end 90-second revocation target includes
+projection races, clock error and gateway caches and remains a live acceptance gate.
+External directory synchronization latency is separate. Already admitted requests can finish.
+Directory synchronization and identity projection use their
+durable connection and instance identities. The Control-plane Function App has no timer triggers.
+
 ## APIM and control plane
+
+Event delivery requires `PUBLISHER_QUEUE_ORIGIN`, `PUBLISHER_API_ORIGIN` and
+`PUBLISHER_AVAILABILITY_KEY` on the API. Use the existing `publisher-work` queue, grant the API
+identity message-sender access only to that queue, and use the key scoped to the availability
+preflight Function. Never substitute a host master key. The API listener recovers persisted work
+at startup and reconnect; queue acknowledgement must succeed before a delivery record is removed.
 
 ### Versioned model availability
 
@@ -45,8 +150,9 @@ an uncertain response must reuse the same intent rather than create a second com
 Apply `016_model_availability` and install compatible policies on every retained Revision before
 using the switch. The Control Plane requires `CONTROL_PLANE_ENABLED`, `LEDGER_TABLE_ENDPOINT`,
 `LEDGER_TABLE_NAME`, registered APIM identities and target-scoped probe credentials. The storage
-endpoint must be the primary Table origin. The worker synchronizes state every two seconds and
-refreshes full coverage at seconds 10 and 40 of each minute. Missing migration, incomplete
+endpoint must be the primary Table origin. Publisher work is delivered through the
+`publisher-work` queue; verification and recovery are driven by durable work, not host timers.
+Missing migration, incomplete
 inventory, expired coverage or missing node enrollment keeps commands unavailable; the in-memory
 repository cannot claim real Gateway enforcement.
 
@@ -333,7 +439,17 @@ Synchronization preserves custom rule versions and configuration times. Every re
 
 ### Governed image generation
 
-Image generation needs no backend setting. Deploy and verify the API, Control-plane package, required migrations and image-ready APIM parent policy together. The Registry advertises `image_generation_supported: true` and `image_configuration_schema_version: 4`; an older backend must not be treated as image-capable. `image_generation_supported` and `decision_supported` describe the backend only. Whether a gateway can publish these models is defined by its installed gateway program: `supported_profiles` must contain `openai-images` (with `image_limits`) or `microsoft-decision`. New installations and APIM gateways onboarded in the web console enable both; see [Enable Decision and image generation](deployment.md#enable-decision-and-image-generation) for earlier installations. The publication dialog blocks a model type the selected gateway lacks, and the publisher rejects it with `gateway_capability_unavailable` and the missing profile before any APIM write; republishing cannot succeed until the gateway is upgraded. Invocation still requires a published model, authorization and available budget.
+`IMAGE_GENERATION_ENABLED` defaults to true. Set it to false until compatible API and
+Control-plane packages, required migrations and a verified image-ready APIM parent policy
+are installed.
+The Registry advertises the backend's image capability and configuration schema version;
+an older or disabled backend must not be treated as image-capable.
+`image_generation_supported` and `decision_supported` describe the backend only.
+The installed Gateway program must also contain `openai-images` with `image_limits`, or
+`microsoft-decision` for Decision models. See
+[Enable Decision and image generation](deployment.md#enable-decision-and-image-generation)
+for earlier installations. Missing profiles are rejected before APIM writes. Invocation still
+requires a published model, authorization and available budget.
 
 `IMAGE_GENERATION_DEFAULTS` is a JSON object containing `max_request_bytes` (24576), `max_response_bytes` (16777216), `output_reservation_tokens` (8192), and `timeout_seconds` (180). Request/response limits cannot exceed 16 MiB, timeout cannot exceed 240 seconds, and request bytes plus output reservation must fit a signed 32-bit counter. The parent policy burst cap must cover that sum. These are transport and accounting limits, not provider size, quality or format defaults. The gateway program's image capacity uses these default values, so a model's limits cannot exceed them.
 

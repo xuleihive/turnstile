@@ -7,10 +7,12 @@ import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
 from threading import Event
 from typing import Any, cast
-from urllib.parse import unquote
+from unittest.mock import Mock, patch
+from urllib.parse import quote, unquote
 from uuid import UUID
 from xml.etree import ElementTree as ET
 
@@ -20,9 +22,17 @@ from scripts.prepare_budget_execution import CutoverReadback, render_candidate
 from tests.backend.persistence.test_price_sync_concurrency import (
     pricing_postgres as pricing_postgres,
 )
-from tests.backend.telemetry.test_atomic_ledger import EPOCH, NOW, completion, identity, summary
+from tests.backend.telemetry.test_atomic_ledger import (
+    EPOCH,
+    NOW,
+    batch_response,
+    completion,
+    identity,
+    summary,
+)
 from tests.platform.api.test_model_router_api import router_repository as router_repository
 from tests.platform.infrastructure.test_envoy_cache_adapter import execution_row, load_shipper
+from turnstile_core.domain.budget_delegation import BudgetDelegationTrust
 from turnstile_core.domain.gateway_targets import canonical_usage_id_v2
 from turnstile_core.domain.ledger import (
     BudgetPriceProjection,
@@ -36,13 +46,27 @@ from turnstile_core.domain.ledger import (
     reserve_ledger,
     settle_ledger,
 )
-from turnstile_core.domain.models import ModelPrice
+from turnstile_core.domain.models import ModelPrice, UsageEvent
 from turnstile_core.domain.storage_routes import RouteScope
 from turnstile_core.integrations import apim_budget_execution as compiler
 from turnstile_core.integrations import apim_model_availability as availability
 from turnstile_core.integrations import apim_storage_routes as storage_routes
+from turnstile_core.integrations import budget_completion as completion_client
 from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
 from turnstile_core.integrations.apim_policy_components import expression_token_spans, parse_policy
+from turnstile_core.integrations.client_gateway_policy import (
+    GATEWAY_USER_BODY,
+    GATEWAY_USER_GRANT_ALLOWED,
+    GATEWAY_USER_PHYSICAL_MODEL,
+    GATEWAY_USER_SUBSCRIPTION,
+    GATEWAY_USER_TOKEN_INVALID,
+)
+from turnstile_core.integrations.client_jwt_gateway_policy import (
+    _adapt_expression,
+    compile_jwt_only_operations,
+    compose_jwt_only_parent,
+)
+from turnstile_core.integrations.table_batch import conditional_batch
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -96,6 +120,26 @@ sealed class Headers : Dictionary<string, string> {
     string value; return TryGetValue(key, out value) ? value : fallback;
   }
 }
+sealed class Claims : Dictionary<string, string[]> {
+    public string GetValueOrDefault(string key, string fallback) {
+        string[] value; return TryGetValue(key, out value) ? string.Join(",", value) : fallback;
+    }
+}
+sealed class Jwt {
+    public Claims Claims = new Claims();
+    public string Subject;
+    public string Algorithm;
+    public string Type;
+    public Jwt(JObject source) {
+        Algorithm = (string)source["__algorithm"];
+        Type = (string)source["__type"];
+        foreach (var item in source.Properties()) {
+            Claims[item.Name] = item.Value is JArray ? item.Value.Values<string>().ToArray()
+                : new[] { item.Value.ToString() };
+        }
+        Subject = Claims.GetValueOrDefault("sub", "");
+    }
+}
 sealed class Body {
   readonly string text;
   public Body(string value) { text = value; }
@@ -141,7 +185,9 @@ sealed class Deployment {
   public Gateway Gateway = new Gateway();
   public string ServiceId = "unit-service"; public string Region = "unit-region";
 }
-sealed class PolicyError { public string Reason; }
+sealed class PolicyError {
+  public string Section; public string Source; public string Reason;
+}
 sealed class Context {
   public Values Variables = new Values(); public Request Request; public IResponse Response;
   public Operation Operation; public Api Api = new Api();
@@ -150,7 +196,9 @@ sealed class Context {
   public PolicyError LastError;
   public Context(JObject source) {
     if (source["last_error"] is JObject) {
-      LastError = new PolicyError { Reason = (string)source["last_error"]["reason"] };
+      LastError = new PolicyError { Section = (string)source["last_error"]["section"],
+        Source = (string)source["last_error"]["source"],
+        Reason = (string)source["last_error"]["reason"] };
     }
     Api.Id = (string)source["api_id"] ?? "unit-turnstile";
     Api.Revision = (string)source["api_revision"] ?? "candidate";
@@ -179,7 +227,9 @@ sealed class Context {
     }
     foreach (var item in ((JObject)source["variables"]).Properties()) {
       var value = item.Value;
-      Variables[item.Name] = item.Name == "requestStarted"
+            Variables[item.Name] = item.Name == "budgetDelegationToken" && value is JObject
+                ? (object)new Jwt((JObject)value)
+                : item.Name == "requestStarted"
         ? (object)DateTime.Parse((string)value).ToUniversalTime()
                 : item.Name == "budgetExecutionVersion"
                     || item.Name == "availabilityProtocolVersion"
@@ -203,8 +253,16 @@ static class Program {
         var context = new Context(item);
         if (item["steps"] is JArray) {
           foreach (JObject step in (JArray)item["steps"]) {
-            context.Variables[(string)step["variable"]] = Expressions.Run(
-              (string)step["expression"], context);
+                        if (step["condition"] != null
+                            && !(bool)Expressions.Run((string)step["condition"], context)) {
+                            continue;
+                        }
+                        var value = Expressions.Run((string)step["expression"], context);
+                        if (step["header"] != null) {
+                            context.Request.Headers[(string)step["header"]] = (string)value;
+                        } else if ((bool?)step["body"] == true) {
+                            context.Request.Body = new Body((string)value);
+                        } else { context.Variables[(string)step["variable"]] = value; }
           }
         }
         results.Add(new JObject(new JProperty("value", JToken.FromObject(
@@ -222,6 +280,34 @@ static class Program {
 
 def expression_id(expression: str) -> str:
     return hashlib.sha256(expression.encode()).hexdigest()[:20]
+
+
+def policy_compaction_expressions() -> tuple[str, str]:
+    expression = '''@{
+        var url = "https://unit.example.test/a b";
+        // The URL is a string, and this comment must not survive compaction.
+        var n = 2; n += -1;
+        var keep = n > 0 && !false || !true;
+        return url + (n + +n - -n).ToString() + (keep ? "]]>&gt;" : "");
+    }'''
+    root = ET.Element("inbound")
+    ET.SubElement(root, "set-variable", {"name": "unit", "value": expression})
+    compacted = parse_policy(storage_routes.compact_fixed_policy(ET.tostring(
+        root, encoding="unicode",
+    )))
+    node = compacted.find("set-variable")
+    assert node is not None
+    return expression, node.attrib["value"]
+
+
+def test_policy_compaction_preserves_native_expression_results(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    expressions = policy_compaction_expressions()
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expression), "body": "{}", "variables": {},
+    } for expression in expressions])
+    assert result == ["https://unit.example.test/a b3]]>&gt;"] * 2
 
 
 def text_usage_expression() -> str:
@@ -281,8 +367,9 @@ def application_attribution_expressions() -> dict[str, str]:
     }
 
 
-def usage_name_expressions(event: str) -> dict[str, str]:
-    names = {"organization", "department", "team", "agent", "request_source"}
+def usage_name_expressions(event: str, names: set[str] | None = None) -> dict[str, str]:
+    if names is None:
+        names = {"organization", "department", "team", "agent", "request_source"}
     spans = expression_token_spans(event)
     result = {}
     for index in range(len(spans) - 5):
@@ -346,6 +433,7 @@ def application_name_expressions(*, budget_execution: bool = True) -> dict[str, 
     owner = next(node for node in root.iter() if response in list(node))
     event = owner.find("log-to-eventhub")
     assert event is not None
+    result["denial_event"] = event.text or ""
     result.update({f"denial.{name}": value
                    for name, value in usage_name_expressions(event.text or "").items()})
     error = root.find("./on-error//log-to-eventhub")
@@ -365,15 +453,17 @@ def observer_name_expressions() -> dict[str, str]:
             for node in inbound.findall("set-header") if node.get("name") in names}
 
 
-def native_router_expressions() -> dict[str, str]:
+def native_router_expressions(*, personal: bool = False) -> dict[str, str]:
     from turnstile_core.integrations.apim_router_global_policy import (
         build_router_global_service_policy,
         fixed_router_operation_stages,
     )
 
+    user_policy = ET.tostring(direct_identity_policy(), encoding="unicode") if personal else None
     inbound, outbound = fixed_router_operation_stages(
         "https://unitstore.table.core.windows.net", "Ledger", "unit-turnstile",
-        "90000000-0000-4000-8000-000000000002",
+        str(EPOCH) if personal else "90000000-0000-4000-8000-000000000002",
+        user_gateway_policy=user_policy, proof_key="unit-router-proof" if personal else None,
     )
     result = {}
     for node in inbound.iter("set-variable"):
@@ -384,10 +474,18 @@ def native_router_expressions() -> dict[str, str]:
         ".//send-request[@response-variable-name='routerDecisionHttp']/set-body",
     )
     assert decision is not None
-    result["routerDecisionBody"] = decision.text or ""
+    decision_body = inbound.find(".//set-variable[@name='routerDecisionBody']")
+    result["routerDecisionBody"] = (
+        decision_body.attrib["value"] if decision_body is not None else decision.text or ""
+    )
     result["routerDecisionUrl"] = inbound.findtext(
         ".//send-request[@response-variable-name='routerDecisionHttp']/set-url", "",
     )
+    lookups = inbound.findall(".//set-variable[@name='routerLookupRowKey']")
+    result["routerLookupRowKey"] = lookups[0].attrib["value"]
+    result["routerIdLookupRowKey"] = lookups[1].attrib["value"]
+    parents = {child: owner for owner in inbound.iter() for child in owner}
+    result["routerIdFallbackCondition"] = parents[lookups[1]].attrib["condition"]
     rewrite = next(node for node in inbound.iter("set-body")
                    if 'context.Variables["routerOriginalRequestBody"]' in (node.text or ""))
     result["routerCandidateBody"] = rewrite.text or ""
@@ -431,6 +529,133 @@ def native_router_expressions() -> dict[str, str]:
     )
     assert trace is not None
     result["routerTraceBody"] = trace.text or ""
+    if personal:
+        from turnstile_core.integrations.apim_router_global_policy import (
+            fixed_router_catalog_stage,
+            fixed_router_user_admission,
+        )
+
+        assert user_policy is not None
+        parent = parse_policy(user_policy)
+        result["gatewayUserPhysicalModel"] = GATEWAY_USER_PHYSICAL_MODEL
+        for name in (
+            "applicationRequestedModel", "applicationModelAdmission",
+            "modelAdmission",
+        ):
+            identity_node = parent.find(f".//set-variable[@name='{name}']")
+            assert identity_node is not None
+            result[name] = identity_node.attrib["value"]
+        result["requestedModel"] = next(
+            variable.attrib["value"]
+            for variable in parent.findall(".//set-variable[@name='requestedModel']")
+            if "x-model-id" in variable.attrib["value"]
+        )
+        result["personalModelHeader"] = parent.findtext(
+            "./inbound/choose/when/validate-jwt/../set-header[@name='x-model-id']/value", "",
+        )
+        result["physicalModelHeader"] = next(
+            header.findtext("value", "")
+            for header in parent.findall(".//set-header[@name='x-hive-model']")
+            if "requestedModel" in header.findtext("value", "")
+        )
+        result["routerModelAdmission"] = next(
+            node.attrib["value"] for node in inbound.iter("set-variable")
+            if node.get("name") == "gatewayUserRouterModel"
+        )
+        result["personalRouterMatched"] = next(
+            node.attrib["value"] for node in inbound.iter("set-variable")
+            if node.get("name") == "routerMatched"
+            and "router_allowed_models" in node.attrib["value"]
+        )
+        unmatched = next(
+            node for node in inbound.iter("when")
+            if node.get("condition") == '@(!(bool)context.Variables["routerMatched"])'
+        )
+        result["routerPhysicalBody"] = unmatched.findtext("set-body", "")
+        result["routerNotMatchedCondition"] = unmatched.attrib["condition"]
+        result["routerMatchedCondition"] = '@((bool)context.Variables["routerMatched"])'
+        result["routerDecisionProof"] = inbound.findtext(
+            ".//send-request[@response-variable-name='routerDecisionHttp']"
+            "/set-header[@name='x-turnstile-router-proof']/value", "",
+        )
+        proof = fixed_router_user_admission(str(EPOCH), "unit-turnstile", "unit-router-proof")
+        proof_node = proof.find(".//set-variable[@name='gatewayUserRouterModel']")
+        assert proof_node is not None
+        result["routerDecisionAdmission"] = proof_node.attrib["value"]
+        catalog = fixed_router_catalog_stage(
+            "https://unitstore.table.core.windows.net", "Ledger", "unit-turnstile", str(EPOCH),
+            "/v1/models", user_gateway_policy=user_policy,
+        )
+        result["personalRouterCatalog"] = next(
+            node.attrib["value"] for node in catalog.iter("set-variable")
+            if node.get("name") == "routerMergedCatalogBody"
+        )
+    return result
+
+
+@cache
+def jwt_native_router_expressions(legacy: bool = False) -> dict[str, str]:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from backend.services.client_user_gateway import gateway_verification_key
+    from tests.backend.model_platform.test_client_jwt_gateway import router_source_program
+
+    program = router_source_program(legacy=legacy)
+    installation = program.installation("a" * 64, "https://gateway.example/llm")
+    public = gateway_verification_key(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048), "current-jwt-router-key",
+    )
+    policies = compile_jwt_only_operations(
+        program.parent_policy, {
+            name: (*contract, dict(program.operation_policies)[name])
+            for name, contract in installation.operation_contracts.items()
+        }, installation, issuer="https://platform.example.com", public_keys=[public],
+        ledger_endpoint=program.binding.ledger_table_endpoint,
+        ledger_table=program.binding.ledger_table_name,
+        gateway_url="https://gateway.example/llm-users-" + "a" * 24,
+    )
+    chat = parse_policy(policies["chat-completions"])
+    models = parse_policy(policies["models"])
+    decision = parse_policy(policies["microsoft-decision"])
+    lookup = chat.find(".//set-variable[@name='routerLookupRowKey']")
+    catalog = models.find(".//set-variable[@name='routerMergedCatalogBody']")
+    assert lookup is not None and catalog is not None
+    result = {
+        "proof": chat.findtext(
+            ".//send-request[@response-variable-name='routerDecisionHttp']"
+            "/set-header[@name='x-turnstile-router-proof']/value", "",
+        ),
+        "lookup": lookup.attrib["value"],
+        "catalog": catalog.attrib["value"],
+    }
+    for name, root in (("chat", chat), ("decision", decision)):
+        inbound = root.find("inbound")
+        assert inbound is not None
+        stages = list(inbound)
+        guarded = next(node for node in stages if node.find(".//validate-jwt") is not None)
+        admission = next(node for node in stages if any(
+            "HMACSHA256" in candidate.get("value", "")
+            for candidate in node.iter("set-variable")
+        ))
+        base = inbound.find("base")
+        assert base is not None
+        assert stages.index(guarded) < stages.index(admission) < stages.index(base)
+        assert guarded.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None
+        result[name + "Admission"] = next(
+            node.attrib["value"] for node in admission.iter("set-variable")
+            if node.get("name") == "gatewayUserRouterModel"
+        )
+    parents = {child: owner for owner in chat.iter() for child in owner}
+    rejection = next(node for node in chat.iter("return-response") if (
+        node.findtext("set-body") == '{"error":{"code":"router_subscription_auth_required"}}'
+    ))
+    result["reject"] = parents[rejection].attrib["condition"]
+    parents = {child: owner for owner in models.iter() for child in owner}
+    request = models.find(".//send-request[@response-variable-name='routerInternalCatalogResp']")
+    assert request is not None
+    result["catalogCondition"] = parents[request].attrib["condition"]
+    assert request.find("set-header[@name='Ocp-Apim-Subscription-Key']") is None
+    assert request.find("set-header[@name='Authorization']") is not None
     return result
 
 
@@ -1301,6 +1526,643 @@ def test_native_router_keeps_other_owner_name_access_after_stale_backfill(
         assert planned["selected_candidate"]["model_id"]
 
 
+def personal_router_document(*, assigned: bool = True) -> dict[str, Any]:
+    from tests.platform.api.test_model_router_api import valid_definition
+
+    candidate = str(UUID(int=901))
+    return {
+        "router_id": str(UUID(int=904)), "router_name": "Personal router",
+        "router_version": 1, "gateway_profile_id": str(EPOCH), "status": "published",
+        "owner_email": "another-owner",
+        "assigned_user_ids": ["verified-person"] if assigned else [],
+        "allowed_subscription_ids": ["unit-subscription"],
+        "candidate_model_ids": [candidate], "definition": valid_definition(UUID(candidate)),
+        "candidates_by_id": {candidate: {
+            "model_id": candidate, "apim_alias": "candidate-a", "display_name": "Candidate",
+            "provider_name": "Unit", "runtime_name": "Unit", "profile": "openai-v1",
+            "capabilities": ["chat"], "context_window": 32768,
+            "input_cost_per_million": 1.0, "output_cost_per_million": 2.0,
+            "effective_cost_per_million": 2.0,
+        }}, "routing_models_by_id": {},
+    }
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+def test_native_personal_router_uses_the_verified_person_not_the_shared_subscription(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, assigned: bool,
+) -> None:
+    document = personal_router_document(assigned=assigned)
+    body = json.dumps({
+        "model": document["router_id"], "messages": [{"role": "user", "content": "Hello"}],
+    })
+    planned = json.loads(run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(native_router_expressions(personal=True)["routerPlanState"]),
+        "body": body, "subscription": True, "operation": "chat-completions",
+        "variables": {
+            "routerCachedEntityJson": json.dumps({"Document": json.dumps(document)}),
+            "routerOriginalRequestBody": body, "routerRequestedModel": document["router_id"],
+            "routerCallerRequestId": str(UUID(int=907)), "gatewayUserGrantAllowed": True,
+            "budgetDelegationToken": {"person_id": "verified-person"},
+        },
+    }])[0])
+    assert bool(planned.get("access_denied")) is not assigned
+    if assigned:
+        assert planned["router_id"] == document["router_id"]
+        assert planned["selected_candidate"]["model_id"] == document["candidate_model_ids"][0]
+
+
+def test_native_creator_metadata_cannot_restore_a_revoked_router_assignment(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    document = personal_router_document(assigned=False)
+    document["owner_email"] = "verified-person"
+    body = json.dumps({
+        "model": document["router_id"], "messages": [{"role": "user", "content": "Hello"}],
+    })
+    expressions = native_router_expressions(personal=True)
+    planned, catalog = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["routerPlanState"]),
+        "body": body, "subscription": True, "operation": "chat-completions",
+        "variables": {
+            "routerCachedEntityJson": json.dumps({"Document": json.dumps(document)}),
+            "routerOriginalRequestBody": body, "routerRequestedModel": document["router_id"],
+            "routerCallerRequestId": str(UUID(int=907)), "gatewayUserGrantAllowed": True,
+            "budgetDelegationToken": {"person_id": "verified-person"},
+        },
+    }, {
+        "expression": expression_id(expressions["personalRouterCatalog"]),
+        "body": "{}", "method": "GET", "operation": "models", "subscription": True,
+        "variables": {
+            "gatewayUserGrantAllowed": True,
+            "budgetDelegationToken": {"person_id": "verified-person"},
+            "gatewayUserGrantRead": {
+                "__response": True, "status": 200, "headers": {},
+                "body": json.dumps({"Document": json.dumps({
+                    "role_allowed_models": [document["router_id"]],
+                    "router_allowed_models": [document["router_id"]],
+                })}),
+            },
+            "routerCatalogPage": json.dumps({"value": [{
+                "PrimaryEntry": True, "Status": "published", "Document": json.dumps(document),
+            }]}),
+            "routerInternalCatalogResp": {
+                "__response": True, "status": 200, "headers": {}, "body": '{"data":[]}',
+            },
+        },
+    }])
+    assert json.loads(planned)["access_denied"] is True
+    assert json.loads(catalog)["data"] == []
+
+
+@pytest.mark.parametrize("authorized", [False, True])
+def test_native_personal_router_catalog_respects_live_role_authorization(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, authorized: bool,
+) -> None:
+    document = personal_router_document()
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(
+            native_router_expressions(personal=True)["personalRouterCatalog"],
+        ),
+        "body": "{}", "method": "GET", "operation": "models", "subscription": True,
+        "variables": {
+            "gatewayUserGrantAllowed": True,
+            "budgetDelegationToken": {"person_id": "verified-person"},
+            "gatewayUserGrantRead": {
+                "__response": True, "status": 200, "headers": {},
+                "body": json.dumps({"Document": json.dumps({
+                    "role_allowed_models": [document["router_id"]],
+                    "router_allowed_models": [document["router_id"]] if authorized else [],
+                })}),
+            },
+            "routerCatalogPage": json.dumps({"value": [{
+                "PrimaryEntry": True, "Status": "published", "Document": json.dumps(document),
+            }]}),
+            "routerInternalCatalogResp": {
+                "__response": True, "status": 200, "headers": {}, "body": '{"data":[]}',
+            },
+        },
+    }])[0]
+    assert [row["id"] for row in json.loads(result)["data"]] == (
+        [document["router_id"]] if authorized else []
+    )
+
+
+def test_personal_router_uuid_lookup_isolates_other_owners_with_the_same_name(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from tests.backend.model_platform.test_client_user_service import client_service
+    from tests.platform.api.test_model_router_api import (
+        fallback_definition,
+        router_table_transport,
+        valid_definition,
+    )
+    from turnstile_core.domain.model_router import ModelRouter
+    from turnstile_core.integrations.router_table_projection import (
+        ROUTER_CATALOG_PARTITION,
+        RouterTableProjector,
+        router_id_row_key,
+        router_row_key,
+    )
+
+    expressions = native_router_expressions(personal=True)
+    service, repository, person = client_service()
+    person = replace(person, role="member", governance_user_id="verified-person")
+    selected = service.default_subscription(person)
+    first, second = (UUID(row["model_id"]) for row in selected["models"][:2])
+    routers = []
+    for definition, assigned in (
+        (valid_definition(first), True),
+        (valid_definition(second), True),
+        (fallback_definition(first, second), False),
+    ):
+        owner_id = uuid4()
+        owner = str(owner_id)
+        row = repository.create_model_router(owner_id, owner, {
+            "name": "Shared router", "description": "", "definition": definition,
+            "updated_by": owner,
+        })
+        assert row is not None
+        router_id = UUID(str(row["id"]))
+        published = repository.publish_model_router(router_id, owner_id, owner)
+        assert published is not None
+        if assigned:
+            repository.set_model_router_assignment(router_id, person.effective_user_id, True, owner)
+        routers.append(ModelRouter.model_validate(published))
+    repository.user_model_policies[person.effective_user_id] = {
+        "user_id": person.effective_user_id, "model_ids": [],
+    }
+    repository.gateway_publications[0]["resource_manifest"] = {"fixed_route_program": {
+        "router_enabled": True, "personal_router_enabled": True,
+        "program": {"scope": {"target_id": selected["gateway_id"]}},
+    }}
+    service.settings.client_gateway_enabled = True
+    catalog = service.catalog({"id": uuid4(), "selection": selected}, person, fresh=True)
+    assert set(catalog["models"]) == {str(router.id) for router in routers[:2]}
+    assert {row["name"] for row in catalog["models"].values()} == {"Shared router"}
+    table = router_table_transport(monkeypatch)
+    projector = RouterTableProjector("https://unitstore.table.core.windows.net", "Ledger")
+    for router in routers:
+        assert projector.upsert_router(
+            router, repository.registry(), assigned_user_ids=[person.effective_user_id]
+            if router is not routers[2] else [],
+        )
+    assert "AlternateDocuments" in table.entities[
+        ROUTER_CATALOG_PARTITION, router_row_key("Shared router")
+    ]
+    for router, expected in zip(routers[:2], (first, second), strict=True):
+        body = json.dumps({
+            "model": str(router.id), "messages": [{"role": "user", "content": "Hello"}],
+        })
+        lookup = run_cases(compiled_expressions, tmp_path, [{
+            "expression": expression_id(expressions["routerLookupRowKey"]),
+            "body": body, "subscription": True,
+            "subscription_id": "turnstile-user-" + "7" * 32,
+            "variables": {"routerRequestedModel": str(router.id)},
+        }])[0]
+        assert lookup == router_id_row_key(router.id)
+        entity = table.entities[ROUTER_CATALOG_PARTITION, lookup]
+        document = json.loads(entity["Document"])
+        document["gateway_profile_id"] = str(EPOCH)
+        serialized = json.dumps(document)
+        entity = {
+            **entity, "Document": serialized,
+            "Sha256": hashlib.sha256(serialized.encode()).hexdigest(),
+        }
+        variables = {
+            "routerCachedEntityJson": json.dumps(entity), "routerLookupRowKey": lookup,
+            "routerOriginalRequestBody": body, "routerRequestedModel": str(router.id),
+            "routerCallerRequestId": str(UUID(int=907)), "gatewayUserGrantAllowed": True,
+            "budgetDelegationToken": {"person_id": person.effective_user_id},
+        }
+        cases = [{
+            "expression": expression_id(expressions[key]),
+            "body": body, "subscription": True, "operation": "chat-completions",
+            "variables": variables,
+        } for key in ("routerNativeDocumentReady", "routerPlanState")]
+        ready, planned = run_cases(compiled_expressions, tmp_path, cases)
+        assert ready is True
+        assert json.loads(planned)["selected_candidate"]["model_id"] == str(expected)
+
+
+def test_router_uuid_namespace_survives_ordinary_publication_and_deletion_of_a_uuid_named_router(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from backend.services.model_router_service import ModelRouterService
+    from tests.backend.model_platform.test_client_user_service import client_service
+    from tests.platform.api.test_model_router_api import (
+        fallback_definition,
+        router_table_transport,
+        valid_definition,
+    )
+    from turnstile_core.domain.model_router import ModelRouterDefinition, ModelRouterWrite
+    from turnstile_core.integrations.router_table_projection import (
+        ROUTER_CATALOG_PARTITION,
+        RouterTableProjector,
+        router_id_row_key,
+        router_row_key,
+    )
+
+    service, repository, person = client_service()
+    person = replace(person, role="member", governance_user_id="verified-person")
+    selected = service.default_subscription(person)
+    first, second = (UUID(row["model_id"]) for row in selected["models"][:2])
+    table = router_table_transport(monkeypatch)
+    owner = uuid4()
+    lifecycle = ModelRouterService(repository, identity=replace(
+        person, id=str(owner), email=str(owner), role="owner", governance_user_id=None,
+    ))
+    draft = lifecycle.create(
+        ModelRouterWrite(
+            name="Assigned Router",
+            definition=ModelRouterDefinition.model_validate(valid_definition(first)),
+        ),
+        owner, str(owner), "owner",
+    )
+    assert lifecycle.validate(draft.id, owner, str(owner), "owner").valid
+    assigned = lifecycle.publish(draft.id, owner, str(owner), "owner")
+    repository.set_model_router_assignment(
+        assigned.id, person.effective_user_id, True, str(owner),
+    )
+    projector = RouterTableProjector("https://unitstore.table.core.windows.net", "Ledger")
+    assert projector.upsert_router(
+        assigned, repository.registry(), assigned_user_ids=[person.effective_user_id],
+    )
+    identity_key = (ROUTER_CATALOG_PARTITION, router_id_row_key(assigned.id))
+    before = dict(table.entities[identity_key])
+    legacy_key = (ROUTER_CATALOG_PARTITION, router_row_key(str(assigned.id)))
+    table.entities[legacy_key] = {**before, "RowKey": legacy_key[1]}
+    table.etags[legacy_key] = 'W/"legacy-id"'
+    other_owner = uuid4()
+    lifecycle = ModelRouterService(repository, identity=replace(
+        person, id=str(other_owner), email=str(other_owner), role="owner", governance_user_id=None,
+    ))
+    draft = lifecycle.create(
+        ModelRouterWrite(
+            name=str(assigned.id), definition=ModelRouterDefinition.model_validate(
+                fallback_definition(first, second),
+            ),
+        ), other_owner, str(other_owner), "owner",
+    )
+    assert lifecycle.validate(draft.id, other_owner, str(other_owner), "owner").valid
+    conflicting = lifecycle.publish(draft.id, other_owner, str(other_owner), "owner")
+    assert table.entities[identity_key] == before
+    assert table.entities[legacy_key]["RouterId"] == str(conflicting.id)
+    assert projector.upsert_router(
+        assigned, repository.registry(), assigned_user_ids=[person.effective_user_id],
+    )
+    assert "AlternateDocuments" not in table.entities[legacy_key]
+    assert table.entities[legacy_key]["RouterId"] == str(conflicting.id)
+    expressions = native_router_expressions(personal=True)
+    body = json.dumps({
+        "model": str(assigned.id), "messages": [{"role": "user", "content": "Hello"}],
+    })
+    lookup = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["routerLookupRowKey"]),
+        "body": body, "subscription": True,
+        "subscription_id": "turnstile-user-" + "7" * 32,
+        "variables": {"routerRequestedModel": str(assigned.id)},
+    }])[0]
+    assert lookup == identity_key[1] and lookup != legacy_key[1]
+    cases: list[dict[str, Any]] = []
+    for entity in (before, table.entities[identity_key]):
+        document = json.loads(entity["Document"])
+        document["gateway_profile_id"] = str(EPOCH)
+        serialized = json.dumps(document)
+        variables = {
+            "routerLookupRowKey": lookup, "routerRequestedModel": str(assigned.id),
+            "routerCachedEntityJson": json.dumps({
+                **entity, "Document": serialized,
+                "Sha256": hashlib.sha256(serialized.encode()).hexdigest(),
+            }),
+            "routerOriginalRequestBody": body, "routerCallerRequestId": str(UUID(int=907)),
+            "gatewayUserGrantAllowed": True,
+            "budgetDelegationToken": {"person_id": person.effective_user_id},
+        }
+        cases.extend({
+            "expression": expression_id(expressions[key]),
+            "body": body, "variables": variables,
+            "operation": "chat-completions", "subscription": True,
+        } for key in ("routerNativeDocumentReady", "routerPlanState"))
+    ready_before, plan_before, ready_after, plan_after = run_cases(
+        compiled_expressions, tmp_path, cases,
+    )
+    assert ready_before is ready_after is True
+    assert all(
+        json.loads(plan)["selected_candidate"]["model_id"] == str(first)
+        for plan in (plan_before, plan_after)
+    )
+    projector.delete_router(assigned.id, assigned.name)
+    assert identity_key not in table.entities
+    assert table.entities[legacy_key]["RouterId"] == str(conflicting.id)
+    conflicting_key = (ROUTER_CATALOG_PARTITION, router_id_row_key(conflicting.id))
+    assert conflicting_key in table.entities
+    projector.delete_router(conflicting.id, conflicting.name)
+    assert conflicting_key not in table.entities and legacy_key not in table.entities
+
+
+def test_router_lookup_keeps_legacy_name_priority_and_personal_uuid_isolation(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    from turnstile_core.integrations.router_table_projection import (
+        router_id_row_key,
+        router_row_key,
+    )
+
+    router_id = str(UUID(int=904))
+    expressions = native_router_expressions(personal=True)
+    cases = []
+    for personal in (False, True):
+        cases.append({
+            "expression": expression_id(expressions["routerLookupRowKey"]),
+            "body": "{}", "subscription": True,
+            "subscription_id": "turnstile-user-" + "7" * 32 if personal else "unit-subscription",
+            "variables": {"routerRequestedModel": router_id},
+        })
+    for cached, key in (
+        ("turnstile-router-miss", router_row_key(router_id)),
+        ('{"Document":"present"}', router_row_key(router_id)),
+        ("turnstile-router-miss", router_id_row_key(router_id)),
+    ):
+        cases.append({
+            "expression": expression_id(expressions["routerIdFallbackCondition"]), "body": "{}",
+            "variables": {
+                "routerRequestedModel": router_id, "routerLookupRowKey": key,
+                "routerCachedEntityJson": cached,
+            },
+        })
+    assert run_cases(compiled_expressions, tmp_path, cases) == [
+        router_row_key(router_id), router_id_row_key(router_id), True, False, False,
+    ]
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_hidden_personal_router_cannot_intercept_a_physical_model_invocation(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, collision: bool,
+) -> None:
+    from tests.platform.api.test_model_router_api import valid_definition
+
+    expressions = native_router_expressions(personal=True)
+    document = personal_router_document()
+    candidate_id = str(UUID(int=902))
+    candidate = {
+        **next(iter(document["candidates_by_id"].values())),
+        "model_id": candidate_id, "apim_alias": "candidate-b",
+    }
+    document.update(
+        router_name="candidate-a" if collision else "Personal router",
+        candidate_model_ids=[candidate_id], candidates_by_id={candidate_id: candidate},
+        definition=valid_definition(UUID(candidate_id)),
+    )
+    requested_model = "candidate-a" if collision else document["router_id"]
+    body = json.dumps({
+        "model": requested_model, "messages": [{"role": "user", "content": "Hello"}],
+        "router_context": {"session_id": "fixture"},
+    })
+    steps = [{
+        "variable": "routerMatched", "expression": expression_id(
+            expressions["personalRouterMatched"],
+        ),
+    }, {
+        "body": True, "expression": expression_id(expressions["routerPhysicalBody"]),
+        "condition": expression_id(expressions["routerNotMatchedCondition"]),
+    }]
+    for key, target in (
+        ("routerPlanState", {"variable": "routerPlanState"}),
+        ("routerModelAdmission", {"variable": "gatewayUserRouterModel"}),
+        ("routerCandidateBody", {"body": True}),
+    ):
+        steps.append({
+            **target, "expression": expression_id(expressions[key]),
+            "condition": expression_id(expressions["routerMatchedCondition"]),
+        })
+    expected = "candidate-a" if collision else "candidate-b"
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["gatewayUserPhysicalModel"]),
+        "body": body, "steps": steps, "subscription": True, "operation": "chat-completions",
+        "expected_body": json.dumps({
+            "model": expected, "messages": [{"role": "user", "content": "Hello"}],
+        }, separators=(",", ":")),
+        "variables": {
+            "gatewayUserGrantAllowed": True,
+            "gatewayUserGrantRead": {
+                "__response": True, "status": 200, "headers": {},
+                "body": json.dumps({"Document": json.dumps({
+                    "role_allowed_models": ["candidate-a", "candidate-b", document["router_id"]],
+                    "router_allowed_models": [document["router_id"]],
+                })}),
+            },
+            "budgetDelegationToken": {"person_id": "verified-person"},
+            "routerCachedEntityJson": json.dumps({"Document": json.dumps(document)}),
+            "routerOriginalRequestBody": body, "routerRequestedModel": requested_model,
+            "routerCallerRequestId": str(UUID(int=907)),
+        },
+    }])[0]
+    assert result == expected
+
+
+@pytest.mark.parametrize("routed", [False, True])
+@pytest.mark.parametrize("subrequest", [False, True])
+def test_personal_router_and_restricted_application_use_distinct_admission_models(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, routed: bool, subrequest: bool,
+) -> None:
+    expressions = native_router_expressions(personal=True)
+    document = personal_router_document()
+    body = json.dumps({
+        "model": document["router_id"] if routed else "candidate-a",
+        "messages": [{"role": "user", "content": "Hello"}],
+    })
+    steps = []
+    if routed:
+        steps.extend([
+            {"variable": "routerPlanState", "expression": expression_id(
+                expressions["routerPlanState"],
+            )},
+            {"variable": "gatewayUserRouterModel", "expression": expression_id(
+                expressions["routerModelAdmission"],
+            )},
+            {"body": True, "expression": expression_id(expressions["routerCandidateBody"])},
+        ])
+    steps.extend([
+        {"variable": "requestedModel", "expression": expression_id(
+            expressions["gatewayUserPhysicalModel"],
+        )},
+        {"header": "x-hive-model", "expression": expression_id(expressions["physicalModelHeader"])},
+        {"header": "x-model-id", "expression": expression_id(expressions["personalModelHeader"])},
+        {"variable": "requestedModel", "expression": expression_id(expressions["requestedModel"])},
+        {"variable": "applicationRequestedModel", "expression": expression_id(
+            expressions["applicationRequestedModel"],
+        )},
+    ])
+    case = {
+        "body": body, "steps": steps, "subscription": True, "operation": "chat-completions",
+        "expected_body": json.dumps({
+            "model": "candidate-a", "messages": [{"role": "user", "content": "Hello"}],
+        }, separators=(",", ":")) if routed else body,
+        "headers": {
+            "x-model-id": "router:" + document["router_id"],
+            **({"x-turnstile-router-subrequest": "1"} if subrequest else {}),
+        },
+        "variables": {
+            "gatewayUserPresented": True, "gatewayUserGrantAllowed": True,
+            "budgetDelegatedPerson": True, "selectedBudgetModelKey": "candidate-a",
+            "budgetDelegationToken": {"person_id": "verified-person"},
+            "routerCachedEntityJson": json.dumps({"Document": json.dumps(document)}),
+            "routerOriginalRequestBody": body, "routerRequestedModel": document["router_id"],
+            "routerCallerRequestId": str(UUID(int=907)),
+            "ledgerState": {"modelStatus": "ok", "modelsAllowed": (
+                "|router:" + document["router_id"] + "|"
+            )},
+            "applicationLedgerState": {"modelStatus": "ok", "modelsAllowed": "|candidate-a|"},
+        },
+    }
+    results = run_cases(compiled_expressions, tmp_path, [
+        {**case, "expression": expression_id(expressions[name])}
+        for name in ("modelAdmission", "applicationModelAdmission")
+    ])
+    assert results == ["ok" if routed else "denied", "ok"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "valid", "missing", "body", "token", "subscription", "operation", "request", "signature",
+    "expired",
+])
+def test_personal_router_decision_proof_is_bound_to_the_actual_internal_request(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, mutation: str,
+) -> None:
+    import hmac
+
+    expressions = native_router_expressions(personal=True)
+    document = personal_router_document()
+    request_id = str(UUID(int=907))
+    body = '{"model":"routing-model","messages":[{"role":"user","content":"Hello"}]}'
+    subscription = "turnstile-user-" + "7" * 32
+    token = "Bearer signed-personal-token"
+    proof = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["routerDecisionProof"]),
+        "body": "{}", "subscription": True, "subscription_id": subscription,
+        "headers": {"Authorization": token},
+        "variables": {
+            "gatewayUserGrantAllowed": True, "routerDecisionRequestId": request_id,
+            "routerDecisionBody": body, "routerPlanState": json.dumps({
+                "router_id": document["router_id"], "routing_model_id": "routing-model",
+                "routing_models_by_id": {"routing-model": {"decision_protocol": "chat_json"}},
+            }),
+        },
+    }])[0]
+    if mutation == "expired":
+        metadata = base64.b64encode(json.dumps({
+            "router": "router:" + document["router_id"],
+            "expires": int(datetime.now(UTC).timestamp()) - 1,
+        }).encode()).decode()
+        message = (
+            f"turnstile-router-decision-v1\n{EPOCH}\nunit-turnstile\nchat-completions\n"
+            f"{subscription}\n{token}\n{request_id}\n{metadata}\n{body}"
+        )
+        signature = base64.b64encode(hmac.digest(
+            b"{{unit-router-proof}}", message.encode(), "sha256",
+        )).decode()
+        proof = metadata + "." + signature
+    headers = {
+        "Authorization": token + ("-other" if mutation == "token" else ""),
+        "x-request-id": str(UUID(int=908)) if mutation == "request" else request_id,
+        "x-turnstile-router-proof": proof + ("A" if mutation == "signature" else ""),
+    }
+    if mutation == "missing":
+        del headers["x-turnstile-router-proof"]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["routerDecisionAdmission"]),
+        "body": body + (" " if mutation == "body" else ""),
+        "subscription": True,
+        "subscription_id": "other" if mutation == "subscription" else subscription,
+        "operation": "microsoft-decision" if mutation == "operation" else "chat-completions",
+        "headers": headers, "variables": {},
+    }])[0]
+    assert result == ("router:" + document["router_id"] if mutation == "valid" else "")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("operation", ["chat-completions", "microsoft-decision"])
+def test_jwt_only_router_admits_keyless_decisions_and_catalog_with_verified_identity(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, legacy: bool, operation: str,
+) -> None:
+    expressions = jwt_native_router_expressions(legacy)
+    document = personal_router_document()
+    from tests.backend.model_platform.test_client_jwt_gateway import router_source_program
+
+    document["gateway_profile_id"] = router_source_program(legacy=legacy).binding.scope.target_id
+    body = '{"model":"routing-model","messages":[{"role":"user","content":"Hello"}]}'
+    request = str(UUID(int=907))
+    identity = {
+        "person_id": "verified-person",
+        "apim_subscription_id": "turnstile-user-" + "7" * 32,
+    }
+    variables: dict[str, Any] = {
+        "gatewayUserGrantAllowed": True, "budgetDelegationToken": identity,
+        "routerDecisionRequestId": request, "routerDecisionBody": body,
+        "routerRequestedModel": document["router_id"],
+        "routerPlanState": json.dumps({
+            "router_id": document["router_id"], "routing_model_id": "routing-model",
+            "routing_models_by_id": {"routing-model": {
+                "decision_protocol": (
+                    "system_one" if operation == "microsoft-decision" else "chat_json"
+                ),
+            }},
+        }),
+    }
+    proof, rejected, catalog_allowed, lookup = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["proof"]), "body": "{}",
+        "subscription": False, "headers": {"Authorization": "Bearer verified-jwt"},
+        "variables": variables,
+    }, {
+        "expression": expression_id(expressions["reject"]), "body": "{}",
+        "subscription": False, "variables": variables,
+    }, {
+        "expression": expression_id(expressions["catalogCondition"]), "body": "{}",
+        "subscription": False, "method": "GET", "operation": "models", "variables": variables,
+    }, {
+        "expression": expression_id(expressions["lookup"]), "body": "{}",
+        "subscription": False, "variables": variables,
+    }])
+    assert proof and rejected is False and catalog_allowed is True
+    assert lookup == "router-id:" + hashlib.sha256(document["router_id"].encode()).hexdigest()
+    admission = expressions[
+        "decisionAdmission" if operation == "microsoft-decision" else "chatAdmission"
+    ]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(admission), "body": body, "operation": operation,
+        "subscription": False, "variables": variables,
+        "headers": {"Authorization": "Bearer verified-jwt", "x-request-id": request,
+                    "x-turnstile-router-proof": proof},
+    }])[0]
+    assert result == "router:" + document["router_id"]
+    variables.update({
+        "gatewayUserGrantRead": {
+            "__response": True, "status": 200, "headers": {},
+            "body": json.dumps({"Document": json.dumps({
+                "role_allowed_models": [document["router_id"]],
+                "router_allowed_models": [document["router_id"]],
+            })}),
+        },
+        "routerCatalogPage": json.dumps({"value": [{
+            "PrimaryEntry": True, "Status": "published", "Document": json.dumps(document),
+        }]}),
+        "routerInternalCatalogResp": {
+            "__response": True, "status": 200, "headers": {}, "body": '{"data":[]}',
+        },
+    })
+    catalog = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["catalog"]), "body": "{}",
+        "subscription": False, "method": "GET", "operation": "models", "variables": variables,
+    }])[0]
+    assert [item["id"] for item in json.loads(catalog)["data"]] == [document["router_id"]]
+
+
 def native_router_catalog_policy(models_path: str = "/v1/models") -> ET.Element:
     from tests.backend.model_platform.test_apim_onboarding import (
         onboarding_configuration,
@@ -1651,6 +2513,401 @@ def test_shared_fence_executes_version_and_validation_scope_gates(
         assert json.loads(result) == document
 
 
+def direct_identity_policy() -> ET.Element:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from backend.services.client_user_gateway import gateway_verification_key
+    from turnstile_core.integrations.apim_policy_compiler import ApimPolicyCompiler
+    from turnstile_core.integrations.client_gateway_policy import compose_gateway_user_policy
+
+    template = ApimPolicyCompiler._patch_provider_header_hygiene(
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+    )
+    source = availability.compose_availability_parent(
+        compiler.compose_budget_execution_parent(template, template, enabled=True),
+    )
+    public = gateway_verification_key(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048), "identity-test-key",
+    )
+    return parse_policy(compose_gateway_user_policy(
+        source, issuer="https://platform.example.com", gateway_profile_id=EPOCH,
+        public_keys=[public], ledger_endpoint="https://ledger.example.com", ledger_table="Ledger",
+    ))
+
+
+@cache
+def jwt_only_identity_policy() -> ET.Element:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from backend.services.client_user_gateway import gateway_verification_key
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_fixed_program
+    from turnstile_core.integrations.apim_policy_components import serialize_policy
+
+    plan = onboarding_plan()
+    program = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(),
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    public = gateway_verification_key(
+        rsa.generate_private_key(public_exponent=65537, key_size=2048), "jwt-only-test",
+    )
+    source = compose_jwt_only_parent(
+        program.parent_policy, source_api_id=program.binding.scope.api_id,
+        source_api_revision=program.binding.api_revision,
+        gateway_profile_id=plan.request.gateway_profile_id, issuer="https://platform.example.com",
+        public_keys=[public], ledger_endpoint=program.binding.ledger_table_endpoint,
+        ledger_table=program.binding.ledger_table_name,
+        gateway_url="https://gateway.example/llm-users-" + "a" * 24,
+    )
+    assert "context.Subscription" not in serialize_policy(parse_policy(source))
+    return parse_policy(source)
+
+
+def jwt_only_grant_expression() -> str:
+    guard = jwt_only_identity_policy().find(".//set-variable[@name='gatewayUserGrantAllowed']")
+    assert guard is not None
+    return guard.attrib["value"]
+
+
+def test_jwt_only_parent_authenticates_and_checks_live_grants_before_inheritance() -> None:
+    root = jwt_only_identity_policy()
+    inbound = root.find("inbound")
+    assert inbound is not None
+    validator = inbound.find("validate-jwt")
+    assert validator is not None
+    assert validator.findtext(
+        "required-claims/claim[@name='credential_version']/value",
+    ) == "2"
+    endpoint = "https://gateway.example/llm-users-" + "a" * 24
+    assert validator.findtext("audiences/audience", "").endswith(
+        ":user:v2:" + hashlib.sha256(endpoint.encode()).hexdigest(),
+    )
+    grant = next(node for node in inbound if node.find(
+        ".//set-variable[@name='gatewayUserGrantAllowed']",
+    ) is not None)
+    base = inbound.find("base")
+    assert base is not None
+    assert list(inbound).index(validator) < list(inbound).index(grant) < list(inbound).index(
+        base,
+    )
+
+
+def delegated_identity_policy() -> ET.Element:
+    from turnstile_core.integrations.apim_policy_compiler import ApimPolicyCompiler
+
+    template = ApimPolicyCompiler._patch_provider_header_hygiene(
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+    )
+    return parse_policy(compiler.compose_budget_execution_parent(
+        template, template, enabled=True,
+        delegation=BudgetDelegationTrust(
+            tenant_id=EPOCH, audience="api://unit", client_ids=(EPOCH,), object_ids=(EPOCH,),
+        ),
+    ))
+
+
+def directory_name_expressions() -> dict[str, str]:
+    from turnstile_core.integrations.apim_directory_policy import compose_directory_identity_policy
+
+    root = parse_policy(compose_directory_identity_policy(
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+        cloud="public", endpoint="__LEDGER_TABLE_ENDPOINT__", table="__LEDGER_TABLE_NAME__",
+    ))
+    names = {"x-user-name": "user", "x-org-name": "organization",
+             "x-department-name": "department"}
+    identity = root.find(".//set-variable[@name='directoryIdentityCloud']/..")
+    assert identity is not None
+    result = {
+        "header." + names[node.attrib["name"]]: node.findtext("value", "")
+        for node in identity.findall("set-header") if node.get("name") in names
+    }
+    for name, variable in (
+        ("user", "telemetryUser"), ("organization", "telemetryOrganization"),
+        ("department", "telemetryDepartment"),
+    ):
+        snapshot = root.find(f"./inbound/set-variable[@name='{variable}']")
+        assert snapshot is not None
+        result["snapshot." + name] = snapshot.attrib["value"]
+        capture = identity.find(f"set-variable[@name='{variable}']")
+        assert capture is not None
+        result["capture." + name] = capture.attrib["value"]
+    employee = root.find("./inbound/choose/when/validate-azure-ad-token/..")
+    assert employee is not None
+    for index, event in enumerate(employee.iter("log-to-eventhub")):
+        for name, value in usage_name_expressions(
+            event.text or "", {"user", "organization", "department", "team"},
+        ).items():
+            result[f"denial{index}.{name}"] = value
+    assert sum(name.startswith("denial") for name in result) == 8
+    return result
+
+
+def personal_name_error_expressions(scope: str) -> dict[str, str]:
+    if scope == "directory":
+        from turnstile_core.integrations.apim_directory_policy import (
+            compose_directory_identity_policy,
+        )
+
+        root = parse_policy(compose_directory_identity_policy(
+            (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+            cloud="public", endpoint="__LEDGER_TABLE_ENDPOINT__", table="__LEDGER_TABLE_NAME__",
+        ))
+        identity = root.find(".//set-variable[@name='directoryIdentityCloud']/..")
+    else:
+        root = direct_identity_policy()
+        identity = root.find("./inbound/choose/when/validate-jwt/..")
+    assert identity is not None
+    result = {}
+    for header, name in (
+        ("x-user-name", "telemetryUser"), ("x-org-name", "telemetryOrganization"),
+        ("x-department-name", "telemetryDepartment"),
+    ):
+        headers = identity.findall(f"set-header[@name='{header}']")
+        assert len(headers) == 1
+        result[header] = headers[0].findtext("value", "")
+        capture = identity.find(f"set-variable[@name='{name}']")
+        if capture is not None:
+            result["capture." + name] = capture.attrib["value"]
+    event = root.find("./on-error//log-to-eventhub")
+    assert event is not None and event.text is not None
+    result["on_error"] = event.text
+    return result
+
+
+@pytest.mark.parametrize("scope", ["directory", "gateway"])
+@pytest.mark.parametrize("application_mapping", [False, True])
+def test_personal_names_are_raw_in_on_error_before_snapshots(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, scope: str, application_mapping: bool,
+) -> None:
+    names = {
+        "telemetryUser": "门禁员工%20", "telemetryOrganization": "门禁研发集团",
+        "telemetryDepartment": "门禁研发部",
+    }
+    variables: dict[str, Any] = {"hasEmployeeToken": True}
+    if scope == "directory":
+        variables.update({
+            "directoryIdentityStatus": "ok",
+            "directoryIdentityJson": json.dumps({
+                "UserName": names["telemetryUser"],
+                "OrganizationName": names["telemetryOrganization"],
+                "DepartmentName": names["telemetryDepartment"],
+            }, ensure_ascii=False),
+        })
+    else:
+        variables.update({
+            "gatewayUserGrantAllowed": True, "budgetDelegationToken": {
+                "user_name": names["telemetryUser"],
+                "organization_name": names["telemetryOrganization"],
+                "department_name": names["telemetryDepartment"],
+            },
+        })
+    expressions = personal_name_error_expressions(scope)
+    case = {"body": "{}", "response_status": 429}
+    for name, expression in expressions.items():
+        if name.startswith("capture."):
+            variables[name.removeprefix("capture.")] = run_cases(
+                compiled_expressions, tmp_path, [{
+                    **case, "headers": {}, "variables": variables,
+                    "expression": expression_id(expression),
+                }],
+            )[0]
+    header_names = ["x-user-name", "x-org-name", "x-department-name"]
+    headers = dict(zip(header_names, run_cases(compiled_expressions, tmp_path, [{
+        **case, "headers": {}, "variables": variables,
+        "expression": expression_id(expressions[name]),
+    } for name in header_names]), strict=True))
+    assert all(isinstance(value, str) and all(32 <= ord(char) <= 126 for char in value)
+               for value in headers.values())
+    if application_mapping:
+        variables["applicationMapState"] = {
+            "status": "ok", "organizationName": "Unrelated app organization",
+            "departmentName": "Unrelated app department",
+        }
+        application = application_name_expressions()
+        for header, name in (
+            ("x-org-name", "telemetryOrganization"),
+            ("x-department-name", "telemetryDepartment"),
+        ):
+            variables[name] = run_cases(compiled_expressions, tmp_path, [{
+                **case, "headers": headers, "variables": variables,
+                "expression": expression_id(application["capture." + name]),
+            }])[0]
+            headers[header] = run_cases(compiled_expressions, tmp_path, [{
+                **case, "headers": headers, "variables": variables,
+                "expression": expression_id(application[header]),
+            }])[0]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        **case, "headers": headers, "variables": variables,
+        "expression": expression_id(expressions["on_error"]),
+    }])[0]
+    assert isinstance(result, str)
+    event = json.loads(result)
+    assert {name: event[name] for name in ("user", "organization", "department", "team")} == {
+        "user": names["telemetryUser"], "organization": names["telemetryOrganization"],
+        "department": names["telemetryDepartment"], "team": names["telemetryDepartment"],
+    }
+
+
+@pytest.mark.parametrize("scope", ["directory", "gateway"])
+def test_application_denial_keeps_raw_personal_user(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, scope: str,
+) -> None:
+    name = "目录员工%20"
+    expressions = personal_name_error_expressions(scope)
+    variables: dict[str, Any] = {
+        "telemetryUsageId": "unit-usage", "telemetryNativeGatewayId": "managed",
+        "telemetryNativeGatewayInstanceId": "managed", "telemetryGatewayIsManaged": True,
+        "telemetryApimServiceId": "unit-service", "telemetryApimRegion": "unit-region",
+        "telemetryApiRevision": "candidate", "callerRequestId": "unit-request",
+        "providerName": "unit-provider", "apimSubscriptionId": "unit-subscription",
+        "hasEmployeeToken": scope == "directory", "employeeName": "unit-person",
+        "applicationAdmission": "application_monthly_token_budget_exhausted",
+        "applicationDenialReason": "application_monthly_token_budget_exhausted",
+        "requestStarted": NOW.isoformat(),
+    }
+    if scope == "directory":
+        variables["directoryIdentityJson"] = json.dumps({"UserName": name}, ensure_ascii=False)
+    else:
+        variables["budgetDelegationToken"] = {"user_name": name}
+    steps = [
+        {"variable": "telemetryUser",
+         "expression": expression_id(expressions["capture.telemetryUser"])},
+        {"header": "x-user-name", "expression": expression_id(expressions["x-user-name"])},
+    ]
+    denial = application_name_expressions(budget_execution=False)["denial_event"]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "variables": variables, "steps": steps,
+        "expression": expression_id(denial),
+    }])[0]
+    event = json.loads(result)
+    assert event["user"] == name
+    assert event["status_code"] == 403
+    assert event["application_admission"] == variables["applicationAdmission"]
+    fallback = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "variables": variables, "headers": {"x-user-name": "Legacy%20literal"},
+        "expression": expression_id(denial),
+    }])[0]
+    assert json.loads(fallback)["user"] == "Legacy%20literal"
+
+
+@pytest.mark.parametrize("unicode_names", [False, True])
+def test_directory_names_keep_utf8_in_snapshots_and_denials(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, unicode_names: bool,
+) -> None:
+    names = ({"user": "张三", "organization": "研发集团%20", "department": "核心研发部"}
+             if unicode_names else
+             {"user": "User%20", "organization": "Org%20", "department": "Dept%20"})
+    names["team"] = names["department"]
+    headers = {
+        header: quote(names[name], safe="") if unicode_names else names[name]
+        for header, name in (
+            ("x-user-name", "user"), ("x-org-name", "organization"),
+            ("x-department-name", "department"),
+        )
+    }
+    expressions = directory_name_expressions()
+    variables: dict[str, Any] = {
+        "hasEmployeeToken": True, "directoryIdentityStatus": "ok",
+        "directoryIdentityJson": json.dumps({
+            "UserName": names["user"], "OrganizationName": names["organization"],
+            "DepartmentName": names["department"],
+        }, ensure_ascii=False),
+    }
+    for name, variable in (
+        ("user", "telemetryUser"), ("organization", "telemetryOrganization"),
+        ("department", "telemetryDepartment"),
+    ):
+        variables[variable] = run_cases(compiled_expressions, tmp_path, [{
+            "body": "{}", "headers": {}, "variables": variables,
+            "expression": expression_id(expressions["capture." + name]),
+        }])[0]
+    values = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "headers": headers, "variables": variables,
+        "expression": expression_id(expression),
+    } for expression in expressions.values()])
+    for key, value in zip(expressions, values, strict=True):
+        expected = names[key.split(".", 1)[1]]
+        if key.startswith("header."):
+            assert isinstance(value, str) and all(32 <= ord(char) <= 126 for char in value)
+            assert value == (quote(expected, safe="") if unicode_names else expected)
+        else:
+            assert value == expected
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_gateway_names_preserve_parent_mapping_without_authorization(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, allowed: bool,
+) -> None:
+    root = direct_identity_policy()
+    claims = {"user_name": "张三", "organization_name": "授权公司", "department_name": "授权部门"}
+    names = {
+        "telemetryUser": "legacy-user%20", "telemetryOrganization": "登记公司%20",
+        "telemetryDepartment": "登记部门",
+    }
+    expressions = {}
+    for name in names:
+        snapshot = root.find(f"./inbound/set-variable[@name='{name}']")
+        assert snapshot is not None
+        expressions[name] = snapshot.attrib["value"]
+    variables: dict[str, Any] = {
+        "hasEmployeeToken": False, "gatewayUserGrantAllowed": allowed,
+        "budgetDelegationToken": claims, "applicationMapState": {
+            "status": "ok", "organizationName": names["telemetryOrganization"],
+            "departmentName": names["telemetryDepartment"],
+        },
+    }
+    captures = (personal_name_error_expressions("gateway") if allowed
+                else application_name_expressions())
+    for name in names:
+        capture = captures.get("capture." + name)
+        if capture is not None:
+            variables[name] = run_cases(compiled_expressions, tmp_path, [{
+                "body": "{}", "headers": {}, "variables": variables,
+                "expression": expression_id(capture),
+            }])[0]
+    results = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "headers": {
+            "x-user-name": names["telemetryUser"],
+            "x-org-name": quote(names["telemetryOrganization"], safe=""),
+            "x-department-name": quote(names["telemetryDepartment"], safe=""),
+        }, "variables": variables, "expression": expression_id(expression),
+    } for expression in expressions.values()])
+    assert results == (list(claims.values()) if allowed else list(names.values()))
+    if allowed:
+        denials = {name: value for name, value in directory_name_expressions().items()
+                   if name.startswith("denial")}
+        results = run_cases(compiled_expressions, tmp_path, [{
+            "body": "{}", "headers": {
+                "x-user-name": quote(claims["user_name"], safe=""),
+                "x-org-name": quote(claims["organization_name"], safe=""),
+                "x-department-name": quote(claims["department_name"], safe=""),
+            }, "variables": variables, "expression": expression_id(expression),
+        } for expression in denials.values()])
+        expected = {"user": claims["user_name"], "organization": claims["organization_name"],
+                    "department": claims["department_name"], "team": claims["department_name"]}
+        assert results == [expected[name.split(".", 1)[1]] for name in denials]
+
+
+def observer_identity_policy() -> ET.Element:
+    root = ET.Element("inbound")
+    storage_routes.observer_headers(root)
+    return root
+
+
+def error_event_expression() -> str:
+    source = (ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    root = parse_policy(compiler.compose_budget_execution_parent(source, source, enabled=True))
+    event = root.find("./on-error//log-to-eventhub")
+    assert event is not None and event.text is not None
+    return event.text
+
+
 def storage_route_reader() -> ET.Element:
     return storage_routes.fixed_reader(storage_routes.FixedRouteBinding(
         scope=RouteScope(target_id=str(UUID(int=1)), api_id="unit-api", gateway_id="managed"),
@@ -1676,14 +2933,37 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     expressions.update(application_name_expressions().values())
     expressions.update(application_name_expressions(budget_execution=False).values())
     expressions.update(observer_name_expressions().values())
+    expressions.update(directory_name_expressions().values())
+    expressions.update(personal_name_error_expressions("directory").values())
+    expressions.update(personal_name_error_expressions("gateway").values())
     expressions.update(native_router_expressions().values())
+    expressions.update(native_router_expressions(personal=True).values())
+    expressions.update(jwt_native_router_expressions(False).values())
+    expressions.update(jwt_native_router_expressions(True).values())
+    expressions.update(policy_compaction_expressions())
     for models_path in ("/models", "/v1/models"):
         expressions.update(native_router_catalog_expressions(models_path).values())
     expressions.update(business_denial_expressions().values())
     expressions.add(text_usage_expression())
+    expressions.add(GATEWAY_USER_GRANT_ALLOWED)
+    expressions.add(GATEWAY_USER_BODY)
+    expressions.add(GATEWAY_USER_PHYSICAL_MODEL)
+    expressions.add(GATEWAY_USER_SUBSCRIPTION)
+    expressions.add(GATEWAY_USER_TOKEN_INVALID)
+    expressions.add(jwt_only_grant_expression())
+    expressions.add(_adapt_expression(compiler.PLAN, "unit-turnstile"))
+    expressions.add(error_event_expression())
+    observer_headers = ET.Element("inbound")
+    storage_routes.observer_headers(observer_headers)
+    expressions.update(node.text or "" for node in observer_headers.iter("value")
+                       if (node.text or "").startswith("@"))
     expressions.update(value for name, value in vars(availability).items()
                        if name.isupper() and isinstance(value, str) and value.startswith("@"))
     expressions.add(storage_routes.READ_FIXED_CONTENT)
+    for node in observer_identity_policy().findall("set-header"):
+        value = node.findtext("value", "")
+        if "GetValueOrDefault<string>" in value or "Uri.EscapeDataString" in value:
+            expressions.add(value)
     expressions.update((storage_routes.READ_FIXED_HEAD, storage_routes.READ_FIXED_MEMBER))
     expressions.update(node.attrib["condition"] for node in storage_route_reader().iter("when")
                        if node.find("return-response") is not None)
@@ -1692,7 +2972,27 @@ def compiled_expressions(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
     compiler._deny(assembled, "@(true)", "budget_request_invalid", cancel_preparing=True)
     assembled.append(compiler._admission())
     assembled.append(compiler._completion())
+    assembled.append(compiler._pre_dispatch_completion())
     assembled.append(compiler.budget_execution_fence(["unit-turnstile"]))
+    delegated = delegated_identity_policy()
+    for node in delegated.findall(".//set-variable"):
+        value = node.get("value", "")
+        if "Uri.UnescapeDataString" in value or "delegation_x_" in value:
+            expressions.add(value)
+    direct = direct_identity_policy()
+    branch = direct.find("./inbound/choose/when/validate-jwt/..")
+    assert branch is not None
+    expressions.update(node.findtext("value", "") for node in branch.findall("set-header")
+                       if node.findtext("value", "").startswith("@"))
+    for name in (
+        "employeeName", "ledgerPartition", "ledgerUrl",
+        "telemetryUser", "telemetryOrganization", "telemetryDepartment",
+    ):
+        identity_node = (direct.find(f"./inbound/set-variable[@name='{name}']")
+                         if name.startswith("telemetry") else
+                         direct.find(f".//set-variable[@name='{name}']"))
+        assert identity_node is not None
+        expressions.add(identity_node.attrib["value"])
     for node in assembled.iter():
         for expression in [*node.attrib.values(), node.text or ""]:
             if expression.strip().startswith("@"):
@@ -1755,8 +3055,318 @@ def run_cases(
     results: list[dict[str, Any]] = json.loads(result.stdout)
     assert all("exception" not in result for result in results), results
     for case, evaluated in zip(cases, results, strict=True):
-        assert evaluated["body_after"] == case["body"]
+        assert evaluated["body_after"] == case.get("expected_body", case["body"])
     return [result["value"] for result in results]
+
+
+def test_observer_unicode_headers_keep_raw_metadata_and_canonical_ids(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    from urllib.parse import unquote
+
+    variables = {
+        "telemetryUser": "演示 · 使用者 %2F",
+        "telemetryOrganization": "组织 %25",
+        "telemetryDepartment": "部门",
+        "telemetryProject": "项目",
+        "telemetryAgent": "代理",
+        "telemetryWorkflow": "交互调用",
+        "telemetryModel": "模型 · Mini",
+        "selectedRuntimeName": "运行时",
+        "telemetryRequestSource": "调用页面",
+        "telemetryUserId": "person%2F@example.test",
+        "telemetryOrganizationId": "org%2F",
+        "telemetryDepartmentId": "department%2F",
+        "telemetryRunId": "run%2F",
+        "executionModelId": "model%2F",
+    }
+    expected = {
+        "x-user-name": "telemetryUser", "x-org-name": "telemetryOrganization",
+        "x-department-name": "telemetryDepartment", "x-project-name": "telemetryProject",
+        "x-agent-name": "telemetryAgent", "x-hive-workflow": "telemetryWorkflow",
+        "x-hive-model": "telemetryModel", "x-hive-runtime": "selectedRuntimeName",
+        "x-request-source": "telemetryRequestSource",
+    }
+    identifiers = {
+        "x-user-id": "telemetryUserId", "x-org-id": "telemetryOrganizationId",
+        "x-department-id": "telemetryDepartmentId", "x-hive-run-id": "telemetryRunId",
+        "x-model-id": "executionModelId",
+    }
+    headers = {node.attrib["name"]: node.findtext("value", "")
+               for node in observer_identity_policy().findall("set-header")}
+    names = [*expected, *identifiers]
+    results = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(headers[name]), "variables": variables,
+    } for name in names])
+    for name, result in zip(names, results, strict=True):
+        if name in expected:
+            assert result.isascii(), (name, result)
+            assert unquote(result) == variables[expected[name]]
+        else:
+            assert result == variables[identifiers[name]]
+
+
+@pytest.mark.parametrize("person_id", ["person@example.test", "person%40example.test"])
+def test_direct_gateway_identity_headers_keep_original_person_model_and_budget_partition(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, person_id: str,
+) -> None:
+    from urllib.parse import unquote
+
+    root = direct_identity_policy()
+    branch = root.find("./inbound/choose/when/validate-jwt/..")
+    assert branch is not None
+    steps = [
+        {"variable": "gatewayUserPhysicalModel", "expression": expression_id(
+            GATEWAY_USER_PHYSICAL_MODEL,
+        )},
+    ]
+    for producer in branch:
+        if producer.tag == "set-variable" and producer.get("name") in {
+            "telemetryUser", "telemetryOrganization", "telemetryDepartment",
+        }:
+            steps.append({"variable": producer.attrib["name"],
+                          "expression": expression_id(producer.attrib["value"])})
+        elif producer.tag == "set-header" and producer.findtext("value", "").startswith("@"):
+            steps.append({"header": producer.attrib["name"],
+                          "expression": expression_id(producer.findtext("value", ""))})
+    for name in ("employeeName", "ledgerPartition"):
+        node = root.find(f".//set-variable[@name='{name}']")
+        assert node is not None
+        steps.append({"variable": name, "expression": expression_id(node.attrib["value"])})
+    ledger = root.find(".//set-variable[@name='ledgerUrl']")
+    assert ledger is not None
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(ledger.attrib["value"]), "body": "{}", "steps": steps,
+        "variables": {
+            "budgetDelegationToken": {"person_id": person_id}, "budgetDelegatedPerson": True,
+        },
+    }])[0]
+    query = unquote(result.split("$filter=", 1)[1])
+    assert f"PartitionKey eq '{person_id}|{datetime.now(UTC):%Y-%m}'" in query
+
+
+@pytest.mark.parametrize("header,claim", [
+    ("x-user-name", "user_name"), ("x-org-name", "organization_name"),
+    ("x-department-name", "department_name"),
+])
+def test_direct_gateway_verified_unicode_identity_names_are_header_safe(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, header: str, claim: str,
+) -> None:
+    from urllib.parse import unquote
+
+    root = direct_identity_policy()
+    node = root.find(f"./inbound/choose/when/validate-jwt/../set-header[@name='{header}']/value")
+    assert node is not None
+    name = "\u7814\u53d1 %2F Original Name"
+    variable = {
+        "x-user-name": "telemetryUser", "x-org-name": "telemetryOrganization",
+        "x-department-name": "telemetryDepartment",
+    }[header]
+    capture = root.find(
+        f"./inbound/choose/when/validate-jwt/../set-variable[@name='{variable}']",
+    )
+    assert capture is not None
+    variables: dict[str, Any] = {"budgetDelegationToken": {claim: name}}
+    variables[variable] = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(capture.attrib["value"]), "body": "{}",
+        "variables": variables,
+    }])[0]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(node.text or ""), "body": "{}",
+        "variables": variables,
+    }])[0]
+    assert result.isascii()
+    assert unquote(result) == name
+    variable = {
+        "x-user-name": "telemetryUser", "x-org-name": "telemetryOrganization",
+        "x-department-name": "telemetryDepartment",
+    }[header]
+    snapshot = root.find(f"./inbound/set-variable[@name='{variable}']")
+    assert snapshot is not None
+    assert run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(snapshot.attrib["value"]), "body": "{}",
+        "variables": {"budgetDelegationToken": {claim: name}, "gatewayUserGrantAllowed": True},
+        "headers": {header: result},
+    }, {
+        "expression": expression_id(snapshot.attrib["value"]), "body": "{}",
+        "variables": {}, "headers": {header: "Original %2F Name"},
+    }]) == [name, "Original %2F Name"]
+
+
+@pytest.mark.parametrize("operation", [
+    "responses", "chat-completions", "anthropic-messages", "images-generations",
+])
+def test_direct_gateway_attributes_request_body_like_the_old_trusted_server(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, operation: str,
+) -> None:
+    from backend.http.client_user import attributed_body
+
+    body = {"model": "model-alias", "user": "forged-person", "input": "private prompt",
+            "metadata": {"user_id": "forged-anthropic-person", "keep": "metadata"}}
+    person = "person-original"
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(GATEWAY_USER_BODY), "body": json.dumps(body),
+        "operation": operation, "variables": {"budgetDelegationToken": {"person_id": person}},
+    }])[0]
+    protocol = "anthropic_messages" if operation == "anthropic-messages" else "openai_responses"
+    assert json.loads(result) == json.loads(attributed_body(body, person, protocol))
+
+
+@pytest.mark.parametrize("subscription_id,allowed", [
+    ("turnstile-user-70000000000040008000000000000007", True),
+    ("/subscriptions/turnstile-user-70000000000040008000000000000007", True),
+    ("turnstile-dashboard", False), ("turnstile-user-reports", False),
+    ("turnstile-user-7000000000004000800000000000000", False),
+    ("turnstile-user-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", False), (None, False),
+])
+def test_direct_gateway_subscription_classifier_in_native_policy(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    subscription_id: str | None, allowed: bool,
+) -> None:
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(GATEWAY_USER_SUBSCRIPTION), "body": '{"model":"test-model"}',
+        "variables": {}, "subscription": subscription_id is not None,
+        "subscription_id": subscription_id,
+    }])[0]
+    assert result is allowed
+
+
+@pytest.mark.parametrize("algorithm,token_type,denied", [
+    ("RS256", "at+jwt", False), ("HS256", "at+jwt", True),
+    ("none", "at+jwt", True), ("RS256", "JWT", True), ("RS256", None, True),
+])
+def test_direct_gateway_token_type_in_native_policy(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    algorithm: str, token_type: str | None, denied: bool,
+) -> None:
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(GATEWAY_USER_TOKEN_INVALID), "body": '{"model":"test-model"}',
+        "variables": {"budgetDelegationToken": {"__algorithm": algorithm, "__type": token_type}},
+    }])[0]
+    assert result is denied
+
+
+@pytest.mark.parametrize("mutation", [
+    "valid", "revoked", "expired", "permission_revision", "user_revision", "grant_revision",
+    "application_id",
+    "subscription_id", "person_id", "organization_id", "department_id", "gateway_profile_id",
+    "user_id", "installation_id", "role", "missing_field", "wrong_partition", "wrong_row",
+    "missing_document", "wrong_version", "string_revision", "boolean_revision", "wrong_sub",
+    "wrong_sid", "missing_token", "read_failure", "missing_read",
+    "apim_subscription_id", "missing_native_subscription",
+    "user_name", "organization_name", "department_name",
+    "image_valid", "image_text_denied", "image_revoked", "image_revision", "image_expired",
+    "text_image_revoked", "text_image_revision",
+    "missing_scope", "wrong_scope",
+    "model_role_restricted", "runtime_role_restricted", "tightened_role_restricted",
+    "owner_role_valid", "missing_role_models", "invalid_role_models",
+    "jwt_valid", "jwt_revoked", "jwt_expired", "jwt_application_id", "jwt_image_valid",
+    "jwt_image_text_denied", "jwt_image_revoked", "jwt_text_image_denied",
+])
+def test_direct_gateway_grant_checks_revoke_and_binding_in_native_policy(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, mutation: str,
+) -> None:
+    jwt_only = mutation.startswith("jwt_")
+    mutation = mutation.removeprefix("jwt_")
+    identity_fields: dict[str, Any] = {
+        "user_id": "10000000-0000-4000-8000-000000000001", "person_id": "person-test",
+        "user_name": "Test Person",
+        "grant_id": "20000000-0000-4000-8000-000000000002",
+        "installation_id": "30000000-0000-4000-8000-000000000003",
+        "gateway_profile_id": "40000000-0000-4000-8000-000000000004",
+        "application_id": "50000000-0000-4000-8000-000000000005",
+        "subscription_id": "60000000-0000-4000-8000-000000000006",
+        "apim_subscription_id": "turnstile-user-70000000000040008000000000000007",
+        "organization_id": "org-test", "organization_name": "Test Organization",
+        "department_id": "department-test", "department_name": "Test Department", "role": "member",
+        "permission_revision": 7, "user_revision": 2, "grant_revision": 3,
+    }
+    if mutation == "owner_role_valid":
+        identity_fields["role"] = "owner"
+    claims = {key: str(value) for key, value in identity_fields.items()}
+    claims.update(sub=identity_fields["user_id"], sid=identity_fields["grant_id"])
+    claims["scp"] = "Model.Invoke.Images" if mutation.startswith("image_") else "Model.Invoke"
+    claims["image_revision"] = "2"
+    if jwt_only:
+        claims["credential_version"] = "2"
+    if mutation == "missing_scope":
+        del claims["scp"]
+    elif mutation == "wrong_scope":
+        claims["scp"] = "Other.Permission"
+    document = {
+        "version": 1, "identity": dict(identity_fields), "active": True,
+        "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        "image_revision": 2,
+        "image_expires_at": (datetime.now(UTC) + timedelta(minutes=2)).isoformat(),
+        "role_allowed_models": ["test-model"],
+    }
+    if mutation.endswith("role_restricted"):
+        document["role_allowed_models"] = []
+    elif mutation == "missing_role_models":
+        del document["role_allowed_models"]
+    elif mutation == "invalid_role_models":
+        document["role_allowed_models"] = "test-model"
+    if mutation in {"image_revoked", "text_image_revoked"}:
+        document["image_expires_at"] = None
+    elif mutation in {"image_revision", "text_image_revision"}:
+        document["image_revision"] = 3
+    elif mutation == "image_expired":
+        document["image_expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    if mutation == "revoked":
+        document["active"] = False
+    elif mutation == "expired":
+        document["expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    elif mutation in identity_fields:
+        fields = cast(dict[str, Any], document["identity"])
+        fields[mutation] = fields[mutation] + 1 if isinstance(fields[mutation], int) else "other"
+    elif mutation == "missing_field":
+        del cast(dict[str, Any], document["identity"])["person_id"]
+    elif mutation == "wrong_version":
+        document["version"] = 2
+    elif mutation == "string_revision":
+        cast(dict[str, Any], document["identity"])["grant_revision"] = "3"
+    elif mutation == "boolean_revision":
+        cast(dict[str, Any], document["identity"])["permission_revision"] = True
+    elif mutation == "wrong_sub":
+        claims["sub"] = "other"
+    elif mutation == "wrong_sid":
+        claims["sid"] = "other"
+    entity: dict[str, Any] = {
+        "PartitionKey": "client-user|" + identity_fields["gateway_profile_id"],
+        "RowKey": "G|" + identity_fields["grant_id"], "Document": json.dumps(document),
+    }
+    if mutation == "wrong_partition":
+        entity["PartitionKey"] = "client-user|other"
+    elif mutation == "wrong_row":
+        entity["RowKey"] = "G|other"
+    elif mutation == "missing_document":
+        del entity["Document"]
+    variables: dict[str, Any] = {
+        "budgetDelegationToken": claims,
+        "gatewayUserGrantRead": {
+            "__response": True, "status": 503 if mutation == "read_failure" else 200,
+            "headers": {}, "body": json.dumps(entity),
+        },
+    }
+    if mutation == "missing_token":
+        del variables["budgetDelegationToken"]
+    elif mutation == "missing_read":
+        del variables["gatewayUserGrantRead"]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(
+            jwt_only_grant_expression() if jwt_only else GATEWAY_USER_GRANT_ALLOWED,
+        ),
+        "body": '{"model":"test-model"}', "variables": variables,
+        "subscription": not jwt_only and mutation != "missing_native_subscription",
+        "subscription_id": identity_fields["apim_subscription_id"],
+        "operation": "images-generations" if (
+            mutation.startswith("image_") and mutation != "image_text_denied"
+            or mutation == "text_image_denied"
+        ) else "responses",
+    }])[0]
+    assert result is (mutation in {
+        "valid", "image_valid", "text_image_revoked", "text_image_revision", "owner_role_valid",
+    })
 
 
 @pytest.mark.parametrize("change,status,outcome", [
@@ -2467,6 +4077,8 @@ def planned_case(
             "upper_bound_padding_tokens": 8,
         },
     }
+
+
     return {
         "expression": expression_id(compiler.PLAN),
         "body": json.dumps(body),
@@ -2501,6 +4113,31 @@ def planned_case(
             }
         ],
     }
+
+
+def test_jwt_only_and_key_entries_reserve_the_same_person_and_application_scopes(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    legacy = planned_case({"model": "unit-model", "max_tokens": 32, "messages": []})
+    legacy["variables"].update({
+        "hasEmployeeToken": True, "employeeName": "person@example.test",
+        "modelAdmission": "allowed",
+    })
+    direct = {
+        **legacy, "subscription": False,
+        "variables": {**legacy["variables"], "jwtOnlySubscriptionId": "logical-user-binding"},
+        "expression": expression_id(_adapt_expression(compiler.PLAN, "unit-turnstile")),
+    }
+    first, second = run_cases(compiled_expressions, tmp_path, [legacy, direct])
+    assert first["error"] == second["error"] == ""
+    for key in ("scope", "gateway_profile_id", "native_gateway_id", "correlation_id", "model_id"):
+        assert [row["identity"][key] for row in first["receipts"]] == [
+            row["identity"][key] for row in second["receipts"]
+        ]
+    assert {row["identity"]["scope"]["scope_type"] for row in second["receipts"]} == {
+        "person", "application",
+    }
+    assert first["attempt_key"] == second["attempt_key"]
 
 
 @pytest.mark.parametrize("mode,expected", [
@@ -3199,13 +4836,17 @@ def test_request_total_ceiling_usd_reservation_chain_and_neighbors(
         tmp_path,
         [_usd_policy_chain_case(case, usd_state, stored_response(projection))],
     )[0]
-    assert usd_reserved["error"] == ""
-    assert usd_reserved["attempt"]["budget_mode"] == "usd"
-    assert usd_reserved["attempt"]["reserved_tokens"] == tokens
-    assert Decimal(usd_reserved["attempt"]["reserved_usd"]) == usd
-    assert Decimal(usd_reserved["summary"]["active_reserved_usd"]) == usd
-    assert usd_reserved["attempt"]["price_snapshot"] == projection
-    assert usd_reserved["attempt"]["price_etag"] == 'W/"unit"'
+    if mode == "legacy":
+        assert usd_reserved["error"] == "budget_count_bound_unavailable"
+        assert "attempt" not in usd_reserved
+    else:
+        assert usd_reserved["error"] == ""
+        assert usd_reserved["attempt"]["budget_mode"] == "usd"
+        assert usd_reserved["attempt"]["reserved_tokens"] == tokens
+        assert Decimal(usd_reserved["attempt"]["reserved_usd"]) == usd
+        assert Decimal(usd_reserved["summary"]["active_reserved_usd"]) == usd
+        assert usd_reserved["attempt"]["price_snapshot"] == projection
+        assert usd_reserved["attempt"]["price_etag"] == 'W/"unit"'
 
     if mode == "passthrough":
         assert plan["algorithm"] == "request_total_ceiling_v1"
@@ -3603,8 +5244,8 @@ def test_request_total_ceiling_policy_refresh_compatible_across_tiers(
     assert 'result["request_token_ceiling"]' in current_plan_var.attrib["value"]
 
     pre_fix_line = (
-        '      if (requestTokenCeiling > 0L) '
-        '{ result["request_token_ceiling"] = requestTokenCeiling; }\n'
+        '      if (algorithm == "request_total_ceiling_v1") '
+        '{ result["request_token_ceiling"] = bound; }\n'
     )
     pre_fix_usd_guard = (
         '        if (plan["request_token_ceiling"]?.Type != JTokenType.Integer\n'
@@ -3687,6 +5328,81 @@ def test_plan_uses_shared_analysis_and_keeps_complete_byte_estimate(
     assert result["count_assurance"] == ("estimate" if legacy else "verified_upper_bound")
 
 
+@pytest.mark.parametrize("samples", [1, 3])
+def test_whole_request_bound_reaches_usd_reservation_without_rewriting_output(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, samples: int,
+) -> None:
+    case = planned_case({
+        "model": "unit-model", "messages": [{"role": "user", "content": "hello"}],
+        "n": samples, "max_completion_tokens": 17,
+    }, operation="chat-completions")
+    fence = json.loads(case["variables"]["budgetExecutionFence"])
+    contract = fence["model_contracts"]["unit-model"]
+    contract.update(algorithm="request_total_ceiling_v1", output_field="none",
+                    request_token_ceiling=10000)
+    case["variables"]["budgetExecutionFence"] = json.dumps(fence)
+    plan = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert plan["error"] == ""
+    assert plan["request_token_ceiling"] == 10000 * samples
+    assert plan["receipts"][0]["reserved_tokens"] == 10000 * samples
+    assert plan["output_field"] == ""
+    assert "normalized_body" not in plan
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(compiler.USD_RESERVATION),
+        "variables": {
+            "executionPlan": plan,
+            "executionPriceProjection": {"error": "", "etag": 'W/"unit"', "document": {
+                "rate_schedules": [{"input_rate_units": 200000000, "cached_rate_units": 0,
+                                    "cache_write_rate_units": 0, "output_rate_units": 400000000}],
+            }},
+        },
+    }])[0]
+    assert result["error"] == ""
+    assert result["reserved_usd"] == pytest.approx(0.04 * samples)
+
+
+def test_usd_reservation_refuses_unverified_legacy_estimates(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(compiler.USD_RESERVATION),
+        "variables": {
+            "executionPlan": {"algorithm": "legacy_request_estimate_v1",
+                              "body_bytes_estimate": 10, "output_limit": 32, "output_samples": 1},
+            "executionPriceProjection": {"error": "", "etag": 'W/"unit"', "document": {
+                "rate_schedules": [{"input_rate_units": 200000000, "cached_rate_units": 0,
+                                    "cache_write_rate_units": 0, "output_rate_units": 400000000}],
+            }},
+        },
+    }])[0]
+    assert result["error"] == "budget_count_bound_unavailable"
+    assert "reserved_usd" not in result
+
+
+@pytest.mark.parametrize("header,snapshot_name", [
+    ("x-user-name", "telemetryUser"), ("x-org-name", "telemetryOrganization"),
+    ("x-department-name", "telemetryDepartment"),
+])
+def test_delegated_unicode_metadata_decodes_exactly_once(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    header: str, snapshot_name: str,
+) -> None:
+    from turnstile_core.integrations.budget_delegation_headers import delegation_metadata_variable
+
+    root = delegated_identity_policy()
+    variable = delegation_metadata_variable(header)
+    decoded = root.find(f".//set-variable[@name='{variable}']")
+    snapshot = root.find(f"./inbound/set-variable[@name='{snapshot_name}']")
+    assert decoded is not None and snapshot is not None
+    parents = {child: node for node in root.iter() for child in node}
+    assert parents[decoded].find(f"set-header[@name='{header}']") is None
+    assert run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(snapshot.attrib["value"]), "variables": {},
+        "headers": {header: "%E7%A0%94%E5%8F%91%20%2520"},
+        "steps": [{"variable": variable, "expression": expression_id(decoded.attrib["value"])}],
+    }]) == ["研发 %20"]
+
+
 @pytest.mark.parametrize("remote", [False, True])
 def test_native_count_uses_protocol_remote_state_not_business_urls(
     compiled_expressions: tuple[Path, str],
@@ -3760,6 +5476,81 @@ def test_native_count_apply_never_shrinks_from_estimate_or_invalid_response(
     result = run_cases(compiled_expressions, tmp_path, [case])[0]
     assert result["receipts"][0]["reserved_tokens"] == expected
     assert result["output_limit"] == 32 and result["output_samples"] == 1
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_budget_decision_preserves_complete_diagnostics(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, populated: bool,
+) -> None:
+    expected: dict[str, Any] = {
+        "code": "budget_request_bound_exceeds_balance", "error_path": "responses",
+        "limit": 200, "confirmed": 10, "active_reserved": 20, "upper_bound": 30,
+        "request_bound": 400, "algorithm": "legacy_request_estimate_v1",
+        "count_assurance": "estimate", "body_bytes_estimate": 100,
+        "non_media_body_bytes_estimate": 80, "input_ceiling": None,
+        "input_reserve_tokens": 130, "output_field": "", "output_limit": 4096,
+        "output_samples": 3, "output_reserve_tokens": 12288,
+        "required_features": ["multimodal_input"], "remote_content": False,
+        "inline_media_count": 1, "inline_media_bytes": 20,
+        "remote_media_count": 0, "remote_media_bytes": 0, "media_sources": ["base64"],
+        "media_reserve_tokens": 50, "ledger_version": 7, "ledger_updated_at": "snapshot-time",
+    }
+    plan = {key: value for key, value in expected.items() if key not in {
+        "code", "limit", "confirmed", "active_reserved", "upper_bound", "request_bound",
+        "remote_content", "ledger_version", "ledger_updated_at",
+    }}
+    plan.update(request_analysis={"remote_content": False}, private_extra="not a diagnostic")
+    variables: dict[str, Any] = {"executionError": expected["code"]}
+    if populated:
+        variables.update(
+            executionPlan=plan, executionReceipt={"reserved_tokens": 400},
+            executionReservation={"snapshot": {
+                "token_limit": 200, "confirmed_tokens": 10, "active_reserved_tokens": 20,
+                "upper_bound_tokens": 30, "version": 7, "updated_at": "snapshot-time",
+            }},
+        )
+    else:
+        expected = {key: value if key == "code" else None for key, value in expected.items()}
+    node = compiler._admission().find(".//set-variable[@name='executionDecision']")
+    assert node is not None
+    results = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expression), "body": "{}", "variables": variables,
+    } for expression in (node.attrib["value"], compiler.LEGACY_EXECUTION_DECISION)])
+    assert results == [expected, expected]
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_budget_denial_preserves_all_business_metadata(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, populated: bool,
+) -> None:
+    names = {
+        "organization": "Organization", "organization_id": "OrganizationId",
+        "department": "Department", "department_id": "DepartmentId",
+        "project": "Project", "project_id": "ProjectId", "agent": "Agent", "agent_id": "AgentId",
+        "workflow": "Workflow", "run_id": "RunId", "request_source": "RequestSource",
+        "model": "Model", "model_id": "ModelId", "user": "User", "user_id": "UserId",
+        "runtime": "Runtime",
+    }
+    variables: dict[str, Any] = {
+        "executionError": "budget_output_limit_invalid",
+        "executionDecision": {"code": "budget_output_limit_invalid"},
+    }
+    if populated:
+        variables.update({"telemetry" + name: "value-" + name for name in names.values()})
+    node = compiler._admission().find(".//log-to-eventhub")
+    status = compiler._admission().find(".//set-variable[@name='executionStatus']")
+    assert node is not None and status is not None
+    event = json.loads(run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(node.text or ""), "body": "{}", "variables": variables,
+        "steps": [{"expression": expression_id(status.attrib["value"]),
+                   "variable": "executionStatus"}],
+    }])[0])
+    assert {field: event[field] for field in names} == {
+        field: "value-" + name if populated else "unattributed" for field, name in names.items()
+    }
+    assert event["team"] == event["department"]
+    assert event["status_code"] == 400
+    assert json.loads(event["error_message"]) == {"code": "budget_output_limit_invalid"}
 
 
 @pytest.mark.parametrize(
@@ -3880,6 +5671,457 @@ def stored_response(document: dict[str, Any], etag: str = 'W/"unit"') -> dict[st
         "headers": {"ETag": etag},
         "body": json.dumps({"Document": json.dumps(document)}),
     }
+
+
+@pytest.mark.parametrize("budget_mode", ["tokens", "usd"])
+@pytest.mark.parametrize("forced,opt_in,user_client,scope_type,denied", [
+    (True, "false", True, "person", True),
+    (False, "false", True, "person", False),
+    (False, "true", True, "person", True),
+    (False, "true", False, "person", False),
+    (False, "true", True, "application", False),
+])
+def test_direct_user_budget_opt_in_only_tightens_its_person_scope_without_changing_policy(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, budget_mode: str,
+    forced: bool, opt_in: str, user_client: bool, scope_type: str, denied: bool,
+) -> None:
+    document = summary().model_dump(mode="json")
+    document.update(
+        enforce=forced, token_limit=10, confirmed_tokens=0, active_reserved_tokens=0,
+        upper_bound_tokens=0, budget_mode=budget_mode, require_verified_bound=False,
+    )
+    document["scope"]["scope_type"] = scope_type
+    receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=500)
+    receipt_document = receipt.model_dump(mode="json")
+    receipt_document["identity"]["scope"] = document["scope"]
+    variables: dict[str, Any] = {
+        "executionSummaryRead": stored_response(document), "executionReceipt": receipt_document,
+        "userBudgetEnforce": user_client and opt_in == "true",
+    }
+    if budget_mode == "usd":
+        document.update(
+            usd_limit="1", confirmed_usd="0", active_reserved_usd="0", upper_bound_usd="0",
+        )
+        variables["executionSummaryRead"] = stored_response(document)
+        variables["executionUsdReservation"] = {
+            "error": "", "reserved_usd": 2, "price_snapshot": {}, "price_etag": '"unit-price"',
+        }
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(compiler.RESERVATION), "body": "{}", "variables": variables,
+        "headers": {"x-turnstile-personal-budget-enforce": opt_in},
+    }])[0]
+    assert result["error"] == ("budget_request_bound_exceeds_balance" if denied else "")
+    if denied:
+        assert "summary" not in result and "attempt" not in result
+    else:
+        assert result["summary"]["enforce"] is forced
+        assert result["summary"]["scope"]["scope_type"] == scope_type
+
+
+@pytest.mark.parametrize(("section", "admitted", "expected"), [
+    ("inbound", True, True),
+    ("backend", True, False),
+    ("outbound", True, False),
+    ("on-error", True, False),
+    ("inbound", False, False),
+    (None, True, False),
+])
+def test_pre_dispatch_failure_requires_native_inbound_error_and_admission(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    section: str | None, admitted: bool, expected: bool,
+) -> None:
+    case = {
+        "body": "{}", "expression": expression_id(compiler.PRE_DISPATCH_FAILURE),
+        "headers": {"x-error-section": "inbound"},
+        "last_error": {"section": section, "source": "set-header"},
+        "variables": {"executionReceiptHeader": "trusted-receipts"} if admitted else {},
+    }
+    assert run_cases(compiled_expressions, tmp_path, [case])[0] is expected
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_pre_dispatch_error_returns_admitted_reservation_without_a_charge(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    streaming: bool,
+) -> None:
+    initial = summary()
+    reserved, attempt = reserve_ledger(initial, identity(), 500, NOW)
+    receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=500)
+    case = {
+        "body": "{}", "response_status": 500, "subscription": True,
+        "last_error": {"section": "inbound", "source": "set-header"},
+        "expression": expression_id(compiler.COMPLETION),
+        "steps": [{"variable": "usagePayload",
+                   "expression": expression_id(compiler.PRE_DISPATCH_USAGE)}],
+        "variables": {
+            "isStreamedResponse": streaming,
+            "executionPlan": {"receipts": [receipt.model_dump(mode="json")]},
+            "executionSummaryRead": stored_response(reserved.model_dump(mode="json")),
+            "executionAttemptRead": stored_response(attempt.model_dump(mode="json")),
+            "executionReceipt": receipt.model_dump(mode="json"),
+        },
+    }
+    result = run_cases(compiled_expressions, tmp_path, [case])[0]
+    assert result["error"] == ""
+    assert result["summary"]["active_reserved_tokens"] == 0
+    assert result["summary"]["confirmed_tokens"] == 0
+    assert result["attempt"]["actual_tokens"] == 0
+    assert result["attempt"]["completion_evidence"]["source"] == "apim"
+    assert result["attempt"]["state"] == "settled"
+
+
+def test_pre_dispatch_completion_precedes_the_durable_error_event() -> None:
+    source = (ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    root = parse_policy(compiler.compose_budget_execution_parent(source, source, enabled=True))
+    error = root.find("on-error")
+    assert error is not None
+    first = list(error)[0]
+    payload = first.find(".//set-variable[@name='usagePayload']")
+    assert payload is not None and "executionNoForwardUsage" in payload.get("value", "")
+    gate = first.find("when")
+    assert gate is not None and gate.get("condition") == compiler.PRE_DISPATCH_FAILURE
+    for event in error.iter("log-to-eventhub"):
+        expression = event.text or ""
+        assert 'new JProperty("estimated", !beforeDispatch)' in expression
+        assert 'new JProperty("tokens_consumed", beforeDispatch ?' in expression
+        assert 'new JProperty("ingest_error", beforeDispatch ? (string)null :' in expression
+
+
+@pytest.mark.parametrize("section", ["inbound", "backend", "early-return"])
+@pytest.mark.parametrize("budget_mode", ["tokens", "usd"])
+def test_gateway_terminal_event_closes_both_admissions_only_before_upstream(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    section: str, budget_mode: str,
+) -> None:
+    correlation = "11111111-2222-3333-4444-555555555555"
+    model_id = UUID("90000000-0000-4000-8000-000000000004")
+    projection = BudgetPriceProjection.create(model_id, ModelPrice(
+        input_price_per_million=10, output_price_per_million=30,
+        cached_price_per_million=1, cache_write_price_per_million=20,
+    ), NOW)
+    receipts: list[dict[str, Any]] = []
+    read_states: list[tuple[dict[str, Any], str]] = []
+    for kind in ("person", "application"):
+        scope = LedgerScope(scope_type=kind, scope_id=(
+            "unit-person" if kind == "person" else "90000000-0000-4000-8000-000000000006"
+        ), period_start=NOW.date().replace(day=1))
+        admission = identity(correlation, scope=scope, model_id=str(model_id))
+        usd = budget_mode == "usd"
+        initial = summary(
+            scope=scope, budget_mode=budget_mode, token_limit=0 if usd else 1000,
+            usd_limit=Decimal("1") if usd else None,
+        )
+        reserved, attempt = reserve_ledger(
+            initial, admission, 500, NOW,
+            reserved_usd=Decimal("0.5") if usd else None,
+            price_snapshot=projection if usd else None,
+        )
+        receipt = LedgerAdmissionReceipt.model_validate({
+            "identity": admission, "epoch": EPOCH, "reserved_tokens": 500,
+            "budget_mode": budget_mode, "reserved_usd": Decimal("0.5") if usd else None,
+            "price_snapshot": projection if usd else None,
+        })
+        receipts.append(receipt.model_dump(mode="json"))
+        read_states.extend([
+            (reserved.model_dump(mode="json"), 'W/"summary"'),
+            (attempt.model_dump(mode="json"), 'W/"attempt"'),
+        ])
+    header = base64.b64encode(json.dumps(receipts).encode()).decode()
+    steps = [{"variable": "executionNoForwardUsage",
+              "expression": expression_id(compiler.PRE_DISPATCH_USAGE)}]
+    if section == "inbound":
+        steps.append({"variable": "usagePayload", "expression": expression_id(
+            '@(((JObject)context.Variables["executionNoForwardUsage"]).DeepClone())',
+        )})
+    expression = (
+        business_denial_expressions()["model_disabled"]
+        if section == "early-return" else error_event_expression()
+    )
+    case = {
+        "body": "{}", "response_status": 500,
+        "last_error": {"section": section, "source": "set-header", "reason": "invalid header"},
+        "steps": steps, "expression": expression_id(expression),
+        "variables": {
+            "executionReceiptHeader": header, "executionPlan": {"receipts": receipts},
+            "telemetryUsageId": canonical_usage_id_v2(
+                identity().gateway_profile_id, "unit-service", "managed", correlation,
+            ),
+            "telemetryNativeGatewayId": "managed", "telemetryNativeGatewayInstanceId": "managed",
+            "telemetryGatewayIsManaged": True, "telemetryApimServiceId": "unit-service",
+            "telemetryApimRegion": "unit-region", "telemetryApiRevision": "candidate",
+            "telemetryModelId": str(model_id), "telemetryUserId": "unit-person",
+            "availabilityModelId": str(model_id), "isInferenceOperation": True,
+            "apimSubscriptionId": "unit-subscription",
+            "telemetryApimSubscriptionId": "unit-subscription",
+            "hasEmployeeToken": True, "employeeName": "unit-person",
+        },
+    }
+    event = json.loads(run_cases(compiled_expressions, tmp_path, [case])[0])
+    UsageEvent.model_validate(event)
+    client = completion_client.BudgetCompletionClient(
+        "https://ledger.example", "Unit", lambda: "unit",
+    )
+    captured: list[list[dict[str, Any]]] = []
+    batch = conditional_batch
+
+    def capture(*args: Any, **kwargs: Any) -> tuple[str, bytes]:
+        captured.append([json.loads(entity[1]["Document"]) for entity in args[3]])
+        return batch(*args, **kwargs)
+
+    with (
+        patch.object(client, "_read", side_effect=read_states) as read,
+        patch.object(client, "_request", return_value=(
+            202, {"content-type": "multipart/mixed; boundary=unit"}, batch_response([204, 204]),
+        )) as write,
+        patch.object(completion_client, "conditional_batch", side_effect=capture),
+    ):
+        if section == "backend":
+            assert event["estimated"] is True and event["usage_complete"] is False
+            with pytest.raises(ValueError):
+                client.complete_event(event)
+            read.assert_not_called()
+            write.assert_not_called()
+        else:
+            assert client.complete_event(event) == 2
+            assert event["estimated"] is False and event["tokens_consumed"] == 0
+            for settled_state, settled_attempt in captured:
+                assert (
+                    settled_state["active_reserved_tokens"]
+                    == settled_state["confirmed_tokens"] == 0
+                )
+                assert Decimal(str(settled_state.get("active_reserved_usd", 0))) == 0
+                assert Decimal(str(settled_state.get("confirmed_usd", 0))) == 0
+                assert settled_attempt["actual_tokens"] == 0
+            read.side_effect = [(document, 'W/"completed"')
+                                for pair in captured for document in pair]
+            assert client.complete_event(event) == 2
+            assert write.call_count == 2
+
+
+def test_fixed_operation_keeps_admission_cancellable_until_all_inbound_work_is_ready() -> None:
+    binding = storage_routes.FixedRouteBinding.model_validate({
+        "scope": {"target_id": str(identity().gateway_profile_id),
+                  "api_id": "unit-turnstile", "gateway_id": "managed"},
+        "api_revision": "1", "table_endpoint": "https://unitstore.table.core.windows.net",
+        "table_name": "Routes", "ledger_table_endpoint": "https://unitstore.table.core.windows.net",
+        "ledger_table_name": "Ledger", "trust_binding_sha256": "a" * 64,
+        "observer_key_named_value": "observer-key",
+    })
+    policy = storage_routes.fixed_operation("responses", binding, logger_id="unit-logger")
+    root = parse_policy(policy)
+    inbound = root.find("inbound")
+    assert inbound is not None
+    children, nodes = list(inbound), list(inbound.iter())
+    deferred = inbound.find("set-variable[@name='executionDispatchDeferred']")
+    inherited = inbound.find("base")
+    assert deferred is not None and inherited is not None
+    assert deferred.get("value") == "@(true)"
+    assert children.index(deferred) < children.index(inherited)
+    authorization = children[-1].find(
+        ".//send-request[@response-variable-name='executionDispatchAuthorized']",
+    )
+    headers = inbound.findall(".//set-header[@name='x-user-name']")
+    assert authorization is not None and headers
+    assert all(nodes.index(header) < nodes.index(authorization) for header in headers)
+    assert all(nodes.index(body) < nodes.index(authorization)
+               for body in inbound.findall("set-body"))
+    url = children[-1].find(".//set-variable[@name='executionDispatchUrl']")
+    assert url is not None and "unitstore.table.core.windows.net/Ledger(" in url.get("value", "")
+    assert "__LEDGER_" not in policy and "__GATEWAY_PROFILE_ID__" not in policy
+    assert "__LOGGER_ID__" not in policy
+    admission = compiler._admission()
+    parent_auth = admission.find(
+        ".//send-request[@response-variable-name='executionDispatchAuthorized']",
+    )
+    assert parent_auth is not None
+    parents = {child: owner for owner in admission.iter() for child in owner}
+    owner = parent_auth
+    while owner in parents and "executionDispatchDeferred" not in owner.get("condition", ""):
+        owner = parents[owner]
+    assert "executionDispatchDeferred" in owner.get("condition", "")
+
+
+@pytest.mark.parametrize(("admitted", "prepared", "needed"), [
+    (True, True, True), (True, False, False), (False, True, False),
+])
+def test_dispatch_authorization_recognizes_old_and_deferred_parent_admissions(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    admitted: bool, prepared: bool, needed: bool,
+) -> None:
+    gate = compiler.budget_dispatch_authorization().find("when")
+    assert gate is not None
+    variables: dict[str, Any] = {}
+    if admitted:
+        variables["executionReceiptHeader"] = "trusted-receipts"
+    if prepared:
+        variables["executionNoForwardUsage"] = {}
+    assert run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(gate.attrib["condition"]), "variables": variables,
+    }])[0] is needed
+
+
+@pytest.mark.parametrize(("length", "allowed"), [(16_384, True), (16_388, False)])
+def test_dispatch_rejects_receipts_exceeding_the_existing_observer_transport_limit(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, length: int, allowed: bool,
+) -> None:
+    from turnstile_core.domain.ledger import LedgerDispatch
+
+    now = datetime.now(UTC)
+    scope = identity().scope.model_copy(update={"period_start": now.date().replace(day=1)})
+    receipt = LedgerAdmissionReceipt(
+        identity=identity(scope=scope, admitted_at=now), epoch=EPOCH, reserved_tokens=500,
+    )
+    dispatch = LedgerDispatch(owner=UUID(int=7), receipts=[receipt],
+                              expires_at=now + timedelta(seconds=45), updated_at=now)
+    node = compiler.budget_dispatch_authorization().find(
+        ".//set-variable[@name='executionDispatchEtag']",
+    )
+    assert node is not None
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(node.attrib["value"]),
+        "variables": {
+            "executionReceiptHeader": "A" * length,
+            "executionDispatchInitial": dispatch.model_dump(mode="json"),
+            "executionDispatchRead": stored_response(dispatch.model_dump(mode="json")),
+        },
+    }])[0]
+    assert result == ('W/"unit"' if allowed else "")
+
+
+@pytest.mark.parametrize("display", [
+    "\u6f14\u793a \u00b7 \u666e\u901a\u5458\u5de5", "A+B 100%", "line\r\nbreak",
+])
+def test_observer_display_header_is_http_safe_without_encoding_admission_identity(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, display: str,
+) -> None:
+    headers = ET.Element("inbound")
+    storage_routes.observer_headers(headers)
+    value = headers.find("./set-header[@name='x-user-name']/value")
+    assert value is not None and value.text is not None
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(value.text),
+        "variables": {"telemetryUser": display},
+    }])[0]
+    assert result == quote(display, safe="")
+    assert result.isascii() and "\r" not in result and "\n" not in result
+    for name in ("x-user-id", "x-model-id", "x-turnstile-budget-execution"):
+        identity_header = headers.find(f"./set-header[@name='{name}']/value")
+        assert identity_header is not None
+        assert "EscapeDataString" not in (identity_header.text or "")
+
+
+@pytest.mark.parametrize("budget_mode", ["tokens", "usd"])
+def test_native_unused_proof_persists_and_refunds_once_without_rewriting_history(
+    pricing_postgres: tuple[str, Event], budget_mode: str,
+) -> None:
+    from uuid import uuid4
+
+    from turnstile_core.domain.ledger import LedgerDispatch
+    from turnstile_core.domain.models import ReservationTerminalEvidence
+    from turnstile_core.ingestion.processor import CoefficientResolver, UsageProcessor
+    from turnstile_core.persistence.repository import PostgreSqlOpsDbProxy
+    from turnstile_core.services.budget_settlement import BudgetSettlementService
+
+    info, _waiting = pricing_postgres
+    repository = PostgreSqlOpsDbProxy(info)
+    scope = identity().scope.model_copy(update={"scope_id": "unused-" + uuid4().hex})
+    request = identity("unused-" + uuid4().hex, scope=scope, model_id=str(UUID(int=4)))
+    price = BudgetPriceProjection.create(UUID(int=4), ModelPrice(
+        input_price_per_million=10, output_price_per_million=30,
+        cached_price_per_million=1, cache_write_price_per_million=20,
+    ), NOW)
+    usd = budget_mode == "usd"
+    initial = summary(
+        scope=scope, budget_mode=budget_mode, token_limit=0 if usd else 1000,
+        usd_limit=Decimal("1") if usd else None,
+    )
+    current, attempt = reserve_ledger(
+        initial, request, 500, NOW, reserved_usd=Decimal("0.5") if usd else None,
+        price_snapshot=price if usd else None,
+    )
+    receipt = LedgerAdmissionReceipt.model_validate({
+        "identity": request, "epoch": EPOCH, "reserved_tokens": 500,
+        **({"budget_mode": "usd", "reserved_usd": Decimal("0.5"),
+            "price_snapshot": price} if usd else {}),
+    })
+    try:
+        with repository._connection() as connection:
+            connection.execute(
+                "INSERT INTO gateway_profile(id,name,implementation) VALUES(%s,%s,'apim') "
+                "ON CONFLICT DO NOTHING", (request.gateway_profile_id, "Unused proof test"),
+            )
+            connection.execute(
+                """INSERT INTO budget_execution_scope (
+                   scope_type,scope_id,period_start,epoch,state,admitted_after,legacy_fence_verified_at
+                   ) VALUES ('person',%s,%s,%s,'active',%s,%s)""",
+                (scope.scope_id, scope.period_start, EPOCH, NOW, NOW),
+            )
+        repository.register_budget_dispatch(LedgerDispatch(
+            owner=uuid4(), caller_request_id=request.correlation_id, receipts=[receipt],
+            state="dispatching", expires_at=NOW + timedelta(seconds=45), updated_at=NOW,
+        ))
+        processor = UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True)
+        record = processor.normalize({
+            "id": request.correlation_id, "ts": NOW.isoformat(),
+            "request_id": request.correlation_id, "correlation_id": request.correlation_id,
+            "model_id": request.model_id, "model": "unit-model", "provider": "microsoft_foundry",
+            "user_id": scope.scope_id, "user": scope.scope_id,
+            "status": "500", "status_code": 500, "estimated": True,
+            "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0,
+            "turn_index": 1, "latency_ms": 100,
+            "ingest_source": "eventhub", "ingest_error": "apim_policy_error",
+        })
+        assert record is not None
+        repository.write_token_usage(record)
+        with repository._connection() as connection:
+            connection.execute(
+                "UPDATE budget_execution_attempt SET usage_id=%s WHERE scope_id=%s",
+                (record.id, scope.scope_id),
+            )
+            original = connection.execute(
+                "SELECT to_jsonb(usage) AS document FROM token_usage usage WHERE id=%s",
+                (record.id,),
+            ).fetchone()
+        assert original is not None
+        observed = ReservationTerminalEvidence(
+            correlation_id=request.correlation_id, observed_at=NOW + timedelta(seconds=1),
+            status_code=500, last_error_section="inbound", last_error_source="set-header",
+        )
+        repository.record_budget_completion(receipt, None, terminal_usage=observed)
+        repository.record_budget_completion(receipt, None, terminal_usage=observed)
+        with repository._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM budget_settlement_task WHERE scope_id=%s", (scope.scope_id,),
+            ).fetchall()
+        assert len(rows) == 1
+        assert (rows[0]["evidence_rank"], rows[0]["revision"], rows[0]["total_tokens"]) == (2, 1, 0)
+        assert rows[0]["actual_usd"] == (Decimal(0) if usd else None)
+
+        def apply(charge: LedgerCharge) -> tuple[LedgerSummary, LedgerAttempt]:
+            nonlocal current, attempt
+            current, attempt = settle_ledger(current, attempt, charge, datetime.now(UTC))
+            return current, attempt
+
+        ledger = Mock()
+        ledger.settle.side_effect = apply
+        settlement = BudgetSettlementService(repository, ledger)
+        assert settlement.drain(record.id, limit=1) == 1
+        assert settlement.drain(record.id, limit=1) == 0
+        assert current.active_reserved_tokens == current.confirmed_tokens == 0
+        assert current.active_reserved_usd == current.confirmed_usd == 0
+        with repository._connection() as connection:
+            retained = connection.execute(
+                "SELECT to_jsonb(usage) AS document FROM token_usage usage WHERE id=%s",
+                (record.id,),
+            ).fetchone()
+            task = connection.execute(
+                "SELECT revision,applied_revision FROM budget_settlement_task WHERE scope_id=%s",
+                (scope.scope_id,),
+            ).fetchone()
+        assert retained == original
+        assert task is not None and task["revision"] == task["applied_revision"] == 1
+    finally:
+        repository.close()
 
 
 @pytest.mark.parametrize("actual", [0, 100, 1200])
@@ -4018,7 +6260,9 @@ def test_analysis_precedes_every_reservation_and_dispatch_authorization() -> Non
     )
     header = root.find(".//set-variable[@name='executionReceiptHeader']")
     assert authorization is not None and header is not None
-    assert nodes.index(authorization) < nodes.index(header)
+    reservations = root.findall(".//send-request[@response-variable-name='executionWrite']")
+    assert reservations and all(nodes.index(write) < nodes.index(header) for write in reservations)
+    assert nodes.index(header) < nodes.index(authorization)
     assert authorization.find("set-header[@name='If-Match']") is not None
     assert len(root.findall(".//set-variable[@name='executionReservation']")) == 2
 

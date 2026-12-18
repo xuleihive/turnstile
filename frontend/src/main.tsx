@@ -4,10 +4,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { App } from "./app"
 import { ApiError } from "./data-sources/apim/api"
 import { LoginPage } from "./pages/login-page"
+import { RegistrationPage } from "./pages/registration-page"
+import { ClientAuthorizationPage } from "./pages/client-authorization-page"
 import { LocaleProvider } from "./locales/index"
 import { AuthProvider, useAuth } from "./providers/auth-provider"
 import { ThemeProvider } from "./providers/theme-provider"
 import { TimezoneProvider } from "./providers/timezone-provider"
+import { DataRefreshProvider } from "./providers/data-refresh-provider"
 import "@xyflow/react/dist/style.css"
 import "./styles.css"
 
@@ -36,6 +39,7 @@ const queryClient: QueryClient = import.meta.hot?.data.queryClient ?? new QueryC
     queries: {
       gcTime: 30 * 60_000,
       refetchOnWindowFocus: false,
+      refetchOnMount: "always",
       // One retry, but only for failures that could plausibly go away. A 4xx is the
       // server's considered answer -- retrying a 404 from an API older than this UI just
       // doubles how long the page sits on a spinner before saying so. Measured against a
@@ -47,11 +51,26 @@ const queryClient: QueryClient = import.meta.hot?.data.queryClient ?? new QueryC
   },
 })
 
+function pendingClientAuthorization(): string | null {
+  const supplied = new URLSearchParams(window.location.search).get("client_authorization")
+  try {
+    if (supplied && /^[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(supplied)) {
+      sessionStorage.setItem("turnstile-client-authorization", JSON.stringify({ code: supplied, until: Date.now() + 300_000 }))
+      return supplied
+    }
+    const pending = JSON.parse(sessionStorage.getItem("turnstile-client-authorization") ?? "null") as { code: string; until: number } | null
+    if (pending && pending.until > Date.now() && /^[A-Z2-9]{4}-[A-Z2-9]{4}$/.test(pending.code)) return pending.code
+    sessionStorage.removeItem("turnstile-client-authorization")
+  } catch { /* Login still works when browser storage is unavailable. */ }
+  return null
+}
+const clientAuthorization = pendingClientAuthorization()
+
 /** Nothing behind this renders until the session is known.
  *
  *  It gates on mount rather than per route because every route in this product reads
- *  organisation-wide spend; there is no page that is meaningfully public. Rendering the
- *  shell first and hiding it afterwards would fire the whole prefetch chain as an
+ *  organisation-wide spend. Invited registration renders separately without this shell.
+ *  Rendering the shell first and hiding it afterwards would fire the whole prefetch chain as an
  *  anonymous caller, so the gate has to sit above `App`, not inside it.
  *
  *  `checking` used to render nothing, on the reasoning that it lasts one tick. That was
@@ -90,11 +109,13 @@ root.render(
       <TimezoneProvider>
         <ThemeProvider>
           <QueryClientProvider client={queryClient}>
-            <AuthProvider>
+            {window.location.pathname === "/register" ? <RegistrationPage /> : <AuthProvider>
               <AuthGate>
-                <App />
+                <DataRefreshProvider>
+                  {clientAuthorization ? <ClientAuthorizationPage code={clientAuthorization} /> : <App />}
+                </DataRefreshProvider>
               </AuthGate>
-            </AuthProvider>
+            </AuthProvider>}
           </QueryClientProvider>
         </ThemeProvider>
       </TimezoneProvider>

@@ -447,6 +447,7 @@ class FixedProgramInstallation(RouteModel):
     oauth_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     pool_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     router_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
+    personal_router_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     decision_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     model_additions_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     native_gateway_scope: bool = Field(default=False, exclude_if=lambda value: value is False)
@@ -485,6 +486,8 @@ class FixedProgramInstallation(RouteModel):
     @model_validator(mode="after")
     def require_bound_installation(self) -> FixedProgramInstallation:
         require_route_storage(self.storage_endpoint, self.storage_table)
+        if self.personal_router_enabled and not self.router_enabled:
+            raise ValueError("PERSONAL_ROUTER_PROGRAM_REQUIRES_ROUTER_CAPABILITY")
         if self.legacy_program_sha256 is not None and not self.model_additions_enabled:
             raise ValueError("MODEL_ADDITION_LEGACY_PROGRAM_REQUIRES_CAPABILITY")
         if self.predecessor_program_sha256 and (
@@ -538,6 +541,8 @@ class FixedProgramUpgrade(RouteModel):
             changed.add("pool_enabled")
         if current.router_enabled and not previous.router_enabled:
             changed.add("router_enabled")
+        if current.personal_router_enabled and not previous.personal_router_enabled:
+            changed.add("personal_router_enabled")
         profiles = previous.supported_profiles
         if current.image_limits is not None and previous.image_limits is None:
             profiles = (*profiles, "openai-images")
@@ -597,6 +602,20 @@ class FixedProgramCutover(RouteModel):
                 )):
             raise ValueError("PROGRAM_CUTOVER_OPERATION_VERSIONS_CHANGED")
         return self
+
+
+class ResponsesDisplayEncodingSource(RouteModel):
+    parent_policy: str = Field(min_length=1, max_length=1048576)
+    responses_policy: str = Field(min_length=1, max_length=524288)
+
+
+class PublisherProgramCutover(FixedProgramCutover):
+    original_parent_policy: str | None = Field(
+        default=None, min_length=1, max_length=1048576, exclude_if=lambda value: value is None,
+    )
+    responses_display_encoding_source: ResponsesDisplayEncodingSource | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
 
 class ProgramCapabilityProof(RouteModel):

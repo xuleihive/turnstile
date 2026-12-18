@@ -15,6 +15,7 @@ import type {
   DistributionDimension,
   DistributionResponse,
   EnterpriseEntityCatalog,
+  UsageQueryEntityCatalog,
   ExecutiveOverview,
   GatewayPublication,
   GatewayPublicationAccepted,
@@ -72,6 +73,12 @@ import type {
   ModelRouterPeopleAccessResponse,
   ModelRouterValidation,
   ModelRouterWrite,
+  PriceCatalogModel,
+  PriceCatalogModelsResponse,
+  PriceCatalogOptionsResponse,
+  PriceSyncResponse,
+  PricePreviewRequest,
+  PricePreviewResponse,
   OptimizationEvent,
   PeopleBudgetFilter,
   RunDetail,
@@ -95,9 +102,6 @@ import type {
   UsageRequestDetail,
   UsageRequestPage,
   UsageRequestSummary,
-  PriceCatalogModelsResponse,
-  PriceCatalogOptionsResponse,
-  PriceSyncResponse,
 } from "./types"
 import { getIntlLocale } from "../../locales/index"
 import { ApiError, request, requestSensitiveJson, writeJson } from "../../api/client"
@@ -454,6 +458,8 @@ export const dataSource = {
   mode: "api" as const,
   defaultFilters: () => usageWindow(30),
   entities: () => request<EnterpriseEntityCatalog>("/api/v1/enterprise/entities").then(normalizeEnterpriseUsers),
+  queryEntities: (filters: UsageFilters) =>
+    request<UsageQueryEntityCatalog>(`/api/v1/enterprise/query-entities?${params(filters)}`),
   executiveOverview: (filters: UsageFilters) => {
     const comparison: Record<string, string> = {}
     if (filters.range === "month") {
@@ -501,6 +507,9 @@ export const dataSource = {
   createAnomalyRule: (value: AnomalyRuleWrite) => writeJson<AnomalyRule>("/api/v1/anomaly-rules", value),
   updateAnomalyRule: (id: string, value: AnomalyRuleWrite) => writeJson<AnomalyRule>(`/api/v1/anomaly-rules/${encodeURIComponent(id)}`, value, "PUT"),
   deleteAnomalyRule: (id: string) => request<void>(`/api/v1/anomaly-rules/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  budgetCapabilities: () => request<{
+    token_available: boolean; usd_available: boolean; reason_code: string; message: string
+  }>("/api/v1/budgets/capabilities"),
   budgets: (period: string, includeUsers = false) => request<TokenBudgetResponse>(
     `/api/v1/budgets?period=${encodeURIComponent(period)}${includeUsers ? "&include_users=true" : ""}`,
   ).then((response) => {
@@ -736,15 +745,33 @@ export const dataSource = {
     { method: "DELETE" },
   ).then(normalizeRegistry),
   saveModel: (value: Record<string, unknown>, id?: string) => saveRegistry("/api/v1/model-management/models", value, id),
-  modelAvailability: () => request<ModelAvailabilityList>(
-    "/api/v1/model-management/model-availability", { cache: "no-store" },
+  priceCatalogModels: (query: string, source?: PriceCatalogModel["source"]) => request<PriceCatalogModelsResponse>(
+    `/api/v1/model-management/price-catalog/models?q=${encodeURIComponent(query)}${source ? `&source=${encodeURIComponent(source)}` : ""}`,
+  ),
+  matchPriceModel: (value: PriceMatchRequest) => writeJson<PriceMatchResponse>(
+    "/api/v1/model-management/price-match", value,
+  ),
+  priceCatalogOptions: (modelKey: string) => request<PriceCatalogOptionsResponse>(
+    `/api/v1/model-management/price-catalog/options?model=${encodeURIComponent(modelKey)}`,
   ),
   changeModelAvailability: (id: string, value: ModelAvailabilityCommand) => writeJson<ModelAvailabilityAccepted>(
     `/api/v1/model-management/models/${encodeURIComponent(id)}/availability`, value, "PUT",
   ),
+  modelAvailability: () => request<ModelAvailabilityList>(
+    "/api/v1/model-management/model-availability", { cache: "no-store" },
+  ),
   retryModelAvailability: (operationId: string, revision: number) => writeJson<ModelAvailabilityAccepted>(
     `/api/v1/model-management/model-availability/operations/${encodeURIComponent(operationId)}/retry`,
     { expected_revision: revision },
+  ),
+  // Omitting the ids syncs everything that follows a list price. Passing them is how the
+  // price table's row selection turns into "sync just these".
+  syncPrices: (modelIds?: string[], options: { dry_run?: boolean; confirmation_digest?: string } = {}) => writeJson<PriceSyncResponse>(
+    "/api/v1/model-management/price-sync",
+    { model_ids: modelIds ?? null, ...options },
+  ).then((result) => ({ ...result, registry: normalizeRegistry(result.registry) })),
+  pricePreview: (value: PricePreviewRequest) => writeJson<PricePreviewResponse>(
+    "/api/v1/model-management/price-preview", value,
   ),
   deleteModel: (id: string) => request<GatewayPublicationAccepted>(
     `/api/v1/model-management/models/${encodeURIComponent(id)}`,
@@ -1023,17 +1050,4 @@ export const dataSource = {
   executeTraffic: (value: TrafficGenerationRequest) => writeJson<TrafficGenerationResult>(
     "/api/v1/traffic/execute", value,
   ),
-  priceCatalogModels: (query: string, source?: string) => request<PriceCatalogModelsResponse>(
-    `/api/v1/model-management/price-catalog/models?q=${encodeURIComponent(query)}${source ? `&source=${encodeURIComponent(source)}` : ""}`,
-  ),
-  matchPriceModel: (value: PriceMatchRequest) => writeJson<PriceMatchResponse>(
-    "/api/v1/model-management/price-match", value,
-  ),
-  priceCatalogOptions: (modelKey: string) => request<PriceCatalogOptionsResponse>(
-    `/api/v1/model-management/price-catalog/options?model=${encodeURIComponent(modelKey)}`,
-  ),
-  syncPrices: (modelIds?: string[], options: { dry_run?: boolean; confirmation_digest?: string } = {}) => writeJson<PriceSyncResponse>(
-    "/api/v1/model-management/price-sync",
-    { model_ids: modelIds ?? null, ...options },
-  ).then((result) => ({ ...result, registry: normalizeRegistry(result.registry) }))
 }

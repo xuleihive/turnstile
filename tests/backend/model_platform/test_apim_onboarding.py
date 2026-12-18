@@ -16,8 +16,10 @@ from uuid import UUID, uuid5
 import httpx
 import pytest
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import HttpUrl, SecretStr
 
+from backend.services.client_user_gateway import gateway_verification_key
 from tests.backend.model_platform.control_plane_support import FakeApimClient, foundry_publication
 from tests.backend.model_platform.test_application_provisioning import UnitLedger
 from tests.backend.model_platform.test_gateway_targets import NOW, deployment, target
@@ -218,6 +220,99 @@ def test_onboarding_fixed_program_scope_matches_apim_tier(
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+def test_program_refresh_adopts_missing_internal_header_cleanup(tier: str) -> None:
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_policy_components import (
+        component_digest,
+        serialize_policy,
+    )
+    from turnstile_core.integrations.apim_storage_routes import (
+        refresh_fixed_budget_execution_policy,
+        upgrade_fixed_pool_program,
+    )
+
+    plan = onboarding_plan(service_tier=tier)
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    current = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template,
+        self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
+    )
+    previous = parse_policy(current.parent_policy)
+    inbound = previous.find("inbound")
+    assert inbound is not None
+    for header in (
+        "x-turnstile-client-context", "x-turnstile-delegation-token",
+        "x-turnstile-personal-budget-enforce", "x-turnstile-metadata-encoding",
+    ):
+        headers = inbound.findall(f"set-header[@name='{header}']")
+        assert len(headers) == 1 and headers[0].get("exists-action") == "delete"
+        if header != "x-turnstile-delegation-token":
+            inbound.remove(headers[0])
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+
+    def refresh(parent: str) -> FixedRouteProgram:
+        return upgrade_fixed_pool_program(
+            refresh_fixed_budget_execution_policy(parent, current.binding, canonical),
+            current.binding,
+        )
+
+    refreshed = refresh(serialize_policy(previous))
+    again = refresh(refreshed.parent_policy)
+    assert component_digest(parse_policy(refreshed.parent_policy)) == component_digest(
+        parse_policy(current.parent_policy),
+    )
+    assert refreshed.operation_policies == current.operation_policies
+    assert again.parent_policy == refreshed.parent_policy
+    assert again.operation_policies == refreshed.operation_policies
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+def test_program_refresh_adopts_missing_pre_dispatch_completion(tier: str) -> None:
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_onboarding_policy import _render_onboarding_parent
+    from turnstile_core.integrations.apim_policy_components import (
+        component_digest,
+        policy_document_digest,
+        serialize_policy,
+    )
+    from turnstile_core.integrations.apim_storage_routes import upgrade_fixed_program_parent
+
+    plan = onboarding_plan(service_tier=tier)
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    program = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template,
+        self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
+    )
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+    baseline = _render_onboarding_parent(plan.request, onboarding_configuration(), canonical)
+    installed = parse_policy(baseline)
+    on_error = installed.find("on-error")
+    assert on_error is not None
+    declarations = [
+        node for node in on_error
+        if node.find("./when/set-variable[@name='usagePayload']") is not None
+    ]
+    assert len(declarations) == 1
+    on_error.remove(declarations[0])
+    source = serialize_policy(installed)
+
+    upgraded = upgrade_fixed_program_parent(
+        source, program.binding, canonical, policy_document_digest(source),
+    )
+    again = upgrade_fixed_program_parent(
+        upgraded, program.binding, canonical, policy_document_digest(upgraded),
+    )
+    assert component_digest(parse_policy(upgraded)) == component_digest(
+        parse_policy(baseline)
+    )
+    assert again == upgraded
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
 def test_program_refresh_adopts_the_current_model_assignment_denial(tier: str) -> None:
     from turnstile_core.integrations.apim_model_availability import compose_availability_parent
     from turnstile_core.integrations.apim_policy_components import component_digest
@@ -256,6 +351,246 @@ def test_program_refresh_adopts_the_current_model_assignment_denial(tier: str) -
     assert component_digest(parse_policy(refreshed.parent_policy)) == component_digest(
         parse_policy(current.parent_policy)
     )
+
+
+@pytest.mark.parametrize("modified", [False, True])
+def test_program_refresh_accepts_only_verified_legacy_budget_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, modified: bool,
+) -> None:
+    from turnstile_core.integrations import apim_budget_execution as compiler
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_storage_routes import (
+        refresh_fixed_budget_execution_policy,
+        upgrade_fixed_pool_program,
+    )
+
+    original = compiler._deny
+
+    def previous_deny(parent: Any, *args: Any, **kwargs: Any) -> None:
+        original(parent, *args, **kwargs)
+        node = parent[-1].find(".//set-variable[@name='executionDecision']")
+        assert node is not None
+        value = compiler.LEGACY_EXECUTION_DECISION
+        if modified:
+            value = value.replace('new JProperty("limit",', 'new JProperty("forged_limit",', 1)
+        node.set("value", value)
+
+    plan = onboarding_plan()
+    configuration = onboarding_configuration()
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    with monkeypatch.context() as previous:
+        previous.setattr(compiler, "_deny", previous_deny)
+        installed = render_onboarding_fixed_program(
+            plan.request, configuration, template,
+            self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
+        )
+    canonical = compose_availability_parent(onboarding_canonical_parent(
+        template, plan.request.api_id,
+    ))
+    if modified:
+        with pytest.raises(PolicyCompilationError, match="control flow changed"):
+            refresh_fixed_budget_execution_policy(
+                installed.parent_policy, installed.binding, canonical,
+            )
+    else:
+        refreshed = upgrade_fixed_pool_program(
+            refresh_fixed_budget_execution_policy(
+                installed.parent_policy, installed.binding, canonical,
+            ), installed.binding,
+        )
+        current = render_onboarding_fixed_program(
+            plan.request, configuration, template,
+            self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
+        )
+        assert refreshed.parent_policy == current.parent_policy
+        assert refreshed.operation_policies == current.operation_policies
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+@pytest.mark.parametrize("personal_router", [False, True])
+@pytest.mark.parametrize("unicode_names", [False, True])
+def test_program_refresh_adopts_scoped_user_gateway_authorization(
+    monkeypatch: pytest.MonkeyPatch, tier: str, personal_router: bool, unicode_names: bool,
+) -> None:
+    from turnstile_core.domain.budget_delegation import BudgetDelegationTrust
+    from turnstile_core.integrations.apim_budget_execution import bind_budget_delegation
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_onboarding_policy import _render_onboarding_parent
+    from turnstile_core.integrations.apim_policy_components import (
+        component_digest,
+        expression_tokens,
+        serialize_policy,
+    )
+    from turnstile_core.integrations.apim_storage_routes import (
+        compile_fixed_route_program,
+        refresh_fixed_budget_execution_policy,
+        upgrade_fixed_pool_program,
+    )
+    from turnstile_core.integrations.client_gateway_policy import (
+        compose_gateway_user_policy,
+        split_verified_gateway_user_policy,
+    )
+
+    plan = onboarding_plan(service_tier=tier)
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    if unicode_names:
+        root = parse_policy(template)
+        for name in ("telemetryUser", "telemetryOrganization", "telemetryDepartment"):
+            snapshot = root.find(f"./inbound/set-variable[@name='{name}']")
+            assert snapshot is not None
+            snapshot.set("value", snapshot.attrib["value"].replace(
+                '"unattributed"', '"登记中文原名%20"',
+            ))
+        template = serialize_policy(root)
+    configuration = onboarding_configuration()
+    installed = render_onboarding_fixed_program(
+        plan.request, configuration, template,
+        self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
+    )
+    canonical_base = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+    if personal_router:
+        installed = compile_fixed_route_program(
+            _render_onboarding_parent(plan.request, configuration, canonical_base),
+            installed.binding.model_copy(update={"observer_key_named_value": "unit-observer-key"}),
+            canonical_parent=canonical_base,
+        )
+    keys = [
+        gateway_verification_key(
+            rsa.generate_private_key(public_exponent=65537, key_size=2048),
+            f"unit-user-signer-{index}",
+        )
+        for index in range(2)
+    ]
+    delegation = BudgetDelegationTrust(
+        tenant_id=UUID(int=101), audience="https://management.azure.com/",
+        client_ids=(UUID(int=102),), object_ids=(UUID(int=103),),
+    )
+    delegated = compose_availability_parent(onboarding_canonical_parent(
+        template, plan.request.api_id, delegation=delegation,
+    ))
+    canonical = compose_gateway_user_policy(
+        delegated,
+        issuer="https://platform.example.com",
+        gateway_profile_id=UUID(installed.binding.scope.target_id),
+        public_keys=keys,
+        ledger_endpoint=installed.binding.ledger_table_endpoint,
+        ledger_table=installed.binding.ledger_table_name,
+    )
+    fresh = compile_fixed_route_program(
+        _render_onboarding_parent(plan.request, configuration, canonical), installed.binding,
+        canonical_parent=canonical, initial_installation=False,
+    )
+    initial = compile_fixed_route_program(
+        _render_onboarding_parent(plan.request, configuration, canonical), installed.binding,
+        canonical_parent=canonical, initial_installation=True,
+    )
+    assert initial == fresh
+    restored_base, trust = split_verified_gateway_user_policy(fresh.parent_policy)
+    assert trust is not None and trust["gateway_profile_id"] == plan.request.gateway_profile_id
+    for name in ("telemetryUser", "telemetryOrganization", "telemetryDepartment"):
+        expected = parse_policy(delegated).find(f"./inbound/set-variable[@name='{name}']")
+        restored = parse_policy(restored_base).find(f"./inbound/set-variable[@name='{name}']")
+        assert expected is not None and restored is not None
+        assert expression_tokens(restored.attrib["value"]) == expression_tokens(
+            expected.attrib["value"],
+        )
+        if unicode_names:
+            assert "登记中文原名%20" in restored.attrib["value"]
+    compiled = parse_policy(fresh.parent_policy)
+    inbound = compiled.find("inbound")
+    assert inbound is not None
+    authentication = next(node for node in inbound if node.find(
+        "./when/set-variable[@name='employeeName']",
+    ) is not None)
+    assert authentication.find(".//set-variable[@name='gatewayUserGrantAllowed']") is not None
+    reader = next(node for node in inbound if node.find(
+        ".//set-variable[@name='routeProgram']",
+    ) is not None)
+    assert list(inbound).index(authentication) < list(inbound).index(reader)
+    refreshed = upgrade_fixed_pool_program(
+        refresh_fixed_budget_execution_policy(
+            bind_budget_delegation(
+                installed.parent_policy, delegation,
+                gateway_profile_id=plan.request.gateway_profile_id,
+            ),
+            installed.binding, canonical,
+        ),
+        installed.binding,
+    )
+    assert component_digest(parse_policy(refreshed.parent_policy)) == component_digest(
+        parse_policy(fresh.parent_policy),
+    )
+    repeated = upgrade_fixed_pool_program(
+        refresh_fixed_budget_execution_policy(
+            refreshed.parent_policy, refreshed.binding, canonical,
+        ),
+        refreshed.binding,
+    )
+    assert repeated.parent_policy == refreshed.parent_policy
+    assert repeated.operation_policies == refreshed.operation_policies
+    from turnstile_core.integrations import apim_storage_routes as routes
+
+    assert fresh.binding.personal_router_enabled is personal_router
+    assert refreshed.binding.personal_router_enabled is personal_router
+    assert all(
+        len(policy.encode()) <= routes.MAX_POLICY_BYTES
+        for program in (fresh, refreshed, repeated)
+        for policy in (program.parent_policy, *dict(program.operation_policies).values())
+    )
+    assert all(
+        len(policy.encode()) <= routes.MAX_POLICY_BYTES
+        for policy in (installed.parent_policy, *dict(installed.operation_policies).values())
+    )
+    with monkeypatch.context() as reserved:
+        reserved.setattr(routes, "MAX_POLICY_BYTES", len(refreshed.parent_policy.encode()) - 1)
+        with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
+            upgrade_fixed_pool_program(refreshed.parent_policy, refreshed.binding)
+        for initial_installation in (True, False):
+            with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
+                compile_fixed_route_program(
+                    _render_onboarding_parent(plan.request, configuration, canonical),
+                    installed.binding, canonical_parent=canonical,
+                    initial_installation=initial_installation,
+                )
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+def test_program_refresh_adopts_independent_application_tpm(tier: str) -> None:
+    from tests.backend.model_platform.test_application_tpm_policy import _legacy_policy
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_policy_components import component_digest
+    from turnstile_core.integrations.apim_storage_routes import (
+        refresh_fixed_budget_execution_policy,
+        upgrade_fixed_pool_program,
+    )
+
+    plan = onboarding_plan(service_tier=tier)
+    capability = self_hosted_gateway_capability_for_tier(tier)
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    installed = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), _legacy_policy(),
+        self_hosted_gateway=capability,
+    )
+    current = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template, self_hosted_gateway=capability,
+    )
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+    for _ in range(2):
+        installed = upgrade_fixed_pool_program(
+            refresh_fixed_budget_execution_policy(
+                installed.parent_policy, installed.binding, canonical,
+            ),
+            installed.binding,
+        )
+        assert component_digest(parse_policy(installed.parent_policy)) == component_digest(
+            parse_policy(current.parent_policy),
+        )
+        assert installed.operation_policies == current.operation_policies
+        assert installed.operation_contracts == current.operation_contracts
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
@@ -405,6 +740,7 @@ def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
                 f'(string)((JObject)context.Variables["applicationMapState"])["{field}"])'
             )
     snapshots = {
+        "telemetryUser": "x-user-name",
         "telemetryOrganization": "x-org-name", "telemetryDepartment": "x-department-name",
         "telemetryAgent": "x-agent-name", "telemetryRequestSource": "x-request-source",
     }
@@ -424,16 +760,14 @@ def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
         "organization": "x-org-name", "department": "x-department-name",
         "team": "x-department-name", "agent": "x-agent-name", "request_source": "x-request-source",
     }
+    event_fields = {**fields, "user": "x-user-name"}
     for event in legacy.findall("./inbound//log-to-eventhub"):
-        application = "applicationDenialReason" in (event.text or "")
         lines = []
         for line in (event.text or "").splitlines():
             matched = re.match(r'(\s*)new JProperty\("([^"]+)", .+\),$', line)
-            if matched and matched[2] in fields and (
-                application or matched[2] == "request_source"
-            ):
+            if matched and matched[2] in event_fields:
                 line = (matched[1] + f'new JProperty("{matched[2]}", '
-                        f'context.Request.Headers.GetValueOrDefault("{fields[matched[2]]}", '
+                        f'context.Request.Headers.GetValueOrDefault("{event_fields[matched[2]]}", '
                         '"unattributed")),')
             lines.append(line)
         event.text = "\n".join(lines)
@@ -1161,6 +1495,12 @@ def test_initialization_renders_canonical_governance_without_legacy_accounting()
     assert "__GATEWAY_PROFILE_ID__" not in policy
     assert not list(root.iter("set-backend-service"))
     assert "Desktop Client" in policy and "Code Client" in policy and "agent-sdk" in policy
+    for header in (
+        "x-turnstile-client-context", "x-turnstile-delegation-token",
+        "x-turnstile-personal-budget-enforce",
+    ):
+        cleanup = root.findall(f"./inbound/set-header[@name='{header}']")
+        assert len(cleanup) == 1 and cleanup[0].get("exists-action") == "delete"
 
 
 @pytest.mark.parametrize("ledger_mismatch", [False, True])

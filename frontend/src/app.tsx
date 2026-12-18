@@ -1,5 +1,6 @@
-import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, type ReactElement, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Tooltip as NavTooltip } from "@base-ui/react/tooltip";
 import {
   AreaChart,
   Bar,
@@ -20,6 +21,7 @@ import {
   ArrowUpRight,
   Bot,
   Building2,
+  ChartColumnIncreasing,
   ChartPie,
   CalendarDays,
   CheckCircle2,
@@ -27,7 +29,9 @@ import {
   ChevronRight,
   CircleDollarSign,
   Cpu,
+  Download,
   FileSpreadsheet,
+  FolderTree,
   History,
   KeyRound,
   LayoutDashboard,
@@ -36,11 +40,11 @@ import {
   Network,
   PanelLeft,
   PanelLeftClose,
-  Pin,
   Plus,
   Search,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   SquarePen,
   UserRoundX,
@@ -51,18 +55,19 @@ import {
   Zap, LogOut,} from "lucide-react";
 import { TurnstileMark } from "./components/turnstile-logo";
 import { ApimLogo, CopilotLogo } from "./components/brand-logos";
-import { FINOPS_NAVIGATE_EVENT } from "./lib/navigation";
+import { confirmDirectoryLeave, FINOPS_NAVIGATE_EVENT } from "./lib/navigation";
 import { useAuth } from "./providers/auth-provider";
 import { dataSource, type UsageWindowRange } from "./data-sources/apim/api";
+import type { AuthUser } from "./api/auth";
+import { canAccessMenu, hasMenuPermission } from "./lib/menu-access";
+import { userSettingsApi } from "./api/user-settings";
 import {
   finopsQueries,
+  finopsKeys,
 } from "./data-sources/apim/queries";
-import { assistantApi } from "./components/assistant/api";
-import { pinnedChartsKey, pinnedChartsQuery } from "./components/assistant/queries";
-import type { PinnedReport } from "./components/assistant/types";
 import { AssistantPanel } from "./components/assistant/assistant-panel";
 import { AssistantPage } from "./pages/assistant-page";
-import { PinnedReportPage } from "./pages/pinned-report-page";
+import { ReportCenterPage } from "./pages/report-center-page";
 import { Button } from "./components/ui/button";
 import {
   DropdownMenu,
@@ -102,6 +107,12 @@ import { GatewayReleasesPage } from "./pages/gateway-releases-page";
 import { ApplicationsPage } from "./pages/applications-page";
 import { nativeRouteManagedModels } from "./components/model-management/apim-native-route-eligibility";
 import { SettingsPage } from "./pages/settings-page";
+import { UserSettingsPage } from "./pages/user-settings-page";
+import { MyUsagePage } from "./pages/my-usage-page";
+import { ClientDownloadsPage } from "./pages/client-downloads-page";
+import { OrganizationManagementPage } from "./pages/organization-management-page";
+import { PermissionManagementPage } from "./pages/permission-management-page";
+import { directoryApi } from "./data-sources/apim/api/organization-management";
 import type {
   AuditFinding,
   AuditStatus,
@@ -113,6 +124,11 @@ import type {
 
 type Page =
   | "settings"
+  | "organization-management"
+  | "permission-management"
+  | "user-settings"
+  | "my-usage"
+  | "client-downloads"
   | "models"
   | "model-router"
   | "apim-native-routes"
@@ -134,9 +150,19 @@ type Page =
 type DataSource = "apim" | "github-copilot";
 
 function normalizePageForSource(source: DataSource, page: Page): Page {
+  if (page === "user-settings") return page;
+  if (page === "my-usage") return page;
+  if (page === "client-downloads") return page;
+  if (page === "permission-management") return page;
   return (source === "github-copilot"
     ? normalizeGithubCopilotPage(page)
     : normalizeApimPage(page)) as Page;
+}
+
+function normalizePageForAccess(source: DataSource, page: Page, user: AuthUser | null): Page {
+  const normalized = normalizePageForSource(source, page);
+  if (canAccessMenu(user, normalized)) return normalized;
+  return source === "apim" && canAccessMenu(user, "finops-invoke") ? "finops-invoke" : "user-settings";
 }
 
 const DATA_SOURCE_STORAGE_KEY = "turnstile_data_source";
@@ -151,6 +177,11 @@ function dataSourceFromStorage(): DataSource {
 }
 const pageIds: Page[] = [
   "settings",
+  "organization-management",
+  "permission-management",
+  "user-settings",
+  "my-usage",
+  "client-downloads",
   "models",
   "model-router",
   "apim-native-routes",
@@ -190,11 +221,28 @@ function pageFromUrl(): Page {
 }
 
 const SIDEBAR_WIDTH_DEFAULT = 256;
+const SIDEBAR_COLLAPSED_WIDTH = 64;
 const SIDEBAR_WIDTH_MIN = 200;
 const SIDEBAR_WIDTH_MAX = 360;
 const SIDEBAR_COOKIE_NAME = "sidebar_state";
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7;
 const SIDEBAR_WIDTH_STORAGE_KEY = "sidebar_width";
+
+function SidebarHint({ label, enabled, children }: {
+  label: string;
+  enabled: boolean;
+  children: ReactElement;
+}) {
+  if (!enabled) return children;
+  return <NavTooltip.Root>
+      <NavTooltip.Trigger render={children} />
+      <NavTooltip.Portal>
+        <NavTooltip.Positioner side="right" sideOffset={10} className="sidebar-tooltip-positioner">
+          <NavTooltip.Popup role="tooltip" className="sidebar-tooltip-popup">{label}</NavTooltip.Popup>
+        </NavTooltip.Positioner>
+      </NavTooltip.Portal>
+    </NavTooltip.Root>;
+}
 
 function clampSidebarWidth(width: number) {
   return Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, width));
@@ -847,25 +895,45 @@ function Loading() {
 
 export function App() {
   const queryClient = useQueryClient();
-  const { user, photo, signOut } = useAuth();
-  const assistantOwner = user?.email ?? null;
+  const { user, photo, signOut, refreshProfile } = useAuth();
   const [selectedDataSource, setSelectedDataSource] = useState<DataSource>(dataSourceFromStorage);
-  const [page, setPage] = useState<Page>(() =>
+  const directoryCapabilities = useQuery({
+    queryKey: ["directory", "capabilities", user?.id, user?.directory_scope_key],
+    queryFn: directoryApi.capabilities,
+    enabled: selectedDataSource === "apim" && canAccessMenu(user, "organization-management"),
+    refetchInterval: 30_000,
+  });
+  const acceptedUrl = useRef(window.location.href);
+  useEffect(() => {
+    if (
+      directoryCapabilities.data &&
+      directoryCapabilities.data.permission_revision > (user?.directory_permission_revision ?? 0)
+    ) void refreshProfile();
+  }, [directoryCapabilities.data?.permission_revision, user?.directory_permission_revision, refreshProfile]);
+  const [requestedPage, setPage] = useState<Page>(() =>
     normalizePageForSource(selectedDataSource, pageFromUrl()));
-  const routedPage = normalizePageForSource(selectedDataSource, page);
+  const page = normalizePageForAccess(selectedDataSource, requestedPage, user);
+  const routedPage = page;
 
   useEffect(() => {
-    const syncPageFromUrl = () => {
-      const nextSource = dataSourceFromStorage();
-      const requestedPage = pageFromUrl();
-      const nextPage = normalizePageForSource(nextSource, requestedPage);
-      setSelectedDataSource(nextSource);
-      setPage(nextPage);
-      if (nextPage !== requestedPage) {
-        const url = new URL(window.location.href);
-        url.searchParams.set("page", nextPage);
-        window.history.replaceState(null, "", url);
-      }
+    const syncPageFromUrl = (event: Event) => {
+      const nextUrl = window.location.href;
+      const sync = () => {
+        if (window.location.href !== nextUrl) window.history.replaceState(null, "", nextUrl);
+        const nextSource = dataSourceFromStorage();
+        const requestedPage = pageFromUrl();
+        const nextPage = normalizePageForAccess(nextSource, requestedPage, user);
+        setSelectedDataSource(nextSource);
+        setPage(nextPage);
+        if (nextPage !== requestedPage) {
+          const url = new URL(window.location.href);
+          url.searchParams.set("page", nextPage);
+          window.history.replaceState(null, "", url);
+        }
+        acceptedUrl.current = window.location.href;
+      };
+      if (event.type !== "popstate") sync();
+      else if (!confirmDirectoryLeave(sync)) window.history.pushState(null, "", acceptedUrl.current);
     };
     window.addEventListener("popstate", syncPageFromUrl);
     window.addEventListener(FINOPS_NAVIGATE_EVENT, syncPageFromUrl);
@@ -873,12 +941,12 @@ export function App() {
       window.removeEventListener("popstate", syncPageFromUrl);
       window.removeEventListener(FINOPS_NAVIGATE_EVENT, syncPageFromUrl);
     };
-  }, []);
+  }, [user]);
 
   useEffect(() => {
     const url = new URL(window.location.href);
     localStorage.setItem(DATA_SOURCE_STORAGE_KEY, selectedDataSource);
-    if (routedPage !== page) setPage(routedPage);
+    if (routedPage !== requestedPage) setPage(routedPage);
     if (
       url.searchParams.get("source") === selectedDataSource
       && url.searchParams.get("page") === routedPage
@@ -886,7 +954,7 @@ export function App() {
     url.searchParams.set("source", selectedDataSource);
     url.searchParams.set("page", routedPage);
     window.history.replaceState(null, "", url);
-  }, [page, routedPage, selectedDataSource]);
+  }, [requestedPage, routedPage, selectedDataSource]);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(sidebarOpenFromCookie);
@@ -907,7 +975,7 @@ export function App() {
   );
   const anomalyQuery = useQuery({
     ...finopsQueries.anomalies(currentFinopsFilters),
-    enabled: selectedDataSource === "apim",
+    enabled: selectedDataSource === "apim" && canAccessMenu(user, "finops-governance") && page !== "user-settings" && page !== "my-usage",
     refetchInterval: 5 * 60_000,
   });
   const anomalyCount = anomalyQuery.data?.length ?? 0;
@@ -920,15 +988,28 @@ export function App() {
     retry: false as const,
   };
   const menuRegistry = useQuery({ ...finopsQueries.registry(), ...menuQueryOptions });
+  const menuPersonalModels = useQuery({
+    queryKey: ["user-settings", user?.id, "models"], queryFn: userSettingsApi.models,
+    enabled: menuQueryOptions.enabled && !hasMenuPermission(user, "models"),
+  });
   const menuPools = useQuery({ ...finopsQueries.modelBackendPools(), ...menuQueryOptions });
-  const menuRouters = useQuery({ ...finopsQueries.modelRouters(), ...menuQueryOptions });
+  const menuRouters = useQuery({
+    ...menuQueryOptions,
+    queryKey: hasMenuPermission(user, "model-router") ? finopsKeys.modelRouters : finopsKeys.assignedModelRouters(user?.id ?? ""),
+    queryFn: async () => hasMenuPermission(user, "model-router") ? await dataSource.modelRouters() : await dataSource.assignedModelRouters(),
+  });
   const menuReleases = useQuery({
     ...finopsQueries.gatewayReleases(), ...menuQueryOptions,
     enabled: menuQueryOptions.enabled && page === "gateway-releases",
   });
-  const menuApplications = useQuery({ ...finopsQueries.gatewayApplications(), ...menuQueryOptions });
+  const menuApplications = useQuery({
+    ...finopsQueries.gatewayApplications(), ...menuQueryOptions,
+    enabled: menuQueryOptions.enabled && canAccessMenu(user, "applications"),
+  });
   const menuCounts: Partial<Record<Page, { count: number | undefined; failed: boolean }>> = {
-    models: { count: menuRegistry.data?.models.length, failed: menuRegistry.isError },
+    models: hasMenuPermission(user, "models")
+      ? { count: menuRegistry.data?.models.length, failed: menuRegistry.isError }
+      : { count: menuPersonalModels.data?.items.length, failed: menuPersonalModels.isError },
     "apim-native-routes": {
       count: menuRegistry.data && menuPools.data
         ? nativeRouteManagedModels(menuRegistry.data).filter(model =>
@@ -939,9 +1020,6 @@ export function App() {
     "gateway-releases": { count: menuReleases.data?.items.length, failed: menuReleases.isError },
     applications: { count: menuApplications.data?.total, failed: menuApplications.isError },
   };
-  const [pinnedChartId, setPinnedChartId] = useState(
-    () => new URLSearchParams(window.location.search).get("chart"),
-  );
   const [assistantConversationId, setAssistantConversationId] = useState(
     () => new URLSearchParams(window.location.search).get("conversation"),
   );
@@ -958,15 +1036,11 @@ export function App() {
     if (page === "model-router") return;
     setModelRouterDrawerOpen(false);
   }, [page]);
-  const pinnedCharts = useQuery({
-    ...pinnedChartsQuery(assistantOwner),
-    enabled: selectedDataSource === "apim" && Boolean(assistantOwner),
-  });
-  // Open by default, matching SmartHive's `<Collapsible defaultOpen>`. Not persisted for
-  // the same reason it is not there: the group is small and re-expanding is one click,
-  // whereas a remembered collapse can hide reports a person forgot they had.
-  const [pinnedOpen, setPinnedOpen] = useState(true);
   const prefetchNavigation = (nextPage: Page) => {
+    if (!canAccessMenu(user, nextPage)) return;
+    if ((nextPage === "models" || nextPage === "model-router") && !hasMenuPermission(user, nextPage)) return;
+    if (nextPage === "user-settings" || nextPage === "my-usage") return;
+    if (nextPage === "client-downloads") return;
     if (selectedDataSource === "github-copilot") {
       prefetchGithubCopilotPage(queryClient, nextPage);
       return;
@@ -993,22 +1067,26 @@ export function App() {
   };
 
   const selectDataSource = (next: DataSource) => {
-    setSelectedDataSource(next);
-    setAssistantConversationId(null);
-    localStorage.setItem(DATA_SOURCE_STORAGE_KEY, next);
-    setFinopsScope({});
-    const nextPage = normalizePageForSource(next, page);
-    if (nextPage !== page) setPage(nextPage);
-    const url = new URL(window.location.href);
-    url.searchParams.set("source", next);
-    url.searchParams.set("page", nextPage);
-    url.searchParams.delete("runtime");
-    url.searchParams.delete("request");
-    url.searchParams.delete("chart");
-    url.searchParams.delete("conversation");
-    url.searchParams.delete("application");
-    window.history.replaceState(null, "", url);
-    window.dispatchEvent(new Event(FINOPS_NAVIGATE_EVENT));
+    const select = () => {
+      setSelectedDataSource(next);
+      setAssistantConversationId(null);
+      localStorage.setItem(DATA_SOURCE_STORAGE_KEY, next);
+      setFinopsScope({});
+      const nextPage = normalizePageForAccess(next, page, user);
+      if (nextPage !== page) setPage(nextPage);
+      const url = new URL(window.location.href);
+      url.searchParams.set("source", next);
+      url.searchParams.set("page", nextPage);
+      url.searchParams.delete("runtime");
+      url.searchParams.delete("request");
+      url.searchParams.delete("chart");
+      url.searchParams.delete("conversation");
+      url.searchParams.delete("application");
+      window.history.replaceState(null, "", url);
+      window.dispatchEvent(new Event(FINOPS_NAVIGATE_EVENT));
+    };
+    if (next !== selectedDataSource) confirmDirectoryLeave(select);
+    else select();
   };
 
   const toggleSidebar = () => {
@@ -1100,22 +1178,27 @@ export function App() {
     sidebarDrag.current = null;
   };
   const navigatePage = (next: Page, requestId?: string) => {
-    setPage(next);
-    const url = new URL(window.location.href);
-    url.searchParams.set("page", next);
-    url.searchParams.delete("runtime");
-    url.searchParams.delete("tab");
-    if (next !== "model-router") url.searchParams.delete("router");
-    url.searchParams.delete("application");
-    if (next !== "pinned-report") url.searchParams.delete("chart");
-    // The open thread belongs to the assistant page alone. Leaving it in the URL would
-    // put a stale conversation back on screen the next time that page is opened from
-    // the nav, which reads as the nav entry having its own memory.
-    if (next !== "assistant") url.searchParams.delete("conversation");
-    if (requestId) url.searchParams.set("request", requestId);
-    else url.searchParams.delete("request");
-    window.history.replaceState(null, "", url);
-    window.dispatchEvent(new Event(FINOPS_NAVIGATE_EVENT));
+    next = normalizePageForAccess(selectedDataSource, next, user);
+    const navigate = () => {
+      setPage(next);
+      const url = new URL(window.location.href);
+      url.searchParams.set("page", next);
+      url.searchParams.delete("runtime");
+      url.searchParams.delete("tab");
+      if (next !== "model-router") url.searchParams.delete("router");
+      url.searchParams.delete("application");
+      if (next !== "pinned-report") url.searchParams.delete("chart");
+      // The open thread belongs to the assistant page alone. Leaving it in the URL would
+      // put a stale conversation back on screen the next time that page is opened from
+      // the nav, which reads as the nav entry having its own memory.
+      if (next !== "assistant") url.searchParams.delete("conversation");
+      if (requestId) url.searchParams.set("request", requestId);
+      else url.searchParams.delete("request");
+      window.history.replaceState(null, "", url);
+      window.dispatchEvent(new Event(FINOPS_NAVIGATE_EVENT));
+    };
+    if (next !== page) confirmDirectoryLeave(navigate);
+    else navigate();
   };
   /** Keeps `?conversation=` in step with the thread the assistant page has open, so a
    *  thread survives a refresh and can be linked to. */
@@ -1129,6 +1212,7 @@ export function App() {
   /** The floating panel's handover: it closes itself and this opens the same thread on
    *  the full page, which is why the two surfaces need no shared live state. */
   const openAssistantPage = (conversationId?: string) => {
+    if (!canAccessMenu(user, "assistant")) return;
     setAssistantConversationId(conversationId ?? null);
     setPage("assistant");
     const url = new URL(window.location.href);
@@ -1137,30 +1221,9 @@ export function App() {
     else url.searchParams.delete("conversation");
     window.history.replaceState(null, "", url);
   };
-  const openPinnedReport = (chartId: string) => {
-    setPinnedChartId(chartId);
-    setPage("pinned-report");
-    const url = new URL(window.location.href);
-    url.searchParams.set("page", "pinned-report");
-    url.searchParams.set("chart", chartId);
-    window.history.replaceState(null, "", url);
-  };
-  const forgetPinnedReport = (id: string) => {
-    // Removing the row we just deleted is exact, so invalidating and paying for a round
-    // trip to be told the same thing would only add a spinner to a settled outcome.
-    queryClient.setQueryData(pinnedChartsKey(assistantOwner ?? ""), (current: PinnedReport[] | undefined) =>
-      current?.filter((item) => item.id !== id));
-    // Deleting the report that is currently open would leave the page describing its
-    // own absence, so the reader is moved off it rather than left staring at that.
-    if (page === "pinned-report" && pinnedChartId === id) navigatePage("finops-overview");
-  };
-  const deletePinnedReport = useMutation({
-    mutationFn: (id: string) => assistantApi.unpin(id),
-    onSuccess: (_result, id) => forgetPinnedReport(id),
-  });
   useEffect(() => {
     const handleCreateInvocationShortcut = (event: KeyboardEvent) => {
-      if (selectedDataSource !== "apim") return;
+      if (selectedDataSource !== "apim" || !canAccessMenu(user, "finops-invoke")) return;
       if (event.key.toLowerCase() !== "c" || event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable='true']")) return;
       event.preventDefault();
@@ -1168,7 +1231,7 @@ export function App() {
     };
     document.addEventListener("keydown", handleCreateInvocationShortcut);
     return () => document.removeEventListener("keydown", handleCreateInvocationShortcut);
-  }, [selectedDataSource]);
+  }, [selectedDataSource, user]);
   const sourcePages = selectedDataSource === "apim" ? apimPages : githubCopilotPages;
   const pageInfo = sourcePages.find((item) => item.id === page) ?? {
     id: page,
@@ -1182,7 +1245,7 @@ export function App() {
         : page === "applications"
           ? "订阅管理"
         : page === "settings"
-          ? "设置"
+          ? "系统配置"
           : "模型管理",
     icon:
       page === "model-router"
@@ -1202,7 +1265,7 @@ export function App() {
   // must not add the 24px page padding the card-based routes need. Leaving the assistant
   // out of this put a 24px inset around its whole two-pane surface, which pushed the
   // thread rail's border away from the card wall it is supposed to sit against.
-  const workspacePage = finopsPage || page === "models" || page === "budgets" || page.startsWith("copilot-") || page === "pinned-report" || page === "assistant";  type NavGroup = {
+  const workspacePage = page === "client-downloads" || finopsPage || page === "models" || page === "budgets" || page.startsWith("copilot-") || page === "pinned-report" || page === "assistant" || page === "user-settings" || page === "my-usage" || page === "organization-management" || page === "permission-management";  type NavGroup = {
     label: string;
     items: Array<{
       label: string;
@@ -1212,8 +1275,18 @@ export function App() {
   };
   const navGroups: NavGroup[] = [
     {
+      label: "AI FinOps",
+      items: [
+        { label: "FinOps助手", icon: Sparkles, page: "assistant" },
+        ...(selectedDataSource === "apim"
+          ? [{ label: "报表中心", icon: FileSpreadsheet, page: "pinned-report" as Page }]
+          : []),
+      ],
+    },
+    {
       label: "AI 用量治理",
-      items: sourcePages.map((item) => ({ label: item.label, icon: item.icon, page: item.id })),
+      items: sourcePages.filter((item) => item.id !== "budgets")
+        .map((item) => ({ label: item.label, icon: item.icon, page: item.id })),
     },
   ];
   if (selectedDataSource === "apim") {
@@ -1229,32 +1302,48 @@ export function App() {
     });
   }
   navGroups.push({
+    label: "组织治理",
+    items: [
+      ...(selectedDataSource === "apim"
+        ? [
+            { label: "组织管理", icon: FolderTree, page: "organization-management" as Page },
+            ...sourcePages.filter((item) => item.id === "budgets")
+              .map((item) => ({ label: item.label, icon: item.icon, page: item.id })),
+          ]
+        : []),
+      { label: "权限管理", icon: ShieldCheck, page: "permission-management" },
+    ],
+  });
+  navGroups.push({
     label: "平台设置",
     items: [
       { label: "系统设置", icon: Settings, page: "settings" },
     ],
   });
+  const visibleNavGroups = navGroups
+    .map((group) => ({ ...group, items: group.items.filter((item) => canAccessMenu(user, item.page)) }))
+    .filter((group) => group.items.length > 0);
   // The invocation console is deliberately absent from the sidebar: the header already
   // has 新建调用 with a keyboard shortcut, and two rows pointing at one page is clutter.
   // It stays in the palette because dropping the nav entry would otherwise make a page
   // that still exists unsearchable -- a silent loss the de-duplication never asked for.
   const searchablePages = [
-    // The assistant is listed explicitly for the same reason the invocation console is:
-    // this array is derived from navGroups, and both of those live outside them, so
-    // neither would otherwise be findable in the palette.
-    { id: "assistant" as Page, label: "FinOps Assistant", icon: Sparkles },
-    ...navGroups.flatMap((group) => group.items.map((item) => ({ id: item.page, label: item.label, icon: item.icon }))),
+    { id: "user-settings" as Page, label: "用户设置", icon: Settings },
+    { id: "my-usage" as Page, label: "我的用量", icon: ChartColumnIncreasing },
+    { id: "client-downloads" as Page, label: "下载客户端", icon: Download },
+    ...visibleNavGroups.flatMap((group) => group.items.map((item) => ({ id: item.page, label: item.label, icon: item.icon }))),
     ...(selectedDataSource === "apim"
       ? [{ id: "finops-invoke" as Page, label: "调用测试", icon: Zap }]
       : []),
-  ];
+  ].filter((item) => canAccessMenu(user, item.id));
   return (
     <div
       className="app-shell"
       data-sidebar-state={sidebarOpen ? "expanded" : "collapsed"}
       style={{
         "--sidebar-width": `${sidebarWidth}px`,
-        "--sidebar-layout-width": sidebarOpen ? `${sidebarWidth}px` : "0px",
+        "--sidebar-collapsed-width": `${SIDEBAR_COLLAPSED_WIDTH}px`,
+        "--sidebar-layout-width": `${sidebarOpen ? sidebarWidth : SIDEBAR_COLLAPSED_WIDTH}px`,
       } as CSSProperties}
     >
       {sidebarOpenMobile && (
@@ -1268,15 +1357,16 @@ export function App() {
       <div
         className="sidebar-peer"
         data-state={sidebarOpen ? "expanded" : "collapsed"}
-        data-collapsible={sidebarOpen ? "" : "offcanvas"}
+        data-collapsible={sidebarOpen ? "" : "icon"}
       >
         <div className="sidebar-gap" data-slot="sidebar-gap" />
         <aside
           className={sidebarOpenMobile ? "open" : ""}
           data-state={sidebarOpen ? "expanded" : "collapsed"}
-          data-collapsible={sidebarOpen ? "" : "offcanvas"}
+          data-collapsible={sidebarOpen ? "" : "icon"}
           data-slot="sidebar-container"
         >
+        <NavTooltip.Provider delay={0} closeDelay={0}>
         <div className="sidebar-inner" data-sidebar="sidebar">
           <div className="sidebar-header" data-sidebar="header">
           <ul className="sidebar-menu">
@@ -1286,12 +1376,14 @@ export function App() {
                 <b data-no-localize>Turnstile</b>
               </div>
               <DropdownMenu>
+                <SidebarHint label="切换数据源" enabled={!sidebarOpen && !isMobile}>
                 <DropdownMenuTrigger className="workspace-source-switcher" aria-label="切换数据源">
                   <span className="workspace-source-logo" aria-hidden="true">
                     {selectedDataSource === "apim" ? <ApimLogo size={17} /> : <CopilotLogo size={17} />}
                   </span>
                   <ChevronDown className="workspace-switcher-chevron" size={14} />
                 </DropdownMenuTrigger>
+                </SidebarHint>
                 <DropdownMenuContent align="end" sideOffset={6} className="workspace-source-menu">
                   <DropdownMenuItem onClick={() => selectDataSource("apim")}>
                     <ApimLogo size={17} />
@@ -1303,6 +1395,19 @@ export function App() {
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
+              {!isMobile && <SidebarHint label="展开导航栏" enabled={!sidebarOpen}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="sidebar-header-toggle"
+                aria-label="切换导航栏"
+                aria-expanded={sidebarOpen}
+                onClick={toggleSidebar}
+              >
+                <PanelLeft size={16} />
+              </Button>
+              </SidebarHint>}
               <button
                 className="icon-button sidebar-close"
                 aria-label="关闭导航栏"
@@ -1314,16 +1419,20 @@ export function App() {
           </ul>
           <ul className="sidebar-menu sidebar-search-menu">
             <li className="sidebar-menu-item">
-              <button className="sidebar-menu-button sidebar-search-trigger" type="button" onClick={() => { setSearchOpen(true); setSidebarOpenMobile(false); }}>
+              <SidebarHint label="搜索..." enabled={!sidebarOpen && !isMobile}>
+              <button className="sidebar-menu-button sidebar-search-trigger" type="button" aria-label="搜索..." onClick={() => { setSearchOpen(true); setSidebarOpenMobile(false); }}>
                 <Search size={16} />
                 <span>搜索...</span>
                 <kbd><span>⌘</span>K</kbd>
               </button>
+              </SidebarHint>
             </li>
-            {selectedDataSource === "apim" && <li className="sidebar-menu-item">
+            {selectedDataSource === "apim" && canAccessMenu(user, "finops-invoke") && <li className="sidebar-menu-item">
+              <SidebarHint label="新建调用" enabled={!sidebarOpen && !isMobile}>
               <button
                 className={`sidebar-menu-button sidebar-quick-action ${page === "finops-invoke" ? "active" : ""}`}
                 aria-current={page === "finops-invoke" ? "page" : undefined}
+                aria-label="新建调用"
                 type="button"
                 onClick={() => {
                   navigatePage("finops-invoke");
@@ -1334,6 +1443,42 @@ export function App() {
                 <span>新建调用</span>
                 <kbd>C</kbd>
               </button>
+              </SidebarHint>
+            </li>}
+            {canAccessMenu(user, "my-usage") && <li className="sidebar-menu-item">
+              <SidebarHint label="我的用量" enabled={!sidebarOpen && !isMobile}>
+              <button
+                className={`sidebar-menu-button sidebar-quick-action ${page === "my-usage" ? "active" : ""}`}
+                aria-current={page === "my-usage" ? "page" : undefined}
+                aria-label="我的用量"
+                type="button"
+                onClick={() => {
+                  navigatePage("my-usage");
+                  setSidebarOpenMobile(false);
+                }}
+              >
+                <ChartColumnIncreasing size={16} />
+                <span>我的用量</span>
+              </button>
+              </SidebarHint>
+            </li>}
+            {canAccessMenu(user, "client-downloads") && <li className="sidebar-menu-item">
+              <SidebarHint label="下载客户端" enabled={!sidebarOpen && !isMobile}>
+              <button
+                className={`sidebar-menu-button sidebar-quick-action ${page === "client-downloads" ? "active" : ""}`}
+                aria-current={page === "client-downloads" ? "page" : undefined}
+                aria-label="下载客户端"
+                data-page="client-downloads"
+                type="button"
+                onClick={() => {
+                  navigatePage("client-downloads");
+                  setSidebarOpenMobile(false);
+                }}
+              >
+                <Download size={16} />
+                <span>下载客户端</span>
+              </button>
+              </SidebarHint>
             </li>}
           </ul>
           </div>
@@ -1352,86 +1497,7 @@ export function App() {
             }}
           >
             <nav>
-                {/* SmartHive's first SidebarGroup: primary destinations, no group label, above
-                  the reports group. Chat lives there rather than inside a labelled section
-                  because it is a place you go, not a report you read -- and a label would
-                  imply a category that has one member. */}
-              <div className="nav-group sidebar-group" key="assistant">
-                <div className="sidebar-group-content">
-                  <ul className="sidebar-menu sidebar-nav-menu">
-                    <li className="sidebar-menu-item">
-                      <button
-                        className={`sidebar-menu-button ${page === "assistant" ? "active" : ""}`}
-                        onClick={() => {
-                          navigatePage("assistant");
-                          setSidebarOpenMobile(false);
-                        }}
-                      >
-                        <Sparkles size={16} />
-                        <span>FinOps Assistant</span>
-                      </button>
-                    </li>
-                  </ul>
-                </div>
-              </div>
-              {selectedDataSource === "apim" && pinnedCharts.data && pinnedCharts.data.length > 0 && (
-                <div className="nav-group sidebar-group pinned-group" key="pinned">
-                    {/* Mirrors SmartHive's pinned group interaction, but names this report-only
-                      collection by its resource. The label itself is the trigger, the caret
-                      turns on open, and the count only fades in on hover. */}
-                  <button
-                    type="button"
-                    className="nav-label pinned-group-trigger"
-                    aria-expanded={pinnedOpen}
-                    onClick={() => setPinnedOpen((open) => !open)}
-                  >
-                    <span>报表</span>
-                    <span className="pinned-group-count">{pinnedCharts.data.length}</span>
-                    <ChevronRight size={14} className="pinned-group-caret" aria-hidden="true" />
-                  </button>
-                  {pinnedOpen && (
-                  <div className="sidebar-group-content">
-                    <ul className="sidebar-menu sidebar-nav-menu">
-                      {pinnedCharts.data.map((item) => (
-                        <li className="sidebar-menu-item" key={item.id}>
-                          <button
-                            className={`sidebar-menu-button ${page === "pinned-report" && pinnedChartId === item.id ? "active" : ""}`}
-                            title={item.title}
-                            /* Both the label and the tooltip are the reader's own report
-                               name, so nothing inside this button may be translated. */
-                            data-no-localize
-                            onClick={() => {
-                              openPinnedReport(item.id);
-                              setSidebarOpenMobile(false);
-                            }}
-                          >
-                            <Pin size={16} />
-                            <span>{item.title}</span>
-                          </button>
-                          {/* Only past one: a "1" on every single-chart report is noise. */}
-                          {item.charts.length > 1 && (
-                            <span className="sidebar-menu-badge">{item.charts.length}</span>
-                          )}
-                          {/* SmartHive's pin rows close with a small X rather than a bin,
-                              revealed on hover. It shares the slot with the count, which
-                              yields while it is shown: two boxes pinned to the same right
-                              edge would otherwise sit on top of each other. */}
-                          {item.can_manage && <button
-                            type="button"
-                            className="sidebar-menu-action"
-                            title="删除报表"
-                            aria-label="删除报表"
-                            disabled={deletePinnedReport.isPending}
-                            onClick={() => deletePinnedReport.mutate(item.id)}
-                          ><X size={12} /></button>}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                  )}
-                </div>
-              )}
-              {navGroups.map((group, index) => (
+              {visibleNavGroups.map((group, index) => (
                 <div className="nav-group sidebar-group" key={group.label}>
                   <button
                     type="button"
@@ -1443,13 +1509,15 @@ export function App() {
                     <span>{group.label}</span>
                     <ChevronRight size={14} className="pinned-group-caret" aria-hidden="true" />
                   </button>
-                  <div id={`nav-group-${index}`} className="sidebar-group-content" hidden={Boolean(collapsedNavGroups[group.label])}>
+                  <div id={`nav-group-${index}`} className="sidebar-group-content" hidden={(sidebarOpen || isMobile) && Boolean(collapsedNavGroups[group.label])}>
                     <ul className="sidebar-menu sidebar-nav-menu">
                       {group.items.map((item) => (
                         <li className="sidebar-menu-item" key={item.label}>
+                          <SidebarHint label={item.label} enabled={!sidebarOpen && !isMobile}>
                           <button
                             className={`sidebar-menu-button ${item.page === page ? "active" : ""}`}
                             aria-current={item.page === page ? "page" : undefined}
+                            aria-label={item.label}
                             onMouseEnter={() => prefetchNavigation(item.page)}
                             onFocus={() => prefetchNavigation(item.page)}
                             data-page={item.page}
@@ -1466,6 +1534,7 @@ export function App() {
                             </em>}
                             {item.page === "finops-governance" && anomalyCount > 0 && <em>{anomalyCount}</em>}
                           </button>
+                          </SidebarHint>
                         </li>
                       ))}
                     </ul>
@@ -1498,6 +1567,14 @@ export function App() {
                     </span>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="start" side="top" sideOffset={8} className="sidebar-help-menu">
+                    <DropdownMenuItem onClick={() => { navigatePage("user-settings"); setSidebarOpenMobile(false); }}>
+                      <Settings size={16} />
+                      <span>用户设置</span>
+                    </DropdownMenuItem>
+                    {canAccessMenu(user, "client-downloads") && <DropdownMenuItem onClick={() => { navigatePage("client-downloads"); setSidebarOpenMobile(false); }}>
+                      <Download size={16} />
+                      <span>下载客户端</span>
+                    </DropdownMenuItem>}
                     <DropdownMenuItem onClick={() => void signOut()}>
                       <LogOut size={16} />
                       <span>退出登录</span>
@@ -1505,10 +1582,6 @@ export function App() {
                   </DropdownMenuContent>
                 </DropdownMenu>
               )}
-              {/* The help button that used to sit here offered Executive Overview and
-                  Settings -- both of them rows in the navigation a few pixels above. An
-                  affordance labelled "help" that only repeats the menu teaches people
-                  that it is not worth opening. */}
             </div>
           </div>
         </div>
@@ -1523,6 +1596,7 @@ export function App() {
           onClick={handleSidebarRailClick}
           onMouseDown={startSidebarResize}
         />
+        </NavTooltip.Provider>
         </aside>
       </div>
       <SearchCommand
@@ -1532,7 +1606,7 @@ export function App() {
         onSelect={(id) => navigatePage(id as Page)}
       />
       <main>
-        {!workspacePage && (
+        {!workspacePage && page !== "settings" && (
           <header className="topbar settings-mobile-topbar">
             <div className="settings-mobile-topbar-actions">
               <Button
@@ -1558,7 +1632,14 @@ export function App() {
         <div
           className={`page ${page === "settings" ? "settings-host" : ""} ${page === "models" || page === "apim-native-routes" || page === "gateway-releases" || page === "applications" || page === "model-router" ? "registry-workspace-host" : ""} ${workspacePage ? "finops-workspace-host" : ""}`}
         >
-          {page === "settings" && <SettingsPage dataSource={selectedDataSource} />}
+          {page === "settings" && <SettingsPage key={selectedDataSource} dataSource={selectedDataSource} onToggleSidebar={toggleSidebar} />}
+          {page === "user-settings" && <UserSettingsPage onToggleSidebar={toggleSidebar} />}
+          {page === "my-usage" && <MyUsagePage onToggleSidebar={toggleSidebar} />}
+          {page === "client-downloads" && <ClientDownloadsPage key={user?.id} onToggleSidebar={toggleSidebar} />}
+          {page === "permission-management" && <PermissionManagementPage onToggleSidebar={toggleSidebar} />}
+          {selectedDataSource === "apim" && page === "organization-management" && <OrganizationManagementPage
+            onToggleSidebar={toggleSidebar} capabilities={directoryCapabilities.data}
+            capabilitiesError={directoryCapabilities.error} />}
           {selectedDataSource === "apim" && page === "models" && <ModelManagementPage onToggleSidebar={toggleSidebar} />}
           {selectedDataSource === "apim" && page === "apim-native-routes" && <ApimNativeRoutesPage routeDrawerOpen={nativeRouteDrawerOpen} onRouteDrawerOpenChange={setNativeRouteDrawerOpen} addOpen={nativeRouteAddOpen} onAddOpenChange={setNativeRouteAddOpen} />}
           {selectedDataSource === "apim" && page === "gateway-releases" && <GatewayReleasesPage releaseDrawerOpen={gatewayReleaseDrawerOpen} onReleaseDrawerOpenChange={setGatewayReleaseDrawerOpen} />}
@@ -1573,8 +1654,8 @@ export function App() {
               onToggleSidebar={toggleSidebar}
             />
           )}
-          {selectedDataSource === "apim" && page === "pinned-report" && pinnedChartId && (
-            <PinnedReportPage chartId={pinnedChartId} onToggleSidebar={toggleSidebar} onDeleted={forgetPinnedReport} />
+          {selectedDataSource === "apim" && page === "pinned-report" && (
+            <ReportCenterPage onToggleSidebar={toggleSidebar} />
           )}
           {selectedDataSource === "apim" && renderApimPage({ page, onToggleSidebar: toggleSidebar, days: finopsDays, scope: finopsScope, onDaysChange: setFinopsDays, onScopeChange: setFinopsScope, onOpenRequest: (requestId) => navigatePage("finops-requests", requestId) })}
           {selectedDataSource === "github-copilot" && githubCopilotOwnsPage(page) && renderGithubCopilotPage(page, toggleSidebar)}
@@ -1583,7 +1664,7 @@ export function App() {
       {/* SmartHive's `isFloatingChatRouteSuppressed`, and for its reason: the full page
           already owns this conversation, so a floating copy of it would be duplication
           the reader has to reconcile. */}
-      {page !== "assistant" && (
+      {canAccessMenu(user, "assistant") && page !== "assistant" && (
         <AssistantPanel
           key={selectedDataSource}
           source={selectedDataSource}

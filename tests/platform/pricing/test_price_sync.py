@@ -9,6 +9,7 @@ other test in this suite, so wherever the two disagree, the suite agrees with th
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -39,7 +40,10 @@ class StubCatalog(CompositeCatalog):
         self._raises = raises
         self.lookups: list[str] = []
 
-    def for_sync(self, references: Any) -> StubCatalog:
+    def for_sync(
+        self, references: Sequence[str], *, sources: Iterable[PriceSource] = (),
+        refresh: bool = True,
+    ) -> StubCatalog:
         return self
 
     def lookup(self, reference: str) -> CatalogEntry | None:
@@ -449,6 +453,11 @@ def sync_result(model_id: UUID, **overrides: Any) -> dict[str, Any]:
         "pending_list_price": None,
         "expected_source": "azure_retail", "expected_reference": REFERENCE,
         "expected_discount_percent": 90,
+        "expected_list_prices": {
+            "list_input_cost_per_million": None, "list_output_cost_per_million": None,
+            "list_cached_cost_per_million": None, "list_cache_write_cost_per_million": None,
+        },
+        "expected_context_price_tiers": [],
     }
     planned.update(overrides)
     return planned

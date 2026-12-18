@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import (
@@ -25,6 +27,7 @@ from .domain.budget_counting import (
     ProtocolRequestPolicy,
 )
 from .domain.budget_delegation import BudgetDelegationTarget, BudgetDelegationTrust
+from .domain.directory import normalized_email
 from .domain.image_profiles import DEFAULT_IMAGE_GENERATION_LIMITS, ImageGenerationLimits
 
 
@@ -45,6 +48,18 @@ class ApimUsageObserverConfig(BaseModel):
         ):
             raise ValueError("APIM usage observer must be a credential-free HTTPS origin")
         return self
+
+
+def core_runtime_digest(root: Path | None = None) -> str:
+    root = root or Path(__file__).resolve().parent
+    checksum = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        if "__pycache__" not in path.parts:
+            checksum.update(path.relative_to(root).as_posix().encode())
+            checksum.update(b"\0")
+            checksum.update(path.read_bytes())
+            checksum.update(b"\0")
+    return checksum.hexdigest()
 
 
 class Settings(BaseSettings):
@@ -98,6 +113,9 @@ class Settings(BaseSettings):
     # and grants its managed identity narrowly scoped APIM rights. None of these settings
     # is read on the inference path.
     control_plane_enabled: bool = False
+    client_gateway_enabled: bool = False
+    client_gateway_jwt_only_enabled: bool = False
+    client_gateway_issuer: str = ""
     publisher_queue_origin: str | None = None
     publisher_api_origin: str | None = None
     publisher_availability_key: SecretStr | None = None
@@ -203,6 +221,16 @@ class Settings(BaseSettings):
     # than being its own switch so a production deployment cannot forget to set it.
     session_cookie_name: str = "turnstile_session"
 
+    auth_invitations_enabled: bool = False
+    auth_invitation_url: str = ""
+    auth_email_code_secret: SecretStr | None = None
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_sender: str = ""
+    smtp_username: str = ""
+    smtp_password: SecretStr | None = None
+    smtp_security: Literal["starttls", "ssl", "none"] = "starttls"
+
     delegated_invocation_tester_ids: list[str] = Field(default_factory=list)
 
     traffic_generation_budget_usd: float = Field(default=20.0, gt=0, le=20)
@@ -231,6 +259,76 @@ class Settings(BaseSettings):
             )
         if self.control_plane_enabled and not observer_url and not self.apim_usage_observers:
             raise ValueError("The enabled control plane requires an APIM usage observer")
+        if self.client_gateway_jwt_only_enabled and not self.client_gateway_enabled:
+            raise ValueError("JWT-only user access requires CLIENT_GATEWAY_ENABLED")
+        if self.client_gateway_enabled:
+            issuer = urlsplit(self.client_gateway_issuer)
+            if (self.directory_source != "database" or not self.database_url
+                or not self.ledger_table_endpoint):
+                raise ValueError(
+                    "User gateway authorization requires its database directory and ledger",
+                )
+            if (issuer.scheme != "https" or not issuer.hostname
+                or issuer.username or issuer.password
+                or issuer.path or issuer.query or issuer.fragment):
+                raise ValueError("User gateway issuer must be an exact trusted HTTPS origin")
+        if (
+            self.organization_management_enabled
+            or self.directory_sync_enabled
+            or self.directory_identity_projection_enabled
+        ) and self.directory_source != "database":
+            raise ValueError("Directory capabilities require DIRECTORY_SOURCE=database")
+        if (
+            self.production
+            and self.directory_source == "database"
+            and not self.directory_expected_core_digest
+        ):
+            raise ValueError("Production directory mode requires DIRECTORY_EXPECTED_CORE_DIGEST")
+        if (
+            self.directory_expected_core_digest
+            and self.directory_expected_core_digest != core_runtime_digest()
+        ):
+            raise ValueError(
+                "Mounted directory runtime does not match DIRECTORY_EXPECTED_CORE_DIGEST"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def require_invitation_configuration(self) -> Settings:
+        if not self.auth_invitations_enabled:
+            return self
+        if (
+            not self.database_url or self.directory_source != "database"
+            or not self.organization_management_enabled
+        ):
+            raise ValueError("Invitations require persistent organization management")
+        self.smtp_host = self.smtp_host.strip()
+        self.smtp_sender = normalized_email(self.smtp_sender)
+        if not self.smtp_host or any(char in self.smtp_host for char in "\r\n"):
+            raise ValueError("SMTP_HOST must be configured")
+        if bool(self.smtp_username) != bool(self.smtp_password):
+            raise ValueError("SMTP_USERNAME and SMTP_PASSWORD must be configured together")
+        if (
+            self.auth_email_code_secret is None
+            or len(self.auth_email_code_secret.get_secret_value()) < 32
+        ):
+            raise ValueError("AUTH_EMAIL_CODE_SECRET must contain at least 32 characters")
+        if self.smtp_security == "none" and (
+            self.production or self.smtp_host not in {"localhost", "127.0.0.1", "::1"}
+        ):
+            raise ValueError("Unencrypted SMTP is only allowed for local loopback testing")
+        invitation = urlsplit(self.auth_invitation_url)
+        local = (
+            not self.production and invitation.hostname in {"localhost", "127.0.0.1", "::1"}
+            and invitation.scheme == "http"
+        )
+        if (
+            not invitation.hostname or invitation.username or invitation.password
+            or invitation.path != "/register" or invitation.query or invitation.fragment
+            or (invitation.scheme != "https" and not local)
+            or any(char in self.auth_invitation_url for char in "\r\n")
+        ):
+            raise ValueError("AUTH_INVITATION_URL must be the instance's HTTPS /register page")
         return self
 
     @model_validator(mode="after")
@@ -332,6 +430,33 @@ class Settings(BaseSettings):
         if not isinstance(values, dict):
             raise ValueError("MODEL_COEFFICIENTS_JSON must be an object")
         return {str(key): float(value) for key, value in values.items()}
+
+    image_generation_enabled: bool = True
+
+    directory_source: Literal["legacy", "database"] = "legacy"
+
+    directory_empty_initialization_allowed: bool = False
+
+    organization_management_enabled: bool = False
+
+    directory_sync_enabled: bool = False
+
+    directory_identity_projection_enabled: bool = False
+
+    directory_protocol_version: int = Field(default=1, ge=1, le=1)
+
+    directory_expected_core_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    directory_managed_identity_tenant_id: str | None = None
+
+    directory_deployment_cloud: Literal["public", "usgov", "china"] = "public"
+
+    entra_allowed_tenant_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("directory_expected_core_digest", mode="before")
+    @classmethod
+    def empty_directory_digest(cls, value: object) -> object:
+        return None if value == "" else value
 
 
 @lru_cache

@@ -6,6 +6,99 @@ Turnstile infrastructure includes PostgreSQL, Event Hubs, Storage, Key Vault, Ap
 
 The API, telemetry and control-plane Functions, observer, and budget ledger require public service endpoints for package deployment or runtime traffic. They explicitly enable public network access and carry the resource-level `SecurityControl=Ignore` tag so an organization-level network Modify policy does not silently disable them. The exemption is not applied at resource-group scope; platform Storage and Key Vault resources designed for private-link access remain private.
 
+## Directory and user gateway compatibility
+
+### Compatible Runtime Updates
+
+Keep the existing private deployment state, directory authority and matched API, Control-plane
+and Telemetry packages. Existing installations must use a reviewed directory upgrade to change
+from `legacy` to `database`; fresh directory initialization is never a runtime-update shortcut.
+Apply new numbered migrations without editing applied checksums or resetting usage and budgets.
+Migration `053_preserve_legacy_manual_prices` records existing unconfigured prices as manual,
+`054_password_client_revocation` revokes desktop authorizations on password changes and resets,
+and `055_user_gateway_retirement` retains cleanup work until native subscriptions are retired.
+`056_client_jwt_only` adds immutable credential contracts, a monotonic installation
+compatibility floor and keyless grant bindings;
+it does not deploy or enable an API, change budgets, or rewrite historical usage.
+`057_client_jwt_preparation` schedules unactivated JWT-only candidates without
+publishing user grants, then keeps a ready candidate until activation or expiration.
+
+For JWT-only rollout, deploy compatible code with the opt-in disabled, validate native
+Keychain lifecycle and the independent managed APIM ingress in an approved test environment,
+and then enable the explicit flag for the approved rollout. Prevalidate the new entry before
+reauthorizing installations. The plugin prepares and verifies the new ingress before
+catalog activation; preparation failure leaves the old grant active. Grant activation
+is the atomic authorization cutover; do not
+wait for later inference acceptance to revoke the old grant. Keep the old/new grant mapping,
+retire only the old grant's consumer subscription and keys, and confirm scoped local cleanup.
+Other installations, original application subscriptions and ordinary key clients stay intact.
+
+The rollback floor is a tested version that supports JWT-only, the new credential contract
+and secure storage. Retired grants and keys cannot be restored by software rollback. Pause
+the rollout and repair or reauthorize if acceptance fails; do not disable authentication.
+
+Legacy installations retain their existing member analysis, budget, invocation, Router,
+load-balancing, release-history and subscription read pages, plus the unassigned-user
+cost-center request form. Model-availability management reads remain Owner-only in legacy mode.
+Database-directory installations continue to use their configured menu grants and row scopes.
+Budget navigation may read its scoped directory without the organization-management menu; it
+does not acquire directory mutation, connection or audit permissions.
+
+Direct user credentials require an active, verified fixed program. Downloading a ZIP does not
+provision a native subscription. The first credential binding queues existing Publisher work;
+that worker performs the program refresh before staging and activating its subscription.
+Revocation and expiration delete only the grant-owned native subscription.
+Cleanup continues when direct authorization is disabled. Authentication already installed
+in the fixed program is retained so disabling a feature cannot prevent future program updates.
+Before enabling direct user credentials on an existing target, separately review and apply the
+target-scoped Publisher role with `userGatewayRetirementEnabled=true` in
+`infra/modules/control-plane-apim-rbac.bicep`. It adds only
+`Microsoft.ApiManagement/service/subscriptions/delete` to the existing APIM-scoped role, without
+granting service, API or Gateway deletion. Keep this permission until pending retirements finish;
+an application feature flag does not authorize or perform an Azure role change.
+This module replaces the shared custom-role definition rather than appending one action.
+Reuse the target's existing APIM, Publisher identity and probe-subscription parameters, and
+explicitly preserve `databricksOAuthEnabled=true` if Databricks OAuth is enabled. Its default
+`false` would remove the six existing `authorizationProviders/*` actions. Review the complete
+role diff before applying; do not update this shared role with only the retirement flag.
+
+JWT-only ingress preparation also requires `userGatewayJwtOnlyEnabled=true` in the
+Publisher RBAC module (or the matching root-template parameter). This explicit,
+default-off permission adds only
+`Microsoft.ApiManagement/service/apis/operations/write` for creating the separate API's
+operations; ordinary model publications retain their existing permissions. Apply the
+reviewed role update before enabling `CLIENT_GATEWAY_JWT_ONLY_ENABLED`, preserving the
+OAuth and retirement flags required by that target. The runtime flag does not update RBAC.
+All grants preparing the same native APIM/API share a database transaction advisory lock
+from initial ingress inspection through activation readback. A busy target is deferred.
+Because the lock alone cannot fence an ARM request already in flight when its database
+connection is lost, each verified source program and signing-key set maps to a separate,
+content-addressed immutable API (`turnstile-users-<24hex>`). All writers for the same
+fingerprint upload identical final policy and operation bytes, rechecking the lock before
+each write and after readback, so a late in-flight PUT cannot drift a successor's live
+program. Program or signing-key changes produce a new fingerprinted API without mutating
+previous ones.
+
+Retries verify a matching active API and all of its policies without writing to it. An
+owned API left with the exact known `503 Preparing` policy is recovered back to its
+deterministic executable policies; unexpected policy or contract changes still fail
+closed. This flow does not grant API deletion or modify the original key-authenticated
+API.
+
+Activation is **forward-only relative to v1.5.4**: its strict fixed-program reader cannot parse
+the persisted `personal_router_enabled` capability. Do not roll back only application packages
+after activation. A return to older software requires a separately reviewed, drained compatibility
+transition; switching the feature flag off does not provide that transition.
+
+Fresh fixed-program policies must remain below 480 KiB, retaining at least 32 KiB below APIM's
+512 KiB document limit.
+
+`platform-network.bicep` owns the complete platform subnet collection for new and existing APIM
+installation shapes. Standard v2 retains `snet-apim-outbound`; Developer retains
+`snet-apim-injection`. Before deploying a network change, review an authorized Azure what-if,
+especially for partially installed or hotfixed networks. Never remove an in-use or customer-added
+subnet to make a template match.
+
 ## Prepare for v1.4
 
 Turnstile v1.4 is the current public release. Upgrading an existing installation requires
@@ -160,7 +253,7 @@ roles or private connectivity require a separate infrastructure review, not a fe
   Confirm five Telemetry functions are indexed and the real worker can run, not just that its site
   reports Running. Preserve the existing always-on policy.
 3. Prepare an explicit epoch, model counting contracts and disabled scope seeds. Use
-  `uv run python scripts/prepare_budget_execution.py --help` for offline candidate rendering; this
+  `uv run python -m scripts.prepare_budget_execution --help` for offline candidate rendering; this
   tool writes local artifacts only and refuses to generate an active cutover.
 4. Fence old admissions across every reachable revision, drain in-flight requests and telemetry,
   and compare exact old confirmed balances. Outstanding or conservatively charged legacy
@@ -178,6 +271,16 @@ Publication snapshots bind epoch, model identity, route digest and counting cont
 publication cannot upgrade an incompatible parent, and rollback cannot reinstate a legacy parent
 under an execution fence. Returning to old admission requires its own drained, financially verified
 transition; switching a flag off is not a rollback procedure.
+
+The maintained operator entry points are `scripts/prepare_budget_execution.py`,
+`scripts/budget_execution_upgrade.py` and `scripts/install_budget_execution.py`. Inspect each
+command before preparing an approved cutover:
+
+```bash
+uv run python -m scripts.prepare_budget_execution --help
+uv run python -m scripts.budget_execution_upgrade --help
+uv run python -m scripts.install_budget_execution --help
+```
 
 Claude Code validation requires an already registered native Messages model and the actual gateway
 subscription header. Set the published alias through `ANTHROPIC_MODEL`, preserve normal client
@@ -453,6 +556,14 @@ cp infra/main.parameters.example.json .turnstile/main.parameters.json
 
 Set the resource prefix, resource group, Azure and PostgreSQL regions, APIM publisher email, and `bootstrapOwnerEmail`. New deployments provision a capacity-one `StandardV2` APIM by default. `entraClientId` and `entraAllowedEmailDomains` are optional; password Owner login works without Entra.
 
+Fresh installations use the `legacy` directory by default
+(`directoryEmptyInitializationAllowed=false`). To install with the `database` directory for
+organization and permission management, set `directoryEmptyInitializationAllowed` to `true` in
+`.turnstile/main.parameters.json`. This opt-in is only for a new, empty business database;
+`scripts/deploy.py` supplies the matching core runtime digest. Existing installations must use
+the reviewed directory upgrade described in
+[Compatible Runtime Updates](#compatible-runtime-updates) instead.
+
 `apimSkuName` accepts `StandardV2` or `Developer`. The gateway must reach the private ledger Table and route Key Vault: StandardV2 uses outbound virtual network integration, while Developer, which has no SLA, is injected into the platform virtual network in External mode on subnet `10.42.4.0/27`. Injection adds considerably to the deployment time and gives the gateway a new public IP address, so allowlist that address only after deployment completes. Basic v2 is not supported because it cannot reach private endpoints.
 
 To run a clean end-to-end deployment without provisioning another APIM service, set all four `existingApimName`, `existingApimResourceGroupName`, `existingApimPrincipalId`, and `existingApimGatewayUrl` values. PostgreSQL and every other platform resource are still created from scratch. The deployment derives environment-unique API, path, product, subscription, logger, diagnostic-setting, and observer Named Value identifiers from `resourcePrefix`, so the shared APIM configuration does not overwrite another Turnstile environment.
@@ -568,7 +679,8 @@ Apply pending migrations `004_apim_usage_identity_guard`, `005_billable_request_
 
 The API and Control-plane packages both require the pinned Pillow dependency for full image validation. The Control-plane artifact includes the public canonical parent policy at `policies/foundry-finops-policy.xml`; publication and image rollback read it through `CONTROL_PLANE_PARENT_POLICY_PATH`. The publisher verifies the live policy and its readback, and refuses incompatible image policies instead of transforming an unknown live template. Use the APIM infrastructure upgrade below before publishing image models on an older installation; do not rerun the bootstrap template against customer routing.
 
-Image generation needs no backend setting. The gateway program enables it at installation or
+Keep `IMAGE_GENERATION_ENABLED=false` during an incompatible code or policy rollout.
+Enable it only with matching packages and a verified Gateway program installed at setup or
 through [`enable-capabilities`](#enable-decision-and-image-generation). Keep the evidence-v2 cutoff unset during the code and migration rollout; authorizing paid publication probes and scheduling the future evidence cutoff remain separate operational decisions. This upgrade does not provision a Foundry account or model, modify an upstream deployment, or grant new provider roles.
 
 ### Incremental APIM infrastructure upgrade
@@ -707,6 +819,16 @@ gateways onboarded in the web console by an earlier release.
 7. Complete the real workflow in [E2E Validation](e2e-validation.md).
 
 ## Reruns and recovery
+
+Early PR35 installations may have recorded the older duplicate-prefix migration filenames.
+Before using the canonical migration chain on one of those installations, enter a coordinated
+maintenance window and inspect `uv run python -m backend.migrate --align-pr35-identities`.
+The command is read-only unless `--apply` is supplied. After independently verifying the exact
+database target, backup, complete migration checksums and proposed mapping, run the same command
+with `--apply`, then apply pending migrations and update the compatible three-package runtime.
+The alignment rejects unknown checksums and occupied target versions, and changes only approved
+version names; checksums, application timestamps and business records are retained. Ordinary
+startup does not perform identity alignment. Never use another installation's migration ledger.
 
 The command is idempotent for the same parameter and state files. Keep the state file available: generating replacement platform keys during a rerun can invalidate database credentials, encrypted provider credentials, APIM subscriptions, and observer authentication.
 

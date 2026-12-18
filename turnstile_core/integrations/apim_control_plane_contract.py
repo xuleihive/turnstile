@@ -246,6 +246,7 @@ class ApimClientSettings(Protocol):
     def ledger_table_name(self) -> str | None: ...
 
     databricks_oauth_enabled: bool
+    client_gateway_issuer: str
     apim_principal_id: str | None
     credential_encryption_key: SecretStr | None
     azure_subscription_id: str | None

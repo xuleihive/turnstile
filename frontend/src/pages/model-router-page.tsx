@@ -99,6 +99,7 @@ import type {
 import { getIntlLocale, useLocale } from "../locales/index"
 import { useIsMobile } from "../hooks/use-mobile"
 import { useAuth } from "../providers/auth-provider"
+import { hasMenuPermission } from "../lib/menu-access"
 
 
 type RouterMode = "canvas" | "config"
@@ -585,6 +586,7 @@ function RouterAccessDialog({
 }
 
 function RouterListPane({
+  readOnly,
   className = "",
   routers,
   selectedId,
@@ -602,6 +604,7 @@ function RouterListPane({
   onDisable,
   onDelete,
 }: {
+  readOnly: boolean
   className?: string
   routers: ModelRouter[]
   selectedId: string | null
@@ -646,7 +649,7 @@ function RouterListPane({
           <span className="router-list-icon"><GitBranch size={15} /><i data-status={router.status} /></span>
           <span className="router-list-copy"><b id={`${labelId}-name-${router.id}`} data-no-localize>{router.name}</b><small><span>{STATUS_LABELS[router.status]}</span>{router.version > 0 && <> · v{router.version}</>}{router.status === "published" && router.has_unpublished_changes && <> · <span>未发布</span></>} · <span data-no-localize>{relativeUpdatedAt(router.updated_at)}</span></small></span>
         </button>
-        <DropdownMenu>
+        {!readOnly && <DropdownMenu>
           <DropdownMenuTrigger render={<Button type="button" variant="ghost" size="icon-sm" className="router-list-menu" aria-labelledby={`${labelId}-name-${router.id} ${labelId}-action-${router.id}`} title="更多操作" disabled={busy} />}><MoreHorizontal size={15} /><span id={`${labelId}-action-${router.id}`} className="sr-only">操作</span></DropdownMenuTrigger>
           <DropdownMenuContent className="router-list-menu-content" align="end" side="right">
             <DropdownMenuItem onClick={() => onRename(router)}><Pencil size={14} />编辑基础信息</DropdownMenuItem>
@@ -656,7 +659,7 @@ function RouterListPane({
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onClick={() => onDelete(router)}><Trash2 size={14} />删除</DropdownMenuItem>
           </DropdownMenuContent>
-        </DropdownMenu>
+        </DropdownMenu>}
       </div>)}
       {!matches.length && <div className="router-list-empty"><Search size={22} /><span>没有匹配的路由器</span></div>}
     </div>
@@ -665,6 +668,7 @@ function RouterListPane({
 }
 
 function RouterEditor({
+  readOnly,
   router,
   value,
   models,
@@ -681,6 +685,7 @@ function RouterEditor({
   onValidate,
   onPublish,
 }: {
+  readOnly: boolean
   router: ModelRouter
   value: ModelRouterWrite
   models: ManagedModel[]
@@ -703,11 +708,11 @@ function RouterEditor({
   return <section className="router-editor-pane">
     <header className="router-editor-head">
       <div className="router-editor-identity"><span><GitBranch size={18} /></span><div><div><h2>{value.name ? <span data-no-localize>{value.name}</span> : "未命名路由器"}</h2><i data-status={router.status}>{STATUS_LABELS[router.status]}</i>{router.version > 0 && <em>v{router.version}</em>}{dirty && <strong>未保存</strong>}{!dirty && router.status === "published" && router.has_unpublished_changes && <strong>未发布</strong>}</div></div></div>
-      <div className="router-editor-actions">
+      {!readOnly && <div className="router-editor-actions">
         <Button className="router-action-secondary" type="button" variant="outline" disabled={busy || !dirty} onClick={onSave}>{busy ? <RefreshCw className="spin" size={14} /> : <Save size={14} />}<span>保存草稿</span></Button>
         <Button className="router-action-secondary" type="button" variant="outline" disabled={busy} onClick={onValidate}><CheckCircle2 size={14} />校验</Button>
         <Button className="router-action-primary" type="button" disabled={busy || validation?.valid === false} onClick={onPublish}><Send size={14} />发布</Button>
-      </div>
+      </div>}
     </header>
     {ROUTER_CONFIG_MODE_ENABLED && <div className="router-editor-view-row">
       <ButtonGroup className="usage-metric-segment router-mode-switch" aria-label="路由器编辑模式">
@@ -745,7 +750,7 @@ function RouterEditor({
       </div>}
       {nativeFallback && <div className="router-validation-banner-warning">{ROUTER_NATIVE_FALLBACK_NOTICE}</div>}
     </div>}
-    {effectiveMode === "canvas" ? <RouterCanvas key={router.id} definition={value.definition} models={models} displayModels={displayModels} routerName={value.name} routerDescription={value.description} selectedNodeId={selectedNodeId} onSelectedNodeChange={onSelectedNodeChange} onChange={(definition) => onChange({ ...value, definition })} onMetadataChange={(name, description) => onChange({ ...value, name, description })} /> : <RouterConfigForm key={router.id} value={value} models={models} displayModels={displayModels} validation={validation} onChange={onChange} onIssueSelect={(nodeId) => { onSelectedNodeChange(nodeId); onModeChange("canvas") }} />}
+    {effectiveMode === "canvas" ? <RouterCanvas key={router.id} readOnly={readOnly} definition={value.definition} models={models} displayModels={displayModels} routerName={value.name} routerDescription={value.description} selectedNodeId={selectedNodeId} onSelectedNodeChange={onSelectedNodeChange} onChange={(definition) => onChange({ ...value, definition })} onMetadataChange={(name, description) => onChange({ ...value, name, description })} /> : <RouterConfigForm key={router.id} value={value} models={models} displayModels={displayModels} validation={validation} onChange={onChange} onIssueSelect={(nodeId) => { onSelectedNodeChange(nodeId); onModeChange("canvas") }} />}
   </section>
 }
 
@@ -758,9 +763,14 @@ export function ModelRouterPage({
 }) {
   const client = useQueryClient()
   const { user } = useAuth()
+  const readOnly = !hasMenuPermission(user, "model-router")
   const isMobile = useIsMobile()
   const registry = useQuery(finopsQueries.registry())
-  const routers = useQuery(finopsQueries.modelRouters())
+  const routers = useQuery<ModelRouterList>({
+    queryKey: readOnly ? finopsKeys.assignedModelRouters(user?.id ?? "") : finopsKeys.modelRouters,
+    queryFn: async () => readOnly ? await dataSource.assignedModelRouters() : await dataSource.modelRouters(),
+    staleTime: 30_000,
+  })
   const catalog = useQuery(finopsQueries.modelRouterCatalog())
   const [selectedId, setSelectedId] = useState<string | null>(routerIdFromUrl)
   const [draft, setDraft] = useState<ModelRouterWrite | null>(null)
@@ -800,7 +810,7 @@ export function ModelRouterPage({
   )
   const displayModels = useMemo(
     () => resolveRouterDisplayModels(registry.data?.models ?? [], routers.data?.model_references),
-    [registry.data?.models, routers.data?.model_references],
+    [registry.data?.models, routers.data],
   )
   const dirty = Boolean(draft && savedDraftSignature && serializedWrite(draft) !== savedDraftSignature)
 
@@ -956,7 +966,7 @@ export function ModelRouterPage({
     if (!result?.valid || !selectedRouter) return
     await publish.mutateAsync(selectedRouter.id)
   }
-  const routerList = <RouterListPane className={isMobile ? "apim-native-route-drawer-list" : undefined} routers={routerItems} selectedId={selectedId} search={search} filter={filter} canManage={user?.role === "owner"} busy={busy} dirty={dirty} onSearchChange={setSearch} onFilterChange={setFilter} onSelect={chooseRouter} onRename={(router) => setNameAction({ mode: "rename", router })} onDuplicate={(router) => setNameAction({ mode: "duplicate", router })} onAccess={(router) => { assignment.reset(); setAccessTarget(router) }} onDisable={setDisableTarget} onDelete={setDeleteTarget} />
+  const routerList = <RouterListPane readOnly={readOnly} className={isMobile ? "apim-native-route-drawer-list" : undefined} routers={routerItems} selectedId={selectedId} search={search} filter={filter} canManage={user?.role === "owner"} busy={busy} dirty={dirty} onSearchChange={setSearch} onFilterChange={setFilter} onSelect={chooseRouter} onRename={(router) => setNameAction({ mode: "rename", router })} onDuplicate={(router) => setNameAction({ mode: "duplicate", router })} onAccess={(router) => { assignment.reset(); setAccessTarget(router) }} onDisable={setDisableTarget} onDelete={setDeleteTarget} />
 
   if (registry.isLoading || routers.isLoading || catalog.isLoading) {
     return <div className="registry-loading"><RefreshCw className="spin" />加载模型路由器</div>
@@ -969,10 +979,10 @@ export function ModelRouterPage({
   }
 
   return <div className="smh-workspace model-router-workspace">
-    {isMobile && mobileActionsTarget && createPortal(<Button type="button" variant="ghost" size="icon-sm" className="settings-mobile-topbar-end-action" aria-label="新建路由器" title="新建路由器" onClick={() => setCreateOpen(true)}><Plus size={16} /></Button>, mobileActionsTarget)}
+    {!readOnly && isMobile && mobileActionsTarget && createPortal(<Button type="button" variant="ghost" size="icon-sm" className="settings-mobile-topbar-end-action" aria-label="新建路由器" title="新建路由器" onClick={() => setCreateOpen(true)}><Plus size={16} /></Button>, mobileActionsTarget)}
     <header className="smh-page-header">
       <div><span className="smh-header-icon"><Workflow size={17} /></span><h1>模型智能路由</h1><span>{routerItems.length}</span></div>
-      <div className="smh-header-actions"><Button aria-label="新建路由器" onClick={() => setCreateOpen(true)}><Plus size={14} />新建路由器</Button></div>
+      {!readOnly && <div className="smh-header-actions"><Button aria-label="新建路由器" onClick={() => setCreateOpen(true)}><Plus size={14} />新建路由器</Button></div>}
     </header>
     {actionError && <div className="smh-notice registry-error"><AlertCircle size={15} /><div className="smh-notice-copy"><b>操作失败</b><span>{String(actionError)}</span></div></div>}
     <div className="router-split" style={{ "--router-pane-width": `${paneWidth}px` } as CSSProperties}>
@@ -991,7 +1001,7 @@ export function ModelRouterPage({
         onKeyDown={resizePaneWithKeyboard}
         onDoubleClick={resetPaneWidth}
       />}
-      {selectedRouter && draft ? <RouterEditor router={selectedRouter} value={draft} models={availableModels} displayModels={displayModels} mode={mode} validation={validation} selectedNodeId={selectedNodeId} dirty={dirty} busy={busy} onModeChange={setMode} onSelectedNodeChange={setSelectedNodeId} onChange={(value) => { setDraft(value); setValidation(null) }} onSave={() => void persistDraft()} onValidate={() => void runValidation()} onPublish={() => void runPublish()} /> : <section className="router-editor-pane"><div className="smh-empty router-empty-state"><GitBranch size={32} /><b>创建第一个模型路由器</b><span>从可用模型中选择候选池，并在画布上连接条件、优先级和 Fallback。</span><Button className="router-new-button" onClick={() => setCreateOpen(true)}><Plus size={14} />新建路由器</Button></div></section>}
+      {selectedRouter && draft ? <RouterEditor readOnly={readOnly} router={selectedRouter} value={draft} models={availableModels} displayModels={displayModels} mode={mode} validation={validation} selectedNodeId={selectedNodeId} dirty={dirty} busy={busy} onModeChange={setMode} onSelectedNodeChange={setSelectedNodeId} onChange={(value) => { setDraft(value); setValidation(null) }} onSave={() => void persistDraft()} onValidate={() => void runValidation()} onPublish={() => void runPublish()} /> : <section className="router-editor-pane"><div className="smh-empty router-empty-state"><GitBranch size={32} /><b>{readOnly ? "暂无获授权的智能路由" : "创建第一个模型路由器"}</b>{!readOnly && <><span>从可用模型中选择候选池，并在画布上连接条件、优先级和 Fallback。</span><Button className="router-new-button" onClick={() => setCreateOpen(true)}><Plus size={14} />新建路由器</Button></>}</div></section>}
     </div>
 
     {isMobile && <Dialog open={routerDrawerOpen} onOpenChange={onRouterDrawerOpenChange}>

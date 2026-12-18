@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import Mock, patch
 from uuid import UUID
 
@@ -30,7 +30,7 @@ from tests.backend.model_platform.control_plane_support import (
 from tests.backend.model_platform.test_gateway_targets import TARGET, target
 from tests.backend.model_platform.test_image_publication import image_publication
 from tests.platform.api.api_support import MEMBER_SESSION, OWNER_SESSION, StubAuthStore
-from turnstile_core.config import Settings
+from turnstile_core.config import Settings, get_settings
 from turnstile_core.domain.control_plane import (
     GatewayPublication,
     GatewayPublicationCreate,
@@ -71,6 +71,7 @@ def publication_api() -> Iterator[InMemoryRepository]:
         CredentialCipher(Fernet.generate_key()),
         apim_principal_id="00000000-0000-0000-0000-000000000705",
         image_generation_defaults=Settings().image_generation_defaults,
+        image_generation_enabled=True,
     )
     app.dependency_overrides[get_repository] = lambda: repository
     app.dependency_overrides[control_plane_service] = lambda: service
@@ -174,7 +175,7 @@ def test_availability_api_returns_versioned_operation_without_claiming_effective
     ("POST", f"model-availability/operations/{UUID(int=21)}/retry"),
 ])
 @pytest.mark.parametrize("access", ["anonymous", "member"])
-def test_availability_endpoints_require_owner_before_any_command(
+def test_availability_endpoints_reject_unentitled_sessions_before_service_calls(
     publication_api: InMemoryRepository, method: str, path: str, access: str,
 ) -> None:
     owner = app.dependency_overrides[require_authenticated_session]()
@@ -191,6 +192,80 @@ def test_availability_endpoints_require_owner_before_any_command(
     }):
         response = client.request(method, "/api/v1/model-management/" + path, json={})
     assert response.status_code == (401 if access == "anonymous" else 403)
+    assert service.method_calls == []
+
+
+@pytest.mark.parametrize("listing", [True, False])
+@pytest.mark.parametrize("directory_source", ["legacy", "database"])
+def test_model_readers_receive_availability_without_management_details(
+    publication_api: InMemoryRepository, listing: bool,
+    directory_source: Literal["legacy", "database"],
+) -> None:
+    model_id, operation_id = UUID(int=20), UUID(int=21)
+    now = datetime.now(UTC)
+    operation = ModelAvailabilityOperation(
+        id=operation_id, model_id=model_id, idempotency_key=UUID(int=22),
+        expected_revision=1, desired_revision=2, desired_enabled=False,
+        created_by="owner@contoso.com", created_at=now, updated_at=now, status="pending",
+    )
+    state = ModelAvailabilityReadback(
+        model_id=model_id, desired_enabled=False, desired_revision=2, status="pending",
+        effective_enabled=True, effective_revision=1, verified_at=now,
+        command_ready=True, operation=operation,
+    )
+    owner = app.dependency_overrides[require_authenticated_session]()
+    reader = SessionIdentity(
+        id=owner.id, email=owner.email, name=owner.name, role="member",
+        method=owner.method, session_expires_at=owner.session_expires_at,
+        menu_permissions=("models",),
+    )
+    service = Mock(spec=ModelAvailabilityService)
+    service.inventory.return_value = [state]
+    service.read.return_value = state
+    with patch.dict(app.dependency_overrides, {
+        require_authenticated_session: lambda: reader,
+        model_availability_service: lambda: service,
+        get_settings: lambda: Settings(directory_source=directory_source),
+    }):
+        path = "/api/v1/model-management/model-availability" if listing else (
+            f"/api/v1/model-management/models/{model_id}/availability"
+        )
+        response = client.get(path)
+    if directory_source == "legacy":
+        assert response.status_code == 403
+        assert service.method_calls == []
+        return
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    payload = response.json()["items"][0] if listing else response.json()
+    assert payload["model_id"] == str(model_id)
+    assert payload["desired_enabled"] is False and payload["effective_enabled"] is True
+    assert payload["desired_revision"] == 2 and payload["effective_revision"] == 1
+    assert payload["command_ready"] is False and payload["operation"] is None
+    assert state.command_ready is True and state.operation == operation
+
+
+@pytest.mark.parametrize("method,path", [
+    ("PUT", f"models/{UUID(int=20)}/availability"),
+    ("GET", f"model-availability/operations/{UUID(int=21)}"),
+    ("POST", f"model-availability/operations/{UUID(int=21)}/retry"),
+])
+def test_model_read_entitlement_does_not_grant_availability_commands(
+    publication_api: InMemoryRepository, method: str, path: str,
+) -> None:
+    owner = app.dependency_overrides[require_authenticated_session]()
+    reader = SessionIdentity(
+        id=owner.id, email=owner.email, name=owner.name, role="member",
+        method=owner.method, session_expires_at=owner.session_expires_at,
+        menu_permissions=("models",),
+    )
+    service = Mock(spec=ModelAvailabilityService)
+    with patch.dict(app.dependency_overrides, {
+        require_authenticated_session: lambda: reader,
+        model_availability_service: lambda: service,
+    }):
+        response = client.request(method, "/api/v1/model-management/" + path, json={})
+    assert response.status_code == 403
     assert service.method_calls == []
 
 
@@ -249,7 +324,7 @@ def test_gateway_creation_api_generates_identity_and_retries_the_same_request(
     ))
     service = GatewayControlPlaneService(
         publication_api, self_hosted_gateway_provisioning_enabled=True,
-    )
+    image_generation_enabled=True)
     app.dependency_overrides[control_plane_service] = lambda: service
     path = f"/api/v1/model-management/apim-targets/{TARGET}/self-hosted-gateway-provisions"
     payload = {"display_name": "New Docker gateway", "endpoint_url": "https://edge.example.test/unit/llm",
@@ -315,7 +390,7 @@ def test_gateway_provision_endpoints_preserve_owner_and_origin_guards(
 def test_gateway_bootstrap_response_is_not_cached_and_never_uses_model_keys(
     publication_api: InMemoryRepository,
 ) -> None:
-    service = GatewayControlPlaneService(publication_api)
+    service = GatewayControlPlaneService(publication_api, image_generation_enabled=True)
     app.dependency_overrides[control_plane_service] = lambda: service
     result = SelfHostedGatewayBootstrap.model_validate({
         "deployment_id": UUID(int=104), "native_gateway_id": "turnstile-generated",
@@ -346,7 +421,7 @@ def test_invalid_image_deployment_returns_conflict_without_publication(
 ) -> None:
     service = GatewayControlPlaneService(
         publication_api, apim_principal_id="unit-principal"
-    )
+    , image_generation_enabled=True)
     app.dependency_overrides[control_plane_service] = lambda: service
     payload = image_publication(publication_api).model_dump(mode="json")
     payload["model"]["deployment_name"] = deployment_name
@@ -366,6 +441,7 @@ def management_runtime_service(
             production=True,
             credential_encryption_key=SecretStr(Fernet.generate_key().decode()),
             apim_principal_id="00000000-0000-0000-0000-000000000705",
+            image_generation_enabled=True,
         ),
     )
     app.dependency_overrides[runtime_service] = lambda: service
@@ -568,6 +644,25 @@ def test_gateway_name_missing_record_returns_404_without_management_key(
         json={"name": "Missing"}, headers={"Prefer": "return=minimal"},
     )
     assert response.status_code == 404
+    assert publication_api.gateways == original
+
+
+@pytest.mark.parametrize("minimal", [False, True])
+def test_gateway_name_rejects_duplicate_display_names_without_writing(
+    publication_api: InMemoryRepository, management_runtime_service: ModelRuntimeService,
+    minimal: bool,
+) -> None:
+    del management_runtime_service
+    gateway = publication_api.gateways[0]
+    publication_api.gateways.append({**gateway, "id": UUID(int=901), "name": "Existing gateway"})
+    original = deepcopy(publication_api.gateways)
+    response = client.patch(
+        f"/api/v1/model-management/gateways/{gateway['id']}/name",
+        json={"name": "Existing gateway"},
+        headers={"Prefer": "return=minimal"} if minimal else {},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Gateway display name is already in use"
     assert publication_api.gateways == original
 
 
@@ -912,7 +1007,7 @@ def test_release_operation_queueing_fails_fast_when_worker_is_disabled(
     publication_api: InMemoryRepository,
 ) -> None:
     cipher = CredentialCipher(Fernet.generate_key())
-    enabled = GatewayControlPlaneService(publication_api, cipher)
+    enabled = GatewayControlPlaneService(publication_api, cipher, image_generation_enabled=True)
     publication = enabled.publish(
         GatewayPublicationCreate.model_validate(
             bedrock_publication(gateway_id(publication_api))
@@ -923,7 +1018,7 @@ def test_release_operation_queueing_fails_fast_when_worker_is_disabled(
         publication_api,
         cipher,
         release_worker_enabled=False,
-    )
+    image_generation_enabled=True)
     app.dependency_overrides[control_plane_service] = lambda: disabled
 
     release_list = client.get("/api/v1/model-management/releases?limit=100")
@@ -1941,6 +2036,7 @@ def test_model_backend_pool_rejects_incompatible_runtime_path(
     effective = GatewayControlPlaneService(
         publication_api,
         apim_principal_id="00000000-0000-0000-0000-000000000705",
+        image_generation_enabled=True,
     ).publish(
         GatewayPublicationCreate.model_validate(
             {
@@ -2038,6 +2134,7 @@ def test_model_backend_pool_rejects_runtime_without_equivalent_deployment(
     effective = GatewayControlPlaneService(
         publication_api,
         apim_principal_id="00000000-0000-0000-0000-000000000705",
+        image_generation_enabled=True,
     ).publish(
         GatewayPublicationCreate.model_validate(
             {

@@ -142,6 +142,7 @@ def installation_record(
         image_limits=binding.image_limits,
         pool_enabled=binding.pool_enabled,
         router_enabled=binding.router_enabled,
+        personal_router_enabled=binding.personal_router_enabled,
         oauth_enabled=binding.oauth_enabled,
         decision_enabled=binding.decision_enabled,
         model_additions_enabled=binding.model_additions_enabled,
@@ -549,8 +550,10 @@ _CONVERGED_REFRESH: dict[UUID, tuple[str, ...]] = {}
 
 
 def configure_budget_delegation(repository: Any, settings: Settings, target_id: UUID) -> None:
+    from turnstile_core.services.client_gateway_authorization import configured_gateway_user_parent
+
     trust = settings.budget_delegation_trust.get(target_id)
-    if trust is None:
+    if trust is None and not settings.client_gateway_enabled:
         return
     previous = repository.effective_gateway_publication(target_id)
     gateways = repository.get_gateway_profiles([target_id])
@@ -582,7 +585,7 @@ def configure_budget_delegation(repository: Any, settings: Settings, target_id: 
         enable_pool = not installed.pool_enabled
         enable_router = not installed.router_enabled
         refreshed_program = None
-        if candidate == parent and not (enable_pool or enable_router):
+        if not (enable_pool or enable_router):
             from turnstile_core.integrations.apim_model_availability import (
                 compose_availability_parent,
             )
@@ -596,18 +599,20 @@ def configure_budget_delegation(repository: Any, settings: Settings, target_id: 
                 settings.apim_usage_observer_key_named_value,
             )
             template = onboarding_template_path(settings).read_text(encoding="utf-8")
-            converged = (
-                native_digest, document_digest(installed), binding.model_dump_json(),
-                text_digest(template), trust.model_dump_json(),
-            )
-            if not recovering and _CONVERGED_REFRESH.get(target_id) == converged:
-                return
             canonical = compose_availability_parent(onboarding_canonical_parent(
                 template, binding.scope.api_id,
             ))
             canonical = bind_budget_delegation(canonical, trust, gateway_profile_id=target_id)
+            canonical = configured_gateway_user_parent(canonical, target_id, settings)
+            converged = (
+                native_digest, document_digest(installed), binding.model_dump_json(),
+                text_digest(template), trust.model_dump_json() if trust is not None else "",
+                text_digest(canonical),
+            )
+            if not recovering and _CONVERGED_REFRESH.get(target_id) == converged:
+                return
             refreshed_program = upgrade_fixed_pool_program(
-                refresh_fixed_budget_execution_policy(parent, binding, canonical), binding,
+                refresh_fixed_budget_execution_policy(candidate, binding, canonical), binding,
             )
             candidate = refreshed_program.parent_policy
             if (fixed_policy_digest(candidate) == installed.parent_policy_sha256
@@ -628,7 +633,12 @@ def configure_budget_delegation(repository: Any, settings: Settings, target_id: 
         operations = management.route_program_operations(installed.program.api_revision)
         operation_policies = None
         operation_etags = None
-        if enable_pool or enable_router or refreshed_program is not None:
+        if enable_pool or enable_router or (
+            refreshed_program is not None
+            and {name: fixed_policy_digest(policy)
+                 for name, policy in refreshed_program.operation_policies}
+            != installed.operation_policies_sha256
+        ):
             pool_program = refreshed_program or upgrade_fixed_pool_program(
                 candidate, installed_route_binding(
                     installed, settings.ledger_table_endpoint, settings.ledger_table_name,

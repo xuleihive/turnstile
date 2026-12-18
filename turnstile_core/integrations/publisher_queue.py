@@ -21,6 +21,7 @@ class PublisherWork(BaseModel):
     kind: Literal[
         "publication", "availability", "availability_target", "release",
         "native_gateway", "bootstrap",
+        "directory_sync", "directory_projection", "user_gateway",
     ]
     work_id: UUID
 

@@ -1,6 +1,11 @@
 # ruff: noqa: E501 - keep large SQL projections vertically aligned by selected column
+
+
+
+
 from __future__ import annotations
 
+import json
 import threading
 import time as clock
 from collections.abc import Mapping, Sequence
@@ -15,6 +20,7 @@ from psycopg_pool import ConnectionPool
 
 from ..domain.anomaly_engine import evaluate_anomaly_rules
 from ..domain.application_access import UsageApplicationAttribution
+from ..domain.enterprise import historical_entity_catalog
 from ..domain.gateway_targets import UsageGatewayAttribution
 from ..domain.ledger import LedgerAdmissionReceipt
 from ..domain.models import (
@@ -23,8 +29,10 @@ from ..domain.models import (
     ModelPrice,
     ReconciledUsage,
     TokenUsageRecord,
+    UsageQueryEntityCatalog,
 )
 from ..domain.runtime_models import PlatformInvocationAttempt, PlatformInvocationCompletion
+from .personal_usage import PostgreSqlPersonalUsageRepositoryMixin
 from .pool_health import CONNECTION_HEALTH
 from .repository_applications import PostgreSqlApplicationRepositoryMixin
 from .repository_assistant import PostgreSqlAssistantRepositoryMixin
@@ -90,9 +98,7 @@ _IDENTITY_CACHE_SECONDS = 60.0
 
 
 class PostgreSqlOpsDbProxy(
-    PostgreSqlModelAvailabilityRepositoryMixin,
-    PostgreSqlBudgetExecutionMixin,
-    PostgreSqlBillableRequestRepositoryMixin,
+    PostgreSqlPersonalUsageRepositoryMixin,
     PostgreSqlAssistantRepositoryMixin,
     PostgreSqlApplicationRepositoryMixin,
     PostgreSqlBudgetRepositoryMixin,
@@ -100,6 +106,9 @@ class PostgreSqlOpsDbProxy(
     PostgreSqlRegistryRepositoryMixin,
     PostgreSqlPublicationRepositoryMixin,
     PostgreSqlRouterRepositoryMixin,
+    PostgreSqlBillableRequestRepositoryMixin,
+    PostgreSqlBudgetExecutionMixin,
+    PostgreSqlModelAvailabilityRepositoryMixin,
     QueryRepository,
 ):
     def begin_platform_invocation(self, attempt: PlatformInvocationAttempt) -> None:
@@ -522,9 +531,7 @@ class PostgreSqlOpsDbProxy(
                 values,
             )
             if application is not None:
-                self._write_usage_application_attribution(
-                    connection, values["id"], application
-                )
+                self._write_usage_application_attribution(connection, values["id"], application)
             if gateway is not None:
                 if gateway.usage_id != record.id:
                     raise ValueError("Gateway attribution must match the canonical usage ID")
@@ -877,7 +884,7 @@ class PostgreSqlOpsDbProxy(
             rows = connection.execute(
                 f"""SELECT dimension_value, SUM(cache_read_tokens)::BIGINT AS cache_read_tokens
                     FROM apim_cache_read_hourly
-                    WHERE {' AND '.join(clauses)}
+                    WHERE {" AND ".join(clauses)}
                     GROUP BY dimension_value""",
                 parameters,
             ).fetchall()
@@ -1029,8 +1036,7 @@ class PostgreSqlOpsDbProxy(
             parameters,
         ).fetchall()
         return {
-            (row["bucket_start"], str(row["dimension_value"])): int(row["delta"])
-            for row in rows
+            (row["bucket_start"], str(row["dimension_value"])): int(row["delta"]) for row in rows
         }
 
     def overview(self, timezone: str) -> dict[str, Any]:
@@ -1052,6 +1058,32 @@ class PostgreSqlOpsDbProxy(
             f"AND {alias}.request_source = 'unattributed')",
         ]
         parameters: list[Any] = []
+        if filters.allowed_department_ids is not None:
+            clauses.append(f"{alias}.department_id = ANY(%s)")
+            parameters.append(list(filters.allowed_department_ids))
+        if filters.data_scope is not None:
+            clauses.append(f"({alias}.department_id=ANY(%s) OR {alias}.user_id=ANY(%s))")
+            parameters.extend([
+                list(filters.data_scope.department_ids), list(filters.data_scope.user_ids),
+            ])
+        if filters.directory_scope is not None:
+            scope = filters.directory_scope
+            clauses.append(
+                f"""(CASE
+                  WHEN {alias}.organization_id=ANY(%s) OR {alias}.department_id=ANY(%s)
+                    OR {alias}.user_id=ANY(%s) THEN 'archived'
+                  WHEN {alias}.organization_id='unattributed'
+                    OR {alias}.department_id='unattributed' THEN 'unattributed'
+                  WHEN {alias}.organization_id=ANY(%s)
+                    AND (%s::jsonb ->> {alias}.department_id)={alias}.organization_id
+                    THEN 'active'
+                  ELSE 'historical' END)=ANY(%s)"""
+            )
+            parameters.extend([
+                list(scope.archived_organizations), list(scope.archived_departments),
+                list(scope.archived_users), list(scope.active_organizations),
+                json.dumps(dict(scope.active_departments)), list(scope.statuses),
+            ])
         for column, value in (
             ("organization_id", filters.organization_id),
             ("department_id", filters.department_id),
@@ -1272,10 +1304,8 @@ class PostgreSqlOpsDbProxy(
             # A second pass rather than one nested query: the parent ranking is already
             # limited, so the split only has to cover the rows that will be rendered.
             split_id, split_name, split_group = dimension_sql(split_by)
-            parent_group = name_group if dimension == "model" else "''"
-            child_groups = [id_field, split_id, split_group]
-            if dimension == "model":
-                child_groups.insert(1, parent_group)
+            parent_group = name_group
+            child_groups = [id_field, parent_group, split_id, split_group]
             children = connection.execute(
                 f"""SELECT
                         {id_field} AS parent_id,
@@ -1299,7 +1329,7 @@ class PostgreSqlOpsDbProxy(
         for row in rows:
             parent_name = (
                 str(row["name"])
-                if dimension == "model" and row["id"] in {"", "unattributed", "unknown"}
+                if dimension != "model" or row["id"] in {"", "unattributed", "unknown"}
                 else ""
             )
             row["breakdown"] = grouped.get((str(row["id"]), parent_name), [])
@@ -1353,9 +1383,8 @@ class PostgreSqlOpsDbProxy(
         after: tuple[datetime, str] | None = None,
     ) -> Sequence[dict[str, Any]]:
         filter_sql, filter_parameters = self._filter_sql(filters, trace=True)
-        cursor_sql = ""
+        cursor_sql = " AND (usage.ts, usage.trace_id) < (%s, %s)" if after is not None else ""
         if after is not None:
-            cursor_sql = " AND (usage.ts, usage.trace_id) < (%s, %s)"
             filter_parameters.extend(after)
         with self._connection() as connection:
             rows = connection.execute(
@@ -1566,6 +1595,35 @@ class PostgreSqlOpsDbProxy(
             apply_router_totals(result, attempts)
             result["router_attempts"] = attempts
         return result
+
+    def historical_entities(
+        self,
+        from_: datetime,
+        to: datetime,
+        filters: UsageFilters,
+    ) -> UsageQueryEntityCatalog:
+        filter_sql, parameters = self._filter_sql(filters)
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"""SELECT DISTINCT ON (dimension.scope_type,dimension.scope_id,
+                                         dimension.parent_scope_id)
+                      dimension.scope_type,dimension.scope_id,dimension.scope_name,
+                      dimension.parent_scope_id,usage.ts AS observed_at,usage.id AS observation_id
+                    FROM token_usage usage CROSS JOIN LATERAL (VALUES
+                      ('organization',usage.organization_id,usage.organization,NULL::text),
+                      ('department',usage.department_id,usage.department,usage.organization_id),
+                      ('project',usage.project_id,usage.project,usage.department_id),
+                      ('agent',usage.agent_id,usage.agent,usage.project_id),
+                      ('user',usage.user_id,usage.user_ref,usage.department_id)
+                    ) dimension(scope_type,scope_id,scope_name,parent_scope_id)
+                    WHERE usage.ts>=%s AND usage.ts<%s{filter_sql}
+                    ORDER BY dimension.scope_type,dimension.scope_id,dimension.parent_scope_id,
+                             usage.ts DESC,usage.id DESC""",
+                [from_, to, *parameters],
+            ).fetchall()
+        return historical_entity_catalog(sorted(
+            rows, key=lambda row: (row["observed_at"], row["observation_id"]), reverse=True,
+        ))
 
     def observed_users(self) -> Sequence[dict[str, Any]]:
         """People who actually called the gateway, newest attribution wins.

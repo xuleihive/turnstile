@@ -7,16 +7,18 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, localcontext
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from ..domain.data_access import DataAccessScope
 from ..domain.model_router_v3 import RouterSpecV3
 
 
 def _publication_idempotency_digests(
     desired_spec: Mapping[str, Any], desired_spec_sha256: str, publication_kind: str,
     initial_manifest: Mapping[str, Any] | None,
+    *, legacy_spec: Mapping[str, Any] | None = None,
 ) -> tuple[str, ...]:
     if publication_kind != "model_add":
         return (desired_spec_sha256,)
@@ -25,15 +27,33 @@ def _publication_idempotency_digests(
                  for binding in legacy["bindings"]]
     if not any(snapshot is not None for snapshot in snapshots):
         return (desired_spec_sha256,)
-    if initial_manifest is not None:
-        from ..domain.storage_routes import document_digest
+    payloads = [legacy]
+    if legacy_spec is not None:
+        quoted = deepcopy(legacy)
+        for binding, previous in zip(quoted["bindings"], legacy_spec["bindings"], strict=False):
+            model = binding["model"]
+            old_model = previous["model"]
+            configuration = model.get("price_configuration")
+            old_configuration = old_model.get("price_configuration") or {}
+            if (model.get("price_source") == "models_dev"
+                    and old_model.get("price_source_snapshot") is None
+                    and configuration is not None
+                    and old_configuration.get("source_snapshot") is not None):
+                configuration["source_snapshot"] = deepcopy(old_configuration["source_snapshot"])
+        if quoted != legacy:
+            payloads.append(quoted)
+    digests = [desired_spec_sha256]
+    for payload in payloads:
+        if initial_manifest is not None:
+            from ..domain.storage_routes import document_digest
 
-        digest = document_digest({**initial_manifest, "desired_spec": legacy})
-    else:
-        digest = hashlib.sha256(json.dumps(
-            legacy, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
-        ).encode("utf-8")).hexdigest()
-    return desired_spec_sha256, digest
+            digest = document_digest({**initial_manifest, "desired_spec": payload})
+        else:
+            digest = hashlib.sha256(json.dumps(
+                payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")).hexdigest()
+        digests.append(digest)
+    return tuple(digests)
 
 
 def _managed_model_request_revision(
@@ -760,6 +780,7 @@ def _require_multi_target_model_identity(
         raise ValueError("Multi-target child conflicts with the logical model identity")
 
 
+
 def _activation_runtime_config(binding: Mapping[str, Any]) -> dict[str, Any]:
     config = {
         **(binding.get("runtime_config") or {}),
@@ -800,14 +821,48 @@ def _activation_runtime_config(binding: Mapping[str, Any]) -> dict[str, Any]:
     return config
 
 
+UsageDirectoryStatus = Literal["active", "archived", "historical", "unattributed"]
+USAGE_DIRECTORY_STATUSES: tuple[UsageDirectoryStatus, ...] = (
+    "active", "archived", "historical", "unattributed",
+)
+
+
+@dataclass(frozen=True)
+class UsageDirectoryScope:
+    statuses: tuple[UsageDirectoryStatus, ...]
+    active_organizations: tuple[str, ...]
+    archived_organizations: tuple[str, ...]
+    active_departments: Mapping[str, str]
+    archived_departments: tuple[str, ...]
+    archived_users: tuple[str, ...]
+
+    def status(
+        self, organization_id: str, department_id: str, user_id: str,
+    ) -> UsageDirectoryStatus:
+        if (
+            organization_id in self.archived_organizations
+            or department_id in self.archived_departments
+            or user_id in self.archived_users
+        ):
+            return "archived"
+        if organization_id == "unattributed" or department_id == "unattributed":
+            return "unattributed"
+        if (
+            organization_id in self.active_organizations
+            and self.active_departments.get(department_id) == organization_id
+        ):
+            return "active"
+        return "historical"
+
+
 @dataclass(frozen=True)
 class UsageFilters:
-    organization_id: str | None = None
-    department_id: str | None = None
-    project_id: str | None = None
-    agent_id: str | None = None
-    model_id: str | None = None
-    user_id: str | None = None
+    organization_id: str | tuple[str, ...] | None = None
+    department_id: str | tuple[str, ...] | None = None
+    project_id: str | tuple[str, ...] | None = None
+    agent_id: str | tuple[str, ...] | None = None
+    model_id: str | tuple[str, ...] | None = None
+    user_id: str | tuple[str, ...] | None = None
     # The access points a request arrived through, e.g. 'Microsoft Foundry via APIM' or
     # 'GitHub Copilot CLI'. Matched on the display name because token_usage.runtime is the
     # name itself; the registry UUID is never written into telemetry. Several names are
@@ -817,6 +872,12 @@ class UsageFilters:
     status_code: int | None = None
     apim_target_id: UUID | None = None
     gateway_deployment_id: UUID | None = None
+
+    allowed_department_ids: tuple[str, ...] | None = None
+
+    directory_scope: UsageDirectoryScope | None = None
+
+    data_scope: DataAccessScope | None = None
 
 
 CACHE_DIMENSION_FIELDS = {
@@ -832,6 +893,8 @@ CACHE_DIMENSION_FIELDS = {
 
 def cache_scope_for_filters(filters: UsageFilters) -> tuple[str, tuple[str, ...]] | None:
     """Use the bounded APIM metric only for an unfiltered global view."""
+    if filters.allowed_department_ids is not None or filters.data_scope is not None:
+        return None
     if any(
         (
             filters.organization_id,
@@ -844,6 +907,7 @@ def cache_scope_for_filters(filters: UsageFilters) -> tuple[str, tuple[str, ...]
             filters.status_code,
             filters.apim_target_id,
             filters.gateway_deployment_id,
+            filters.directory_scope,
         )
     ):
         return None

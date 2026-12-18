@@ -77,6 +77,28 @@ def test_column_resize_handles_have_localizable_names() -> None:
     assert "data-no-localize" not in handle
 
 
+def test_directory_headers_are_single_line_and_resize_at_every_viewport() -> None:
+    source = (FRONTEND_SOURCE / "pages/organization-management-page.tsx").read_text()
+    primitive = (FRONTEND_SOURCE / "components/ui/resizable-table.tsx").read_text()
+    styles = (FRONTEND_SOURCE / "styles/organization-management.css").read_text()
+    table = source.rsplit('className="directory-table directory-people-table"', 1)[1]
+    attributes = table.split(">", 1)[0]
+    headers = table.split("<thead><tr>", 1)[1].split("</tr></thead>", 1)[0]
+    assert "minWidths={peopleColumnMinWidths} resizeAtAllWidths" in attributes
+    assert headers.count("<th>") == headers.count("<span title=") == 7
+    header_style = styles.split(".directory-table th {", 1)[1].split("}", 1)[0]
+    label_style = styles.split(".directory-table thead th > span:first-child {", 1)[1].split(
+        "}", 1,
+    )[0]
+    assert "white-space: nowrap" in header_style
+    assert "overflow-wrap: normal" in header_style
+    assert "white-space: nowrap" in label_style and "text-overflow: ellipsis" in label_style
+    native_table = primitive.split("export function ResizableTable(", 1)[1]
+    assert "resizeAtAllWidths = false" in native_table
+    assert "useDesktopColumnResize(resizeAtAllWidths)" in native_table
+    assert "enabled: enabled && resizable, resizeAtAllWidths" in native_table
+
+
 def test_column_width_behavior_and_narrow_model_tracks() -> None:
     node = shutil.which("node")
     assert node is not None, "Node.js is required for frontend unit tests"

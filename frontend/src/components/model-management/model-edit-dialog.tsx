@@ -57,11 +57,12 @@ function EditNumberField({ id, label, unit, value, onChange, busy, integer, help
   </div>
 }
 
-export function ModelEditDialog({ registry, model, availability, availabilityLoading, busy, error, onClose, onSave }: {
+export function ModelEditDialog({ registry, model, availability, availabilityLoading, availabilityReadError, busy, error, onClose, onSave }: {
   registry: ModelRegistry
   model: ManagedModel
   availability?: ModelAvailabilityReadback
   availabilityLoading?: boolean
+  availabilityReadError?: string | null
   busy: boolean
   error: string | null
   onClose: () => void
@@ -90,11 +91,13 @@ export function ModelEditDialog({ registry, model, availability, availabilityLoa
   const dirty = modelEditHasChanges(initial, draft)
   const validation = validateModelEdit(draft)
   const followingListPrice = draft.priceSource !== "manual"
+  const publicPricing = draft.priceSource === "models_dev"
   const imagePriceMissing = imageGeneration && [draft.inputPrice, draft.cacheReadPrice, draft.outputPrice].some(value => !value.trim())
   const validationMessage = (dirty || submitted) ? imagePriceMissing ? "请填写文字输入、缓存文字和图像输出单价。" : validation && validation !== "context_pricing_preview" ? VALIDATION_MESSAGES[validation] : null : null
   const update = <K extends keyof ModelEditDraft>(key: K, value: ModelEditDraft[K]) => {
     setDraft((current) => ({ ...current, [key]: value,
-      ...(key === "contextWindow" ? { contextWindowEdited: true } : {}) }))
+      ...(key === "contextWindow" ? { contextOrigin: "user" as const, contextWindowEdited: true } : {}),
+    }))
   }
   const close = () => { if (!busy) onClose() }
   const submit = (event: FormEvent<HTMLFormElement>) => {
@@ -137,12 +140,12 @@ export function ModelEditDialog({ registry, model, availability, availabilityLoa
             <ModelPriceSourceFields model={model} draft={draft} setDraft={setDraft}
               busy={busy} connectionDiscount={runtime?.price_discount_percent ?? null}
               showAnthropic={!decision && !imageGeneration} decision={decision} imageGeneration={imageGeneration} />
-            <div className={imageGeneration || draft.contextPricingPreview ? "form-grid" : "form-grid three"}>
+            <div className={publicPricing ? "model-editor-public-context" : imageGeneration || draft.contextPricingPreview ? "form-grid" : "form-grid three"}>
               {!imageGeneration && <EditNumberField id={`${id}-context`} label="上下文窗口" unit="Tokens" integer value={draft.contextWindow} onChange={(value) => update("contextWindow", value)} busy={busy} />}
-              {!draft.contextPricingPreview && <EditNumberField id={`${id}-input`} label={imageGeneration ? "文字输入单价" : "输入单价"} value={draft.inputPrice} onChange={(value) => update("inputPrice", value)} busy={busy || followingListPrice} />}
-              {!draft.contextPricingPreview && <EditNumberField id={`${id}-output`} label={imageGeneration ? "图像输出单价" : "输出单价"} value={draft.outputPrice} onChange={(value) => update("outputPrice", value)} busy={busy || followingListPrice} />}
+              {!publicPricing && !draft.contextPricingPreview && <EditNumberField id={`${id}-input`} label={imageGeneration ? "文字输入单价" : "输入单价"} value={draft.inputPrice} onChange={(value) => update("inputPrice", value)} busy={busy || followingListPrice} />}
+              {!publicPricing && !draft.contextPricingPreview && <EditNumberField id={`${id}-output`} label={imageGeneration ? "图像输出单价" : "输出单价"} value={draft.outputPrice} onChange={(value) => update("outputPrice", value)} busy={busy || followingListPrice} />}
             </div>
-            {!draft.contextPricingPreview && !decision && <div className="form-grid">
+            {!publicPricing && !draft.contextPricingPreview && !decision && <div className="form-grid">
               <EditNumberField id={`${id}-cache-read`} label={imageGeneration ? "缓存文字单价" : "缓存读取单价"} value={draft.cacheReadPrice} onChange={(value) => update("cacheReadPrice", value)} busy={busy || followingListPrice} help="留空按输入单价计费；填写 0 表示免费。" />
               {!imageGeneration && <EditNumberField id={`${id}-cache-write`} label="缓存写入单价" value={draft.cacheWritePrice} onChange={(value) => update("cacheWritePrice", value)} busy={busy || followingListPrice} help="留空按缓存读取单价计费；读取单价也未填写时按输入单价。填写 0 表示免费。" />}
             </div>}
@@ -151,7 +154,7 @@ export function ModelEditDialog({ registry, model, availability, availabilityLoa
           <section className="simple-model-section simple-connection-section" aria-labelledby={`${id}-access`}>
             <div className="simple-section-title"><b id={`${id}-access`}>状态与访问</b></div>
             <div className="model-editor-state">
-              <div className="model-availability-summary"><ModelAvailabilityStatus readback={availability} loading={availabilityLoading} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} error={availabilityAction.error} /><ModelAvailabilitySwitch readback={availability} loading={availabilityLoading} registryEnabled={model.enabled} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} disabled={busy} onChange={availabilityAction.change} /></div>
+              <div className="model-availability-summary"><ModelAvailabilityStatus readback={availability} loading={availabilityLoading} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} error={availabilityAction.error} readError={availabilityReadError} /><ModelAvailabilitySwitch readback={availability} loading={availabilityLoading} registryEnabled={model.enabled} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} disabled={busy} onChange={availabilityAction.change} /></div>
               <div className="registry-field-label-row"><label className="model-editor-checkbox"><Checkbox checked={draft.isDefault} disabled={busy || imageGeneration || decision} onCheckedChange={(checked) => update("isDefault", checked)} /><span>设为默认</span></label><FieldHelp>{decision ? "Decision 模型不能设为聊天默认" : imageGeneration ? "图片模型不能设为聊天默认" : "设为整个模型目录的默认模型，并将其连接设为默认；不改变网关路由优先级。"}</FieldHelp></div>
               {!imageGeneration && !decision && <div className="registry-field-label-row"><label className="model-editor-checkbox"><Checkbox checked={draft.toolCalling} disabled={busy} onCheckedChange={(checked) => update("toolCalling", checked)} /><span>支持工具调用</span></label><FieldHelp>智能助手只会选用支持工具调用的模型；仅在模型确实支持函数调用时勾选。</FieldHelp></div>}
               {inPool && draft.toolCalling !== initial.toolCalling && <div className="application-governance-unavailable" role="status"><span>此模型属于 APIM 后端池：池成员需具备主部署的全部能力，否则后端池发布会被拒绝。</span></div>}

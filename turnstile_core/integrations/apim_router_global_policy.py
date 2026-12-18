@@ -133,25 +133,173 @@ _ROUTER_CATALOG_COMPLETE = r'''@{ try {
         && !string.IsNullOrEmpty(context.Variables.GetValueOrDefault<string>("routerMergedCatalogBody", ""));
 } catch { return false; } }'''
 
+ROUTER_USER_DECISION_PROOF = r'''@{
+    if (!context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false)) { return ""; }
+    var st = JObject.Parse((string)context.Variables["routerPlanState"]);
+    var routing = (JObject)((JObject)st["routing_models_by_id"])[(string)st["routing_model_id"]];
+    var operation = (string)routing["decision_protocol"] == "system_one"
+        ? "microsoft-decision" : "chat-completions";
+    var metadata = Convert.ToBase64String(Encoding.UTF8.GetBytes(new JObject(
+        new JProperty("router", "router:" + Guid.Parse((string)st["router_id"]).ToString()),
+        new JProperty("expires", DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 30L)
+    ).ToString(Newtonsoft.Json.Formatting.None)));
+    var message = "turnstile-router-decision-v1\n__GATEWAY_PROFILE_ID__\n__API_ID__\n"
+        + operation + "\n" + context.Subscription.Id.Split('/').Last() + "\n"
+        + context.Request.Headers.GetValueOrDefault("Authorization", "") + "\n"
+        + (string)context.Variables["routerDecisionRequestId"] + "\n" + metadata + "\n"
+        + (string)context.Variables["routerDecisionBody"];
+    using (var hmac = new System.Security.Cryptography.HMACSHA256(
+        Encoding.UTF8.GetBytes("__ROUTER_PROOF_KEY__"))) {
+        return metadata + "." + Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(message)));
+    }
+}'''
 
-def _router_engine_templates(*, gateway_profile_id: str | None = None) -> tuple[str, str]:
+ROUTER_USER_DECISION_ADMISSION = r'''@{
+    try {
+        var proof = context.Request.Headers.GetValueOrDefault("x-turnstile-router-proof", "");
+        if (proof.Length == 0 || proof.Length > 2048) { return ""; }
+        var parts = proof.Split('.');
+        if (parts.Length != 2 || context.Subscription == null) { return ""; }
+        var metadata = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(parts[0])));
+        Guid routerId, requestId;
+        var router = (string)metadata["router"] ?? "";
+        var request = context.Request.Headers.GetValueOrDefault("x-request-id", "");
+        if (!router.StartsWith("router:", StringComparison.Ordinal)
+            || !Guid.TryParseExact(router.Substring(7), "D", out routerId)
+            || router != "router:" + routerId.ToString()
+            || !Guid.TryParseExact(request, "D", out requestId)
+            || metadata["expires"]?.Type != JTokenType.Integer) { return ""; }
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var expires = (long)metadata["expires"];
+        if (expires <= now || expires > now + 35L) { return ""; }
+        var message = "turnstile-router-decision-v1\n__GATEWAY_PROFILE_ID__\n__API_ID__\n"
+            + context.Operation.Id + "\n" + context.Subscription.Id.Split('/').Last() + "\n"
+            + context.Request.Headers.GetValueOrDefault("Authorization", "") + "\n"
+            + request + "\n" + parts[0] + "\n"
+            + context.Request.Body.As<string>(preserveContent: true);
+        using (var hmac = new System.Security.Cryptography.HMACSHA256(
+            Encoding.UTF8.GetBytes("__ROUTER_PROOF_KEY__"))) {
+            var expected = hmac.ComputeHash(Encoding.UTF8.GetBytes(message));
+            var actual = Convert.FromBase64String(parts[1]);
+            if (actual.Length != expected.Length) { return ""; }
+            var difference = 0;
+            for (var index = 0; index < expected.Length; index++) {
+                difference |= expected[index] ^ actual[index];
+            }
+            return difference == 0 ? router : "";
+        }
+    } catch { return ""; }
+}'''
+
+ROUTER_USER_MATCH_ALLOWED = r'''@{
+    if (!context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false)) { return true; }
+    var response = (IResponse)context.Variables["gatewayUserGrantRead"];
+    var grant = JObject.Parse((string)response.Body.As<JObject>(preserveContent: true)["Document"]);
+    var routers = grant["router_allowed_models"] as JArray;
+    return routers != null && routers.All(name => name.Type == JTokenType.String)
+        && routers.Any(name => (string)name == (string)context.Variables["routerRequestedModel"]);
+}'''
+
+ROUTER_ID_LOOKUP = r'''@{
+    Guid id;
+    if (!Guid.TryParseExact((string)context.Variables["routerRequestedModel"], "D", out id)) {
+        return "";
+    }
+    using (var sha = System.Security.Cryptography.SHA256.Create()) {
+        return "router-id:" + BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(
+            id.ToString()))).Replace("-", "").ToLowerInvariant();
+    }
+}'''
+
+
+def _bind_router_user_proof(
+    expression: str, gateway_profile_id: str, api_id: str, proof_key: str,
+) -> str:
+    return expression.replace("__GATEWAY_PROFILE_ID__", gateway_profile_id).replace(
+        "__API_ID__", api_id,
+    ).replace("__ROUTER_PROOF_KEY__", "{{" + proof_key + "}}")
+
+
+def fixed_router_user_admission(
+    gateway_profile_id: str, api_id: str, proof_key: str,
+) -> ET.Element:
+    from .client_gateway_policy import GATEWAY_USER_SUBSCRIPTION
+
+    stage = ET.Element("choose")
+    branch = ET.SubElement(stage, "when", {"condition": GATEWAY_USER_SUBSCRIPTION})
+    ET.SubElement(branch, "set-variable", {
+        "name": "gatewayUserRouterModel", "value": _bind_router_user_proof(
+            ROUTER_USER_DECISION_ADMISSION, gateway_profile_id, api_id, proof_key,
+        ),
+    })
+    denied = ET.SubElement(ET.SubElement(branch, "choose"), "when", {"condition": (
+        '@(context.Request.Headers.ContainsKey("x-turnstile-router-proof") && '
+        'string.IsNullOrEmpty((string)context.Variables["gatewayUserRouterModel"]))'
+    )})
+    response = ET.SubElement(denied, "return-response")
+    ET.SubElement(response, "set-status", {"code": "403", "reason": "Forbidden"})
+    header = ET.SubElement(response, "set-header", {
+        "name": "Content-Type", "exists-action": "override",
+    })
+    ET.SubElement(header, "value").text = "application/json"
+    ET.SubElement(response, "set-body").text = (
+        '{"error":{"code":"router_internal_authorization_invalid"}}'
+    )
+    for name in ("x-turnstile-router-proof", "x-turnstile-router-subrequest"):
+        ET.SubElement(branch, "set-header", {"name": name, "exists-action": "delete"})
+    return stage
+
+
+def _router_engine_templates(
+    *, gateway_profile_id: str | None = None, user_gateway: bool = False,
+) -> tuple[str, str]:
+    from copy import deepcopy
+
+    from .client_gateway_policy import GATEWAY_USER_SUBSCRIPTION
+
     native = gateway_profile_id is not None
+    user_identity = (
+        'bool hasPersonAuth = context.Variables.GetValueOrDefault&lt;bool&gt;('
+        '&quot;gatewayUserGrantAllowed&quot;, false); '
+        'string callerEmail = hasPersonAuth ? ((Jwt)context.Variables['
+        '&quot;budgetDelegationToken&quot;]).Claims.GetValueOrDefault('
+        '&quot;person_id&quot;, &quot;&quot;).Trim().ToLowerInvariant() : &quot;&quot;;'
+    )
     components = {
         "__ROUTER_PERSON_IDENTITY__": (
+            'string rawUserId = &quot;&quot;; ' + user_identity if native and user_gateway else
             'string rawUserId = &quot;&quot;; string callerEmail = &quot;&quot;; '
             'bool hasPersonAuth = false;' if native else _ROUTER_PERSON_IDENTITY_XML
         ),
         "__ROUTER_CANDIDATE_TARGET__": (
             ' if ((string)candDoc[&quot;gateway_profile_id&quot;] != &quot;'
-            + str(gateway_profile_id) + '&quot;) { continue; }' if native else ""
+            + str(gateway_profile_id) + '&quot;) { continue; }'
+            + (
+                ' if (hasPersonAuth &amp;&amp; (string)candDoc[&quot;router_id&quot;] != '
+                '(string)context.Variables[&quot;routerRequestedModel&quot;]) { continue; }'
+                if user_gateway else ""
+            ) if native else ""
         ),
         "__ROUTER_CATALOG_PERSON_IDENTITY__": (
+            user_identity if native and user_gateway else
             'string callerEmail = &quot;&quot;; bool hasPersonAuth = false;'
             if native else _ROUTER_CATALOG_PERSON_IDENTITY_XML
         ),
         "__ROUTER_CATALOG_TARGET__": (
             ' if ((string)rDoc[&quot;gateway_profile_id&quot;] != &quot;'
-            + str(gateway_profile_id) + '&quot;) { continue; }' if native else ""
+            + str(gateway_profile_id) + '&quot;) { continue; }'
+            + (
+                ' if (context.Variables.GetValueOrDefault&lt;bool&gt;(&quot;gatewayUserGrantAllowed&quot;, false)) {'
+                ' var grantResponse = (IResponse)context.Variables[&quot;gatewayUserGrantRead&quot;];'
+                ' var grantDocument = JObject.Parse((string)grantResponse.Body.As&lt;JObject&gt;(preserveContent: true)[&quot;Document&quot;]);'
+                ' var roles = grantDocument[&quot;router_allowed_models&quot;] as JArray;'
+                ' if (roles == null || !roles.Values&lt;string&gt;().Contains((string)rDoc[&quot;router_id&quot;])) { continue; }'
+                ' }' if user_gateway else ""
+            ) if native else ""
+        ),
+        "__ROUTER_CATALOG_ID__": (
+            'hasPersonAuth ? (string)rDoc[&quot;router_id&quot;] : (string)rDoc[&quot;router_name&quot;]'
+            if native and user_gateway else '(string)rDoc[&quot;router_name&quot;]'
         ),
         "__ROUTER_CATALOG_TABLE__": (
             'var entities = JObject.Parse((string)context.Variables[&quot;routerCatalogPage&quot;])[&quot;value&quot;] as JArray;\n'
@@ -181,18 +329,60 @@ def _router_engine_templates(*, gateway_profile_id: str | None = None) -> tuple[
     for parameter, component in components.items():
         inbound = inbound.replace(parameter, component)
         outbound = outbound.replace(parameter, component)
-    return inbound, outbound
+    root = parse_policy(inbound)
+    branch = next(
+        node for node in root.iter("when")
+        if node.find("set-variable[@name='routerRequestedModel']") is not None
+    )
+    lookup = branch.find("set-variable[@name='routerLookupRowKey']")
+    assert lookup is not None
+    if native and user_gateway:
+        lookup.set("value", '''@{
+            var m = (string)context.Variables["routerRequestedModel"];
+            if (string.IsNullOrEmpty(m)) { return ""; }
+            var prefix = "router:";
+            if (__PERSONAL_SUBSCRIPTION__) {
+                Guid id;
+                if (!Guid.TryParseExact(m, "D", out id)) { return ""; }
+                m = id.ToString();
+                prefix = "router-id:";
+            }
+            using (var sha = System.Security.Cryptography.SHA256.Create()) {
+                var digest = sha.ComputeHash(Encoding.UTF8.GetBytes(m.ToLowerInvariant()));
+                return prefix + BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant();
+            }
+        }'''.replace("__PERSONAL_SUBSCRIPTION__", GATEWAY_USER_SUBSCRIPTION[2:-1]))
+    read = branch.find(".//send-request[@response-variable-name='routerLookupRead']")
+    cached = branch.find(".//set-variable[@name='routerCachedEntityJson']")
+    matched = branch.find("set-variable[@name='routerMatched']")
+    assert read is not None and cached is not None and matched is not None
+    fallback = ET.Element("choose")
+    missing_name = ET.SubElement(fallback, "when", {"condition": '''@{
+        Guid id;
+        return context.Variables.GetValueOrDefault<string>("routerCachedEntityJson", "") == "__MISS__"
+            && ((string)context.Variables["routerLookupRowKey"]).StartsWith("router:")
+            && Guid.TryParseExact((string)context.Variables["routerRequestedModel"], "D", out id);
+    }'''})
+    ET.SubElement(missing_name, "set-variable", {
+        "name": "routerLookupRowKey", "value": ROUTER_ID_LOOKUP,
+    })
+    missing_name.extend((deepcopy(read), deepcopy(cached)))
+    branch.insert(list(branch).index(matched), fallback)
+    return ET.tostring(root, encoding="unicode"), outbound
 
 
 def _bound_router_engine_templates(
   ledger_table_endpoint: str, ledger_table_name: str, api_id: str, gateway_profile_id: str,
+  *, user_gateway: bool = False,
 ) -> tuple[str, str]:
   replacements = {
     "__LEDGER_TABLE_ENDPOINT__": ledger_table_endpoint.rstrip("/"),
     "__LEDGER_TABLE_NAME__": ledger_table_name, "__API_ID__": api_id,
     "__MISS__": "turnstile-router-miss",
   }
-  inbound_xml, outbound_xml = _router_engine_templates(gateway_profile_id=gateway_profile_id)
+  inbound_xml, outbound_xml = _router_engine_templates(
+    gateway_profile_id=gateway_profile_id, user_gateway=user_gateway,
+  )
   for name, value in replacements.items():
     inbound_xml = inbound_xml.replace(name, value)
     outbound_xml = outbound_xml.replace(name, value)
@@ -201,12 +391,18 @@ def _bound_router_engine_templates(
 
 def fixed_router_catalog_stage(
   ledger_table_endpoint: str, ledger_table_name: str, api_id: str, gateway_profile_id: str,
-  models_path: str,
+  models_path: str, *, user_gateway_policy: str | None = None, jwt_only: bool = False,
 ) -> ET.Element:
   from copy import deepcopy
 
+  from .client_gateway_policy import gateway_user_router_guard
+
+  user_guard = gateway_user_router_guard(user_gateway_policy, gateway_profile_id)
+  if jwt_only and user_guard is None:
+    raise ValueError("JWT-only Router catalog requires verified user authentication")
   inbound_xml, _ = _bound_router_engine_templates(
     ledger_table_endpoint, ledger_table_name, api_id, gateway_profile_id,
+    user_gateway=user_guard is not None,
   )
   root = ET.fromstring(inbound_xml)
   branch = next(node for node in root.iter("when")
@@ -218,11 +414,24 @@ def fixed_router_catalog_stage(
     '&& !context.Subscription.Id.EndsWith("-publisher-probe", StringComparison.OrdinalIgnoreCase) '
     '&& !string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault('
     '"Ocp-Apim-Subscription-Key", "")) '
-    '&& string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("Authorization", "")) '
+    + ('&& (System.Text.RegularExpressions.Regex.IsMatch(context.Subscription.Id.Split(\'/\').Last(), "^turnstile-user-[a-f0-9]{32}$") || string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("Authorization", ""))) '
+       if user_guard is not None else
+       '&& string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("Authorization", "")) ')
+    +
     '&& string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault('
     '"x-turnstile-delegation-token", "")) '
     '&& !context.Request.Headers.ContainsKey("x-turnstile-availability-probe") '
     '&& !context.Request.Headers.ContainsKey("x-turnstile-internal-catalog"))')
+  if jwt_only:
+    branch.set("condition", '@(context.Operation.Id == "models" && context.Request.Method == "GET" '
+      '&& context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false) '
+      '&& string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("x-turnstile-delegation-token", "")) '
+      '&& !context.Request.Headers.ContainsKey("x-turnstile-availability-probe") '
+      '&& !context.Request.Headers.ContainsKey("x-turnstile-internal-catalog"))')
+    internal = branch.find("send-request")
+    assert internal is not None
+    for header in internal.findall("set-header[@name='Ocp-Apim-Subscription-Key']"):
+      internal.remove(header)
   catalog_url = branch.find("send-request/set-url")
   assert catalog_url is not None
   catalog_url.text = ('@{ return "https://" + context.Request.OriginalUrl.Host + "/" '
@@ -287,6 +496,8 @@ def fixed_router_catalog_stage(
     "response-variable-name": "routerInternalCatalogResp",
   })
   ET.SubElement(failed, "otherwise").append(deepcopy(response))
+  if user_guard is not None:
+    branch.insert(0, user_guard)
   stage.append(branch)
   return stage
 
@@ -294,13 +505,22 @@ def fixed_router_catalog_stage(
 def fixed_router_operation_stages(
   ledger_table_endpoint: str, ledger_table_name: str, api_id: str, gateway_profile_id: str,
   *, logger_id: str = "__LOGGER_ID__", usage_identity: str = "__ROUTER_USAGE_IDENTITY__",
+  user_gateway_policy: str | None = None, proof_key: str | None = None,
+  jwt_only: bool = False,
 ) -> tuple[ET.Element, ET.Element]:
   from copy import deepcopy
 
   from .apim_budget_execution import pre_dispatch_denial_event
+  from .client_gateway_policy import gateway_user_router_guard
 
+  user_guard = gateway_user_router_guard(user_gateway_policy, gateway_profile_id)
+  if jwt_only and user_guard is None:
+    raise ValueError("JWT-only Router invocation requires verified user authentication")
+  if user_guard is not None and proof_key is None:
+    raise ValueError("Personal Router decisions require a gateway-only proof key")
   inbound_xml, outbound_xml = _bound_router_engine_templates(
     ledger_table_endpoint, ledger_table_name, api_id, gateway_profile_id,
+    user_gateway=user_guard is not None,
   )
   inbound_root = ET.fromstring(inbound_xml)
   branch = next(node for node in inbound_root.iter("when")
@@ -309,6 +529,9 @@ def fixed_router_operation_stages(
   branch = deepcopy(branch)
   branch.set("condition", '@(context.Operation.Id == "chat-completions" && '
          'context.Request.Method == "POST" && '
+         + ('string.IsNullOrEmpty(context.Variables.GetValueOrDefault<string>("gatewayUserRouterModel", "")) && '
+            if user_guard is not None else '')
+         +
          '!context.Request.Headers.ContainsKey("x-turnstile-router-subrequest"))')
   inbound.append(branch)
   for owner in branch.iter():
@@ -317,6 +540,18 @@ def fixed_router_operation_stages(
         owner.remove(node)
   matched = next(node for node in branch.iter("when") if node.get("condition") ==
            '@((bool)context.Variables["routerMatched"])')
+  if user_guard is not None:
+    preflight = ET.Element("choose")
+    requested = ET.SubElement(preflight, "when", {
+      "condition": '@((bool)context.Variables["routerMatched"])',
+    })
+    requested.append(user_guard)
+    ET.SubElement(requested, "set-variable", {
+      "name": "routerMatched", "value": ROUTER_USER_MATCH_ALLOWED,
+    })
+    marker = branch.find("set-variable[@name='routerMatched']")
+    assert marker is not None
+    branch.insert(list(branch).index(marker) + 1, preflight)
   for node in list(matched):
     if node.find(".//send-request[@response-variable-name='routerAnthropicHttp']") is not None:
       matched.remove(node)
@@ -324,9 +559,15 @@ def fixed_router_operation_stages(
   denied = ET.SubElement(guard, "when", {"condition": '@(context.Subscription == null || '
     'string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault('
     '"Ocp-Apim-Subscription-Key", "")) || '
-    '!string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("Authorization", "")) || '
+    + ('(!context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false) && !string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("Authorization", ""))) || '
+       if user_guard is not None else
+       '!string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("Authorization", "")) || ')
+    +
     '!string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault('
     '"x-turnstile-delegation-token", "")))'})
+  if jwt_only:
+    denied.set("condition", '@(!context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false) '
+      '|| !string.IsNullOrEmpty(context.Request.Headers.GetValueOrDefault("x-turnstile-delegation-token", "")))')
   response = ET.SubElement(denied, "return-response")
   ET.SubElement(response, "set-status", {"code": "403", "reason": "Forbidden"})
   ET.SubElement(response, "set-body").text = (
@@ -402,6 +643,14 @@ def fixed_router_operation_stages(
     "__GATEWAY_PROFILE_ID__", gateway_profile_id,
   )
   matched.insert(2, invalid)
+  if user_guard is not None:
+    ET.SubElement(matched, "set-variable", {
+      "name": "gatewayUserRouterModel", "value": (
+        '@(context.Variables.GetValueOrDefault<bool>("gatewayUserGrantAllowed", false) ? '
+        '"router:" + ((string)JObject.Parse((string)context.Variables["routerPlanState"])'
+        '["router_id"]).ToLowerInvariant() : "")'
+      ),
+    })
   decision = branch.find(".//send-request[@response-variable-name='routerDecisionHttp']")
   assert decision is not None
   destination = decision.find("set-url")
@@ -430,7 +679,25 @@ def fixed_router_operation_stages(
   ET.SubElement(header, "value").text = (
     '@(context.Request.Headers.GetValueOrDefault("Ocp-Apim-Subscription-Key", ""))'
   )
-  decision.insert(2, header)
+  if not jwt_only:
+    decision.insert(2, header)
+  if user_guard is not None:
+    assert proof_key is not None
+    owner = next(node for node in matched.iter() if decision in list(node))
+    owner.insert(list(owner).index(decision), ET.Element("set-variable", {
+      "name": "routerDecisionBody", "value": payload.text,
+    }))
+    payload.text = '@((string)context.Variables["routerDecisionBody"])'
+    for name, value in {
+      "Authorization": '@(context.Request.Headers.GetValueOrDefault("Authorization", ""))',
+      "x-turnstile-router-proof": _bind_router_user_proof(
+        ROUTER_USER_DECISION_PROOF, gateway_profile_id, api_id, proof_key,
+      ),
+      "x-turnstile-personal-budget-enforce": '@(context.Request.Headers.GetValueOrDefault("x-turnstile-personal-budget-enforce", ""))',
+    }.items():
+      header = ET.Element("set-header", {"name": name, "exists-action": "override"})
+      ET.SubElement(header, "value").text = value
+      decision.insert(len(list(decision)) - 1, header)
   outbound = ET.fromstring(outbound_xml)
   failed = next(node for node in outbound.iter("when")
           if node.get("condition") == "@(context.Response.StatusCode >= 400)")
@@ -453,7 +720,10 @@ def fixed_router_operation_stages(
     ).ToString(Newtonsoft.Json.Formatting.None);
   }'''
   requests = {node.get("response-variable-name") for node in inbound.iter("send-request")}
-  if requests != {"routerLookupRead", "routerStickyTableResp", "routerDecisionHttp"}:
+  if requests != {
+    "routerLookupRead", "routerStickyTableResp", "routerDecisionHttp",
+    *({"gatewayUserGrantRead"} if user_guard is not None else set()),
+  }:
     raise ValueError("Fixed Router contains an unsupported request path")
   parents = {child: owner for owner in inbound.iter() for child in owner}
   for rejected in list(inbound.iter("return-response")):
@@ -471,6 +741,10 @@ def fixed_router_operation_stages(
     )
     owner = parents[rejected]
     owner.insert(list(owner).index(rejected), diagnostic)
+  if jwt_only:
+    for owner in inbound.iter():
+      for header in owner.findall("set-header[@name='Ocp-Apim-Subscription-Key']"):
+        owner.remove(header)
   return inbound, outbound
 
 
@@ -766,9 +1040,7 @@ _INBOUND_ROUTER_ENGINE_XML = r"""<inbound>
                         if (hasPersonAuth) {
                           if (string.IsNullOrEmpty(callerEmail)) { continue; }
                           var assignedArr = rDoc[&quot;assigned_user_ids&quot;] as JArray;
-                          string ownerEmail = ((string)rDoc[&quot;owner_email&quot;] ?? &quot;&quot;).Trim().ToLowerInvariant();
-                          bool userAllowed = (!string.IsNullOrEmpty(ownerEmail) &amp;&amp; string.Equals(ownerEmail, callerEmail, StringComparison.OrdinalIgnoreCase))
-                            || (assignedArr != null &amp;&amp; assignedArr.Values&lt;string&gt;().Any(u =&gt; string.Equals((u ?? &quot;&quot;).Trim(), callerEmail, StringComparison.OrdinalIgnoreCase)));
+                          bool userAllowed = assignedArr != null &amp;&amp; assignedArr.Values&lt;string&gt;().Any(u =&gt; string.Equals((u ?? &quot;&quot;).Trim(), callerEmail, StringComparison.OrdinalIgnoreCase));
                           if (!userAllowed) { continue; }
                         } else {
                           var allowedSubs = rDoc[&quot;allowed_subscription_ids&quot;] as JArray;
@@ -797,7 +1069,7 @@ _INBOUND_ROUTER_ENGINE_XML = r"""<inbound>
                           }
                         }
                         var item = new JObject(
-                          new JProperty(&quot;id&quot;, (string)rDoc[&quot;router_name&quot;]),
+                          new JProperty(&quot;id&quot;, __ROUTER_CATALOG_ID__),
                           new JProperty(&quot;object&quot;, &quot;model&quot;),
                           new JProperty(&quot;type&quot;, &quot;model_router&quot;),
                           new JProperty(&quot;created_at&quot;, (string)rDoc[&quot;published_at&quot;] ?? (string)rDoc[&quot;created_at&quot;]),
@@ -1192,9 +1464,7 @@ _INBOUND_ROUTER_ENGINE_XML = r"""<inbound>
                     if (hasPersonAuth) {
                       if (string.IsNullOrEmpty(callerEmail)) { continue; }
                       var assignedArr = candDoc[&quot;assigned_user_ids&quot;] as JArray;
-                      string ownerEmail = ((string)candDoc[&quot;owner_email&quot;] ?? &quot;&quot;).Trim().ToLowerInvariant();
-                      bool userAllowed = (!string.IsNullOrEmpty(ownerEmail) &amp;&amp; string.Equals(ownerEmail, callerEmail, StringComparison.OrdinalIgnoreCase))
-                        || (assignedArr != null &amp;&amp; assignedArr.Values&lt;string&gt;().Any(u =&gt; string.Equals((u ?? &quot;&quot;).Trim(), callerEmail, StringComparison.OrdinalIgnoreCase)));
+                      bool userAllowed = assignedArr != null &amp;&amp; assignedArr.Values&lt;string&gt;().Any(u =&gt; string.Equals((u ?? &quot;&quot;).Trim(), callerEmail, StringComparison.OrdinalIgnoreCase));
                       if (userAllowed) {
                         authorizedDoc = candDoc;
                         break;

@@ -2,8 +2,8 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
-import { resolve } from "node:path"
 import test from "node:test"
+import { fileURLToPath } from "node:url"
 import { runInNewContext } from "node:vm"
 
 import {
@@ -153,7 +153,7 @@ test("draft reload preserves typed custom fields, invalid legacy values and unre
 })
 
 test("invalid condition validation stops before draft persistence or API validation", async () => {
-  const source = readFileSync("frontend/src/pages/model-router-page.tsx", "utf8")
+  const source = readFileSync(new URL("../../../frontend/src/pages/model-router-page.tsx", import.meta.url), "utf8")
   const start = source.indexOf("  const runValidation = ")
   const end = source.indexOf("\n  const runPublish = ", start)
   assert.ok(start >= 0 && end > start)
@@ -182,7 +182,7 @@ test("invalid condition validation stops before draft persistence or API validat
 })
 
 test("shared condition labels, help and validation errors translate in every phrase catalog", async () => {
-  const frontendRequire = createRequire(resolve("frontend/package.json"))
+  const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
   const { rolldown } = await import(frontendRequire.resolve("rolldown"))
   const errors = [
     null,
@@ -202,7 +202,7 @@ test("shared condition labels, help and validation errors translate in every phr
   for (const [locale, functionName] of [
     ["en", "translateToEnglish"], ["ko", "translateToKorean"], ["ja", "translateToJapanese"],
   ]) {
-    const bundle = await rolldown({ input: resolve(`frontend/src/locales/${locale}.ts`), logLevel: "silent" })
+    const bundle = await rolldown({ input: fileURLToPath(new URL(`../../../frontend/src/locales/${locale}.ts`, import.meta.url)), logLevel: "silent" })
     let code
     try { code = (await bundle.generate({ format: "cjs" })).output[0].code }
     finally { await bundle.close() }
@@ -217,9 +217,9 @@ test("shared condition labels, help and validation errors translate in every phr
 })
 
 test("the shared component produces identical typed edits for both layout callbacks", async () => {
-  const frontendRequire = createRequire(resolve("frontend/package.json"))
+  const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
   const { rolldown } = await import(frontendRequire.resolve("rolldown"))
-  const entry = resolve("frontend/src/components/model-router/router-condition-editor.tsx")
+  const entry = fileURLToPath(new URL("../../../frontend/src/components/model-router/router-condition-editor.tsx", import.meta.url))
   const bundle = await rolldown({
     input: entry, logLevel: "silent",
     external: (name) => name === "react" || name.startsWith("react/") || name.includes("../ui/"),

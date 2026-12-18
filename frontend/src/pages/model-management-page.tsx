@@ -32,7 +32,7 @@ import {
   X,
 } from "lucide-react"
 
-import { dataSource, usageWindow } from "../data-sources/apim/api"
+import { ApiError, dataSource, usageWindow } from "../data-sources/apim/api"
 import { RegistryNoticeBanner, type RegistryNotice as Notice } from "../components/ui/registry-notice-banner"
 import { useIsMobile } from "../hooks/use-mobile"
 import {
@@ -99,6 +99,8 @@ import { finopsKeys, finopsQueries, storeRegistry } from "../data-sources/apim/q
 import { assistantSettingsKey } from "../components/assistant/queries"
 import { useTimezone } from "../providers/timezone-provider"
 import { useAuth } from "../providers/auth-provider"
+import { userSettingsApi } from "../api/user-settings"
+import { hasMenuPermission } from "../lib/menu-access"
 import {
   ModelPublicationDialog,
   publicationCapabilityMessage,
@@ -206,13 +208,24 @@ function modelManagementTabFromUrl(): Tab {
 export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const client = useQueryClient()
   const { user } = useAuth()
-  const { data, isLoading, error } = useQuery({
+  const readOnly = !hasMenuPermission(user, "models")
+  const canManage = user?.role === "owner"
+  const registry = useQuery({
     ...finopsQueries.registry(),
+    meta: { automaticRefresh: true },
     refetchInterval: query => query.state.data?.runtimes.some(runtime => runtimeHealthState(runtime) === "checking") ? 2_000 : false,
   })
-  const availability = useQuery({ ...finopsQueries.modelAvailability(), enabled: Boolean(user) })
+  const personalModels = useQuery({ queryKey: ["user-settings", user?.id, "models"], queryFn: userSettingsApi.models, enabled: readOnly })
+  const modelIds = new Set(personalModels.data?.items.map(model => model.id))
+  const data = readOnly && registry.data ? { ...registry.data, models: registry.data.models.filter(model => modelIds.has(model.id)) } : registry.data
+  const isLoading = registry.isLoading || (readOnly && personalModels.isLoading)
+  const error = registry.error ?? (readOnly ? personalModels.error : null)
+  const availability = useQuery({
+    ...finopsQueries.modelAvailability(readOnly ? user?.id : undefined),
+    enabled: Boolean(user),
+  })
   const [availabilityModelId, setAvailabilityModelId] = useState<string | null>(null)
-  const [tab, setTab] = useState<Tab>(modelManagementTabFromUrl)
+  const [tab, setTab] = useState<Tab>(() => readOnly ? "models" : modelManagementTabFromUrl())
   const [editor, setEditor] = useState<{ kind: RegistryKind; item?: RegistryItem } | null>(null)
   const [consoleOpen, setConsoleOpen] = useState(false)
   const [publicationOpen, setPublicationOpen] = useState(() => Boolean(publicationIdFromUrl()))
@@ -235,7 +248,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
   const [archivingPublication, setArchivingPublication] = useState<GatewayPublication | null>(null)
   const [deletingConnection, setDeletingConnection] = useState<ModelRuntime | null>(null)
   const [deletingGateway, setDeletingGateway] = useState<GatewayProfile | null>(null)
-  const targetTopologies = useQuery(finopsQueries.apimTargetTopologies())
+  const targetTopologies = useQuery({ ...finopsQueries.apimTargetTopologies(), enabled: !readOnly })
   const publications = useQuery({ ...finopsQueries.gatewayPublications(), enabled: user?.role === "owner" })
   const trackedPublication = useQuery({ ...finopsQueries.gatewayPublication(publicationId), enabled: user?.role === "owner" && Boolean(publicationId) })
   // The outcome travels with the text. It used to be a bare string rendered by a banner
@@ -254,7 +267,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
   const runtimeHealthQueries = useQueries({
     queries: runtimeHealthNames.map((runtimeName) => ({
       ...finopsQueries.requests({ ...runtimeHealthWindow, runtime: [runtimeName] }),
-      enabled: tab === "connections" && !runtimeDetailId && (data?.runtimes ?? []).some(
+      enabled: !readOnly && tab === "connections" && !runtimeDetailId && (data?.runtimes ?? []).some(
         (runtime) => runtime.name === runtimeName && runtime.enabled,
       ),
     })),
@@ -549,10 +562,13 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
   }
 
   const editingModel = editor?.kind === "model" ? editor.item as ManagedModel | undefined : undefined
+  const availabilityReadForbidden = !canManage && !readOnly
+    && availability.error instanceof ApiError && availability.error.status === 403
+  const availabilityReadError = availability.error && !availabilityReadForbidden ? errorMessage(availability.error) : null
   const availabilityByModel = new Map((availability.error ? [] : availability.data?.items ?? []).map((item) => [item.model_id, item]))
   const availabilityModel = data.models.find((model) => model.id === availabilityModelId)
   const overlays = <>
-    {diagnosticRuntime && <RuntimeDiagnosticDialog
+    {canManage && diagnosticRuntime && <RuntimeDiagnosticDialog
       key={diagnosticRuntime.id}
       runtime={data.runtimes.find(runtime => runtime.id === diagnosticRuntime.id) ?? diagnosticRuntime}
       supported={data.runtime_diagnostics_supported === true}
@@ -567,19 +583,20 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
       }}
       onClose={() => { setDiagnosticRuntime(null); setDiagnosticRequestId(null); setDiagnosticGatewayDeploymentId(null) }}
     />}
-    {availabilityModel && <ModelAvailabilityDialog model={availabilityModel} registry={data} readback={availabilityByModel.get(availabilityModel.id)} loading={availability.isPending} readError={Boolean(availability.error)} onRefresh={() => { void availability.refetch() }} onClose={() => setAvailabilityModelId(null)} />}
-    {editingModel && <ModelEditDialog
+    {availabilityModel && <ModelAvailabilityDialog model={availabilityModel} registry={data} readback={availabilityByModel.get(availabilityModel.id)} loading={availability.isPending} readError={Boolean(availabilityReadError)} readForbidden={availabilityReadForbidden} onRefresh={() => { void availability.refetch() }} onClose={() => setAvailabilityModelId(null)} />}
+    {canManage && editingModel && <ModelEditDialog
       key={editingModel.id}
       registry={data}
       model={editingModel}
       availability={availabilityByModel.get(editingModel.id)}
       availabilityLoading={availability.isPending}
+      availabilityReadError={availabilityReadError}
       busy={save.isPending}
       error={save.variables?.kind === "model" && save.variables.id === editingModel.id && save.error ? errorMessage(save.error) : null}
       onClose={() => { save.reset(); setEditor(null) }}
       onSave={(value) => save.mutate({ kind: "model", id: editingModel.id, value })}
     />}
-    {editor && editor.kind !== "model" && <RegistryEditor registry={data} kind={editor.kind} item={editor.item} busy={save.isPending} onClose={() => setEditor(null)} onSave={(value) => save.mutate({ kind: editor.kind, id: editor.item?.id, value })} />}
+    {canManage && editor && editor.kind !== "model" && <RegistryEditor registry={data} kind={editor.kind} item={editor.item} busy={save.isPending} onClose={() => setEditor(null)} onSave={(value) => save.mutate({ kind: editor.kind, id: editor.item?.id, value })} />}
     {consoleOpen && <GatewayConsole registry={data} onClose={() => setConsoleOpen(false)} />}
     {user?.role === "owner" && publicationOpen && <ModelPublicationDialog registry={data} topology={targetTopologies.data ?? null} topologyAvailable={data.apim_target_topology_available === true} topologyLoading={targetTopologies.isLoading} topologyError={targetTopologies.error ? String(targetTopologies.error) : null} publicationId={publicationDialogId} autoCloseOnSuccess={publicationAutoClose} onPublicationQueued={(id) => {
       trackPublication(id)
@@ -589,12 +606,12 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
       setRuntimeDetailId(null)
       changeTab("connections")
     }} />}
-    {connectionOpen && <ConnectionDialog registry={data} topology={targetTopologies.data ?? null} topologyLoading={targetTopologies.isLoading} topologyError={targetTopologies.error ? String(targetTopologies.error) : null} runtime={editingConnection ?? undefined} busy={saveConnection.isPending || updateConnection.isPending || adoptConnection.isPending} error={adoptConnection.error ? errorMessage(adoptConnection.error) : (editingConnection ? updateConnection.error : saveConnection.error) ? errorMessage(editingConnection ? updateConnection.error : saveConnection.error) : null} onClose={() => { if (!saveConnection.isPending && !updateConnection.isPending && !adoptConnection.isPending) { setConnectionOpen(false); setEditingConnection(null); adoptConnection.reset() } }} onCreate={(value) => saveConnection.mutate(value)} onUpdate={(value) => { if (editingConnection) updateConnection.mutate({ runtime: editingConnection, value }) }} onAdopt={(workspaceUrl) => { if (editingConnection) adoptConnection.mutate({ runtime: editingConnection, workspaceUrl }) }} />}
-    {credentialModel && <CredentialRotationDialog model={credentialModel} oauth={data.runtimes.find((runtime) => runtime.id === credentialModel.runtime_id)?.config.auth_strategy === "oauth_client_credentials"} busy={rotateCredential.isPending} error={rotateCredential.error ? String(rotateCredential.error) : null} onClose={() => { rotationCredential.current = ""; setCredentialModel(null); rotateCredential.reset() }} onSave={(credential) => { rotationCredential.current = credential; rotateCredential.mutate(credentialModel) }} />}
-    {deletingModel && <ModelDeleteDialog model={deletingModel} routerNames={publishedRoutersUsingModel(deletingRouters.data?.items ?? [], deletingModel.id)} busy={deleteModel.isPending} error={deleteModel.error ? String(deleteModel.error) : null} onClose={() => { if (!deleteModel.isPending) setDeletingModel(null) }} onConfirm={() => deleteModel.mutate(deletingModel)} />}
-    {archivingPublication && <PublicationArchiveDialog publication={archivingPublication} busy={archivePublication.isPending} error={archivePublication.error ? errorMessage(archivePublication.error) : null} onClose={() => { if (!archivePublication.isPending) { setArchivingPublication(null); archivePublication.reset() } }} onConfirm={() => archivePublication.mutate(archivingPublication)} />}
-    {deletingConnection && <ConnectionDeleteDialog runtime={deletingConnection} busy={deleteConnection.isPending} error={deleteConnection.error ? String(deleteConnection.error) : null} onClose={() => { if (!deleteConnection.isPending) setDeletingConnection(null) }} onConfirm={() => deleteConnection.mutate(deletingConnection)} />}
-    {deletingGateway && <GatewayDeleteDialog gateway={deletingGateway} busy={deleteGateway.isPending} error={deleteGateway.error ? String(deleteGateway.error) : null} onClose={() => { if (!deleteGateway.isPending) setDeletingGateway(null) }} onConfirm={() => deleteGateway.mutate(deletingGateway)} />}
+    {canManage && connectionOpen && <ConnectionDialog registry={data} topology={targetTopologies.data ?? null} topologyLoading={targetTopologies.isLoading} topologyError={targetTopologies.error ? String(targetTopologies.error) : null} runtime={editingConnection ?? undefined} busy={saveConnection.isPending || updateConnection.isPending || adoptConnection.isPending} error={adoptConnection.error ? errorMessage(adoptConnection.error) : (editingConnection ? updateConnection.error : saveConnection.error) ? errorMessage(editingConnection ? updateConnection.error : saveConnection.error) : null} onClose={() => { if (!saveConnection.isPending && !updateConnection.isPending && !adoptConnection.isPending) { setConnectionOpen(false); setEditingConnection(null); adoptConnection.reset() } }} onCreate={(value) => saveConnection.mutate(value)} onUpdate={(value) => { if (editingConnection) updateConnection.mutate({ runtime: editingConnection, value }) }} onAdopt={(workspaceUrl) => { if (editingConnection) adoptConnection.mutate({ runtime: editingConnection, workspaceUrl }) }} />}
+    {canManage && credentialModel && <CredentialRotationDialog model={credentialModel} oauth={data.runtimes.find((runtime) => runtime.id === credentialModel.runtime_id)?.config.auth_strategy === "oauth_client_credentials"} busy={rotateCredential.isPending} error={rotateCredential.error ? String(rotateCredential.error) : null} onClose={() => { rotationCredential.current = ""; setCredentialModel(null); rotateCredential.reset() }} onSave={(credential) => { rotationCredential.current = credential; rotateCredential.mutate(credentialModel) }} />}
+    {canManage && deletingModel && <ModelDeleteDialog model={deletingModel} routerNames={publishedRoutersUsingModel(deletingRouters.data?.items ?? [], deletingModel.id)} busy={deleteModel.isPending} error={deleteModel.error ? String(deleteModel.error) : null} onClose={() => { if (!deleteModel.isPending) setDeletingModel(null) }} onConfirm={() => deleteModel.mutate(deletingModel)} />}
+    {canManage && archivingPublication && <PublicationArchiveDialog publication={archivingPublication} busy={archivePublication.isPending} error={archivePublication.error ? errorMessage(archivePublication.error) : null} onClose={() => { if (!archivePublication.isPending) { setArchivingPublication(null); archivePublication.reset() } }} onConfirm={() => archivePublication.mutate(archivingPublication)} />}
+    {canManage && deletingConnection && <ConnectionDeleteDialog runtime={deletingConnection} busy={deleteConnection.isPending} error={deleteConnection.error ? String(deleteConnection.error) : null} onClose={() => { if (!deleteConnection.isPending) setDeletingConnection(null) }} onConfirm={() => deleteConnection.mutate(deletingConnection)} />}
+    {canManage && deletingGateway && <GatewayDeleteDialog gateway={deletingGateway} busy={deleteGateway.isPending} error={deleteGateway.error ? String(deleteGateway.error) : null} onClose={() => { if (!deleteGateway.isPending) setDeletingGateway(null) }} onConfirm={() => deleteGateway.mutate(deletingGateway)} />}
   </>
 
   if (modelDetailId && tab === "models") {
@@ -604,10 +621,11 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
     </>
   }
 
-  if (runtimeDetailId && tab === "connections") {
+  if (!readOnly && runtimeDetailId && tab === "connections") {
     const detailRuntime = data.runtimes.find((runtime) => runtime.id === runtimeDetailId)
     return <>
       <RuntimeDetailView
+        canManage={canManage}
         runtime={detailRuntime}
         registry={data}
         busy={save.isPending}
@@ -622,7 +640,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
     </>
   }
 
-  if ((tab === "apim" || tab === "gateways") && data.apim_target_topology_available === true) {
+  if (!readOnly && (tab === "apim" || tab === "gateways") && data.apim_target_topology_available === true) {
     return <>
       <ApimGatewayWorkspace
         mode={tab}
@@ -639,6 +657,8 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
 
   return <>
     <ModelWorkspace
+      readOnly={readOnly}
+      canManage={canManage}
       registry={effectiveRegistry}
       tab={tab === "apim" ? "gateways" : tab}
       notice={notice}
@@ -653,6 +673,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
       topologyAvailable={data.apim_target_topology_available === true}
       availabilityByModel={availabilityByModel}
       availabilityLoading={availability.isPending}
+      availabilityReadError={availabilityReadError}
       onOpenAvailability={setAvailabilityModelId}
       onTabChange={changeTab}
       onDismissNotice={() => setNotice(null)}
@@ -687,7 +708,7 @@ export function ModelManagementPage({ onToggleSidebar }: { onToggleSidebar: () =
       onToggleGateway={(gateway) => updateGateway(gateway, { enabled: !gateway.enabled })}
       onDefaultGateway={(gateway) => updateGateway(gateway, { is_default: true, enabled: true })}
       onDeleteGateway={setDeletingGateway}
-      onPricesSynced={(registry) => { void storeRegistry(client, registry) }}
+      onPricesSynced={user?.role === "owner" ? (registry) => { void storeRegistry(client, registry) } : undefined}
     />
     {overlays}
   </>
@@ -731,7 +752,8 @@ function runtimeMetricLabel(value: string) {
   return { input: "输入", output: "输出", cost: "估算费用" }[value] ?? value
 }
 
-function RuntimeDetailView({ runtime, registry, busy, checking, onEdit, onEditModel, onCheck, onToggle, onToggleSidebar }: {
+function RuntimeDetailView({ canManage, runtime, registry, busy, checking, onEdit, onEditModel, onCheck, onToggle, onToggleSidebar }: {
+  canManage: boolean
   runtime: ModelRuntime | null | undefined
   registry: ModelRegistry
   busy: boolean
@@ -835,7 +857,7 @@ function RuntimeDetailView({ runtime, registry, busy, checking, onEdit, onEditMo
             <div><span>时间范围</span><div>{([7, 30, 90] as const).map((value) => <button key={value} className={days === value ? "active" : ""} onClick={() => setDays(value)}>{value}d</button>)}</div></div>
           </div>
 
-          {missingPrices.length > 0 && <div className="runtime-price-warning"><span>!</span><div>{`有 ${missingPrices.length} 个模型没有维护价格，相关 token 未计入费用统计。`}<code>{missingPrices.map((model) => model.model_key).join("、")}</code></div><button onClick={() => onEditModel(missingPrices[0])}>设置自定义价格</button></div>}
+          {missingPrices.length > 0 && <div className="runtime-price-warning"><span>!</span><div>{`有 ${missingPrices.length} 个模型没有维护价格，相关 token 未计入费用统计。`}<code>{missingPrices.map((model) => model.model_key).join("、")}</code></div>{canManage && <button onClick={() => onEditModel(missingPrices[0])}>设置自定义价格</button>}</div>}
 
           <section className="runtime-detail-kpis">
             <div><span>估算费用 · {days} 天</span><strong>{overview.isLoading ? "—" : costLabel}</strong></div>
@@ -893,9 +915,11 @@ function RuntimeDetailView({ runtime, registry, busy, checking, onEdit, onEditMo
               {effectiveRuntime.health_message && <><label>检查结果</label><p><RuntimeHealthDescription runtime={effectiveRuntime} /></p></>}
               {runtimeDiagnostic(effectiveRuntime)?.correlation_id && <><label>Correlation ID</label><p data-no-localize>{runtimeDiagnostic(effectiveRuntime)?.correlation_id}</p></>}
               <div className="diagnostic-divider" />
+              {canManage && <>
               <button className="diagnostic-action" title="选择模型和 Gateway 后确认检查" disabled={busy} onClick={() => onCheck(runtime)}><RefreshCw className={checking ? "spin" : ""} size={14} />{checking ? "正在检查" : "连接诊断"}</button>
               <button className="diagnostic-action" disabled={busy || checking} onClick={() => onEdit(runtime)}><Edit3 size={14} />编辑连接</button>
               <button className="diagnostic-action destructive" disabled={busy || checking} onClick={() => onToggle(runtime)}><MoreHorizontal size={14} />{runtime.enabled ? "停用连接" : "启用连接"}</button>
+              </>}
             </div>
           </section>
         </aside>
@@ -1054,7 +1078,9 @@ function CredentialRotationDialog({ model, oauth = false, busy, error, onClose, 
   </Dialog>
 }
 
-function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds, diagnosticGatewayDeploymentId, diagnosticRuntimeId, removingModelKey, publications, topology, topologyAvailable, availabilityByModel, availabilityLoading, onOpenAvailability, onTabChange, onDismissNotice, onNoticeAction, onToggleSidebar, onAdd, onEdit, onRotateCredential, onDeleteModel, onOpenPublication, onArchivePublication, onToggleRuntime, onCheckRuntime, onDeleteConnection, onToggleGateway, onDefaultGateway, onDeleteGateway, onPricesSynced }: {
+function ModelWorkspace({ readOnly, canManage, registry, tab, notice, error, busy, checkingRuntimeIds, diagnosticGatewayDeploymentId, diagnosticRuntimeId, removingModelKey, publications, topology, topologyAvailable, availabilityByModel, availabilityLoading, availabilityReadError, onOpenAvailability, onTabChange, onDismissNotice, onNoticeAction, onToggleSidebar, onAdd, onEdit, onRotateCredential, onDeleteModel, onOpenPublication, onArchivePublication, onToggleRuntime, onCheckRuntime, onDeleteConnection, onToggleGateway, onDefaultGateway, onDeleteGateway, onPricesSynced }: {
+  readOnly: boolean
+  canManage: boolean
   registry: ModelRegistry
   tab: Tab
   notice: Notice | null
@@ -1069,6 +1095,7 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
   topologyAvailable: boolean
   availabilityByModel: Map<string, ModelAvailabilityReadback>
   availabilityLoading: boolean
+  availabilityReadError: string | null
   onOpenAvailability: (modelId: string) => void
   onTabChange: (tab: Tab) => void
   onDismissNotice: () => void
@@ -1088,13 +1115,19 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
   onDeleteGateway: (gateway: GatewayProfile) => void
   onPricesSynced?: (registry: ModelRegistry) => void
 }) {
-  const activeTab: ModelTableTab = tab
+  const activeTab: ModelTableTab = readOnly ? "models" : tab
+  const canEdit = canManage && !readOnly
+  // Provider disclosure uses the final connection column even in read-only views.
+  const hasActionColumn = canEdit || activeTab === "connections"
   const compactLayout = useIsMobile(761)
-  const columnMinWidths = activeTab === "models" && compactLayout
-    ? MODEL_COMPACT_COLUMN_MIN_WIDTHS
-    : activeTab === "connections" && compactLayout
-      ? MODEL_CONNECTION_COMPACT_COLUMN_MIN_WIDTHS
-      : MODEL_TABLE_COLUMN_MIN_WIDTHS[activeTab]
+  const columnMinWidths = useMemo(() => {
+    const widths = activeTab === "models" && compactLayout
+      ? MODEL_COMPACT_COLUMN_MIN_WIDTHS
+      : activeTab === "connections" && compactLayout
+        ? MODEL_CONNECTION_COMPACT_COLUMN_MIN_WIDTHS
+        : MODEL_TABLE_COLUMN_MIN_WIDTHS[activeTab]
+    return hasActionColumn ? widths : widths.slice(0, -1)
+  }, [activeTab, compactLayout, hasActionColumn])
   const [search, setSearch] = useState("")
   const [modelFilters, setModelFilters] = useState(emptyModelFilters)
   const [modelView, setModelView] = useState<"list" | "graph">("list")
@@ -1103,7 +1136,7 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
   const connectionHealthState = (runtime: ModelRuntime) => checkingRuntimeIds.has(runtime.id) ? "checking" : runtimeHealthState(runtime)
   const [collapsedProviderIds, setCollapsedProviderIds] = useState<Set<string>>(() => new Set())
   const kind: RegistryKind = activeTab === "connections" ? "runtime" : activeTab.slice(0, -1) as RegistryKind
-  const tabs = topologyAvailable
+  const tabs = readOnly ? ["models"] as const : topologyAvailable
     ? MODEL_MANAGEMENT_TABS
     : MODEL_MANAGEMENT_TABS.filter((value) => value !== "apim")
   const matches = (text: string) => text.toLowerCase().includes(search.toLowerCase())
@@ -1185,7 +1218,7 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
     ...(activeTab === "models" ? ["目标网关"] : []),
     activeTab === "models" ? "上下文 / 价格" : activeTab === "connections" ? "目标网关" : "API / 端点",
     activeTab === "connections" ? "最近诊断" : "状态",
-    "操作",
+    ...(hasActionColumn ? ["操作"] : []),
   ]
   const latestPublicationByModel = new Map<string, GatewayPublication>()
   for (const publication of [...publications].sort((left, right) => right.updated_at.localeCompare(left.updated_at))) {
@@ -1228,8 +1261,8 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
 
   return <div className="smh-workspace model-workspace">
     <header className="smh-page-header">
-      <div><Button type="button" variant="ghost" size="icon-sm" className="model-mobile-sidebar-toggle" aria-label="切换导航栏" title="切换导航栏" onClick={onToggleSidebar}><PanelLeft size={16} /></Button><span className="smh-header-icon"><Cpu size={17} /></span><h1>模型管理</h1><span>{modelTotal}</span></div>
-      {activeTab !== "gateways" && onAdd && <div className="smh-header-actions">{activeTab === "models" && <ModelPriceSyncDialog onComplete={onPricesSynced} />}<button onClick={() => onAdd(kind)}><Plus size={14} />添加{addLabel}</button></div>}
+      <div><Button type="button" variant="ghost" size="icon-sm" className="model-mobile-sidebar-toggle" aria-label="切换导航栏" title="切换导航栏" onClick={onToggleSidebar}><PanelLeft size={16} /></Button><span className="smh-header-icon"><Cpu size={17} /></span><h1>{readOnly ? "模型" : "模型管理"}</h1><span>{modelTotal}</span></div>
+      {activeTab !== "gateways" && (onAdd || onPricesSynced) && <div className="smh-header-actions">{activeTab === "models" && onPricesSynced && <ModelPriceSyncDialog onComplete={onPricesSynced} />}{onAdd && <button onClick={() => onAdd(kind)}><Plus size={14} />添加{addLabel}</button>}</div>}
     </header>
     <div className="model-toolbar">
       <ButtonGroup className="model-tabs usage-metric-segment" aria-label="模型管理类型">{tabs.map((value) => <button key={value} data-tab={value} className={activeTab === value ? "active" : ""} aria-pressed={activeTab === value} onClick={() => onTabChange(value)}>{value === "models" ? "模型" : value === "connections" ? "连接" : value === "apim" ? "APIM 实例" : "网关"}<span>{value === "connections" ? scopedConnections.length : value === "apim" ? topology?.total ?? "—" : value === "gateways" ? topologyAvailable && !topology ? "—" : gatewayCount : modelTotal}</span></button>)}</ButtonGroup>
@@ -1267,10 +1300,10 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
     {error && <div className="registry-error smh-notice infrastructure-error-notice" role="alert"><TriangleAlert size={14} aria-hidden="true" /><div className="smh-notice-copy">保存失败：{String(error)}</div></div>}
     {activeTab === "models" && modelView === "graph" && (models.length > 0 || visiblePublications.length === 0) && <ModelInventoryGraph registry={registry} models={models} topology={topology} />}
     {activeTab === "models" && modelView === "graph" && models.length === 0 && visiblePublications.length > 0 && <div className="smh-empty"><Search size={28} /><b>关系图中没有匹配的模型</b><span>只有发布记录符合当前条件，见下方列表。</span></div>}
-    {(activeTab !== "models" || modelView === "list" || visiblePublications.length > 0) && <ResizableGridTable className={`model-table ${activeTab}${activeTab === "models" && modelView === "graph" ? " model-graph-publications" : ""}`} role="table" aria-label={`${addLabel}列表`} headerSelector=".model-table-head" minWidths={columnMinWidths} columnGap={12} horizontalPadding={32} resizeAtAllWidths>
+    {(activeTab !== "models" || modelView === "list" || visiblePublications.length > 0) && <ResizableGridTable className={`model-table ${activeTab}${activeTab === "models" && modelView === "graph" ? " model-graph-publications" : ""}`} data-read-only={!canEdit || undefined} role="table" aria-label={`${addLabel}列表`} headerSelector=".model-table-head" minWidths={columnMinWidths} columnGap={12} horizontalPadding={32} resizeAtAllWidths>
       <div className="model-table-head" role="row">
-        {columnHeaders.map((label, index) => <span className="model-table-heading" role="columnheader" aria-label={label} key={label}>
-          {index < columnHeaders.length - 1 && <span>{label}</span>}
+        {columnHeaders.map((label) => <span className="model-table-heading" role="columnheader" aria-label={label} key={label}>
+          {label !== "操作" && <span>{label}</span>}
         </span>)}
       </div>
       <div className="model-table-body">
@@ -1291,7 +1324,7 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
             || runtime?.config.auth_strategy === "named_value_api_key"
             || runtime?.config.auth_strategy === "oauth_client_credentials"
               && registry.databricks_oauth_supported === true
-          return <ModelRow key={model.id} model={model} runtime={runtime} target={modelTargetDetails(model, runtime, registry.gateways, topology)} availability={availabilityByModel.get(model.id)} availabilityLoading={availabilityLoading} onOpenAvailability={() => onOpenAvailability(model.id)} busy={busy} removing={removingModelKey === model.model_key} publication={rowPublication} canRotateCredential={Boolean(model.publication_id && managedCredential)} deleteDisabledReason={deleteDisabledReason} onOpenPublication={onOpenPublication} onEdit={() => onEdit("model", model)} onRotateCredential={() => onRotateCredential(model)} onDelete={() => onDeleteModel(model)} />
+          return <ModelRow key={model.id} readOnly={readOnly} canManage={canEdit} model={model} runtime={runtime} target={modelTargetDetails(model, runtime, registry.gateways, topology)} availability={availabilityByModel.get(model.id)} availabilityLoading={availabilityLoading} availabilityReadError={availabilityReadError} onOpenAvailability={() => onOpenAvailability(model.id)} busy={busy} removing={removingModelKey === model.model_key} publication={rowPublication} canRotateCredential={Boolean(model.publication_id && managedCredential)} deleteDisabledReason={deleteDisabledReason} onOpenPublication={onOpenPublication} onEdit={() => onEdit("model", model)} onRotateCredential={() => onRotateCredential(model)} onDelete={() => onDeleteModel(model)} />
         })}
         {activeTab === "models" && visiblePublications.map((publication) => <PublicationModelRow key={publication.id} publication={publication} registry={registry} topology={topology} onOpen={() => onOpenPublication(publication.id)} onArchive={onArchivePublication} busy={busy} />)}
         {activeTab === "connections" && connectionGroups.map(({ provider, connections: providerConnections, connectionCount, modelCount }) => {
@@ -1303,7 +1336,7 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
               <span className="model-status-cell"><span className="machine-health"><CircleDashed size={13} />{provider.enabled ? "已启用" : "已停用"}</span></span>
               <span className="connection-provider-chevron"><ChevronRight size={15} /></span>
             </button>
-            {!collapsed && providerConnections.map((runtime) => <ConnectionRow key={runtime.id} runtime={runtime} sharedName={registry.runtimes.some((other) => other.id !== runtime.id && other.name === runtime.name)} models={registry.models.filter((model) => model.runtime_id === runtime.id)} profiles={registry.gateways} topology={topology} busy={busy} checking={checkingRuntimeIds.has(runtime.id)} checkingGatewayDeploymentId={diagnosticRuntimeId === runtime.id ? diagnosticGatewayDeploymentId : null} onEdit={() => onEdit("runtime", runtime)} onToggle={() => onToggleRuntime(runtime)} onCheck={(gatewayDeploymentId) => onCheckRuntime(runtime, gatewayDeploymentId)} onDelete={() => onDeleteConnection(runtime)} />)}
+            {!collapsed && providerConnections.map((runtime) => <ConnectionRow key={runtime.id} canManage={canEdit} runtime={runtime} sharedName={registry.runtimes.some((other) => other.id !== runtime.id && other.name === runtime.name)} models={registry.models.filter((model) => model.runtime_id === runtime.id)} profiles={registry.gateways} topology={topology} busy={busy} checking={checkingRuntimeIds.has(runtime.id)} checkingGatewayDeploymentId={diagnosticRuntimeId === runtime.id ? diagnosticGatewayDeploymentId : null} onEdit={() => onEdit("runtime", runtime)} onToggle={() => onToggleRuntime(runtime)} onCheck={(gatewayDeploymentId) => onCheckRuntime(runtime, gatewayDeploymentId)} onDelete={() => onDeleteConnection(runtime)} />)}
           </section>
         })}
         {activeTab === "gateways" && gateways.map((gateway) => {
@@ -1312,6 +1345,7 @@ function ModelWorkspace({ registry, tab, notice, error, busy, checkingRuntimeIds
           ).length
           return <GatewayCompatibilityRow
             key={gateway.id}
+            canManage={canEdit}
             gateway={gateway}
             runtimeCount={runtimeCount}
             busy={busy}
@@ -1408,7 +1442,7 @@ function PublicationModelRow({ publication, registry, topology, onOpen, onArchiv
   </article>
 }
 
-function ModelRow({ model, runtime, target, availability, availabilityLoading, onOpenAvailability, busy, removing, publication, canRotateCredential, deleteDisabledReason, onOpenPublication, onEdit, onRotateCredential, onDelete }: { model: ManagedModel; runtime: ModelRuntime | undefined; target: ReturnType<typeof modelTargetDetails>; availability?: ModelAvailabilityReadback; availabilityLoading?: boolean; onOpenAvailability: () => void; busy: boolean; removing: boolean; publication: GatewayPublication | null; canRotateCredential: boolean; deleteDisabledReason: string | null; onOpenPublication: (publicationId: string) => void; onEdit: () => void; onRotateCredential: () => void; onDelete: () => void }) {
+function ModelRow({ readOnly, canManage, model, runtime, target, availability, availabilityLoading, availabilityReadError, onOpenAvailability, busy, removing, publication, canRotateCredential, deleteDisabledReason, onOpenPublication, onEdit, onRotateCredential, onDelete }: { readOnly: boolean; canManage: boolean; model: ManagedModel; runtime: ModelRuntime | undefined; target: ReturnType<typeof modelTargetDetails>; availability?: ModelAvailabilityReadback; availabilityLoading?: boolean; availabilityReadError?: string | null; onOpenAvailability: () => void; busy: boolean; removing: boolean; publication: GatewayPublication | null; canRotateCredential: boolean; deleteDisabledReason: string | null; onOpenPublication: (publicationId: string) => void; onEdit: () => void; onRotateCredential: () => void; onDelete: () => void }) {
   const availabilityAction = useModelAvailabilityCommand(model.id, availability)
   const family = modelFamily(model)
   const decision = model.capabilities.includes("decision")
@@ -1423,8 +1457,8 @@ function ModelRow({ model, runtime, target, availability, availabilityLoading, o
     <div className="model-pricing-cell"><b>{model.context_window?.toLocaleString() ?? "—"}</b>{model.context_price_tiers?.length
       ? <span>分档价格 <span data-no-localize>({model.context_price_tiers.length})</span></span>
       : <span>输入 ${model.input_cost_per_million ?? "—"} · 缓存读 ${model.cached_cost_per_million ?? model.input_cost_per_million ?? "—"} · 缓存写 ${model.cache_write_cost_per_million ?? model.cached_cost_per_million ?? model.input_cost_per_million ?? "—"} · 输出 ${model.output_cost_per_million ?? "—"}</span>}</div>
-    <div className="model-status-cell">{publication ? <ModelPublicationStatus publication={publication} onOpen={onOpenPublication} /> : removing ? <span className="model-removing-status"><RefreshCw className="spin" size={12} />正在删除</span> : <ModelAvailabilityStatus readback={availability} loading={availabilityLoading} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} error={availabilityAction.error} onOpen={onOpenAvailability} />}</div>
-  <div className="model-row-actions"><button className="model-edit-action" title="编辑" disabled={busy || removing || Boolean(publication && publication.status !== "failed" && publication.status !== "rolled_back")} onClick={onEdit}><Edit3 size={14} /></button><button className="model-delete-action" title={deleteDisabledReason ?? "删除模型"} disabled={busy || removing || availabilityAction.inFlight || Boolean(publication) || Boolean(deleteDisabledReason)} onClick={onDelete}><Trash2 size={14} /></button>{canRotateCredential && <button className="model-credential-action" title={runtime?.config.auth_strategy === "oauth_client_credentials" ? "更新 OAuth Secret" : "更新 API Key"} disabled={busy || removing || Boolean(publication)} onClick={onRotateCredential}><KeyRound size={14} /></button>}<ModelAvailabilitySwitch readback={availability} loading={availabilityLoading} registryEnabled={model.enabled} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} disabled={busy || removing || Boolean(publication)} onChange={availabilityAction.change} /></div>
+    <div className="model-status-cell">{publication ? <ModelPublicationStatus publication={publication} onOpen={onOpenPublication} /> : removing ? <span className="model-removing-status"><RefreshCw className="spin" size={12} />正在删除</span> : <ModelAvailabilityStatus readback={availability} loading={availabilityLoading} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} error={availabilityAction.error} readError={availabilityReadError} onOpen={readOnly ? undefined : onOpenAvailability} />}</div>
+  {canManage && !readOnly && <div className="model-row-actions"><button className="model-edit-action" title="编辑" disabled={busy || removing || Boolean(publication && publication.status !== "failed" && publication.status !== "rolled_back")} onClick={onEdit}><Edit3 size={14} /></button><button className="model-delete-action" title={deleteDisabledReason ?? "删除模型"} disabled={busy || removing || availabilityAction.inFlight || Boolean(publication) || Boolean(deleteDisabledReason)} onClick={onDelete}><Trash2 size={14} /></button>{canRotateCredential && <button className="model-credential-action" title={runtime?.config.auth_strategy === "oauth_client_credentials" ? "更新 OAuth Secret" : "更新 API Key"} disabled={busy || removing || Boolean(publication)} onClick={onRotateCredential}><KeyRound size={14} /></button>}<ModelAvailabilitySwitch readback={availability} loading={availabilityLoading} registryEnabled={model.enabled} pending={availabilityAction.submitting} requestedEnabled={availabilityAction.requestedEnabled} disabled={busy || removing || Boolean(publication)} onChange={availabilityAction.change} /></div>}
   </article>
 }
 
@@ -1484,7 +1518,7 @@ function ProviderInventoryLogo({ provider, runtimes, size = 16 }: {
     : <ProviderBrandLogo brand={providerBrand(provider)} size={size} />
 }
 
-function ConnectionRow({ runtime, sharedName, models, profiles, topology, busy, checking, checkingGatewayDeploymentId, onEdit, onToggle, onCheck, onDelete }: { runtime: ModelRuntime; sharedName: boolean; models: ManagedModel[]; profiles: GatewayProfile[]; topology: ApimTargetTopologyList | null; busy: boolean; checking: boolean; checkingGatewayDeploymentId: string | null; onEdit: () => void; onToggle: () => void; onCheck: (gatewayDeploymentId?: string) => void; onDelete: () => void }) {
+function ConnectionRow({ canManage, runtime, sharedName, models, profiles, topology, busy, checking, checkingGatewayDeploymentId, onEdit, onToggle, onCheck, onDelete }: { canManage: boolean; runtime: ModelRuntime; sharedName: boolean; models: ManagedModel[]; profiles: GatewayProfile[]; topology: ApimTargetTopologyList | null; busy: boolean; checking: boolean; checkingGatewayDeploymentId: string | null; onEdit: () => void; onToggle: () => void; onCheck: (gatewayDeploymentId?: string) => void; onDelete: () => void }) {
   const awaitingFirstModel = runtime.config.control_plane_managed === true && models.length === 0
   const hasEnabledModel = models.some((model) => model.enabled)
   const deleteDisabledReason = models.length
@@ -1508,10 +1542,11 @@ function ConnectionRow({ runtime, sharedName, models, profiles, topology, busy, 
       <div className="model-primary-cell connection-primary-cell"><span className="connection-branch" aria-hidden="true" /><div><a className="connection-name-link" data-no-localize href={runtimeRouteHref(runtime.id)} onClick={openRuntimeRoute(runtime.id)} title={runtime.name}><b>{runtime.name}</b></a><span>{models.length} 个模型{sharedNameTarget && <> · <span data-no-localize>{sharedNameTarget}</span></>}</span></div>{runtime.is_default && <em>默认</em>}</div>
       <ConnectionTargetGatewayCell runtime={runtime} models={models} profiles={profiles} topology={topology} busy={busy} checking={checking} checkingGatewayDeploymentId={checkingGatewayDeploymentId} onCheck={onCheck} />
       <RuntimeHealthTooltip runtime={primaryChecking || !diagnosticMatches ? undefined : runtime}><div className="model-status-cell" title={primaryChecking ? runtimeHealthLabels.checking : diagnosticMatches ? undefined : "尚无此 Gateway 的诊断结果"} aria-busy={primaryChecking || undefined}>{awaitingFirstModel && !checking ? <span className="connection-pending-status" role="status" aria-label="等待首次模型验证" title="等待首次模型验证"><span className="connection-pending-primary"><CircleDashed size={12} /><b>待验证</b></span><small>添加首个模型</small></span> : <RuntimeHealth state={primaryState} checkedAt={primaryChecking || !diagnosticMatches ? undefined : diagnostic?.checked_at} />}</div></RuntimeHealthTooltip>
-      <div className="model-row-actions"><button className="connection-health-action" title={primaryChecking ? "正在检查" : hasEnabledModel ? "连接诊断" : "添加启用模型后可检查"} disabled={busy || !runtime.enabled || !hasEnabledModel} onClick={() => onCheck(hasGatewayChildren ? primaryGateway.id : undefined)}><RefreshCw className={primaryChecking ? "spin" : ""} size={14} /></button><button className="model-edit-action" title="编辑" disabled={busy || checking} onClick={onEdit}><Edit3 size={14} /></button><button className="model-delete-action" title={deleteDisabledReason ?? "删除连接"} disabled={busy || checking || Boolean(deleteDisabledReason)} onClick={onDelete}><Trash2 size={14} /></button><Toggle checked={runtime.enabled} disabled={busy || checking} onChange={onToggle} /></div>
+      {canManage && <div className="model-row-actions"><button className="connection-health-action" title={primaryChecking ? "正在检查" : hasEnabledModel ? "连接诊断" : "添加启用模型后可检查"} disabled={busy || !runtime.enabled || !hasEnabledModel} onClick={() => onCheck(hasGatewayChildren ? primaryGateway.id : undefined)}><RefreshCw className={primaryChecking ? "spin" : ""} size={14} /></button><button className="model-edit-action" title="编辑" disabled={busy || checking} onClick={onEdit}><Edit3 size={14} /></button><button className="model-delete-action" title={deleteDisabledReason ?? "删除连接"} disabled={busy || checking || Boolean(deleteDisabledReason)} onClick={onDelete}><Trash2 size={14} /></button><Toggle checked={runtime.enabled} disabled={busy || checking} onChange={onToggle} /></div>}
     </article>
     {hasGatewayChildren && target.gateways.filter(gateway => gateway.id !== primaryGateway.id).map(gateway => <ConnectionGatewayChildRow
       key={gateway.id}
+      canManage={canManage}
       gateway={gateway}
       apimName={target.apimName}
       modelCount={target.gatewayModelCounts[gateway.id] ?? 0}
@@ -1543,7 +1578,8 @@ export function ConnectionTargetGatewayCell({ runtime, models, profiles, topolog
   return <ModelTargetGatewayCell target={target} emptyLabel={target.modelCount ? "网关未记录" : "尚未发布模型"} unrecordedModelCount={target.unrecordedModelCount} />
 }
 
-function ConnectionGatewayChildRow({ gateway, apimName, modelCount, runtime, checking, checkingGatewayDeploymentId, disabled, onCheck }: {
+function ConnectionGatewayChildRow({ canManage, gateway, apimName, modelCount, runtime, checking, checkingGatewayDeploymentId, disabled, onCheck }: {
+  canManage: boolean
   gateway: ReturnType<typeof connectionTargetDetails>["gateways"][number]
   apimName: string
   modelCount: number
@@ -1564,16 +1600,17 @@ function ConnectionGatewayChildRow({ gateway, apimName, modelCount, runtime, che
     <RuntimeHealthTooltip runtime={diagnosticMatches ? runtime : undefined}><div className="model-status-cell" title={diagnosticMatches ? undefined : "尚无此 Gateway 的诊断结果"} aria-busy={checking && checkingGatewayDeploymentId === gateway.id || undefined}>
       <RuntimeHealth state={state} checkedAt={diagnosticMatches ? diagnostic?.checked_at : undefined} />
     </div></RuntimeHealthTooltip>
-    <div className="model-row-actions connection-gateway-child-actions">
+    {canManage && <div className="model-row-actions connection-gateway-child-actions">
       <button type="button" className="connection-gateway-diagnostic" title="诊断" aria-labelledby={`${labelId}-action ${labelId}-name`} disabled={disabled || checking || modelCount === 0} onClick={onCheck}>
         <span className="sr-only" id={`${labelId}-action`}>诊断</span>
         <RefreshCw className={checking && checkingGatewayDeploymentId === gateway.id ? "spin" : ""} size={14} />
       </button>
-    </div>
+    </div>}
   </article>
 }
 
-function GatewayCompatibilityRow({ gateway, runtimeCount, busy, onEdit, onToggle, onDefault, onDelete }: {
+function GatewayCompatibilityRow({ canManage, gateway, runtimeCount, busy, onEdit, onToggle, onDefault, onDelete }: {
+  canManage: boolean
   gateway: GatewayProfile
   runtimeCount: number
   busy: boolean
@@ -1592,12 +1629,12 @@ function GatewayCompatibilityRow({ gateway, runtimeCount, busy, onEdit, onToggle
     <div className="model-runtime-cell"><b>Managed APIM</b><span>Inventory unavailable</span></div>
     <div className="model-pricing-cell"><b>{gateway.base_url ?? "Endpoint 未配置"}</b><span>{`${runtimeCount} 个运行时 · API 关联未读取`}</span></div>
     <div className="model-status-cell"><GatewayReadiness state={gateway.enabled && gateway.base_url ? "ready" : "unavailable"} label={gateway.enabled && gateway.base_url ? "Configured" : "Unavailable"} detail="Managed APIM" /></div>
-    <div className="model-row-actions gateway-api-actions">
+    {canManage && <div className="model-row-actions gateway-api-actions">
       <button className="model-edit-action" title="编辑 Managed APIM" disabled={busy} onClick={onEdit}><Edit3 size={14} /></button>
       <button className="model-delete-action" title={deleteDisabledReason ?? "删除 Managed APIM"} disabled={busy || Boolean(deleteDisabledReason)} onClick={onDelete}><Trash2 size={14} /></button>
       {!gateway.is_default && <button className="connection-default-action" title="设为默认 Managed APIM" disabled={busy || !gateway.enabled} onClick={onDefault}><Check size={14} /></button>}
       <Toggle checked={gateway.enabled} disabled={busy} onChange={onToggle} />
-    </div>
+    </div>}
   </article>
 }
 

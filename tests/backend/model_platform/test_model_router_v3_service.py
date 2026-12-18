@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID
 
 import pytest
 
+from backend.services.auth_service import SessionIdentity
 from backend.services.model_router_service import (
     ModelRouterConflictError,
     ModelRouterNotFoundError,
@@ -21,6 +23,13 @@ from turnstile_core.persistence.in_memory import InMemoryRepository
 
 OWNER_ID = UUID("00000000-0000-4000-8000-000000000101")
 OWNER_EMAIL = "owner@contoso.com"
+
+
+def owner_session() -> SessionIdentity:
+    return SessionIdentity(
+        id=str(OWNER_ID), email=OWNER_EMAIL, name="Owner", role="owner", method="password",
+        session_expires_at=datetime.now(UTC),
+    )
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -159,7 +168,7 @@ def test_v3_lifecycle_persists_compiled_plan_and_isolates_v2() -> None:
     model_ids = tuple(
         UUID(str(model["id"])) for model in repository.models if model["enabled"]
     )[:2]
-    legacy_service = ModelRouterService(repository)
+    legacy_service = ModelRouterService(repository, identity=owner_session())
     legacy = legacy_service.create(
         ModelRouterWrite(
             name="Legacy Router",
@@ -170,7 +179,7 @@ def test_v3_lifecycle_persists_compiled_plan_and_isolates_v2() -> None:
         "owner",
     )
     assert repository.publish_model_router(legacy.id, OWNER_ID, OWNER_EMAIL) is not None
-    service = ModelRouterV3Service(repository)
+    service = ModelRouterV3Service(repository, identity=owner_session())
     created = service.create(
         v3_write(model_ids),
         OWNER_ID,
@@ -215,7 +224,7 @@ def test_v3_published_alias_is_immutable_and_lifecycle_is_owner_scoped() -> None
         UUID(str(model["id"])) for model in repository.models if model["enabled"]
     )[:2]
     install_model_facts(repository, model_ids)
-    service = ModelRouterV3Service(repository)
+    service = ModelRouterV3Service(repository, identity=owner_session())
     created = service.create(
         v3_write(model_ids),
         OWNER_ID,
@@ -234,8 +243,12 @@ def test_v3_published_alias_is_immutable_and_lifecycle_is_owner_scoped() -> None
         )
 
     other_owner = UUID("00000000-0000-4000-8000-000000000999")
+    other = ModelRouterV3Service(repository, identity=replace(
+        owner_session(), id=str(other_owner), email="manager@contoso.com", role="member",
+        menu_permissions=("model-router",),
+    ))
     with pytest.raises(ModelRouterNotFoundError):
-        service.get(created.id, other_owner)
+        other.get(created.id, other_owner)
     disabled = service.disable(created.id, OWNER_ID, OWNER_EMAIL)
     assert disabled.status == "disabled"
     service.remove(created.id, OWNER_ID)
@@ -251,7 +264,7 @@ def test_v3_publish_rejects_concurrent_draft_modification_after_compilation(
         UUID(str(model["id"])) for model in repository.models if model["enabled"]
     )[:2]
     install_model_facts(repository, model_ids)
-    service = ModelRouterV3Service(repository)
+    service = ModelRouterV3Service(repository, identity=owner_session())
     created = service.create(
         v3_write(model_ids),
         OWNER_ID,

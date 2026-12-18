@@ -9,7 +9,7 @@ from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID, uuid5
 
 from pydantic import (
@@ -28,11 +28,7 @@ from .gateway_targets import (
     GatewayServingDeployment,
     MultiTargetRollout,
 )
-from .image_profiles import (
-    ImageGenerationLimits,
-    ImageGenerationProfile,
-    validate_image_profile,
-)
+from .image_profiles import ImageGenerationLimits, ImageGenerationProfile, validate_image_profile
 from .models import StrictModel
 from .runtime_models import (
     BrandKey,
@@ -280,6 +276,14 @@ class ModelTarget(StrictModel):
     allowed_roles: list[str] = Field(default_factory=lambda: ["owner", "admin", "member"])
     assignment_required: bool = True
     image_profile: ImageGenerationProfile | None = None
+    price_configuration: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_pricing(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        values = handler(self)
+        if self.price_configuration is None:
+            values.pop("price_configuration", None)
+        return cast(dict[str, Any], values)
 
     @model_validator(mode="after")
     def validate_image_contract(self) -> ModelTarget:
@@ -295,7 +299,8 @@ class ModelTarget(StrictModel):
         if self.price_source is not PriceSource.MANUAL:
             reference = (self.price_reference or "").strip()
             if not self.context_price_references and (
-                not reference or not reference.startswith(f"{self.price_source.value}:")
+                (not reference and self.price_source is not PriceSource.MODELS_DEV)
+                or (reference and not reference.startswith(f"{self.price_source.value}:"))
             ):
                 raise ValueError("Catalog pricing requires a reference from its selected source")
             self.price_reference = reference or None
@@ -303,9 +308,9 @@ class ModelTarget(StrictModel):
             if self.capabilities != ["image_generation"]:
                 raise ValueError("An image profile belongs only to an image model")
             if self.price_source not in {
-                PriceSource.MANUAL, PriceSource.AZURE_RETAIL, PriceSource.MODELS_DEV,
+                PriceSource.MANUAL, PriceSource.MODELS_DEV, PriceSource.AZURE_RETAIL,
             }:
-                raise ValueError("Image generation requires manual or Azure retail prices")
+                raise ValueError("Image generation requires manual or a compatible catalog price")
             validate_image_profile(self.image_profile)
         return self
 
@@ -321,7 +326,7 @@ class ModelTarget(StrictModel):
     )
 
     price_reference: str | None = Field(
-        default=None, max_length=1000, exclude_if=lambda value: value is None,
+        default=None, max_length=1500, exclude_if=lambda value: value is None,
     )
 
     price_discount_percent: float | None = Field(
@@ -380,26 +385,29 @@ class ModelCreateTarget(StrictModel):
         if self.context_price_rule is not None and len(self.context_price_references) != 2:
             raise ValueError("A custom context rule requires both short and long catalog tiers")
         if self.context_price_references:
-            if self.price_source is PriceSource.MANUAL or self.operation == "image_generation":
+            if (self.price_source in {None, PriceSource.MANUAL}
+                or self.operation == "image_generation"):
                 raise ValueError("Context pricing requires a catalog-priced text model")
             if (len(self.context_price_references) < 2
                 or len(set(self.context_price_references)) != len(self.context_price_references)):
                 raise ValueError("Context pricing requires distinct tier references")
+            assert self.price_source is not None
             if any(not reference.startswith(f"{self.price_source.value}:")
                    for reference in self.context_price_references):
                 raise ValueError("Context references must use the selected source")
         if self.price_source is PriceSource.MANUAL:
             self.price_reference = None
-        elif not self.context_price_references:
+        elif self.price_source is not None and not self.context_price_references:
             reference = (self.price_reference or "").strip()
-            if not reference or not reference.startswith(f"{self.price_source.value}:"):
+            if (not reference and self.price_source is not PriceSource.MODELS_DEV) \
+                    or (reference and not reference.startswith(f"{self.price_source.value}:")):
                 raise ValueError("Catalog pricing requires a reference from its selected source")
-            self.price_reference = reference
+            self.price_reference = reference or None
         if self.operation == "image_generation":
             if self.price_source not in {
-                PriceSource.MANUAL, PriceSource.AZURE_RETAIL, PriceSource.MODELS_DEV,
+                None, PriceSource.MODELS_DEV, PriceSource.MANUAL, PriceSource.AZURE_RETAIL,
             }:
-                raise ValueError("Image generation requires manual or Azure retail prices")
+                raise ValueError("Image generation requires manual or a compatible catalog price")
             if self.deployment_name is None:
                 raise ValueError("Image generation requires an existing Foundry deployment")
             if self.context_window is not None or self.cache_write_cost_per_million is not None:
@@ -409,7 +417,9 @@ class ModelCreateTarget(StrictModel):
         if self.operation == "decision":
             if self.deployment_name is None:
                 raise ValueError("Decision requires an existing Foundry deployment")
-            if self.price_source not in {PriceSource.MANUAL, PriceSource.AZURE_RETAIL}:
+            if self.price_source not in {
+                None, PriceSource.MANUAL, PriceSource.AZURE_RETAIL,
+            }:
                 raise ValueError("Decision requires manual or Azure retail prices")
         explicit = (self.model_key, self.display_name, self.upstream_model_id)
         if self.deployment_name is not None:
@@ -424,13 +434,13 @@ class ModelCreateTarget(StrictModel):
             )
         return self
 
-    price_source: PriceSource = PriceSource.MANUAL
+    price_source: PriceSource | None = None
 
     price_entry_digest: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None,
     )
 
-    price_reference: str | None = Field(default=None, max_length=1000)
+    price_reference: str | None = Field(default=None, max_length=1500)
 
     price_discount_percent: float | None = Field(default=None, gt=0, le=100)
 
@@ -439,6 +449,8 @@ class ModelCreateTarget(StrictModel):
     context_price_rule: ContextPriceRule | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+
+    allow_unpriced: bool = False
 
 
 class GatewayPublicationCreate(StrictModel):

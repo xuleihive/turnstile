@@ -56,6 +56,7 @@ def test_budget_preview_keeps_scrollable_body_and_separate_footer() -> None:
 def test_budget_people_table_contains_sr_only_within_scroll_clip() -> None:
     styles = read_frontend_styles()
     for selector in (
+        "\n.app-shell > main > .page.finops-workspace-host {",
         "\n.budget-progress-cell {",
         "\n.people-table-scroll {",
         "\n.people-table-row {",

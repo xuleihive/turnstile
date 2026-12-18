@@ -424,16 +424,16 @@
                     new JProperty(&quot;request_id&quot;, (string)context.Variables[&quot;callerRequestId&quot;]),
                     new JProperty(&quot;correlation_id&quot;, context.RequestId.ToString()),
                     new JProperty(&quot;ts&quot;, DateTime.UtcNow.ToString(&quot;o&quot;)),
-                    new JProperty(&quot;team&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-name&quot;, &quot;unattributed&quot;)),
-                    new JProperty(&quot;organization&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-org-name&quot;, &quot;unattributed&quot;)),
+                    new JProperty(&quot;team&quot;, context.Variables.GetValueOrDefault(&quot;telemetryDepartment&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-name&quot;, &quot;unattributed&quot;))),
+                    new JProperty(&quot;organization&quot;, context.Variables.GetValueOrDefault(&quot;telemetryOrganization&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-org-name&quot;, &quot;unattributed&quot;))),
                     new JProperty(&quot;organization_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-org-id&quot;, &quot;unattributed&quot;)),
-                    new JProperty(&quot;department&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-name&quot;, &quot;unattributed&quot;)),
+                    new JProperty(&quot;department&quot;, context.Variables.GetValueOrDefault(&quot;telemetryDepartment&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-name&quot;, &quot;unattributed&quot;))),
                     new JProperty(&quot;department_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-id&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;project&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-project-name&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;project_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-project-id&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;agent&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-agent-name&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;agent_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-agent-id&quot;, &quot;unattributed&quot;)),
-                    new JProperty(&quot;user&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-name&quot;, &quot;unattributed&quot;)),
+                    new JProperty(&quot;user&quot;, context.Variables.GetValueOrDefault(&quot;telemetryUser&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-name&quot;, &quot;unattributed&quot;))),
                     new JProperty(&quot;user_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-id&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;workflow&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-hive-workflow&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;run_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-hive-run-id&quot;, (string)context.Variables[&quot;callerRequestId&quot;])),
@@ -518,16 +518,16 @@
                     new JProperty(&quot;request_id&quot;, (string)context.Variables[&quot;callerRequestId&quot;]),
                     new JProperty(&quot;correlation_id&quot;, context.RequestId.ToString()),
                     new JProperty(&quot;ts&quot;, DateTime.UtcNow.ToString(&quot;o&quot;)),
-                    new JProperty(&quot;team&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-name&quot;, &quot;unattributed&quot;)),
-                    new JProperty(&quot;organization&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-org-name&quot;, &quot;unattributed&quot;)),
+                    new JProperty(&quot;team&quot;, context.Variables.GetValueOrDefault(&quot;telemetryDepartment&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-name&quot;, &quot;unattributed&quot;))),
+                    new JProperty(&quot;organization&quot;, context.Variables.GetValueOrDefault(&quot;telemetryOrganization&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-org-name&quot;, &quot;unattributed&quot;))),
                     new JProperty(&quot;organization_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-org-id&quot;, &quot;unattributed&quot;)),
-                    new JProperty(&quot;department&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-name&quot;, &quot;unattributed&quot;)),
+                    new JProperty(&quot;department&quot;, context.Variables.GetValueOrDefault(&quot;telemetryDepartment&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-name&quot;, &quot;unattributed&quot;))),
                     new JProperty(&quot;department_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-id&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;project&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-project-name&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;project_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-project-id&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;agent&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-agent-name&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;agent_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-agent-id&quot;, &quot;unattributed&quot;)),
-                    new JProperty(&quot;user&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-name&quot;, &quot;unattributed&quot;)),
+                    new JProperty(&quot;user&quot;, context.Variables.GetValueOrDefault(&quot;telemetryUser&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-name&quot;, &quot;unattributed&quot;))),
                     new JProperty(&quot;user_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-id&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;workflow&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-hive-workflow&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;run_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-hive-run-id&quot;, (string)context.Variables[&quot;callerRequestId&quot;])),
@@ -852,7 +852,7 @@
             <set-header name="x-org-id" exists-action="override">
               <value>@((bool)context.Variables[&quot;hasEmployeeToken&quot;] ? context.Request.Headers.GetValueOrDefault(&quot;x-org-id&quot;, &quot;unattributed&quot;) : (string)((JObject)context.Variables[&quot;applicationMapState&quot;])[&quot;organizationId&quot;])</value>
             </set-header>
-            <set-variable name="telemetryOrganization" value="@((bool)context.Variables[&quot;hasEmployeeToken&quot;] ? context.Request.Headers.GetValueOrDefault(&quot;x-org-name&quot;, &quot;unattributed&quot;) : (string)((JObject)context.Variables[&quot;applicationMapState&quot;])[&quot;organizationName&quot;])" />
+            <set-variable name="telemetryOrganization" value="@((bool)context.Variables[&quot;hasEmployeeToken&quot;] ? context.Variables.GetValueOrDefault(&quot;telemetryOrganization&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-org-name&quot;, &quot;unattributed&quot;)) : (string)((JObject)context.Variables[&quot;applicationMapState&quot;])[&quot;organizationName&quot;])" />
             <set-header name="x-org-name" exists-action="override">
               <value>@{
                 var n = (string)context.Variables[&quot;telemetryOrganization&quot;];
@@ -862,7 +862,7 @@
             <set-header name="x-department-id" exists-action="override">
               <value>@((bool)context.Variables[&quot;hasEmployeeToken&quot;] ? context.Request.Headers.GetValueOrDefault(&quot;x-department-id&quot;, &quot;unattributed&quot;) : (string)((JObject)context.Variables[&quot;applicationMapState&quot;])[&quot;departmentId&quot;])</value>
             </set-header>
-            <set-variable name="telemetryDepartment" value="@((bool)context.Variables[&quot;hasEmployeeToken&quot;] ? context.Request.Headers.GetValueOrDefault(&quot;x-department-name&quot;, &quot;unattributed&quot;) : (string)((JObject)context.Variables[&quot;applicationMapState&quot;])[&quot;departmentName&quot;])" />
+            <set-variable name="telemetryDepartment" value="@((bool)context.Variables[&quot;hasEmployeeToken&quot;] ? context.Variables.GetValueOrDefault(&quot;telemetryDepartment&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-department-name&quot;, &quot;unattributed&quot;)) : (string)((JObject)context.Variables[&quot;applicationMapState&quot;])[&quot;departmentName&quot;])" />
             <set-header name="x-department-name" exists-action="override">
               <value>@{
                 var n = (string)context.Variables[&quot;telemetryDepartment&quot;];
@@ -1087,7 +1087,7 @@
                     new JProperty(&quot;project_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-project-id&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;agent&quot;, context.Variables.GetValueOrDefault(&quot;telemetryAgent&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-agent-name&quot;, &quot;unattributed&quot;))),
                     new JProperty(&quot;agent_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-agent-id&quot;, &quot;unattributed&quot;)),
-                    new JProperty(&quot;user&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-name&quot;, &quot;unattributed&quot;)),
+                    new JProperty(&quot;user&quot;, context.Variables.GetValueOrDefault(&quot;telemetryUser&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-name&quot;, &quot;unattributed&quot;))),
                     new JProperty(&quot;user_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-id&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;workflow&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-hive-workflow&quot;, &quot;unattributed&quot;)),
                     new JProperty(&quot;run_id&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-hive-run-id&quot;, (string)context.Variables[&quot;callerRequestId&quot;])),
@@ -1375,7 +1375,7 @@ __LEGACY_PROVIDER_ROUTING__
         <set-variable name="telemetryProjectId" value="@(context.Request.Headers.GetValueOrDefault(&quot;x-project-id&quot;, &quot;unattributed&quot;))" />
         <set-variable name="telemetryAgent" value="@(context.Variables.GetValueOrDefault(&quot;telemetryAgent&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-agent-name&quot;, &quot;unattributed&quot;)))" />
         <set-variable name="telemetryAgentId" value="@(context.Request.Headers.GetValueOrDefault(&quot;x-agent-id&quot;, &quot;unattributed&quot;))" />
-        <set-variable name="telemetryUser" value="@(context.Request.Headers.GetValueOrDefault(&quot;x-user-name&quot;, &quot;unattributed&quot;))" />
+        <set-variable name="telemetryUser" value="@(context.Variables.GetValueOrDefault(&quot;telemetryUser&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-user-name&quot;, &quot;unattributed&quot;)))" />
         <set-variable name="telemetryUserId" value="@(context.Request.Headers.GetValueOrDefault(&quot;x-user-id&quot;, &quot;unattributed&quot;))" />
         <set-variable name="telemetryModelId" value="@(context.Request.Headers.GetValueOrDefault(&quot;x-model-id&quot;, &quot;unattributed&quot;))" />
         <set-variable name="telemetryRequestSource" value="@(context.Variables.GetValueOrDefault(&quot;subscriptionRequestSource&quot;, context.Request.Headers.GetValueOrDefault(&quot;x-request-source&quot;, &quot;unattributed&quot;)))" />

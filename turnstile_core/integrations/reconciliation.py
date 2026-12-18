@@ -57,11 +57,15 @@ let wanted = dynamic(__CORRELATION_IDS__);
 let gateway = ApiManagementGatewayLogs
 | where ApiId == "__API_ID__"
 | where CorrelationId in (wanted)
-| summarize arg_max(TimeGenerated, ResponseCode, LastErrorReason) by CorrelationId
+| summarize arg_max(TimeGenerated, ResponseCode, LastErrorReason, LastErrorSection,
+                    LastErrorSource, BackendResponseCode, TotalTime) by CorrelationId
 | project CorrelationId,
-          GatewayObservedAt = TimeGenerated,
+          GatewayObservedAt = TimeGenerated + max_of(coalesce(tolong(TotalTime), 0), 0) * 1ms,
           StatusCode = toint(ResponseCode),
-          LastErrorReason = tostring(LastErrorReason);
+          LastErrorReason = tostring(LastErrorReason),
+          LastErrorSection = tostring(LastErrorSection),
+          LastErrorSource = tostring(LastErrorSource),
+          BackendResponseCode = toint(BackendResponseCode);
 let llm = ApiManagementGatewayLlmLog
 | where CorrelationId in (wanted)
 | where isnotnull(PromptTokens)
@@ -75,8 +79,8 @@ let llm = ApiManagementGatewayLlmLog
 gateway
 | join kind=fullouter llm on CorrelationId
 | project CorrelationId = coalesce(CorrelationId, CorrelationId1),
-          ObservedAt = coalesce(LlmObservedAt, GatewayObservedAt),
-          StatusCode, LastErrorReason,
+          ObservedAt = max_of(LlmObservedAt, GatewayObservedAt),
+          StatusCode, LastErrorReason, LastErrorSection, LastErrorSource, BackendResponseCode,
           PromptTokens, CompletionTokens, TotalTokens
 """
 
@@ -439,6 +443,7 @@ def _parse_terminal_rows(
     required = (
         "CorrelationId", "ObservedAt", "StatusCode", "LastErrorReason",
         "PromptTokens", "CompletionTokens", "TotalTokens",
+        "LastErrorSection", "LastErrorSource", "BackendResponseCode",
     )
     if (
         any(not isinstance(name, str) for name in columns)
@@ -476,6 +481,9 @@ def _parse_terminal_rows(
                     "observed_at": observed_at,
                     "status_code": value(row, "StatusCode"),
                     "last_error_reason": value(row, "LastErrorReason") or None,
+                    "last_error_section": value(row, "LastErrorSection") or None,
+                    "last_error_source": value(row, "LastErrorSource") or None,
+                    "backend_response_code": value(row, "BackendResponseCode"),
                     "prompt_tokens": value(row, "PromptTokens"),
                     "completion_tokens": value(row, "CompletionTokens"),
                     "total_tokens": value(row, "TotalTokens"),

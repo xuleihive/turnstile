@@ -78,25 +78,27 @@ class PostgreSqlRouterRepositoryMixin:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def list_model_routers(self, owner_id: UUID) -> Sequence[dict[str, Any]]:
+    def list_model_routers(self, owner_id: UUID | None) -> Sequence[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute(
                 """SELECT *
                    FROM model_router
-                         WHERE owner_id = %s AND deleted_at IS NULL
+                   WHERE (%s::uuid IS NULL OR owner_id = %s) AND deleted_at IS NULL
                    ORDER BY updated_at DESC, id""",
-                (owner_id,),
+                (owner_id, owner_id),
             ).fetchall()
         return [model_router_view(row) for row in rows]
 
     def get_model_router(
-        self, router_id: UUID, owner_id: UUID
+        self, router_id: UUID, owner_id: UUID | None
     ) -> dict[str, Any] | None:
         with self._connection() as connection:
             row = connection.execute(
                                 """SELECT * FROM model_router
-                                     WHERE id = %s AND owner_id = %s AND deleted_at IS NULL""",
-                (router_id, owner_id),
+                                     WHERE id = %s
+                                       AND (%s::uuid IS NULL OR owner_id = %s)
+                                       AND deleted_at IS NULL""",
+                (router_id, owner_id, owner_id),
             ).fetchone()
         return model_router_view(row) if row is not None else None
 
@@ -125,7 +127,7 @@ class PostgreSqlRouterRepositoryMixin:
         return model_router_view(row) if row is not None else None
 
     def update_model_router(
-        self, router_id: UUID, owner_id: UUID, values: Mapping[str, Any]
+        self, router_id: UUID, owner_id: UUID | None, values: Mapping[str, Any]
     ) -> dict[str, Any] | None:
         parameters = {
             "id": router_id,
@@ -135,18 +137,18 @@ class PostgreSqlRouterRepositoryMixin:
         }
         with self._connection() as connection:
             row = connection.execute(
-                """UPDATE model_router SET
+                """UPDATE model_router AS router SET
                        name = %(name)s,
                        description = %(description)s,
                        draft_config = %(draft_config)s,
                        updated_by = %(updated_by)s,
                        updated_at = now()
                    WHERE id = %(id)s
-                     AND owner_id = %(owner_id)s
+                     AND (%(owner_id)s::uuid IS NULL OR owner_id = %(owner_id)s)
                                          AND deleted_at IS NULL
                      AND NOT EXISTS (
                          SELECT 1 FROM model_router duplicate
-                         WHERE duplicate.owner_id = %(owner_id)s
+                         WHERE duplicate.owner_id = router.owner_id
                            AND duplicate.id <> %(id)s
                                                      AND duplicate.deleted_at IS NULL
                            AND lower(duplicate.name) = lower(%(name)s)
@@ -157,15 +159,16 @@ class PostgreSqlRouterRepositoryMixin:
         return model_router_view(row) if row is not None else None
 
     def publish_model_router(
-        self, router_id: UUID, owner_id: UUID, published_by: str,
+        self, router_id: UUID, owner_id: UUID | None, published_by: str,
         *, before_record: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any] | None:
         with self._connection() as connection, connection.transaction():
             current = connection.execute(
                 """SELECT * FROM model_router
-                   WHERE id = %s AND owner_id = %s AND deleted_at IS NULL
+                   WHERE id = %s AND (%s::uuid IS NULL OR owner_id = %s)
+                     AND deleted_at IS NULL
                    FOR UPDATE""",
-                (router_id, owner_id),
+                (router_id, owner_id, owner_id),
             ).fetchone()
             if current is None:
                 return None
@@ -184,9 +187,10 @@ class PostgreSqlRouterRepositoryMixin:
                        published_at = now(),
                        updated_at = now(),
                        updated_by = %s
-                   WHERE id = %s AND owner_id = %s AND deleted_at IS NULL
+                   WHERE id = %s AND (%s::uuid IS NULL OR owner_id = %s)
+                     AND deleted_at IS NULL
                    RETURNING *""",
-                (version, published_by, router_id, owner_id),
+                (version, published_by, router_id, owner_id, owner_id),
             ).fetchone()
             if row is not None and before_record is not None:
                 before_record(model_router_view(row))
@@ -207,7 +211,7 @@ class PostgreSqlRouterRepositoryMixin:
             return project(published_model_router_view(row)) if row is not None else False
 
     def disable_model_router(
-        self, router_id: UUID, owner_id: UUID, changed_by: str
+        self, router_id: UUID, owner_id: UUID | None, changed_by: str
     ) -> dict[str, Any] | None:
         with self._connection() as connection:
             row = connection.execute(
@@ -216,26 +220,29 @@ class PostgreSqlRouterRepositoryMixin:
                        updated_at = now(),
                        updated_by = %s
                    WHERE id = %s
-                     AND owner_id = %s
+                     AND (%s::uuid IS NULL OR owner_id = %s)
                                          AND deleted_at IS NULL
                      AND status = 'published'
                      AND published_config IS NOT NULL
                    RETURNING *""",
-                (changed_by, router_id, owner_id),
+                (changed_by, router_id, owner_id, owner_id),
             ).fetchone()
         return model_router_view(row) if row is not None else None
 
-    def delete_model_router(self, router_id: UUID, owner_id: UUID) -> bool:
+    def delete_model_router(
+        self, router_id: UUID, owner_id: UUID | None, *, changed_by: str | None = None,
+    ) -> bool:
         with self._connection() as connection:
             row = connection.execute(
                                 """UPDATE model_router SET
                                              deleted_at = now(),
-                                             updated_at = now()
+                                             updated_at = now(),
+                                             updated_by = COALESCE(%s, updated_by)
                                      WHERE id = %s
-                                         AND owner_id = %s
+                                         AND (%s::uuid IS NULL OR owner_id = %s)
                                          AND deleted_at IS NULL
                    RETURNING id""",
-                (router_id, owner_id),
+                (changed_by, router_id, owner_id, owner_id),
             ).fetchone()
         return row is not None
 
@@ -244,20 +251,17 @@ class PostgreSqlRouterRepositoryMixin:
             rows = connection.execute(
                 """SELECT router.*
                    FROM model_router router
-                   WHERE (
-                       lower(router.created_by) = lower(%s)
-                       OR EXISTS (
+                   WHERE EXISTS (
                            SELECT 1
                            FROM user_model_router_access access
                            WHERE access.router_id = router.id
                              AND lower(access.user_id) = lower(%s)
-                       )
                    )
                      AND router.status = 'published'
                      AND router.deleted_at IS NULL
                      AND router.published_config IS NOT NULL
                    ORDER BY router.name, router.id""",
-                (user_id, user_id),
+                (user_id,),
             ).fetchall()
         return [published_model_router_view(row) for row in rows]
 
@@ -281,19 +285,16 @@ class PostgreSqlRouterRepositoryMixin:
                 """SELECT router.*
                    FROM model_router router
                    WHERE router.id = %s
-                     AND (
-                         lower(router.created_by) = lower(%s)
-                         OR EXISTS (
+                     AND EXISTS (
                              SELECT 1
                              FROM user_model_router_access access
                              WHERE access.router_id = router.id
                                AND lower(access.user_id) = lower(%s)
-                         )
                      )
                      AND router.status = 'published'
                      AND router.deleted_at IS NULL
                      AND router.published_config IS NOT NULL""",
-                (router_id, user_id, user_id),
+                (router_id, user_id),
             ).fetchone()
         if row is None:
             return None
@@ -316,28 +317,28 @@ class PostgreSqlRouterRepositoryMixin:
             return None
         return published_model_router_view(row)
 
-    def list_model_routers_v3(self, owner_id: UUID) -> Sequence[dict[str, Any]]:
+    def list_model_routers_v3(self, owner_id: UUID | None) -> Sequence[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute(
                      """SELECT *
                          FROM model_router_spec
-                   WHERE owner_id = %s
+                   WHERE (%s::uuid IS NULL OR owner_id = %s)
                      AND deleted_at IS NULL
                    ORDER BY updated_at DESC, id""",
-                (owner_id,),
+                (owner_id, owner_id),
             ).fetchall()
         return [model_router_v3_view(row) for row in rows]
 
     def get_model_router_v3(
-        self, router_id: UUID, owner_id: UUID
+        self, router_id: UUID, owner_id: UUID | None
     ) -> dict[str, Any] | None:
         with self._connection() as connection:
             row = connection.execute(
                                 """SELECT * FROM model_router_spec
                    WHERE id = %s
-                     AND owner_id = %s
+                     AND (%s::uuid IS NULL OR owner_id = %s)
                      AND deleted_at IS NULL""",
-                (router_id, owner_id),
+                (router_id, owner_id, owner_id),
             ).fetchone()
         return model_router_v3_view(row) if row is not None else None
 
@@ -367,7 +368,7 @@ class PostgreSqlRouterRepositoryMixin:
         return model_router_v3_view(row) if row is not None else None
 
     def update_model_router_v3(
-        self, router_id: UUID, owner_id: UUID, values: Mapping[str, Any]
+        self, router_id: UUID, owner_id: UUID | None, values: Mapping[str, Any]
     ) -> dict[str, Any] | None:
         parameters = {
             "id": router_id,
@@ -378,7 +379,7 @@ class PostgreSqlRouterRepositoryMixin:
         }
         with self._connection() as connection:
             row = connection.execute(
-                """UPDATE model_router_spec SET
+                """UPDATE model_router_spec AS router SET
                        name = %(name)s,
                        description = %(description)s,
                        alias = %(alias)s,
@@ -386,12 +387,12 @@ class PostgreSqlRouterRepositoryMixin:
                        updated_by = %(updated_by)s,
                        updated_at = now()
                    WHERE id = %(id)s
-                     AND owner_id = %(owner_id)s
+                     AND (%(owner_id)s::uuid IS NULL OR owner_id = %(owner_id)s)
                      AND deleted_at IS NULL
                      AND (published_spec IS NULL OR alias = %(alias)s)
                      AND NOT EXISTS (
                          SELECT 1 FROM model_router_spec duplicate
-                         WHERE duplicate.owner_id = %(owner_id)s
+                         WHERE duplicate.owner_id = router.owner_id
                            AND duplicate.id <> %(id)s
                            AND duplicate.deleted_at IS NULL
                            AND (
@@ -407,7 +408,7 @@ class PostgreSqlRouterRepositoryMixin:
     def publish_model_router_v3(
         self,
         router_id: UUID,
-        owner_id: UUID,
+        owner_id: UUID | None,
         published_by: str,
         compiled_plan: Mapping[str, Any],
     ) -> dict[str, Any] | None:
@@ -415,10 +416,10 @@ class PostgreSqlRouterRepositoryMixin:
             current = connection.execute(
                                 """SELECT * FROM model_router_spec
                    WHERE id = %s
-                     AND owner_id = %s
+                     AND (%s::uuid IS NULL OR owner_id = %s)
                      AND deleted_at IS NULL
                    FOR UPDATE""",
-                (router_id, owner_id),
+                (router_id, owner_id, owner_id),
             ).fetchone()
             if current is None:
                 return None
@@ -454,15 +455,15 @@ class PostgreSqlRouterRepositoryMixin:
                        updated_at = now(),
                        updated_by = %s
                    WHERE id = %s
-                     AND owner_id = %s
+                     AND (%s::uuid IS NULL OR owner_id = %s)
                      AND deleted_at IS NULL
                    RETURNING *""",
-                (version, Jsonb(compiled_plan), published_by, router_id, owner_id),
+                (version, Jsonb(compiled_plan), published_by, router_id, owner_id, owner_id),
             ).fetchone()
         return model_router_v3_view(row) if row is not None else None
 
     def disable_model_router_v3(
-        self, router_id: UUID, owner_id: UUID, changed_by: str
+        self, router_id: UUID, owner_id: UUID | None, changed_by: str
     ) -> dict[str, Any] | None:
         with self._connection() as connection:
             row = connection.execute(
@@ -471,27 +472,30 @@ class PostgreSqlRouterRepositoryMixin:
                        updated_at = now(),
                        updated_by = %s
                    WHERE id = %s
-                     AND owner_id = %s
+                     AND (%s::uuid IS NULL OR owner_id = %s)
                      AND deleted_at IS NULL
                      AND status = 'published'
                                          AND published_spec IS NOT NULL
                      AND published_plan IS NOT NULL
                    RETURNING *""",
-                (changed_by, router_id, owner_id),
+                (changed_by, router_id, owner_id, owner_id),
             ).fetchone()
         return model_router_v3_view(row) if row is not None else None
 
-    def delete_model_router_v3(self, router_id: UUID, owner_id: UUID) -> bool:
+    def delete_model_router_v3(
+        self, router_id: UUID, owner_id: UUID | None, *, changed_by: str | None = None,
+    ) -> bool:
         with self._connection() as connection:
             row = connection.execute(
                 """UPDATE model_router_spec SET
                        deleted_at = now(),
-                       updated_at = now()
+                       updated_at = now(),
+                       updated_by = COALESCE(%s, updated_by)
                    WHERE id = %s
-                     AND owner_id = %s
+                     AND (%s::uuid IS NULL OR owner_id = %s)
                      AND deleted_at IS NULL
                    RETURNING id""",
-                (router_id, owner_id),
+                (changed_by, router_id, owner_id, owner_id),
             ).fetchone()
         return row is not None
 

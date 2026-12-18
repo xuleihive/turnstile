@@ -1,3 +1,5 @@
+"""Conservative name matching; model inference chooses candidates, never prices."""
+
 from __future__ import annotations
 
 import json
@@ -40,8 +42,15 @@ _PROVIDERS = {
 
 
 def _identity(entry: CatalogEntry, key: str) -> str:
-    value = entry.metadata.get(key)
+    value = getattr(entry, key) or entry.metadata.get(key)
     return value if isinstance(value, str) else ""
+
+
+def reference_price_basis(
+    entry: CatalogEntry, brand: str, kind: str
+) -> Literal["deployment", "origin_reference"]:
+    serving = _PROVIDERS.get(brand, _PROVIDERS.get(kind, ()))
+    return "deployment" if _identity(entry, "provider_id") in serving else "origin_reference"
 
 
 def name_tokens(value: str) -> tuple[str, ...]:
@@ -66,6 +75,7 @@ class MatchResult:
     candidates: tuple[CatalogEntry, ...] = ()
     method: Literal["exact", "ai"] = "exact"
     price_basis: Literal["deployment", "origin_reference"] = "deployment"
+    reason: str | None = None
     requires_ai: bool = False
 
 
@@ -83,11 +93,12 @@ def _choose_provider(
     origins = [
         entry
         for entry in entries
-        if _identity(entry, "canonical_model_id")
-        and _identity(entry, "provider_id")
-        == _identity(entry, "canonical_model_id").partition("/")[0]
+        if (canonical_model_id := _identity(entry, "canonical_model_id"))
+        and _identity(entry, "provider_id") == canonical_model_id.partition("/")[0]
     ]
-    return (origins[0], "origin_reference") if len(origins) == 1 else (None, "deployment")
+    if len(origins) == 1:
+        return origins[0], "origin_reference"
+    return None, "deployment"
 
 
 def _evidence(names: Sequence[tuple[str, ...]], entry: CatalogEntry) -> bool:
@@ -95,12 +106,14 @@ def _evidence(names: Sequence[tuple[str, ...]], entry: CatalogEntry) -> bool:
         for candidate in entry_names(entry):
             digits = tuple(word for word in name if word.isdigit())
             other_digits = tuple(word for word in candidate if word.isdigit())
+            variants = set(name) & _VARIANTS
+            other_variants = set(candidate) & _VARIANTS
             words = set(name) - _VARIANTS - set(digits) - {"fw"}
             other_words = set(candidate) - _VARIANTS - set(other_digits)
             if (
                 digits
                 and digits == other_digits
-                and set(name) & _VARIANTS == set(candidate) & _VARIANTS
+                and variants == other_variants
                 and words
                 and words == other_words
             ):
@@ -119,22 +132,27 @@ def match_model(
 ) -> MatchResult:
     normalized = [name_tokens(name) for name in names if name.strip()][:1]
     if not normalized:
-        return MatchResult(None, "unmapped")
+        return MatchResult(None, "unmapped", reason="请输入模型或部署名称")
     eligible = [
         entry
         for entry in entries
-        if entry.priced
+        if not entry.unsupported
+        and entry.priced
         and entry.complete
-        and entry.text_to_image == (operation == "image_generation")
+        and entry.operation == operation
     ]
+    # Higher-priority identity names win; a generic display name must not broaden an exact ID.
     for name in normalized:
         exact = [entry for entry in eligible if name in entry_names(entry)]
         if exact:
             selected, basis = _choose_provider(exact, brand, kind)
-            return (
-                MatchResult(selected, "matched", price_basis=basis)
-                if selected
-                else MatchResult(None, "ambiguous", tuple(exact[:12]))
+            if selected:
+                return MatchResult(selected, "matched", price_basis=basis)
+            return MatchResult(
+                None,
+                "ambiguous",
+                tuple(exact[:12]),
+                reason="同名模型有多个无法区分的提供方报价",
             )
     scored: list[tuple[int, str, CatalogEntry]] = []
     for entry in eligible:
@@ -148,9 +166,15 @@ def match_model(
     scored.sort(key=lambda item: item[:2])
     candidates = tuple(item[2] for item in scored[:12])
     if not candidates:
-        return MatchResult(None, "unmapped")
+        return MatchResult(None, "unmapped", reason="公网目录中没有适用的模型候选")
     if judge is None:
-        return MatchResult(None, "ambiguous", candidates, requires_ai=True)
+        return MatchResult(
+            None,
+            "ambiguous",
+            candidates,
+            reason="无法确定型号，需默认模型判断或人工选择",
+            requires_ai=True,
+        )
     prompt = json.dumps(
         {
             "names": list(names),
@@ -168,7 +192,7 @@ def match_model(
         ensure_ascii=True,
     )
     if len(prompt) > 16000:
-        return MatchResult(None, "ambiguous", candidates)
+        return MatchResult(None, "ambiguous", candidates, reason="模型候选内容过长，请人工确认")
     try:
         answer = judge(prompt).strip()
         if len(answer) > 8000:
@@ -179,10 +203,11 @@ def match_model(
         if not isinstance(result, dict) or result.get("decision") != "match":
             raise ValueError("Model declined a match")
         selected = next(
-            entry for entry in candidates if entry.reference == result.get("candidate_id")
+            (entry for entry in candidates if entry.reference == result.get("candidate_id")),
+            None,
         )
-        if not _evidence(normalized, selected):
-            raise ValueError("Match lacks independent model evidence")
+        if selected is None or not _evidence(normalized, selected):
+            raise ValueError("Match lacks independently verifiable model evidence")
         canonical = _identity(selected, "canonical_model_id")
         equivalents = [
             entry
@@ -192,6 +217,17 @@ def match_model(
         preferred, basis = _choose_provider(equivalents or [selected], brand, kind)
         if preferred is None or preferred not in candidates or not _evidence(normalized, preferred):
             raise ValueError("Provider ambiguity remains")
-        return MatchResult(preferred, "matched", method="ai", price_basis=basis)
+        return MatchResult(
+            preferred,
+            "matched",
+            method="ai",
+            price_basis=basis,
+            reason=str(result.get("reason") or "默认模型辅助匹配")[:500],
+        )
     except (ValueError, TypeError, StopIteration):
-        return MatchResult(None, "ambiguous", candidates)
+        return MatchResult(
+            None,
+            "ambiguous",
+            candidates,
+            reason="默认模型未能提供可验证匹配，请人工确认",
+        )

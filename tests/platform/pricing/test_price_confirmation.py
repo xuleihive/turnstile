@@ -10,7 +10,7 @@ from backend.services.runtime_service import ModelRuntimeService
 from tests.backend.persistence.test_price_sync_concurrency import (
     pricing_postgres as pricing_postgres,
 )
-from tests.platform.pricing.test_models_dev import document
+from tests.platform.pricing.test_models_dev import document as model_document
 from tests.platform.pricing.test_price_sync import context_model
 from tests.support.paths import REPOSITORY_ROOT
 from turnstile_core.config import Settings
@@ -23,6 +23,17 @@ from turnstile_core.pricing.catalog import (
     CompositeCatalog,
 )
 from turnstile_core.pricing.models_dev import ModelsDevCatalog
+
+
+def document(cost: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload = model_document(
+        id="gpt-example", name="GPT Example", canonical_model_id="openai/gpt-example",
+        cost=cost if cost is not None else {"input": 2, "output": 8, "cache_read": 0},
+        limit={"context": 128000},
+    )
+    models = payload["openai"]["models"]
+    models["gpt-example"] = models.pop("gpt-5")
+    return payload
 
 
 def service() -> tuple[ModelRuntimeService, InMemoryRepository, dict[str, Any], ModelsDevCatalog]:
@@ -189,6 +200,41 @@ def test_sync_refreshes_once_and_http_failure_recovers_without_changing_prices()
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_sync_without_refresh_reuses_cache_but_review_quotes_remain_fresh(warm: bool) -> None:
+    import httpx
+
+    runtime, _, model, _ = service()
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=document())
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client, patch(
+        "turnstile_core.pricing.models_dev.httpx.stream", client.stream,
+    ):
+        catalog = ModelsDevCatalog()
+        if warm:
+            catalog.entries()
+        runtime._price_catalog = CompositeCatalog([catalog])
+        assert len(requests) == int(warm)
+
+        runtime.sync_prices([model["id"]], refresh=False)
+        runtime.sync_prices([model["id"]], refresh=False)
+        assert len(requests) == 1
+
+        preview = runtime.sync_prices([model["id"]], refresh=False, dry_run=True)
+        assert len(requests) == 2 and preview.confirmation_digest
+        runtime.sync_prices(
+            [model["id"]], refresh=False, confirmation_digest=preview.confirmation_digest,
+        )
+        assert len(requests) == 3
+
+        runtime.sync_prices([model["id"]], refresh=True)
+        assert len(requests) == 4
 
 
 def test_context_sync_does_not_retry_a_failed_batch_quote() -> None:
@@ -598,10 +644,12 @@ def test_legacy_publication_digest_uses_the_producer_canonicalization(
 
 
 @pytest.mark.parametrize("postgres", [False, True])
-@pytest.mark.parametrize("with_manifest", [False, True])
+@pytest.mark.parametrize(("with_manifest", "failed"), [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("name", ["Legacy quote", "\u4e2d\u6587\u6a21\u578b"])
+@pytest.mark.parametrize("price_source", [PriceSource.AZURE_RETAIL, PriceSource.MODELS_DEV])
 def test_legacy_catalog_publication_reuses_its_unchanged_frozen_intent(
-    pricing_postgres: tuple[str, Event], postgres: bool, with_manifest: bool, name: str,
+    pricing_postgres: tuple[str, Event], postgres: bool, with_manifest: bool, failed: bool,
+    name: str, price_source: PriceSource,
 ) -> None:
     import hashlib
     import json
@@ -632,8 +680,11 @@ def test_legacy_catalog_publication_reuses_its_unchanged_frozen_intent(
                 repository, "_connection", return_value=nullcontext(connection),
             ))
         registry = repository.registry()
+        catalog = ModelsDevCatalog(fetch=document) if price_source is PriceSource.MODELS_DEV else (
+            StubAzure(GPT_41)
+        )
         publisher = GatewayControlPlaneService(
-            repository, price_catalog=CompositeCatalog([StubAzure(GPT_41)]),
+            repository, price_catalog=CompositeCatalog([catalog]),
             apim_principal_id="00000000-0000-0000-0000-000000000705",
             target_registry_enabled=False,
         )
@@ -646,8 +697,11 @@ def test_legacy_catalog_publication_reuses_its_unchanged_frozen_intent(
         write.provider = ProviderTarget(existing_id=provider["id"]) if provider else ProviderTarget(
             template="microsoft_foundry",
         )
-        write.model.price_source = PriceSource.AZURE_RETAIL
-        write.model.price_reference = "azure_retail:Azure OpenAI:gpt 4.1:Global:*"
+        write.model.price_source = price_source
+        write.model.price_reference = (
+            catalog.entries()[0].reference if isinstance(catalog, ModelsDevCatalog)
+            else "azure_retail:Azure OpenAI:gpt 4.1:Global:*"
+        )
         write.model.display_name = name
         prepared = publisher._prepare_model_publication(write, None)
         spec = prepared.spec
@@ -664,6 +718,11 @@ def test_legacy_catalog_publication_reuses_its_unchanged_frozen_intent(
         legacy_payload, _ = publisher._release_payload(spec)
         for binding in legacy_payload["bindings"]:
             binding["model"].pop("price_source_snapshot", None)
+            if isinstance(catalog, ModelsDevCatalog):
+                entry = catalog.entries()[0]
+                binding["model"]["price_configuration"]["source_snapshot"] = {
+                    "version": 1, **entry.metadata, "entry_digest": entry.source_digest,
+                }
         if with_manifest and name.isascii():
             assert json.dumps(legacy_payload, ensure_ascii=False).isascii()
         manifest = None
@@ -712,6 +771,20 @@ def test_legacy_catalog_publication_reuses_its_unchanged_frozen_intent(
             write.gateway_profile_id, legacy_payload, legacy_digest, "model_add", "legacy-owner",
             expected_base_release_id=base_id, initial_manifest=manifest,
         )
+        if failed:
+            for expected, status, updates in (
+                ("queued", "validating", {}),
+                ("validating", "failed", {"error_code": "budget_projection_not_ready",
+                                          "error_message": "Unit budget preparation denied"}),
+            ):
+                claimed = repository.claim_gateway_publication("legacy-worker", 180)
+                assert claimed is not None and claimed["id"] == original["id"]
+                assert repository.transition_gateway_publication(
+                    original["id"], expected, status, updates, "legacy-worker",
+                )
+            failed_publication = repository.get_gateway_publication(original["id"])
+            assert failed_publication is not None and failed_publication["status"] == "failed"
+            original = failed_publication
         before = deepcopy(repository.list_gateway_publications())
         if manifest:
             current_payload, _ = publisher._release_payload(spec)
@@ -720,6 +793,14 @@ def test_legacy_catalog_publication_reuses_its_unchanged_frozen_intent(
                 document_digest({**manifest, "desired_spec": current_payload}),
                 "model_add", "owner", expected_base_release_id=base_id, initial_manifest=manifest,
             )
+            if failed:
+                assert repeated_row["id"] != original["id"]
+                assert repeated_row["status"] == "queued"
+                assert repeated_row["desired_spec"] == current_payload
+                assert repository.get_gateway_publication(original["id"]) == original
+                assert [row for row in repository.list_gateway_publications()
+                        if row["id"] != repeated_row["id"]] == before
+                return
             assert repeated_row["id"] == original["id"]
             assert repeated_row["desired_spec_sha256"] == legacy_digest
             assert repository.list_gateway_publications() == before
@@ -876,7 +957,7 @@ def test_image_sync_rejects_a_chat_quote_without_changing_accepted_prices() -> N
     payload["openai"]["models"]["gpt-image-2"]["cost"]["input"] = 5.1
     catalog.refresh()
     preview = runtime.sync_prices([row["id"]], dry_run=True)
-    assert preview.updated == 0 and preview.stale == 1
+    assert preview.updated == 0 and preview.unsupported == 1
     assert preview.details[0].proposed_prices is None
     runtime.sync_prices([row["id"]], confirmation_digest=preview.confirmation_digest)
     saved = next(model for model in repository.models if model["id"] == row["id"])

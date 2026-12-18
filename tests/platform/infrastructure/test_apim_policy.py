@@ -772,14 +772,9 @@ def test_apim_token_limits_use_product_subscription_identity() -> None:
     assert "finops:subscription:" in policy
     assert 'token-quota="__MONTHLY_TOKEN_QUOTA__"' not in policy
     assert 'token-quota-period="Monthly"' not in policy
-    assert (
-        'tokens-per-minute="@((int)(long)context.Variables[&quot;applicationTokensPerMinute&quot;])"'
-        in policy
-    )
-    limiter = next(node for node in ElementTree.fromstring(policy).iter("llm-token-limit")
-                   if "finops:subscription:" in node.attrib["counter-key"])
-    assert '"applicationTokensPerMinute"' in limiter.attrib["tokens-per-minute"]
-    assert "??" not in limiter.attrib["tokens-per-minute"]
+    assert 'name="applicationTokensPerMinute"' in policy
+    assert "application_tpm_unavailable" in policy
+    assert 'name="effectiveApplicationTpm"' not in policy
     assert "finops:user:" not in policy
     assert "Microsoft.ApiManagement/service/products@" in module
     assert "Microsoft.ApiManagement/service/products/apis@" in module

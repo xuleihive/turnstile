@@ -4,7 +4,10 @@ paths:
       tags:
       - Model Router
       operationId: listModelRouters
-      summary: List model routers owned by the current user
+      summary: List model routers in the authorized management scope
+      description: Requires model-router management permission. Platform Owners can view all
+        routers; other authorized managers can view only their own. Creation metadata does not
+        grant invocation access.
       responses:
         '200':
           description: Routers ordered by most recent edit
@@ -21,6 +24,8 @@ paths:
       - Model Router
       operationId: createModelRouter
       summary: Create a model router draft
+      description: Requires model-router management permission. Invocation access is granted
+        separately through explicit person assignments, including for the creator.
       requestBody:
         required: true
         content:
@@ -121,8 +126,8 @@ paths:
       - Model Router
       operationId: listAssignedModelRouters
       summary: List published model routers assigned to one callable user
-      description: Members can read only their own assignments. Owners may select a user for the invocation
-        console.
+      description: Members can read only their own explicit assignments. Owners may select a user
+        for the invocation console. Creation and publication do not confer implicit invocation access.
       parameters:
       - name: user_id
         in: query
@@ -147,8 +152,10 @@ paths:
       tags:
       - Model Router
       operationId: listModelRoutersV3
-      summary: List typed v3 Router drafts owned by the current user
-      description: Returns 404 unless the server sets MODEL_ROUTER_V3_ENABLED=true.
+      summary: List typed v3 Routers in the authorized management scope
+      description: Requires model-router management permission. Platform Owners have global
+        management scope; other authorized managers remain creator-scoped.
+        Returns 404 unless the server sets MODEL_ROUTER_V3_ENABLED=true.
       responses:
         '200':
           description: Typed v3 Routers ordered by most recent edit
@@ -195,7 +202,7 @@ paths:
       tags:
       - Model Router
       operationId: getModelRouterV3
-      summary: Read one typed v3 Router owned by the current user
+      summary: Read one typed v3 Router in the authorized management scope
       description: Returns 404 unless the server sets MODEL_ROUTER_V3_ENABLED=true.
       parameters:
       - $ref: ../../openapi.yaml#/components/parameters/RouterId
@@ -329,7 +336,7 @@ paths:
       tags:
       - Model Router
       operationId: getModelRouter
-      summary: Read one model router owned by the current user
+      summary: Read one model router in the authorized management scope
       parameters:
       - $ref: ../../openapi.yaml#/components/parameters/RouterId
       responses:
@@ -485,7 +492,7 @@ paths:
       tags:
       - Model Router
       operationId: listModelRouterAssignees
-      summary: List people assigned to an owned model router
+      summary: List people explicitly assigned to an Owner-managed model router
       parameters:
       - $ref: ../../openapi.yaml#/components/parameters/RouterId
       responses:

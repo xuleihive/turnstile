@@ -226,6 +226,23 @@ class PostgreSqlPublicationRepositoryMixin:
                 ).fetchone()
                 if existing is not None:
                     break
+            if existing is None and publication_kind == "model_add" and any(
+                binding["model"].get("price_source") == "models_dev"
+                and binding["model"].get("price_source_snapshot") is not None
+                for binding in desired_spec["bindings"]
+            ):
+                previous_quotes = connection.execute(
+                    """SELECT * FROM gateway_publication
+                       WHERE gateway_profile_id = %s AND publication_kind = 'model_add'
+                         AND status NOT IN ('superseded', 'rolled_back')
+                       ORDER BY generation DESC""",
+                    (gateway_profile_id,),
+                ).fetchall()
+                existing = next((row for row in previous_quotes
+                    if row["desired_spec_sha256"] in _publication_idempotency_digests(
+                        desired_spec, desired_spec_sha256, publication_kind, initial_manifest,
+                        legacy_spec=row["desired_spec"],
+                    )), None)
             if existing is not None and model_addition and existing["status"] == "active":
                 removed = connection.execute(
                     """SELECT id FROM gateway_publication
@@ -267,7 +284,12 @@ class PostgreSqlPublicationRepositoryMixin:
                          or preparation_failed)
                     and existing["status"] == "failed"
                     and existing.get("base_release_id") == expected_base_release_id
-                    and existing.get("desired_spec") == dict(desired_spec)
+                    and (existing.get("desired_spec") == dict(desired_spec)
+                        or publication_kind == "model_add"
+                        and existing["desired_spec_sha256"] in _publication_idempotency_digests(
+                            desired_spec, desired_spec_sha256, publication_kind, initial_manifest,
+                            legacy_spec=existing["desired_spec"],
+                        ))
                     and (existing.get("resource_manifest") == manifest
                         or (preparation_failed and not manifest))
                     and existing.get("apim_revision") is None
@@ -2792,13 +2814,21 @@ class PostgreSqlPublicationRepositoryMixin:
                         model_spec.get("list_cached_cost_per_million"),
                         model_spec.get("list_cache_write_cost_per_million"),
                         publication["created_at"]
-                        if model_spec.get("price_source", "manual") != "manual" else None,
-                        "ok" if model_spec.get("price_source", "manual") != "manual" else None,
+                        if model_spec.get("price_source", "manual") != "manual"
+                        and model_spec.get("price_reference") else None,
+                        "ok" if model_spec.get("price_source", "manual") != "manual"
+                        and model_spec.get("price_reference") else None,
                         Jsonb(model_spec.get("context_price_tiers") or []),
                         Jsonb(model_spec["price_source_snapshot"])
                         if model_spec.get("price_source_snapshot") is not None else None,
                     ),
                 )
+                if pricing := model_spec.get("price_configuration"):
+                    from .repository_registry import PostgreSqlRegistryRepositoryMixin
+
+                    PostgreSqlRegistryRepositoryMixin._write_price(
+                        connection, "model", model["id"], pricing,
+                    )
             self._sync_active_route_bindings(connection, publication)
             row = self._complete_gateway_activation(
                 connection, publication, publication_id, actor

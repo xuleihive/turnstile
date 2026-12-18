@@ -22,28 +22,35 @@ from turnstile_core.domain.model_router_v3 import (
 )
 from turnstile_core.persistence.repository import QueryRepository
 
+from .auth_service import SessionIdentity
 from .model_router_compiler import ModelRouterCompilationError, ModelRouterV3Compiler
 from .model_router_service import (
     ModelRouterConflictError,
     ModelRouterNotFoundError,
     ModelRouterService,
+    router_management_scope,
 )
 
 
 class ModelRouterV3Service:
-    def __init__(self, repository: QueryRepository) -> None:
+    def __init__(
+        self, repository: QueryRepository, *, identity: SessionIdentity | None = None,
+    ) -> None:
         self._repository = repository
+        self._identity = identity
 
     def list(self, owner_id: UUID) -> ModelRouterV3List:
+        _, scope = router_management_scope(self._identity, owner_id)
         return ModelRouterV3List(
             items=tuple(
                 ModelRouterV3.model_validate(row)
-                for row in self._repository.list_model_routers_v3(owner_id)
+                for row in self._repository.list_model_routers_v3(scope)
             )
         )
 
     def get(self, router_id: UUID, owner_id: UUID) -> ModelRouterV3:
-        row = self._repository.get_model_router_v3(router_id, owner_id)
+        _, scope = router_management_scope(self._identity, owner_id)
+        row = self._repository.get_model_router_v3(router_id, scope)
         if row is None:
             raise ModelRouterNotFoundError("Model router v3 not found")
         return ModelRouterV3.model_validate(row)
@@ -55,11 +62,12 @@ class ModelRouterV3Service:
         owner_email: str,
         role: str,
     ) -> ModelRouterV3:
-        self._assert_models_allowed(write.spec, owner_email, role)
+        actor, _ = router_management_scope(self._identity, owner_id)
+        self._assert_models_allowed(write.spec, actor.effective_user_id, actor.role)
         row = self._repository.create_model_router_v3(
-            owner_id,
-            owner_email,
-            self._values(write, owner_email),
+            UUID(actor.id),
+            actor.email,
+            self._values(write, actor.email),
         )
         if row is None:
             raise ModelRouterConflictError(
@@ -75,14 +83,15 @@ class ModelRouterV3Service:
         owner_email: str,
         role: str,
     ) -> ModelRouterV3:
-        self._assert_models_allowed(write.spec, owner_email, role)
+        actor, scope = router_management_scope(self._identity, owner_id)
+        self._assert_models_allowed(write.spec, actor.effective_user_id, actor.role)
         row = self._repository.update_model_router_v3(
             router_id,
-            owner_id,
-            self._values(write, owner_email),
+            scope,
+            self._values(write, actor.email),
         )
         if row is None:
-            if self._repository.get_model_router_v3(router_id, owner_id) is None:
+            if self._repository.get_model_router_v3(router_id, scope) is None:
                 raise ModelRouterNotFoundError("Model router v3 not found")
             raise ModelRouterConflictError(
                 "Published aliases are immutable and draft names and aliases must be unique"
@@ -96,8 +105,9 @@ class ModelRouterV3Service:
         user_email: str,
         role: str,
     ) -> ModelRouterV3ValidationResult:
+        actor, _ = router_management_scope(self._identity, owner_id)
         router = self.get(router_id, owner_id)
-        self._assert_models_allowed(router.spec, user_email, role)
+        self._assert_models_allowed(router.spec, actor.effective_user_id, actor.role)
         try:
             plan = self._compile(router.spec)
         except ModelRouterCompilationError as error:
@@ -119,6 +129,7 @@ class ModelRouterV3Service:
         published_by: str,
         role: str,
     ) -> ModelRouterV3:
+        actor, scope = router_management_scope(self._identity, owner_id)
         validation = self.validate(router_id, owner_id, published_by, role)
         if not validation.valid or validation.compiled_plan is None:
             raise ModelRouterConflictError(
@@ -127,12 +138,12 @@ class ModelRouterV3Service:
             )
         row = self._repository.publish_model_router_v3(
             router_id,
-            owner_id,
-            published_by,
+            scope,
+            actor.email,
             validation.compiled_plan.model_dump(mode="json"),
         )
         if row is None:
-            if self._repository.get_model_router_v3(router_id, owner_id) is None:
+            if self._repository.get_model_router_v3(router_id, scope) is None:
                 raise ModelRouterNotFoundError("Model router v3 not found")
             raise ModelRouterConflictError(
                 "Model router v3 draft changed during compilation; retry publish"
@@ -145,13 +156,14 @@ class ModelRouterV3Service:
         owner_id: UUID,
         changed_by: str,
     ) -> ModelRouterV3:
+        actor, scope = router_management_scope(self._identity, owner_id)
         row = self._repository.disable_model_router_v3(
             router_id,
-            owner_id,
-            changed_by,
+            scope,
+            actor.email,
         )
         if row is None:
-            if self._repository.get_model_router_v3(router_id, owner_id) is None:
+            if self._repository.get_model_router_v3(router_id, scope) is None:
                 raise ModelRouterNotFoundError("Model router v3 not found")
             raise ModelRouterConflictError(
                 "Only a published model router v3 can be disabled"
@@ -159,7 +171,10 @@ class ModelRouterV3Service:
         return ModelRouterV3.model_validate(row)
 
     def remove(self, router_id: UUID, owner_id: UUID) -> None:
-        if not self._repository.delete_model_router_v3(router_id, owner_id):
+        actor, scope = router_management_scope(self._identity, owner_id)
+        if not self._repository.delete_model_router_v3(
+            router_id, scope, changed_by=actor.email,
+        ):
             raise ModelRouterNotFoundError("Model router v3 not found")
 
     def _compile(self, spec: RouterSpecV3) -> RouterCompiledPlanV1:

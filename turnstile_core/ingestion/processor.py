@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
@@ -197,6 +198,13 @@ class UsageProcessor:
                 mappings = {}
             self._application_maps[gateway_profile_id] = (now, mappings)
         mapping = mappings.get(apim_subscription_id.casefold())
+        if mapping is None and re.fullmatch(r"turnstile-user-[a-f0-9]{32}", apim_subscription_id):
+            mappings = {
+                str(item["apim_subscription_id"]).casefold(): item
+                for item in self._repository.gateway_application_attribution_map(gateway_profile_id)
+            }
+            self._application_maps[gateway_profile_id] = (now, mappings)
+            mapping = mappings.get(apim_subscription_id.casefold())
         if mapping is None:
             logger.warning(
                 "APIM subscription %s is not synchronized for gateway %s",

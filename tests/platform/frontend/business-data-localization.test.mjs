@@ -104,7 +104,7 @@ const filters = await load("components/finops/filter-menu-field.tsx")
 const applications = await load("pages/applications-page.tsx", [
   "ApplicationBudgetDialog", "ApplicationOrganizationDialog", "ApplicationModelAccessDialog",
 ])
-const budgets = await load("data-sources/apim/pages/budget-page.tsx", ["BudgetHistory", "BudgetRiskPanel", "BudgetRow", "BudgetProgress"])
+const budgets = await load("data-sources/apim/pages/budget-page.tsx", ["BudgetHistory", "BudgetRiskPanel", "BudgetRow", "BudgetProgress", "BudgetKpis"])
 const copilotBudgets = await load("data-sources/github-copilot/pages/budget-page.tsx", ["ReviewDialog", "CostCenterReviewDialog"])
 const traces = await load("data-sources/apim/pages/dashboard-page.tsx", ["TraceFacts", "Kpi"])
 const tooltips = await load("components/finops/chart-tooltip.tsx")
@@ -135,6 +135,14 @@ const graph = await load("components/model-management/model-inventory-graph.tsx"
     "../brand-logos": { ApimLogo: "svg", ProviderBrandLogo: "svg", providerBrandLabel: () => "Provider" },
     "./model-vendor-select": { modelVendorFromMetadata: () => "generic", ModelVendorLogo: "svg" },
   })
+const directory = await load("components/directory-controls.tsx")
+const tooltipParts = Object.fromEntries(["Provider", "Root", "Trigger", "Portal", "Positioner", "Popup"]
+  .map(name => [name, `Tooltip${name}`]))
+const organization = await load("pages/organization-management-page.tsx", ["MenuGroupTags"], {
+  "../api/auth": { menuPermissionGroupNames: { user: "普通用户", department_admin: "部门管理员" } },
+  "@base-ui/react/tooltip": { Tooltip: tooltipParts },
+})
+const invitations = await load("pages/user-invitation-dialog.tsx")
 
 function render(value, parent) {
   if (Array.isArray(value)) { value.forEach(child => render(child, parent)); return }
@@ -336,6 +344,76 @@ test("English graph accessible actions translate while referenced names and titl
   }
 })
 
+test("English directory selectors preserve business labels and titles while status options translate", async () => {
+  const { jsx } = require("react/jsx-runtime")
+  await inEnglish(directory.DirectorySelect({
+    label: "所属部门", value: "one", onChange() {},
+    items: [
+      ...names.map((label, index) => ({ value: index ? "two" : "one", label,
+        display: jsx("span", { "data-no-localize": true, title: label, children: label }) })),
+      { value: "automatic", label: "自动选择" },
+    ],
+  }), names, ["自动选择"])
+  await inEnglish(directory.DirectorySelect({
+    label: "人员状态", value: "active", onChange() {},
+    items: [{ value: "active", label: "已启用" }, { value: "archived", label: "已归档" }],
+  }), [], ["已启用", "已归档"])
+})
+
+async function directoryFragments() {
+  const source = readFileSync(new URL("../../../frontend/src/pages/organization-management-page.tsx", import.meta.url), "utf8")
+  const { parse } = await import(require.resolve("rolldown/utils"))
+  const { program } = await parse("organization-management-page.tsx", source)
+  const found = []
+  function visit(node) {
+    if (!node || typeof node !== "object") return
+    if (node.type === "JSXElement") {
+      const attributes = node.openingElement.attributes
+      const classes = attributes.find(attribute => attribute.name?.name === "className")?.value
+      const value = classes ? source.slice(classes.start, classes.end) : ""
+      if (value.includes("directory-audit-reason") || node.openingElement.name.name === "button"
+        && /directory-(?:organization-row|tree-node directory-tree-department|tree-node directory-tree-team)/.test(value)) found.push(node)
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(visit)
+      else if (value && typeof value === "object") visit(value)
+    }
+  }
+  visit(program)
+  assert.equal(found.length, 4)
+  const entry = "\0actual-directory-localization.tsx"
+  const bundle = await rolldown({
+    input: entry, external: value => value === "react/jsx-runtime",
+    transform: { jsx: { runtime: "automatic" } },
+    plugins: [{ name: "actual-directory-renderers", resolveId: value => value === entry ? entry : null,
+      load: value => value === entry ? found.map((node, index) => `
+        export function Fragment${index}({event,org,unit,team}) {
+          const effectiveOrgId="org",effectiveUnitId="unit",expanded=true;
+          const cn=(...values)=>values.filter(Boolean).join(" ");
+          const selectOrganization=()=>{},selectUnit=()=>{};
+          const Building2="svg",Users="svg",UserRound="svg",ChevronRight="svg",Badge="span";
+          const managedDirectoryStatus=value=>value,statusNames={archived:"已归档"};
+          return ${source.slice(node.start, node.end)};
+        }`).join("\n") : null }],
+  })
+  const exports = {}
+  try { runInNewContext((await bundle.generate({ format: "cjs" })).output[0].code, { exports, require }) }
+  finally { await bundle.close() }
+  return Object.values(exports)
+}
+
+test("English directory audit reasons and tree titles stay raw while archived badges translate", async () => {
+  const props = {
+    org: { id: "org", name: names[0], status: "archived" },
+    unit: { id: "unit", name: names[0], status: "archived" },
+    team: { id: "team", name: names[0], status: "archived" },
+    event: { reason: "发版验证：人员恢复后加入核心验收团队，发布模型应用（复核）", source: "manual" },
+  }
+  for (const [index, Fragment] of (await directoryFragments()).entries()) {
+    await inEnglish(Fragment(props), [index < 3 ? names[0] : props.event.reason],
+      index < 3 ? ["已归档"] : [])
+  }
+})
 test("APIM published-model summary returns to translated fixed copy after the last model is removed", async () => {
   const tree = publishedModels => fragment("components/model-management/apim-gateway-workspace.tsx",
     (code, node) => node.openingElement.name.name === "div" && code.startsWith('<div className="model-pricing-cell"')
@@ -398,6 +476,16 @@ test("Copilot cost-center selection falls back when the selected business object
 })
 
 test("Budget department selectors preserve raw values and missing-object fallback", async () => {
+  const source = readFileSync(new URL("../../../frontend/src/data-sources/apim/pages/budget-page.tsx", import.meta.url), "utf8")
+  if (source.includes("people-team-trigger")) {
+    const tree = teamId => fragment("data-sources/apim/pages/budget-page.tsx",
+      code => code.startsWith('<SelectTrigger aria-label="人员预算团队"'), {
+        teamId, teams: [{ id: "team", name: names[0] }], selectedTeam: teamId ? { name: names[0] } : undefined,
+      })
+    await inEnglish(await tree("team"), [names[0]])
+    await inEnglish(await tree(""), [], ["全部团队"])
+    return
+  }
   const tree = present => fragment("data-sources/apim/pages/budget-page.tsx",
     code => code.startsWith('<SelectTrigger aria-label="人员预算部门"'), {
       departmentId: "department", departments: present ? [{ scope_id: "department", scope_name: names[0] }] : [],
@@ -467,7 +555,8 @@ test("Dashboard business KPI values and governance signal accessible labels rema
     dimension_name: names[0], actual_value: 1, threshold_value: 2, detected_at: "2026-12-14T00:00:00Z" }
   const tree = await fragment("data-sources/apim/pages/dashboard-page.tsx",
     (code, node) => node.openingElement.name.name === "button" && code.startsWith('<button type="button" className="governance-signal-row"'),
-    { item: signal, onSelect() {}, labelId: "signal-label" }, { getIntlLocale: () => "en-US" })
+    { item: signal, onSelect() {}, labelId: "signal-label", timezone: "UTC" },
+    { getIntlLocale: () => "en-US", formatUsageTimestamp: () => "time" })
   assertAccessible(await inEnglish(tree, [names[0]]), names[0], "查看信号详情")
 })
 
@@ -506,13 +595,66 @@ test("Budget personnel selection uses an English action plus the raw person name
   assertAccessible(await inEnglish(tree, [names[0]], ["正常"]), names[0], "选择")
 })
 
+test("Directory scope badges preserve their business-name tooltip while permission labels translate", async () => {
+  await inEnglish(organization.MenuGroupTags({ groups: ["department_admin"],
+    scopes: [{ scope_kind: "department", scope_name: names[0] }] }), [names[0]], ["部门管理员"])
+})
+
+test("Directory connection badge tooltips stay raw without freezing the sync status", async () => {
+  const tree = enabled => fragment("pages/organization-management-page.tsx",
+    (code, node) => code.includes('className="directory-source-badge"') && code.includes("item.name")
+      && (node.openingElement.name.name === "Badge" || node.openingElement.name.object?.name === "Tooltip"
+        && node.openingElement.name.property?.name === "Provider"), {
+      item: { id: "connection", name: names[0], enabled, validated_revision: 1, revision: 1, last_success_at: null },
+    }, { Tooltip: tooltipParts })
+  const before = await inEnglish(await tree(false), [names[0]], ["未启用"])
+  await inEnglish(await tree(true), [names[0]], ["尚未同步"], before)
+})
+
+test("Directory personnel actions reference the existing raw name and a translated action label", async () => {
+  const values = { person: { id: "person", display_name: names[0], governance_user_id: "person",
+    employee_number: null }, labelId: "directory", owner: true, capabilities: { can_invite_people: false },
+    setEditor() {}, setAction() {}, setInvitationPeople() {} }
+  const identity = await fragment("pages/organization-management-page.tsx",
+    (code, node) => node.openingElement.name.name === "td" && code.includes("person.display_name")
+      && code.includes("person.governance_user_id"), values)
+  const action = await fragment("pages/organization-management-page.tsx",
+    (code, node) => node.openingElement.name.name === "td" && code.includes("directory-person-trigger"),
+    values, { canInvitePerson: () => false })
+  assertAccessible(await inEnglish([identity, action], [names[0]]), names[0], "操作")
+})
+
+test("Invitation checkboxes use the raw displayed person name as their accessible label", async () => {
+  const person = { id: "person", display_name: names[0], app_user_id: null, status: "active",
+    manual_disabled: false, source_disabled: false, externally_managed: false, department_id: "dept",
+    contact_email: "person@example.test", governance_user_id: "person" }
+  const body = await inEnglish(invitations.UserInvitationDialog({ people: [person], onClose() {}, onSent() {} }),
+    [names[0]], ["发送注册邀请"])
+  const nodes = body.querySelectorAll("*")
+  const checkbox = nodes.find(node => node.tag === "Checkbox")
+  const labelledBy = checkbox.getAttribute("aria-labelledby")
+  assert.ok(labelledBy)
+  assert.equal(nodes.find(node => node.getAttribute("id") === labelledBy)?.textContent, names[0])
+})
+
+test("Native client subscription and gateway select titles preserve raw business names", async () => {
+  const selected = { subscription_id: "subscription", application_name: names[0], subscription_name: names[1],
+    gateway_id: "gateway", gateway_name: names[0] }
+  const tree = await fragment("pages/client-downloads-page.tsx",
+    code => code.startsWith('<div className="client-downloads-fields"'), {
+      selected, items: [selected], busy: false, keyKind: "primary",
+      setSubscription() {}, setAcknowledged() {}, setNotice() {}, setError() {}, setKeyKind() {},
+    })
+  await inEnglish(tree, names, ["应用订阅", "平台网关", "主密钥"])
+})
+
 const expandedName = "模型发布人员应用团队组织预算（复核）"
 
 test("Router action menus and mobile drawer descriptions preserve the router name", async () => {
   const row = await fragment("pages/model-router-page.tsx",
     code => code.startsWith('<div className={`router-list-row'), {
       router: { id: "router", name: expandedName, status: "draft", updated_at: "2026-12-14", version: 0 },
-      selectedId: "", labelId: "router-list", busy: false, dirty: false, canManage: false,
+      selectedId: "", labelId: "router-list", busy: false, dirty: false, canManage: false, readOnly: false,
       onSelect() {}, onRename() {}, onDuplicate() {}, onAccess() {}, onDisable() {}, onDelete() {},
     }, { STATUS_LABELS: { draft: "草稿" }, relativeUpdatedAt: () => "" })
   assertAccessible(await inEnglish(row, [expandedName], ["草稿"]), expandedName, "操作")
@@ -571,7 +713,7 @@ test("Model connection names and gateway diagnostic controls preserve raw titles
     code => code.startsWith('<article className="model-list-row connection-list-row connection-gateway-child-row"'), {
       runtime: { id: "runtime" }, gateway: { id: "gateway", name: expandedName, nativeId: "edge", kind: "self_hosted" },
       apimName: "apim", labelId: "diagnostic", state: "unchecked", diagnosticMatches: false,
-      disabled: false, checking: false, modelCount: 1, onCheck() {},
+      disabled: false, checking: false, modelCount: 1, canManage: true, onCheck() {},
     }, { RuntimeHealth: "span" })
   assertAccessible(await inEnglish(row, [expandedName]), expandedName, "诊断")
 })
@@ -876,6 +1018,26 @@ test("Native backend-pool selections preserve both available and already-active 
   }
 })
 
+test("PR35 multiselect names stay raw while All and fixed option labels remain localizable", async () => {
+  const props = { label: "模型", icon: "svg", value: ["one", "two"], onChange() {},
+    options: [{ value: "one", label: expandedName }, { value: "two", label: names[1] }] }
+  const before = await inEnglish(filters.MultiSelectFilterField(props), [expandedName, names[1]], ["全部"])
+  await inEnglish(filters.MultiSelectFilterField({ ...props, value: [] }), [], ["全部"], before)
+  await inEnglish(filters.MultiSelectFilterField({ ...props, translateValues: true,
+    options: [{ value: "one", label: "已启用" }, { value: "two", label: "已归档" }] }),
+  [], ["已启用", "已归档"], before)
+})
+
+test("PR35 missing team objects preserve the English fallback without changing the selected id", async () => {
+  const tree = present => fragment("data-sources/apim/pages/budget-page.tsx",
+    code => code.startsWith('<SelectTrigger aria-label="人员预算团队"'), {
+      teamId: "team", teams: present ? [{ id: "team", name: expandedName }] : [],
+      selectedTeam: present ? { name: expandedName } : undefined,
+    })
+  const before = await inEnglish(await tree(true), [expandedName])
+  await inEnglish(await tree(false), [], ["全部团队"], before)
+})
+
 test("Governance signal rows translate backend descriptions and scope placeholders after name transitions", async () => {
   const tree = dimension => fragment("data-sources/apim/pages/dashboard-page.tsx",
     code => code.startsWith('<button type="button" className="governance-signal-row"'), {
@@ -1100,6 +1262,22 @@ test("Connection provider selections retain name origin through real option proj
   assert.equal(labels.length, 2)
   for (const label of labels) assert.equal(label.closest("[data-no-localize],.ignore-opencc"), null)
   await inEnglish(tree("anthropic"), [expandedName], [], fixed)
+})
+
+test("BudgetKpis keeps Chinese scope names raw and remounts cleanly to fixed fallback", async () => {
+  const org = {
+    scope_type: "organization", scope_id: "org-1", scope_name: "华东智算组织",
+    parent_scope_id: null, budget_mode: "tokens", token_limit: 100000, used_tokens: 100,
+    remaining_tokens: 99900, forecast_tokens: 1000, usage_percent: 0.1,
+    warning_threshold_percent: 80, status: "healthy",
+  }
+  const data = { period: "2026-12", coverage: "organization", items: [org], enforcement: [], alerts: [], events: [] }
+  const withScope = await inEnglish(budgets.BudgetKpis({ data, scope: org }), ["华东智算组织"])
+  assert.ok(!withScope.textContent.includes("华东智算Organization"))
+  assert.equal(withScope.querySelectorAll("small")[0].textContent, "华东智算组织")
+  const fallback = await inEnglish(budgets.BudgetKpis({ data, scope: undefined }), [], ["1 个组织已配置"], withScope)
+  assert.equal(fallback.querySelectorAll("small")[0].closest("[data-no-localize],.ignore-opencc"), null)
+  assert.ok(!fallback.querySelectorAll("small")[0].textContent.includes("华东智算"))
 })
 
 test("Request trace processing path protects raw business names with data-no-localize", async () => {

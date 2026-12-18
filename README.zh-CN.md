@@ -31,6 +31,8 @@
 
 Turnstile 是一个用于治理 AI 模型访问的自托管控制平面。它整合了 Azure API Management 网关、Token 与成本遥测、预算、应用访问、模型接入、发布控制和运维 Web 控制台。
 
+企业插件的配置、使用和管理请阅读[企业插件使用文档](docs/configuration.md#organization-management)，分别面向终端用户与管理员，并附脱敏界面截图。
+
 > [!NOTE]
 > **Turnstile v1.5.6** 修复了 Codex 远程压缩、请求策略校验和美元预算预留中的三个问题。查看[官网更新日志](https://turn-stile.com/docs/changelog/v1.5.6)和 [GitHub Release](https://github.com/xuleihive/turnstile/releases/tag/v1.5.6)。
 
@@ -174,7 +176,7 @@ npx --yes @redocly/cli@2.38.0 lint contracts/openapi.yaml
 git diff --check
 ```
 
-内存仓库仅用于隔离的单元测试。集成与端到端验证必须使用真实 Turnstile 部署及其配置的 Azure 服务。详情请参阅[测试文档](docs/testing.md)与[端到端验证](docs/e2e-validation.md)。
+内存仓库仅用于隔离的单元测试。集成与端到端验证必须使用真实 Turnstile 部署及其配置的 Azure 服务。详情请参阅[测试文档](docs/testing.md#database-validation)与[端到端验证](docs/e2e-validation.md)。
 
 ## 部署
 
@@ -255,13 +257,16 @@ Turnstile不会创建或修改客户的Foundry项目；执行IAM授权的Azure�
 
 ## 文档
 
+公开安装、配置、完整迁移链与运维流程见[文档索引](docs/README.md)。内部方案和验收档案不随公仓分发。
+
 | 指南 | 内容 |
 | --- | --- |
 | [文档索引](docs/README.md) | 运维人员和维护人员的入口 |
+| [组织管理](docs/configuration.md#organization-management) | 数据库组织目录、部门授权、Entra 同步审核、初始化与升级流程 |
 | [架构](docs/architecture.md) | 运行时边界、组件归属与数据流 |
 | [配置](docs/configuration.md) | 环境变量、身份验证与功能开关 |
 | [部署](docs/deployment.md) | Azure 预配、打包、发布与验证 |
-| [测试](docs/testing.md) | 本地、契约、基础设施与端到端验证 |
+| [测试](docs/testing.md#database-validation) | 本地、契约、基础设施与端到端验证 |
 | [安全](docs/security.md) | 威胁边界、密钥处理与部署控制 |
 | [故障排除](docs/troubleshooting.md) | 数据库、身份验证、APIM、遥测与启动检查 |
 

@@ -211,7 +211,10 @@ def test_sync_waits_for_edit_then_rechecks_configuration(
             changes.get("input_cost_per_million", 0.36)
         )
         assert saved["price_source"] == changes.get("price_source", "azure_retail")
-        assert saved["price_sync_status"] == "superseded"
+        if kind == "model":
+            assert saved["price_sync_status"] is None
+        else:
+            assert saved["price_sync_status"] == "superseded"
         assert saved["list_input_cost_per_million"] is None
     finally:
         editor_repository.close()
@@ -243,7 +246,10 @@ def test_catalog_save_guard_preserves_sql_prices_and_allows_metadata_edits(
             price_reference="azure_retail:Azure OpenAI:gpt 4.1 mini:Global:*",
             price_discount_percent=90,
         )
-        created = repository.create_registry_item("model", write.model_dump(mode="python"))
+        original_provenance = {"reference": write.price_reference, "entry_digest": "a" * 64}
+        created = repository.create_registry_item("model", write.model_dump(mode="python") | {
+            "price_source_snapshot": original_provenance,
+        })
         catalog = Mock(spec=CompositeCatalog)
         catalog.lookup.side_effect = TimeoutError("price source unavailable")
         service = ModelRuntimeService(
@@ -261,6 +267,7 @@ def test_catalog_save_guard_preserves_sql_prices_and_allows_metadata_edits(
 
         saved = next(model for model in renamed.models if model.id == created["id"])
         assert saved.cached_cost_per_million == 0.09
+        assert saved.price_source_snapshot == original_provenance
         catalog.lookup.assert_not_called()
         catalog.lookup.side_effect = None
         catalog.lookup.return_value = CatalogEntry(
@@ -276,6 +283,14 @@ def test_catalog_save_guard_preserves_sql_prices_and_allows_metadata_edits(
 
         assert caught.value.status_code == 409
         assert service.registry().models == renamed.models
+
+        revised_provenance = {**original_provenance, "entry_digest": "b" * 64}
+        repository.update_registry_item(
+            "model", created["id"], {"price_source_snapshot": revised_provenance},
+        )
+        updated = next(model for model in service.registry().models if model.id == created["id"])
+        assert updated.price_source_snapshot == revised_provenance
+        assert updated.cached_cost_per_million == 0.09
     finally:
         repository.close()
 
@@ -308,6 +323,7 @@ def test_registry_reports_no_discount_for_manually_priced_models(
         }
         manual = repository.create_registry_item("model", ManagedModelWrite(
             **common, model_key=str(uuid4()), display_name="Manual price",
+            price_source=PriceSource.MANUAL,
         ).model_dump(mode="python"))
         retail = repository.create_registry_item("model", ManagedModelWrite(
             **common, model_key=str(uuid4()), display_name="Retail price",
@@ -453,6 +469,15 @@ def test_publication_activation_persists_catalog_pricing_in_postgres(
     try:
         registry = repository.registry()
         gateway = next(row for row in registry["gateways"] if row["implementation"] == "apim")
+        # Each case publishes once to its own legacy gateway. Reusing an active legacy
+        # publication would require v1.2's installed incremental publication program.
+        gateway = repository.create_registry_item("gateway", {
+            **{key: gateway[key] for key in (
+                "implementation", "base_url", "auth_type", "config",
+            )},
+            "name": f"Price publication {uuid4()}", "enabled": True, "is_default": False,
+            "credential_ciphertext": None, "credential_hint": None,
+        })
         provider = next(
             (row for row in registry["providers"] if row["brand_key"] == "microsoft_foundry"), None,
         )

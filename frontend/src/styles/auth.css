@@ -147,6 +147,36 @@
 
 .login-spin { animation: spin 900ms linear infinite; }
 
+.registration-code-actions {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.registration-code-actions small,
+.registration-password-hint { color: var(--muted-foreground); font-size: 12px; }
+.registration-card .registration-resend[data-slot="button"] { width: auto; font-size: 12px; }
+.registration-back { text-align: center; color: var(--muted-foreground); font-size: 14px; }
+.registration-back:hover { color: var(--foreground); }
+.registration-success { display: grid; place-items: center; padding: 8px; color: var(--brand); }
+.invitation-person-list { max-height: 360px; overflow-y: auto; margin: 16px 0; }
+.invitation-select-all,
+.invitation-person label { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.invitation-person {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 8px;
+	padding: 12px 0;
+	border-bottom: 1px solid var(--border);
+}
+.invitation-person label { min-width: 0; flex: 1; }
+.invitation-person label > span { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.invitation-person small { color: var(--muted-foreground); font-size: 12px; }
+.invitation-person .login-error { width: 100%; font-size: 12px; }
+
 @media (max-width: 480px) {
 	/* 16px stops iOS zooming the page on focus; SmartHive does the same with
 	   `text-title-sm md:text-body` on its Input. */
