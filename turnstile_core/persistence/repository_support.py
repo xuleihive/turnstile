@@ -1138,6 +1138,44 @@ def enrich_router_attempts(
     return enriched
 
 
+def project_trace_admission(row: dict[str, Any], *, summary: bool) -> dict[str, Any]:
+    """Explain confirmed pre-dispatch denials without changing the usage ledger."""
+    application = row.pop("application_admission", None)
+    budget, model = row["budget_admission"], row["model_admission"]
+    source, error = row["ingest_source"], row["ingest_error"]
+    if summary:
+        for field in ("budget_admission", "model_admission", "ingest_source", "ingest_error"):
+            del row[field]
+    status = row["gateway_status_code"] or 0
+    if not 400 <= status <= 599 or row["total_tokens"] or row["estimated_cost"]:
+        return row
+    code = None
+    if (
+        source == "eventhub" and error == "budget_pre_dispatch_denial"
+        and budget and budget.startswith("budget_")
+    ):
+        code = budget
+    elif status == 403 and model == "denied":
+        code = "model_not_assigned"
+    elif status == 403 and model == "model_disabled":
+        code = model
+    elif status == 403 and application == "application_model_not_assigned":
+        code = application
+        if not summary:
+            row["model_admission"] = code
+    elif status == 403 and application == "application_monthly_token_budget_exhausted":
+        code = application
+        if not summary:
+            row["budget_admission"] = code
+    elif status == 403 and budget == "denied":
+        code = "budget_exceeded"
+    if code:
+        row["usage_available"] = row["cost_available"] = True
+        if row["error_message"] == "Platform invocation http_error":
+            row["error_message"] = code
+    return row
+
+
 def apply_router_totals(row: dict[str, Any], attempts: Sequence[Mapping[str, Any]]) -> None:
     measured = [attempt for attempt in attempts if attempt.get("request_id")]
     if not measured:

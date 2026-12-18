@@ -48,6 +48,7 @@ from .repository import (
     cache_scope_for_filters,
     enrich_router_attempts,
 )
+from .repository_support import project_trace_admission
 
 
 def _repriced(record: TokenUsageRecord, item: ReconciledUsage) -> float:
@@ -1204,6 +1205,7 @@ class InMemoryRepository(
 
     def _request_summary(self, record: TokenUsageRecord) -> dict[str, Any]:
         gateway = self.usage_gateway_attributions.get(record.id) or {}
+        application = self.usage_application_attributions.get(record.id)
         attempt = self.invocation_attempts.get(record.request_id)
         if attempt is not None:
             matched = self._platform_usage(attempt)
@@ -1222,6 +1224,11 @@ class InMemoryRepository(
             if attempt
             else None,
             "gateway_status_code": record.status_code or None,
+            "application_admission": application.application_admission if application else None,
+            "budget_admission": record.budget_admission,
+            "model_admission": record.model_admission,
+            "ingest_source": record.ingest_source,
+            "ingest_error": record.ingest_error,
             "upstream_request_id": completion.upstream_request_id if completion else None,
             "timestamp": record.ts,
             "organization_id": record.organization_id,
@@ -1314,7 +1321,7 @@ class InMemoryRepository(
                 decision.get("router_attempts", []), raw_usage
             )
             apply_router_totals(summary, attempts)
-            summaries.append(summary)
+            summaries.append(project_trace_admission(summary, summary=True))
         for attempt in self.invocation_attempts.values():
             if (
                 from_ <= attempt.started_at < to and self._platform_usage(attempt) is None
@@ -1417,14 +1424,10 @@ class InMemoryRepository(
             "price_context_tier": record.price_context_tier,
             "price_context_snapshot": deepcopy(record.price_context_snapshot),
             "estimated": record.estimated,
-            "ingest_source": record.ingest_source,
-            "ingest_error": record.ingest_error,
-            "budget_admission": record.budget_admission,
-            "model_admission": record.model_admission,
             "router_attempts": attempts,
         }
         apply_router_totals(result, attempts)
-        return result
+        return project_trace_admission(result, summary=False)
 
     def observed_users(self) -> list[dict[str, Any]]:
         latest: dict[str, dict[str, Any]] = {}

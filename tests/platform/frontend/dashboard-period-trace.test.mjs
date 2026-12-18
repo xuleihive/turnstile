@@ -411,6 +411,49 @@ test("TRC-02: status KPIs use full-window Trace counts, not billing status or lo
   assert.equal(view.control(node => node.props?.title === "请求记录").props.meta, "2 / 5 条")
 })
 
+for (const [status, code, evidence, explanation] of [
+  [400, "budget_request_bound_exceeds_balance", { ingest_error: "budget_pre_dispatch_denial" }, "剩余预算不足以覆盖本次请求的预留额度"],
+  [403, "budget_exhausted", { ingest_error: "budget_pre_dispatch_denial" }, "预算已用尽"],
+  [429, "budget_temporarily_reserved", { ingest_error: "budget_pre_dispatch_denial" }, "其他请求正在占用预算"],
+  [403, "model_not_assigned", { model_admission: "denied", ingest_source: "policy" }, "该人员无权使用此模型"],
+  [403, "model_not_assigned", { model_admission: "denied" }, "该人员无权使用此模型"],
+  [403, "application_model_not_assigned", { model_admission: "application_model_not_assigned" }, "该应用无权使用此模型"],
+  [403, "application_monthly_token_budget_exhausted", { budget_admission: "application_monthly_token_budget_exhausted" }, "应用本月剩余预算不足"],
+  [403, "model_disabled", { model_admission: "model_disabled" }, "该模型已停用"],
+]) {
+  test(`Trace explains ${evidence.ingest_source ?? "eventhub"} ${code} with its HTTP status and zero cost`, () => {
+    const row = request("blocked", {
+      status_code: status, gateway_status_code: status, prompt_tokens: 0, completion_tokens: 0,
+      total_tokens: 0, usage_available: true, cost_available: true, error_message: code,
+    })
+    const detail = { ...row, ingest_source: "eventhub", estimated: true,
+      budget_admission: evidence.ingest_error ? code : null, ...evidence,
+      error_message: evidence.ingest_source === "policy" ? "API policy denied: model_not_assigned" : "Platform invocation http_error",
+    }
+    const view = harness({ rows: [row], details: new Map([["blocked", detail]]) })
+    const alerts = nodes(view.detail()).filter(node => node.props?.className === "trace-error")
+    assert.equal(alerts.length, 1)
+    assert.ok(text(alerts).includes(explanation), text(alerts))
+    assert.ok(text(alerts).includes(code))
+    assert.ok(!text(alerts).includes("http_error"))
+    for (const pane of [view.list(), view.detail()]) {
+      assert.ok(text(pane).includes(String(status)))
+      assert.match(text(pane), /0 tokens/)
+      assert.match(text(pane), /\$0\.00/)
+      assert.doesNotMatch(text(pane), /待对账|等待对账|未计价|历史单价/)
+    }
+  })
+}
+
+test("An ordinary 400 with unknown usage retains its error and pending state", () => {
+  const row = request("failed", { status_code: 400, error_message: "Platform invocation http_error",
+    usage_available: false, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 })
+  const view = harness({ rows: [row] })
+  assert.match(text(view.detail()), /Platform invocation http_error/)
+  assert.match(text(view.detail()), /等待对账/)
+  assert.match(text(view.list()), /待对账/)
+})
+
 test("User selection follows search, status and empty-list changes", () => {
   const view = harness({ rows: [request("first"), request("chosen"), request("failed", { status_code: 500 }),
     request("platform-failed", { status_code: 200, platform_outcome: "failed" }), request("unknown", { status_code: null })] })
