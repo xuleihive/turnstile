@@ -13,7 +13,7 @@
 <p align="center"><strong>Governed AI access, spend, and operations through one self-hosted control plane.</strong></p>
 
 <p align="center">
-   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.5"><img alt="Turnstile release v1.5.5" src="https://img.shields.io/badge/release-v1.5.5-2f6fdd.svg"></a>
+   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.6"><img alt="Turnstile release v1.5.6" src="https://img.shields.io/badge/release-v1.5.6-2f6fdd.svg"></a>
    <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2f6fdd.svg"></a>
    <a href="#prerequisites"><img alt="Python 3.11 or newer" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white"></a>
    <a href="#prerequisites"><img alt="Node.js 20.19.x or 22.12 and newer" src="https://img.shields.io/badge/Node.js-20.19.x%20%7C%2022.12%2B-339933?logo=node.js&amp;logoColor=white"></a>
@@ -34,7 +34,7 @@ Turnstile is a self-hosted control plane for governed AI model access. It combin
 For employee setup and administrator workflows, see the [enterprise plugin guides](docs/configuration.md#organization-management) (Simplified Chinese, with redacted screenshots).
 
 > [!NOTE]
-> **Turnstile v1.5.5** stops cutting requests without an output limit at 4,096 tokens, records usage for incomplete responses, and keeps non-ASCII names intact in the gateway and the English console. Version history and release details are maintained on the [website](https://turn-stile.com/docs) and in [GitHub Releases](https://github.com/xuleihive/turnstile/releases/tag/v1.5.5).
+> **Turnstile v1.5.6** fixes bugs in Codex remote compaction, request policy validation and USD budget reservations. See the [changelog](https://turn-stile.com/docs/changelog/v1.5.6) and [GitHub Release](https://github.com/xuleihive/turnstile/releases/tag/v1.5.6).
 
 > [!IMPORTANT]
 > The included infrastructure templates deploy only the Turnstile platform. They do not create an Azure AI Foundry project, deploy provider models, or preload customer connections and models. Operators connect their own Foundry or compatible provider resources after the platform is running.
@@ -46,15 +46,11 @@ For employee setup and administrator workflows, see the [enterprise plugin guide
 </p>
 <p align="center"><sub>Model management graph across provider connections, models, and gateways.</sub></p>
 
-## What's new in v1.5.5
+## Bug fixes in v1.5.6
 
-Changes since v1.5.4 include:
-
-- Requests without an output limit are no longer cut at 4,096 tokens. Models with a verified count contract use the model's output ceiling; models with an estimated contract, the default for models published in the console, forward no limit. Explicit limits are unchanged.
-- Responses that end `incomplete`, streamed or not, now record their real token usage instead of zero.
-- Chinese and other non-ASCII application, organization and department names no longer cause gateway 500 errors, and the English console no longer rewrites user-entered names.
-- A person who is only assigned a model, with no monthly budget, no longer gets `503 budget_ledger_unavailable` on the first call. Changing an application's owner or model access re-projects published routers.
-- The Observer App Service plan template no longer restricts the SKU or worker count; the default remains one `P0v3` worker. Upgrades must rebuild the Observer with the documented deployment upgrade.
+- **Codex remote compaction** requests with `compaction_trigger` follow the model’s usual budget rules when no minimum output is configured. An explicit output limit below a configured minimum still causes the gateway to reject the request.
+- **Request policy validation** rejects unknown top-level fields in `request_policy`. Check the spelling of `output_requirements` in custom policies before upgrading.
+- For **USD reservations** with `request_total_ceiling_v1`, the gateway uses the total token ceiling for the request and the highest applicable rate to reserve funds. It preserves the caller’s output parameters.
 
 ## Core capabilities
 
@@ -189,7 +185,7 @@ In-memory repositories are used only for isolated unit tests. Integration and en
 
 The Bicep templates create Turnstile platform resources such as PostgreSQL, Event Hubs, Storage, Key Vault, Application Insights, Web App, Functions, and APIM integration. The deployment does not create an Azure AI Foundry project or provider model deployment.
 
-For **Turnstile v1.5.5**, choose the matching deployment path:
+For **Turnstile v1.5.6**, choose the matching deployment path:
 
 - **Upgrading an existing installation:** review the [infrastructure and protocol upgrade requirements](docs/deployment.md#prepare-for-v14). Keep the original state, database, ledger, APIM, identities and history; apply pending migrations and the required infrastructure changes as well as the application packages.
 - **Installing from zero:** follow the step-by-step [website deployment guide](https://turn-stile.com/docs/deployment) (repository reference: [fresh-install guide](docs/deployment.md#deploy-v11-from-zero)). Use a unique prefix and new state; a new StandardV2 APIM is the default. Provider models and credentials must already be available separately.

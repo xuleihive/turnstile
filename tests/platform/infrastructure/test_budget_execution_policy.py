@@ -4010,6 +4010,25 @@ def test_unknown_structure_is_incomplete_not_plain_text(
     assert result["error"] == "" and result["complete"] is False
 
 
+def test_request_analysis_distinguishes_malformed_json_from_unknown_operation(
+    compiled_expressions: tuple[Path, str],
+    tmp_path: Path,
+) -> None:
+    expression = expression_id(compiler.REQUEST_ANALYSIS)
+    results = run_cases(
+        compiled_expressions,
+        tmp_path,
+        [
+            {"expression": expression, "operation": "responses", "body": "{", "variables": {}},
+            {"expression": expression, "operation": "unknown", "body": "{}", "variables": {}},
+        ],
+    )
+    assert results == [
+        {"error": "budget_request_invalid"},
+        {"error": "budget_request_analysis_failed"},
+    ]
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -5457,6 +5476,81 @@ def test_native_count_apply_never_shrinks_from_estimate_or_invalid_response(
     result = run_cases(compiled_expressions, tmp_path, [case])[0]
     assert result["receipts"][0]["reserved_tokens"] == expected
     assert result["output_limit"] == 32 and result["output_samples"] == 1
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_budget_decision_preserves_complete_diagnostics(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, populated: bool,
+) -> None:
+    expected: dict[str, Any] = {
+        "code": "budget_request_bound_exceeds_balance", "error_path": "responses",
+        "limit": 200, "confirmed": 10, "active_reserved": 20, "upper_bound": 30,
+        "request_bound": 400, "algorithm": "legacy_request_estimate_v1",
+        "count_assurance": "estimate", "body_bytes_estimate": 100,
+        "non_media_body_bytes_estimate": 80, "input_ceiling": None,
+        "input_reserve_tokens": 130, "output_field": "", "output_limit": 4096,
+        "output_samples": 3, "output_reserve_tokens": 12288,
+        "required_features": ["multimodal_input"], "remote_content": False,
+        "inline_media_count": 1, "inline_media_bytes": 20,
+        "remote_media_count": 0, "remote_media_bytes": 0, "media_sources": ["base64"],
+        "media_reserve_tokens": 50, "ledger_version": 7, "ledger_updated_at": "snapshot-time",
+    }
+    plan = {key: value for key, value in expected.items() if key not in {
+        "code", "limit", "confirmed", "active_reserved", "upper_bound", "request_bound",
+        "remote_content", "ledger_version", "ledger_updated_at",
+    }}
+    plan.update(request_analysis={"remote_content": False}, private_extra="not a diagnostic")
+    variables: dict[str, Any] = {"executionError": expected["code"]}
+    if populated:
+        variables.update(
+            executionPlan=plan, executionReceipt={"reserved_tokens": 400},
+            executionReservation={"snapshot": {
+                "token_limit": 200, "confirmed_tokens": 10, "active_reserved_tokens": 20,
+                "upper_bound_tokens": 30, "version": 7, "updated_at": "snapshot-time",
+            }},
+        )
+    else:
+        expected = {key: value if key == "code" else None for key, value in expected.items()}
+    node = compiler._admission().find(".//set-variable[@name='executionDecision']")
+    assert node is not None
+    results = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expression), "body": "{}", "variables": variables,
+    } for expression in (node.attrib["value"], compiler.LEGACY_EXECUTION_DECISION)])
+    assert results == [expected, expected]
+
+
+@pytest.mark.parametrize("populated", [False, True])
+def test_budget_denial_preserves_all_business_metadata(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, populated: bool,
+) -> None:
+    names = {
+        "organization": "Organization", "organization_id": "OrganizationId",
+        "department": "Department", "department_id": "DepartmentId",
+        "project": "Project", "project_id": "ProjectId", "agent": "Agent", "agent_id": "AgentId",
+        "workflow": "Workflow", "run_id": "RunId", "request_source": "RequestSource",
+        "model": "Model", "model_id": "ModelId", "user": "User", "user_id": "UserId",
+        "runtime": "Runtime",
+    }
+    variables: dict[str, Any] = {
+        "executionError": "budget_output_limit_invalid",
+        "executionDecision": {"code": "budget_output_limit_invalid"},
+    }
+    if populated:
+        variables.update({"telemetry" + name: "value-" + name for name in names.values()})
+    node = compiler._admission().find(".//log-to-eventhub")
+    status = compiler._admission().find(".//set-variable[@name='executionStatus']")
+    assert node is not None and status is not None
+    event = json.loads(run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(node.text or ""), "body": "{}", "variables": variables,
+        "steps": [{"expression": expression_id(status.attrib["value"]),
+                   "variable": "executionStatus"}],
+    }])[0])
+    assert {field: event[field] for field in names} == {
+        field: "value-" + name if populated else "unattributed" for field, name in names.items()
+    }
+    assert event["team"] == event["department"]
+    assert event["status_code"] == 400
+    assert json.loads(event["error_message"]) == {"code": "budget_output_limit_invalid"}
 
 
 @pytest.mark.parametrize(

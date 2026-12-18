@@ -353,12 +353,67 @@ def test_program_refresh_adopts_the_current_model_assignment_denial(tier: str) -
     )
 
 
+@pytest.mark.parametrize("modified", [False, True])
+def test_program_refresh_accepts_only_verified_legacy_budget_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, modified: bool,
+) -> None:
+    from turnstile_core.integrations import apim_budget_execution as compiler
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_storage_routes import (
+        refresh_fixed_budget_execution_policy,
+        upgrade_fixed_pool_program,
+    )
+
+    original = compiler._deny
+
+    def previous_deny(parent: Any, *args: Any, **kwargs: Any) -> None:
+        original(parent, *args, **kwargs)
+        node = parent[-1].find(".//set-variable[@name='executionDecision']")
+        assert node is not None
+        value = compiler.LEGACY_EXECUTION_DECISION
+        if modified:
+            value = value.replace('new JProperty("limit",', 'new JProperty("forged_limit",', 1)
+        node.set("value", value)
+
+    plan = onboarding_plan()
+    configuration = onboarding_configuration()
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    with monkeypatch.context() as previous:
+        previous.setattr(compiler, "_deny", previous_deny)
+        installed = render_onboarding_fixed_program(
+            plan.request, configuration, template,
+            self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
+        )
+    canonical = compose_availability_parent(onboarding_canonical_parent(
+        template, plan.request.api_id,
+    ))
+    if modified:
+        with pytest.raises(PolicyCompilationError, match="control flow changed"):
+            refresh_fixed_budget_execution_policy(
+                installed.parent_policy, installed.binding, canonical,
+            )
+    else:
+        refreshed = upgrade_fixed_pool_program(
+            refresh_fixed_budget_execution_policy(
+                installed.parent_policy, installed.binding, canonical,
+            ), installed.binding,
+        )
+        current = render_onboarding_fixed_program(
+            plan.request, configuration, template,
+            self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
+        )
+        assert refreshed.parent_policy == current.parent_policy
+        assert refreshed.operation_policies == current.operation_policies
+
+
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
 @pytest.mark.parametrize("personal_router", [False, True])
 @pytest.mark.parametrize("unicode_names", [False, True])
 def test_program_refresh_adopts_scoped_user_gateway_authorization(
     monkeypatch: pytest.MonkeyPatch, tier: str, personal_router: bool, unicode_names: bool,
 ) -> None:
+    from turnstile_core.domain.budget_delegation import BudgetDelegationTrust
+    from turnstile_core.integrations.apim_budget_execution import bind_budget_delegation
     from turnstile_core.integrations.apim_model_availability import compose_availability_parent
     from turnstile_core.integrations.apim_onboarding_policy import _render_onboarding_parent
     from turnstile_core.integrations.apim_policy_components import (
@@ -401,12 +456,25 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
             installed.binding.model_copy(update={"observer_key_named_value": "unit-observer-key"}),
             canonical_parent=canonical_base,
         )
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    keys = [
+        gateway_verification_key(
+            rsa.generate_private_key(public_exponent=65537, key_size=2048),
+            f"unit-user-signer-{index}",
+        )
+        for index in range(2)
+    ]
+    delegation = BudgetDelegationTrust(
+        tenant_id=UUID(int=101), audience="https://management.azure.com/",
+        client_ids=(UUID(int=102),), object_ids=(UUID(int=103),),
+    )
+    delegated = compose_availability_parent(onboarding_canonical_parent(
+        template, plan.request.api_id, delegation=delegation,
+    ))
     canonical = compose_gateway_user_policy(
-        canonical_base,
+        delegated,
         issuer="https://platform.example.com",
         gateway_profile_id=UUID(installed.binding.scope.target_id),
-        public_keys=[gateway_verification_key(private_key, "unit-user-signer")],
+        public_keys=keys,
         ledger_endpoint=installed.binding.ledger_table_endpoint,
         ledger_table=installed.binding.ledger_table_name,
     )
@@ -414,10 +482,15 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
         _render_onboarding_parent(plan.request, configuration, canonical), installed.binding,
         canonical_parent=canonical, initial_installation=False,
     )
+    initial = compile_fixed_route_program(
+        _render_onboarding_parent(plan.request, configuration, canonical), installed.binding,
+        canonical_parent=canonical, initial_installation=True,
+    )
+    assert initial == fresh
     restored_base, trust = split_verified_gateway_user_policy(fresh.parent_policy)
     assert trust is not None and trust["gateway_profile_id"] == plan.request.gateway_profile_id
     for name in ("telemetryUser", "telemetryOrganization", "telemetryDepartment"):
-        expected = parse_policy(canonical_base).find(f"./inbound/set-variable[@name='{name}']")
+        expected = parse_policy(delegated).find(f"./inbound/set-variable[@name='{name}']")
         restored = parse_policy(restored_base).find(f"./inbound/set-variable[@name='{name}']")
         assert expected is not None and restored is not None
         assert expression_tokens(restored.attrib["value"]) == expression_tokens(
@@ -438,7 +511,11 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
     assert list(inbound).index(authentication) < list(inbound).index(reader)
     refreshed = upgrade_fixed_pool_program(
         refresh_fixed_budget_execution_policy(
-            installed.parent_policy, installed.binding, canonical,
+            bind_budget_delegation(
+                installed.parent_policy, delegation,
+                gateway_profile_id=plan.request.gateway_profile_id,
+            ),
+            installed.binding, canonical,
         ),
         installed.binding,
     )
@@ -458,7 +535,7 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
     assert fresh.binding.personal_router_enabled is personal_router
     assert refreshed.binding.personal_router_enabled is personal_router
     assert all(
-        len(policy.encode()) <= routes.PLATFORM_POLICY_BYTES
+        len(policy.encode()) <= routes.MAX_POLICY_BYTES
         for program in (fresh, refreshed, repeated)
         for policy in (program.parent_policy, *dict(program.operation_policies).values())
     )
@@ -468,27 +545,15 @@ def test_program_refresh_adopts_scoped_user_gateway_authorization(
     )
     with monkeypatch.context() as reserved:
         reserved.setattr(routes, "MAX_POLICY_BYTES", len(refreshed.parent_policy.encode()) - 1)
-        retained = upgrade_fixed_pool_program(refreshed.parent_policy, refreshed.binding)
-        assert retained.parent_policy == refreshed.parent_policy
-        reconstructed = compile_fixed_route_program(
-            _render_onboarding_parent(plan.request, configuration, canonical),
-            installed.binding, canonical_parent=canonical, initial_installation=False,
-        )
-        assert reconstructed.parent_policy == fresh.parent_policy
-        with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
-            compile_fixed_route_program(
-                _render_onboarding_parent(plan.request, configuration, canonical),
-                installed.binding, canonical_parent=canonical,
-            )
-    with monkeypatch.context() as limited:
-        limited.setattr(routes, "PLATFORM_POLICY_BYTES", len(refreshed.parent_policy.encode()) - 1)
         with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
             upgrade_fixed_pool_program(refreshed.parent_policy, refreshed.binding)
-        with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
-            compile_fixed_route_program(
-                _render_onboarding_parent(plan.request, configuration, canonical),
-                installed.binding, canonical_parent=canonical, initial_installation=False,
-            )
+        for initial_installation in (True, False):
+            with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
+                compile_fixed_route_program(
+                    _render_onboarding_parent(plan.request, configuration, canonical),
+                    installed.binding, canonical_parent=canonical,
+                    initial_installation=initial_installation,
+                )
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])

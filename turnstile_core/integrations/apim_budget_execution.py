@@ -51,6 +51,7 @@ def _rejection_rule_condition(value: str, version: str) -> str:
           && new[] {{ "error_type", "error_code" }}.Any(ruleField => (string){value}[ruleField]["state"] == "value")))"""
 
 REQUEST_ANALYSIS = """@{
+    var analysisFailed = "budget_request_analysis_failed";
     var result = new JObject(new JProperty("error", "budget_request_invalid"));
     try {
       JToken parsed;
@@ -101,9 +102,7 @@ REQUEST_ANALYSIS = """@{
           new JProperty("complete", true), new JProperty("remote_content", false),
           new JProperty("required_features", new JArray()), new JProperty("request_controls", new JArray()));
       }
-      if (!anthropic && !chat && !responses && !images) {
-        result["error"] = "budget_request_analysis_failed"; return result;
-      }
+      if (!anthropic && !chat && !responses && !images) { result["error"] = analysisFailed; return result; }
       var features = new HashSet<string>();
       var controls = new HashSet<string>();
       var mediaSources = new HashSet<string>();
@@ -443,7 +442,7 @@ REQUEST_ANALYSIS = """@{
           }
           complete = false; continue;
         }
-        result["error"] = "budget_request_analysis_failed"; return result;
+        result["error"] = analysisFailed; return result;
       }
       result["error"] = ""; result.Remove("error_path");
       result["version"] = 1; result["complete"] = complete; result["remote_content"] = remote;
@@ -457,12 +456,7 @@ REQUEST_ANALYSIS = """@{
         result["media_sources"] = new JArray(mediaSources.OrderBy(source => source, StringComparer.Ordinal));
       }
       return result;
-    } catch {
-      if ((string)result["error"] == "budget_request_invalid") {
-        result["error"] = "budget_request_analysis_failed";
-      }
-      return result;
-    }
+    } catch { result["error"] = analysisFailed; return result; }
 }"""
 
 PLAN = """@{
@@ -1669,9 +1663,9 @@ def pre_dispatch_denial_event(
       var status = __DENIAL_STATUS__;
       var e = new JObject();
       var fields = new[] { "organization", "organization_id", "department", "department_id", "project", "project_id", "agent", "agent_id", "workflow", "run_id", "request_source", "model", "model_id", "user", "user_id", "runtime" };
-      var variables = new[] { "telemetryOrganization", "telemetryOrganizationId", "telemetryDepartment", "telemetryDepartmentId", "telemetryProject", "telemetryProjectId", "telemetryAgent", "telemetryAgentId", "telemetryWorkflow", "telemetryRunId", "telemetryRequestSource", "telemetryModel", "telemetryModelId", "telemetryUser", "telemetryUserId", "telemetryRuntime" };
-      for (int i = 0; i < fields.Length; i++) {
-        e[fields[i]] = v.GetValueOrDefault<string>(variables[i], "unattributed");
+      foreach (var field in fields) {
+        var variable = "telemetry" + string.Concat(field.Split('_').Select(part => char.ToUpperInvariant(part[0]) + part.Substring(1)));
+        e[field] = v.GetValueOrDefault<string>(variable, "unattributed");
       }
       __DENIAL_FIELDS__
       __DENIAL_SOURCE__
@@ -1728,27 +1722,7 @@ def complete_pre_dispatch_return(
         owner.insert(list(owner).index(response), guard)
 
 
-def _deny(
-    parent: ET.Element, condition: str, code: str, *, cancel_preparing: bool = False,
-) -> None:
-    branch = ET.SubElement(ET.SubElement(parent, "choose"), "when", {"condition": condition})
-    _variable(branch, "executionError", code)
-    _variable(
-        branch,
-        "executionStatus",
-        '''@{
-      var code = (string)context.Variables["executionError"];
-      if (code == "budget_temporarily_reserved") { return 429; }
-      if (new[] { "budget_exhausted", "budget_consumer_disabled", "budget_delegation_invalid" }.Contains(code)) { return 403; }
-      if (new[] { "budget_request_bound_exceeds_balance", "budget_output_limit_invalid", "budget_request_invalid" }.Contains(code)) { return 400; }
-      if (new[] { "budget_request_analysis_failed", "budget_plan_failed" }.Contains(code)) { return 500; }
-      return 503;
-    }''',
-    )
-    _variable(
-        branch,
-        "executionDecision",
-        """@{
+LEGACY_EXECUTION_DECISION = """@{
       var prepared = context.Variables.GetValueOrDefault<JObject>("executionReservation", new JObject());
       var snapshot = prepared["snapshot"] as JObject ?? new JObject();
       var plan = context.Variables.GetValueOrDefault<JObject>("executionPlan", new JObject());
@@ -1776,6 +1750,52 @@ def _deny(
         new JProperty("media_sources", plan["media_sources"]),
         new JProperty("media_reserve_tokens", plan["media_reserve_tokens"]),
         new JProperty("ledger_version", snapshot["version"]), new JProperty("ledger_updated_at", snapshot["updated_at"]));
+    }"""
+
+
+def _deny(
+    parent: ET.Element, condition: str, code: str, *, cancel_preparing: bool = False,
+) -> None:
+    branch = ET.SubElement(ET.SubElement(parent, "choose"), "when", {"condition": condition})
+    _variable(branch, "executionError", code)
+    _variable(
+        branch,
+        "executionStatus",
+        '''@{
+      var code = (string)context.Variables["executionError"];
+      if (code == "budget_temporarily_reserved") { return 429; }
+      if (new[] { "budget_exhausted", "budget_consumer_disabled", "budget_delegation_invalid" }.Contains(code)) { return 403; }
+      if (new[] { "budget_request_bound_exceeds_balance", "budget_output_limit_invalid", "budget_request_invalid" }.Contains(code)) { return 400; }
+      if (new[] { "budget_request_analysis_failed", "budget_plan_failed" }.Contains(code)) { return 500; }
+      return 503;
+    }''',
+    )
+    _variable(
+        branch,
+        "executionDecision",
+        """@{
+      var v = context.Variables;
+      var snapshot = v.GetValueOrDefault<JObject>("executionReservation", new JObject())["snapshot"] as JObject ?? new JObject();
+      var plan = v.GetValueOrDefault<JObject>("executionPlan", new JObject());
+      var result = new JObject();
+      foreach (var field in new[] {
+        "error_path", "algorithm", "count_assurance", "body_bytes_estimate",
+        "non_media_body_bytes_estimate", "input_ceiling", "input_reserve_tokens",
+        "output_field", "output_limit", "output_samples", "output_reserve_tokens",
+        "required_features", "inline_media_count", "inline_media_bytes",
+        "remote_media_count", "remote_media_bytes", "media_sources", "media_reserve_tokens"
+      }) { result[field] = plan[field]; }
+      result["code"] = (string)v["executionError"];
+      result["limit"] = snapshot["token_limit"];
+      foreach (var field in new[] { "confirmed", "active_reserved", "upper_bound" }) {
+        result[field] = snapshot[field + "_tokens"];
+      }
+      result["request_bound"] = v.GetValueOrDefault<JObject>("executionReceipt", new JObject())["reserved_tokens"];
+      result["remote_content"] = (plan["request_analysis"] as JObject)?["remote_content"];
+      foreach (var field in new[] { "version", "updated_at" }) {
+        result["ledger_" + field] = snapshot[field];
+      }
+      return result;
     }""",
     )
     branch.append(pre_dispatch_denial_event('(int)context.Variables["executionStatus"]', {

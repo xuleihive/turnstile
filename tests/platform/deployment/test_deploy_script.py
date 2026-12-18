@@ -1616,6 +1616,7 @@ def test_existing_program_delegation_uses_guarded_cutover(
 ])
 def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_state: str,
+    legacy_budget_profile: tuple[str, int, bool, bool] | None = None,
 ) -> None:
     from contextlib import nullcontext
     from dataclasses import replace
@@ -1660,11 +1661,13 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     runtime = Mock(wraps=runtime_release_parameters)
     monkeypatch.setattr(sys.modules[__name__], "runtime_release_parameters", runtime)
     monkeypatch.setattr(bootstrap, "_CONVERGED_REFRESH", {})
+    verification_keys: list[dict[str, Any]] = []
     with monkeypatch.context() as setup:
         compiler = Mock(wraps=compile_fixed_route_program)
         setup.setattr(deploy, "compile_fixed_route_program", compiler)
         test_initial_fixed_program_binds_compiled_policies_before_registration(
-            tmp_path, setup, False, "StandardV2",
+            tmp_path, setup, False,
+            legacy_budget_profile[0] if legacy_budget_profile else "StandardV2",
         )
         parameters = cast(Mock, deploy.deploy_template).call_args.args[3]["parameters"]
         deployment_inputs = cast(Mock, deploy.deploy_template).call_args.args[1]
@@ -1677,6 +1680,93 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         )
         old_parent = parameters["parentPolicy"]["value"]
         trust = runtime.call_args.args[7]
+        if legacy_budget_profile is not None:
+            from cryptography.hazmat.primitives.asymmetric import rsa
+
+            from backend.services.client_user_gateway import gateway_verification_key
+            from turnstile_core.integrations.apim_budget_execution import LEGACY_EXECUTION_DECISION
+            from turnstile_core.integrations.apim_policy_components import (
+                parse_policy,
+                serialize_policy,
+            )
+            from turnstile_core.integrations.client_gateway_policy import (
+                compose_gateway_user_policy,
+            )
+
+            verification_keys = [
+                gateway_verification_key(
+                    rsa.generate_private_key(public_exponent=65537, key_size=2048),
+                    f"unit-legacy-signer-{index}",
+                )
+                for index in range(legacy_budget_profile[1])
+            ]
+            def authorize(policy: str) -> str:
+                return compose_gateway_user_policy(
+                    policy, issuer="https://platform.example.com",
+                    gateway_profile_id=descriptor.registration.gateway_profile_id,
+                    public_keys=verification_keys,
+                    ledger_endpoint=descriptor.binding.ledger_table_endpoint,
+                    ledger_table=descriptor.binding.ledger_table_name,
+                )
+            original = compiler._mock_wraps(
+                authorize(compiler.call_args.args[0]), compiler.call_args.args[1],
+                **{**compiler.call_args.kwargs,
+                   "canonical_parent": authorize(compiler.call_args.kwargs["canonical_parent"])},
+            )
+            # Recreate the approved legacy format without changing the runtime byte gate.
+            def previous_diagnostics(policy: str) -> str:
+                root = parse_policy(policy)
+                for decision in root.findall(".//set-variable[@name='executionDecision']"):
+                    decision.set("value", LEGACY_EXECUTION_DECISION)
+                variables = (
+                    "Organization", "OrganizationId", "Department", "DepartmentId",
+                    "Project", "ProjectId", "Agent", "AgentId", "Workflow", "RunId",
+                    "RequestSource", "Model", "ModelId", "User", "UserId", "Runtime",
+                )
+                for event in root.iter("log-to-eventhub"):
+                    if event.text is not None:
+                        event.text = re.sub(
+                            r"foreach\s*\(\s*var\s+field\s+in\s+fields\s*\)\s*\{[^}]*\}",
+                            "var variables = new[] { "
+                            + ", ".join(json.dumps("telemetry" + field) for field in variables)
+                            + ' }; for (int i = 0; i < fields.Length; i++) { '
+                            'e[fields[i]] = v.GetValueOrDefault<string>(variables[i], '
+                            '"unattributed"); }',
+                            event.text,
+                        )
+                return serialize_policy(root)
+            policies = {name: previous_diagnostics(policy)
+                        for name, policy in original.operation_policies}
+            parent = parse_policy(previous_diagnostics(original.parent_policy))
+            if native_state.startswith("legacy_"):
+                decisions = parent.findall(".//set-variable[@name='executionDecision']")
+                assert len(decisions) > 1
+                for decision in decisions[-1:] if native_state.endswith("_last") else decisions:
+                    if native_state.startswith("legacy_modified"):
+                        decision.set("value", LEGACY_EXECUTION_DECISION.replace(
+                            'new JProperty("limit",', 'new JProperty("forged_limit",', 1,
+                        ))
+                    else:
+                        decision.set("name", "unknownExecutionDecision")
+            digest = fixed_program_digest(
+                serialize_policy(parent), policies, original.operation_contracts,
+            )
+            marker = parent.find(".//set-variable[@name='routeProgram']")
+            assert marker is not None
+            marker.set("value", digest)
+            old_parent = serialize_policy(parent)
+            assert len(old_parent.encode("utf-8")) > 491520
+            parameters = {**parameters, "fixedOperations": {"value": [
+                {"name": name, "method": method, "path": path, "policy": policies[name]}
+                for name, method, path in original.operation_contracts
+            ]}}
+            descriptor = descriptor.model_copy(update={
+                "binding": original.binding.model_copy(update={"program_sha256": digest}),
+                "parent_policy_sha256": fixed_policy_digest(old_parent),
+                "operation_policies_sha256": {
+                    name: fixed_policy_digest(policy) for name, policy in policies.items()
+                },
+            })
         if native_state.startswith("catalog_"):
             from turnstile_core.integrations.apim_policy_components import (
                 parse_policy,
@@ -1820,18 +1910,21 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
     settings = Settings.model_construct(
         budget_delegation_trust={target: (
             trust if native_state.startswith(("trace_", "catalog_"))
+            or legacy_budget_profile is not None and not legacy_budget_profile[3]
             else trust.model_copy(update={"client_ids": (UUID(int=94),)})
         )},
         ledger_table_endpoint=descriptor.binding.ledger_table_endpoint,
         ledger_table_name=descriptor.binding.ledger_table_name,
         apim_usage_observer_key_named_value=descriptor.binding.observer_key_named_value,
     )
-    if native_state == "user_refresh":
+    if native_state == "user_refresh" or (
+        legacy_budget_profile is not None and legacy_budget_profile[2]
+    ):
         from cryptography.hazmat.primitives.asymmetric import rsa
 
         from backend.services.client_user_gateway import gateway_verification_key
 
-        signing = gateway_verification_key(
+        signing = verification_keys[0] if verification_keys else gateway_verification_key(
             rsa.generate_private_key(public_exponent=65537, key_size=2048), "unit-user-signer",
         )
         authorization_store = Mock()
@@ -1843,7 +1936,9 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         )
         settings = settings.model_copy(update={
             "client_gateway_enabled": True, "client_gateway_issuer": "https://platform.example.com",
-            "database_url": "postgresql:///isolated", "budget_delegation_trust": {target: trust},
+            "database_url": "postgresql:///isolated",
+            "budget_delegation_trust": settings.budget_delegation_trust
+            if legacy_budget_profile is not None else {target: trust},
         })
     prior_config: dict[str, Any] = {}
     current_installation = previous
@@ -1876,6 +1971,13 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         capture.setattr(bootstrap, "AzureApimPublisherClient", Mock(return_value=management))
         capture.setattr(bootstrap, "register_verified_program_upgrade", registration)
         capture.setattr(bootstrap, "apim_target_client_config_resolver", Mock())
+        if native_state.startswith("legacy_"):
+            with pytest.raises(PolicyCompilationError, match="control flow changed"):
+                bootstrap.configure_budget_delegation(repository, settings, target)
+            registration.assert_not_called()
+            connection.execute.assert_not_called()
+            management._request.assert_not_called()
+            return
         bootstrap.configure_budget_delegation(repository, settings, target)
     if native_state == "trace_current":
         registration.assert_not_called()
@@ -2362,7 +2464,9 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         message = "registration failure" if registration_failure[0] else "authenticated probe"
         with pytest.raises(ValueError, match=message):
             cutover()
-        assert not recorded and len(writes) == 1
+        assert not recorded and len(writes) == (
+            len(operations) + 1 if legacy_budget_profile is not None else 1
+        )
     if entry:
         checkpoint = repository.get_gateway_profiles.return_value[0]["config"][
             "budget_delegation_cutover"
@@ -2420,7 +2524,8 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
             "user_refresh",
         } else
         len(operations) + 2 if native_state in {"pool_partial", "trace_partial"} else
-        2 * len(operations) + 1 if native_state in {"pool_written", "trace_written"} else
+        2 * len(operations) + 1 if native_state in {"pool_written", "trace_written"}
+        or legacy_budget_profile is not None else
         0 if already_written else 1
     )
     if native_state.startswith("pool_"):
@@ -2440,6 +2545,30 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
         assert first.kwargs["parent_policy"] == second.kwargs["parent_policy"] == candidate
         assert first.args[3] == second.args[3]
         assert second.kwargs["expected_parent_etag"] == recovery_etag
+        if legacy_budget_profile is not None:
+            from turnstile_core.integrations.apim_budget_execution import LEGACY_EXECUTION_DECISION
+            from turnstile_core.integrations.apim_policy_components import (
+                encode_policy_xml,
+                parse_policy,
+            )
+
+            for call in (first, second):
+                submitted = (
+                    call.kwargs["parent_policy"], *call.kwargs["operation_policies"].values(),
+                )
+                assert all(len(encode_policy_xml(parse_policy(policy)).encode("utf-8"))
+                           <= 491520 for policy in submitted)
+                assert all(decision.attrib["value"] != LEGACY_EXECUTION_DECISION
+                           for policy in submitted for decision in parse_policy(policy).findall(
+                               ".//set-variable[@name='executionDecision']",
+                           ))
+                delegation = parse_policy(call.kwargs["parent_policy"]).find(
+                    ".//validate-azure-ad-token[@header-name='x-turnstile-delegation-token']",
+                )
+                assert delegation is not None
+                assert delegation.findtext("client-application-ids/application-id") == str(
+                    settings.budget_delegation_trust[target].client_ids[0],
+                )
     from turnstile_core.persistence.repository_support import _fixed_program_upgrade_config
 
     profile = repository.get_gateway_profiles.return_value[0]
@@ -2464,6 +2593,32 @@ def test_real_delegation_cutover_xml_roundtrip_and_recovery(
             "apim_usage_observer_key_named_value": "changed-observer-key",
         }), target)
     assert entry_registration.call_count == calls and len(writes) == written
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+@pytest.mark.parametrize("key_count", [1, 2])
+@pytest.mark.parametrize("client_enabled", [False, True])
+@pytest.mark.parametrize("trust_changed", [False, True])
+def test_legacy_bound_budget_delegation_refreshes_via_entry_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str, key_count: int,
+    client_enabled: bool, trust_changed: bool,
+) -> None:
+    test_real_delegation_cutover_xml_roundtrip_and_recovery(
+        tmp_path, monkeypatch, "entry_interrupted",
+        legacy_budget_profile=(tier, key_count, client_enabled, trust_changed),
+    )
+
+
+@pytest.mark.parametrize("native_state", [
+    "legacy_modified", "legacy_unknown", "legacy_modified_last", "legacy_unknown_last",
+])
+def test_legacy_bound_budget_delegation_rejects_unverified_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_state: str,
+) -> None:
+    test_real_delegation_cutover_xml_roundtrip_and_recovery(
+        tmp_path, monkeypatch, native_state,
+        legacy_budget_profile=("StandardV2", 2, True, False),
+    )
 
 
 @pytest.mark.parametrize("scenario", [

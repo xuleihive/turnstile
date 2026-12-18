@@ -2546,6 +2546,25 @@ def _baseline_root(source: str, binding: FixedRouteBinding | None = None) -> ET.
     return root
 
 
+def _refresh_execution_decisions(actual: ET.Element, expected: ET.Element) -> None:
+    from .apim_budget_execution import LEGACY_EXECUTION_DECISION
+
+    path = ".//set-variable[@name='executionDecision']"
+    decisions = actual.findall(path)
+    expected_decisions = expected.findall(path)
+    if len(decisions) != len(expected_decisions):
+        raise PolicyCompilationError("Fixed admission control flow changed")
+    legacy = component_digest(ET.Element("set-variable", {
+        "name": "executionDecision", "value": LEGACY_EXECUTION_DECISION,
+    }), normalize_text_defaults=False)
+    for observed, current in zip(decisions, expected_decisions, strict=True):
+        digest = component_digest(observed, normalize_text_defaults=False)
+        if digest == legacy:
+            observed.set("value", current.attrib["value"])
+        elif digest != component_digest(current, normalize_text_defaults=False):
+            raise PolicyCompilationError("Fixed admission control flow changed")
+
+
 def upgrade_fixed_program_parent(
     source: str, binding: FixedRouteBinding, canonical_parent: str,
     previous_document_sha256: str,
@@ -2588,6 +2607,8 @@ def upgrade_fixed_program_parent(
     admission = _admission().find("when")
     if admission is None or parent.tag != "when" or container.tag != "choose":
         raise PolicyCompilationError("Fixed program upgrade admission shape changed")
+    # Verify the installed diagnostics before replacing the entire admission branch.
+    _refresh_execution_decisions(parent, admission)
     position = list(container).index(parent)
     container.remove(parent)
     container.insert(position, deepcopy(admission))
@@ -3019,6 +3040,7 @@ def refresh_fixed_budget_execution_policy(
             serialized = serialized.replace(parameter, value)
         expected = parse_policy(serialized)
         rewritten = deepcopy(actual)
+        _refresh_execution_decisions(rewritten, expected)
         events = rewritten.findall(".//log-to-eventhub")
         expected_events = expected.findall(".//log-to-eventhub")
         if len(events) != len(expected_events):
@@ -3033,6 +3055,18 @@ def refresh_fixed_budget_execution_policy(
 
     inbound = root.find("inbound")
     assert inbound is not None
+    delegation = (
+        './inbound/choose/when'
+        '[@condition=\'@((bool)context.Variables["budgetDelegationPresented"])\']'
+    )
+    observed_delegation = root.findall(delegation)
+    expected_delegation = parse_policy(canonical_parent).findall(delegation)
+    if len(observed_delegation) != 1 or len(expected_delegation) != 1:
+        raise PolicyCompilationError("Trusted budget delegation integrity mismatch")
+    owner = next(node for node in root.iter() if observed_delegation[0] in list(node))
+    owner[list(owner).index(observed_delegation[0])] = refresh_events(
+        observed_delegation[0], expected_delegation[0],
+    )
     for index, node in enumerate(inbound):
         if node.find(".//send-request[@response-variable-name='budgetExecutionFenceRead']") is not None:
             inbound[index] = refresh_events(node, budget_execution_fence([binding.scope.api_id]))
@@ -3371,7 +3405,7 @@ def upgrade_fixed_pool_program(
         baseline, normalize_text_defaults=False,
     ):
         raise PolicyCompilationError("Pool upgrade changed protected authentication or accounting")
-    if any(len(policy.encode()) > PLATFORM_POLICY_BYTES for policy in (parent, *operations.values())):
+    if any(len(policy.encode()) > MAX_POLICY_BYTES for policy in (parent, *operations.values())):
         raise PolicyCompilationError("Fixed program upgrade exceeds the per-policy byte limit")
     return FixedRouteProgram(
         enabled, text_digest(serialize_policy(baseline)), parent, tuple(operations.items()), contracts,
@@ -3762,9 +3796,8 @@ def validate_fixed_route_program(
             parse_policy(policy), normalize_text_defaults=False
         ) != component_digest(parse_policy(expected_policy), normalize_text_defaults=False):
             raise PolicyCompilationError("Fixed program operation integrity changed")
-    byte_limit = MAX_POLICY_BYTES if initial_installation else PLATFORM_POLICY_BYTES
     for policy in (candidate.parent_policy, *operations.values()):
-        if len(policy.encode()) > byte_limit:
+        if len(policy.encode()) > MAX_POLICY_BYTES:
             raise PolicyCompilationError("Fixed program exceeds the per-policy byte limit")
     if (
         fixed_program_digest(candidate.parent_policy, operations, contracts)

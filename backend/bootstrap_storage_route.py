@@ -585,7 +585,7 @@ def configure_budget_delegation(repository: Any, settings: Settings, target_id: 
         enable_pool = not installed.pool_enabled
         enable_router = not installed.router_enabled
         refreshed_program = None
-        if candidate == parent and not (enable_pool or enable_router):
+        if not (enable_pool or enable_router):
             from turnstile_core.integrations.apim_model_availability import (
                 compose_availability_parent,
             )
@@ -612,7 +612,7 @@ def configure_budget_delegation(repository: Any, settings: Settings, target_id: 
             if not recovering and _CONVERGED_REFRESH.get(target_id) == converged:
                 return
             refreshed_program = upgrade_fixed_pool_program(
-                refresh_fixed_budget_execution_policy(parent, binding, canonical), binding,
+                refresh_fixed_budget_execution_policy(candidate, binding, canonical), binding,
             )
             candidate = refreshed_program.parent_policy
             if (fixed_policy_digest(candidate) == installed.parent_policy_sha256
@@ -633,7 +633,12 @@ def configure_budget_delegation(repository: Any, settings: Settings, target_id: 
         operations = management.route_program_operations(installed.program.api_revision)
         operation_policies = None
         operation_etags = None
-        if enable_pool or enable_router or refreshed_program is not None:
+        if enable_pool or enable_router or (
+            refreshed_program is not None
+            and {name: fixed_policy_digest(policy)
+                 for name, policy in refreshed_program.operation_policies}
+            != installed.operation_policies_sha256
+        ):
             pool_program = refreshed_program or upgrade_fixed_pool_program(
                 candidate, installed_route_binding(
                     installed, settings.ledger_table_endpoint, settings.ledger_table_name,

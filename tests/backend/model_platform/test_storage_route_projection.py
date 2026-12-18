@@ -3016,6 +3016,56 @@ def test_program_proof_renewal_is_conditional_with_immutable_receipt(
             assert not calls
 
 
+@pytest.mark.parametrize("oversized", ["parent", "operation"])
+def test_program_upgrade_registration_preserves_policy_headroom(oversized: str) -> None:
+    from turnstile_core.domain.storage_routes import FixedProgramInstallation, FixedProgramUpgrade
+    from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
+    from turnstile_core.integrations.apim_policy_components import encode_policy_xml, parse_policy
+    from turnstile_core.integrations.apim_storage_routes import MAX_POLICY_BYTES
+    from turnstile_core.services import storage_route_publisher as module
+
+    _snapshot, program, _proof = snapshot_fixture()
+    previous = FixedProgramInstallation(
+        program=program, target_identity_sha256="b" * 64,
+        storage_endpoint="https://unitstore.table.core.windows.net", storage_table="Routes",
+        gateway_endpoint="https://unit.azure-api.net/llm",
+        publisher_subscription_id="unit-publisher",
+        parent_policy_sha256="a" * 64, operation_policies_sha256={"models": "c" * 64},
+        operation_contracts={"models": ("GET", "/models")}, supported_profiles=("openai-v1",),
+    )
+    upgrade = FixedProgramUpgrade(
+        previous_publication_id=str(UUID(int=510)),
+        previous_installation_sha256=document_digest(previous),
+        installation=previous.model_copy(update={
+            "program": program.model_copy(update={"program_sha256": "e" * 64}),
+            "parent_policy_sha256": "f" * 64,
+            "model_additions_enabled": True,
+            "legacy_program_sha256": program.program_sha256,
+        }),
+    )
+    policy = (
+        '<policies><inbound><set-variable name="padding" value="'
+        + "x" * MAX_POLICY_BYTES + '"/></inbound></policies>'
+    )
+    size = len(encode_policy_xml(parse_policy(policy)).encode())
+    assert MAX_POLICY_BYTES < size < 512 * 1024
+    repository, configurations = Mock(), Mock()
+    repository.model_availability_proof_guard.side_effect = AssertionError(
+        "Oversized candidates must fail before repository or native state reads",
+    )
+    with pytest.raises(PolicyCompilationError, match="per-policy byte limit"):
+        module.register_verified_program_upgrade(
+            repository, configurations, upgrade, "a" * 64,
+            parent_policy=policy if oversized == "parent" else "<policies/>",
+            expected_parent_etag='"parent"',
+            operation_policies={"models": policy} if oversized == "operation" else None,
+            expected_operation_etags=(
+                {"models": '"operation"'} if oversized == "operation" else None
+            ),
+        )
+    assert not repository.method_calls and not configurations.method_calls
+
+
 @pytest.mark.parametrize("fault", [
     None, "policy", "nonce", "target", "redirect", "missing-operation", "program-digest",
     "oauth-missing-marker", "oauth-false-marker", "oauth-enabled",
