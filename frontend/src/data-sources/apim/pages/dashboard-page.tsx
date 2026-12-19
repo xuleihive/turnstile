@@ -1422,15 +1422,13 @@ const budgetAdmissionWarnings: Record<string, AdmissionWarning> = {
   },
 };
 
-function TraceAdmissionWarning({ warning, status }: { warning: AdmissionWarning; status?: number | null }) {
+function TraceAdmissionWarning({ warning }: { warning: AdmissionWarning }) {
   return <div className="trace-error" data-tone={warning.tone}>
     <CircleAlert size={15} />
     <div>
-      {status == null && <b>{warning.title}</b>}
+      <b>{warning.title}</b>
       <span>{warning.detail}</span>
-      {(warning.code || status != null) && <span data-no-localize>
-        {status != null && `HTTP ${status}`}{status != null && warning.code && " · "}{warning.code}
-      </span>}
+      {warning.code && <span data-no-localize>{warning.code}</span>}
     </div>
   </div>;
 }
@@ -1529,7 +1527,6 @@ function RequestTraceDetail({
     ? { title: "预算拦截", detail: budgetDenialDetails[budgetCode] ?? "预算校验未通过，请求在调用模型前被拦截。", tone: "blocked", code: budgetCode }
     : budgetAdmissionWarnings[budgetCode];
   const modelWarning = modelAdmissionWarnings[request.model_admission ?? ""];
-  const denial = traceDenialLabel(request.admission_denial_code);
   const blockedBeforeModel = admissionWarning?.tone === "blocked" || modelWarning?.tone === "blocked";
   // Gateway-log reconciliation measures input/output but cannot measure streamed cache usage.
   // Keep those known buckets visible without presenting the legacy numeric cache zero as fact.
@@ -1677,14 +1674,14 @@ function RequestTraceDetail({
   })();
   return <div className="trace-detail-content">
     <div className={`trace-detail-hero ${request.router_name ? "has-router" : ""}`}>
-      <span className={request.status_code == null ? "" : requestTraceFailed(request) ? "failed" : "success"}>{denial ?? request.status_code ?? "未知"}</span>
+      <span className={request.status_code == null ? "" : requestTraceFailed(request) ? "failed" : "success"}>{request.status_code ?? "未知"}</span>
       {request.router_name && <div className="trace-detail-router"><small>Router</small><b data-no-localize>{request.router_name} · v{request.router_version}</b></div>}
       <div><b data-no-localize>{request.selected_model_name ?? request.model_name}</b><small>{new Date(request.timestamp).toLocaleString(getIntlLocale())}</small></div>
       <strong>{formatLatency(request.latency_ms)}</strong>
     </div>
-    {errorMessage && !denial && !admissionWarning?.code && !modelWarning?.code && <div className="trace-error"><CircleAlert size={15} /><div><b>{request.ingest_source === "policy" ? "策略拒绝" : "请求失败"}</b><span>{errorMessage}</span></div></div>}
-    {admissionWarning && <TraceAdmissionWarning warning={admissionWarning} status={denial && admissionWarning.tone === "blocked" ? request.gateway_status_code : null} />}
-    {modelWarning && <TraceAdmissionWarning warning={modelWarning} status={denial && modelWarning.tone === "blocked" ? request.gateway_status_code : null} />}
+    {errorMessage && !admissionWarning?.code && !modelWarning?.code && <div className="trace-error"><CircleAlert size={15} /><div><b>{request.ingest_source === "policy" ? "策略拒绝" : "请求失败"}</b><span>{errorMessage}</span></div></div>}
+    {admissionWarning && <TraceAdmissionWarning warning={admissionWarning} />}
+    {modelWarning && <TraceAdmissionWarning warning={modelWarning} />}
     {request.platform_outcome && <TraceFacts title="调用结果" facts={[
       ["Turnstile", request.platform_outcome === "failed" ? "失败" : request.platform_outcome === "succeeded" ? "成功" : "未知"],
       ["Gateway", request.gateway_status_code == null ? request.ingest_source === "platform" ? "网关记录未匹配" : "未知" : String(request.gateway_status_code)],
@@ -1910,12 +1907,6 @@ function TraceFacts({ title, facts, mono = false, localizeValues = true }: { tit
   </section>
 }
 
-function traceDenialLabel(code: string | null | undefined) {
-  if (code?.startsWith("budget_") || code === "application_monthly_token_budget_exhausted") return "预算拦截";
-  if (code === "model_not_assigned" || code === "application_model_not_assigned") return "模型未授权";
-  if (code === "model_disabled") return "模型已停用";
-}
-
 export function TraceRow({
   item,
   active,
@@ -1929,20 +1920,16 @@ export function TraceRow({
   costAvailable: boolean;
   attempt: { index: number; total: number } | undefined;
 }) {
-  const denial = traceDenialLabel(item.admission_denial_code);
   const state = usageState(!(item.usage_available ?? item.total_tokens > 0), item.timestamp);
   const placeholder = state === "pending" ? "待对账" : "不可用";
   return (
     <button className={`trace-row ${active ? "active" : ""}`} onClick={onClick}>
       <span className={`trace-row-status ${item.status_code == null ? "" : requestTraceFailed(item) ? "failed" : "success"}`}>
-        {denial ?? item.status_code ?? "未知"}
+        {item.status_code ?? "未知"}
       </span>
       <div>
         <b data-no-localize>{item.router_name ? `${item.router_name} · v${item.router_version} · ${item.selected_model_name ?? item.model_name}` : item.model_name}</b>
-        <code title={`Correlation ID: ${item.correlation_id ?? "未知"}`}>
-          {denial && `HTTP ${item.gateway_status_code} · `}
-          {attempt && attempt.total > 1 ? `#${attempt.index}/${attempt.total} · ${item.request_id}` : item.request_id}
-        </code>
+        <code title={`Correlation ID: ${item.correlation_id ?? "未知"}`}>{attempt && attempt.total > 1 ? `#${attempt.index}/${attempt.total} · ${item.request_id}` : item.request_id}</code>
       </div>
       <small>{state === "measured" ? `${compact.format(item.total_tokens)} tokens` : placeholder}</small>
       <strong>

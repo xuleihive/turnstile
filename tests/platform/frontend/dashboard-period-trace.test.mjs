@@ -439,11 +439,12 @@ for (const [status, code, evidence, explanation] of [
     assert.ok(!text(alerts).includes("http_error"))
     const badge = nodes(view.list()).find(node => node.props?.className === "trace-row-status failed")
     const label = code === "model_disabled" ? "模型已停用" : code.includes("model_not_assigned") ? "模型未授权" : "预算拦截"
-    assert.equal(text(badge), label)
-    assert.ok(text(view.list()).includes(`HTTP ${status}`))
+    assert.equal(text(badge), String(status))
+    assert.doesNotMatch(text(view.list()), /预算拦截|模型未授权|模型已停用|HTTP /)
+    assert.equal(text(nodes(view.list()).find(node => node.type === "code")), row.request_id)
     const header = nodes(view.detail()).find(node => node.props?.className?.startsWith?.("trace-detail-hero"))
-    assert.ok(text(header).includes(label), text(header))
-    assert.ok(text(alerts).includes(`HTTP ${status}`))
+    assert.equal(text(nodes(header).find(node => node.props?.className === "failed")), String(status))
+    assert.ok(text(alerts).includes(label), text(alerts))
     assert.doesNotMatch(text(alerts), /请求失败/)
     for (const pane of [view.list(), view.detail()]) {
       assert.ok(text(pane).includes(String(status)))
