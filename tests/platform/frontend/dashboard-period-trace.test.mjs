@@ -424,7 +424,8 @@ for (const [status, code, evidence, explanation] of [
   test(`Trace explains ${evidence.ingest_source ?? "eventhub"} ${code} with its HTTP status and zero cost`, () => {
     const row = request("blocked", {
       status_code: status, gateway_status_code: status, prompt_tokens: 0, completion_tokens: 0,
-      total_tokens: 0, usage_available: true, cost_available: true, error_message: code,
+      total_tokens: 0, usage_available: true, cost_available: true, admission_denial_code: code,
+      error_message: evidence.ingest_source === "policy" ? "API policy denied: model_not_assigned" : code,
     })
     const detail = { ...row, ingest_source: "eventhub", estimated: true,
       budget_admission: evidence.ingest_error ? code : null, ...evidence,
@@ -436,6 +437,14 @@ for (const [status, code, evidence, explanation] of [
     assert.ok(text(alerts).includes(explanation), text(alerts))
     assert.ok(text(alerts).includes(code))
     assert.ok(!text(alerts).includes("http_error"))
+    const badge = nodes(view.list()).find(node => node.props?.className === "trace-row-status failed")
+    const label = code === "model_disabled" ? "模型已停用" : code.includes("model_not_assigned") ? "模型未授权" : "预算拦截"
+    assert.equal(text(badge), label)
+    assert.ok(text(view.list()).includes(`HTTP ${status}`))
+    const header = nodes(view.detail()).find(node => node.props?.className?.startsWith?.("trace-detail-hero"))
+    assert.ok(text(header).includes(label), text(header))
+    assert.ok(text(alerts).includes(`HTTP ${status}`))
+    assert.doesNotMatch(text(alerts), /请求失败/)
     for (const pane of [view.list(), view.detail()]) {
       assert.ok(text(pane).includes(String(status)))
       assert.match(text(pane), /0 tokens/)
@@ -452,6 +461,13 @@ test("An ordinary 400 with unknown usage retains its error and pending state", (
   assert.match(text(view.detail()), /Platform invocation http_error/)
   assert.match(text(view.detail()), /等待对账/)
   assert.match(text(view.list()), /待对账/)
+  assert.doesNotMatch(text(view.list()), /预算拦截|模型未授权|模型已停用/)
+})
+
+test("An error message alone does not classify a request as blocked", () => {
+  const view = harness({ rows: [request("other", { status_code: 403, error_message: "model_not_assigned" })] })
+  const badge = nodes(view.list()).find(node => node.props?.className === "trace-row-status failed")
+  assert.equal(text(badge), "403")
 })
 
 test("User selection follows search, status and empty-list changes", () => {

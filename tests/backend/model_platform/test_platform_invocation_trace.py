@@ -422,6 +422,7 @@ def test_trace_requires_admission_evidence_for_zero_usage(
     for row in (summary, detail):
         assert row["status_code"] == row["gateway_status_code"] == status
         assert row["error_message"] == code
+        assert row.get("admission_denial_code") == (code if marker else None)
         assert row["usage_available"] is row["cost_available"] is (marker is not None)
         assert row["total_tokens"] == row["estimated_cost"] == 0
     assert repository.usage_records[0].error_message == "original telemetry"

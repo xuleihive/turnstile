@@ -1170,6 +1170,7 @@ def project_trace_admission(row: dict[str, Any], *, summary: bool) -> dict[str, 
     elif status == 403 and budget == "denied":
         code = "budget_exceeded"
     if code:
+        row["admission_denial_code"] = code
         row["usage_available"] = row["cost_available"] = True
         if row["error_message"] == "Platform invocation http_error":
             row["error_message"] = code
