@@ -388,14 +388,18 @@ def test_trace_requires_admission_evidence_for_zero_usage(
         status_code=status, latency_ms=10, failure_kind="http_error",
         gateway_correlation_id="unit-correlation",
     ))
+    ingest_errors: dict[str | None, str] = {
+        "budget": "budget_pre_dispatch_denial",
+        "disabled": "model_availability_pre_dispatch_denial",
+    }
+    model_admissions: dict[str | None, str] = {"person": "denied", "disabled": "model_disabled"}
     usage = formal_usage(attempt).model_copy(update={
         "status": str(status), "status_code": status, "estimated": True,
         "input_tokens": 0, "output_tokens": 0, "et": 0, "estimated_cost": 0,
         "input_price_per_million": None, "output_price_per_million": None,
-        "ingest_error": {"budget": "budget_pre_dispatch_denial",
-                         "disabled": "model_availability_pre_dispatch_denial"}.get(marker),
+        "ingest_error": ingest_errors.get(marker),
         "budget_admission": code if marker == "budget" else None,
-        "model_admission": {"person": "denied", "disabled": "model_disabled"}.get(marker),
+        "model_admission": model_admissions.get(marker),
         "error_message": "original telemetry",
     })
     application = None
