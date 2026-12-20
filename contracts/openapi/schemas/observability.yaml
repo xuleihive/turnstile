@@ -31,6 +31,11 @@ schemas:
         - 'null'
         maximum: 599
         minimum: 100
+      admission_denial_code:
+        type:
+        - string
+        - 'null'
+        description: Confirmed reason the gateway blocked this request before model dispatch.
       upstream_request_id:
         type:
         - string
@@ -217,6 +222,11 @@ schemas:
           minimum: 100.0
         - type: 'null'
         title: Gateway Status Code
+      admission_denial_code:
+        anyOf:
+        - type: string
+        - type: 'null'
+        title: Admission Denial Code
       upstream_request_id:
         anyOf:
         - type: string

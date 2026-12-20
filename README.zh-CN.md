@@ -13,7 +13,7 @@
 <p align="center"><strong>通过一个自托管控制平面统一治理 AI 访问、支出与运营。</strong></p>
 
 <p align="center">
-   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.6"><img alt="Turnstile v1.5.6 版本" src="https://img.shields.io/badge/release-v1.5.6-2f6fdd.svg"></a>
+   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.7"><img alt="Turnstile v1.5.7 版本" src="https://img.shields.io/badge/release-v1.5.7-2f6fdd.svg"></a>
    <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-2f6fdd.svg"></a>
    <a href="#前置条件"><img alt="Python 3.11 或更高版本" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white"></a>
    <a href="#前置条件"><img alt="Node.js 20.19.x 或 22.12 及更高版本" src="https://img.shields.io/badge/Node.js-20.19.x%20%7C%2022.12%2B-339933?logo=node.js&amp;logoColor=white"></a>
@@ -32,7 +32,7 @@
 Turnstile 是一个用于治理 AI 模型访问的自托管控制平面。它整合了 Azure API Management 网关、Token 与成本遥测、预算、应用访问、模型接入、发布控制和运维 Web 控制台。
 
 > [!NOTE]
-> **Turnstile v1.5.6** 修复了 Codex 远程压缩、请求策略校验和美元预算预留中的三个问题。查看[官网更新日志](https://turn-stile.com/docs/changelog/v1.5.6)和 [GitHub Release](https://github.com/xuleihive/turnstile/releases/tag/v1.5.6)。
+> **Turnstile v1.5.7** 修复了请求追踪中预算和模型访问拦截原因不清、用量和费用持续显示待对账的问题。查看[官网更新日志](https://turn-stile.com/docs/changelog/v1.5.7)和 [GitHub Release](https://github.com/xuleihive/turnstile/releases/tag/v1.5.7)。
 
 > [!IMPORTANT]
 > 本仓库包含的基础设施模板只部署 Turnstile 平台，不会创建 Azure AI Foundry 项目、部署提供商模型，也不会预置客户连接和模型。平台运行后，运维人员需要连接自己的 Foundry 或其他兼容提供商资源。
@@ -44,11 +44,11 @@ Turnstile 是一个用于治理 AI 模型访问的自托管控制平面。它整
 </p>
 <p align="center"><sub>通过模型管理关系图查看提供商连接、模型与网关。</sub></p>
 
-## v1.5.6 问题修复
+## v1.5.7 问题修复
 
-- 处理 **Codex 远程压缩**请求时，如果没有为 `compaction_trigger` 配置最低输出量，网关按模型原有的预算规则处理请求。已配置的最低值仍然生效。调用方显式设置的上限低于最低值时，网关会拒绝请求。
-- **请求策略校验**会拒绝 `request_policy` 中拼写错误或未知的外层字段。升级前请检查自定义策略中的 `output_requirements` 字段名。
-- 使用 `request_total_ceiling_v1` 时，网关按整请求的 token 上界和适用的最高费率预留**美元预算**，并保留调用方的输出参数。
+- **请求追踪**在列表和详情顶部保留数字 HTTP 状态码。打开请求详情可查看预算拦截、模型未授权或模型停用的具体原因和原始网关错误码。
+- **预算拦截**区分本次预留超过余额（400）、预算已用尽（403）和额度暂时被其他请求占用（429）。本次预留超过余额时，可缩短输入或调低最大输出 Token 数。
+- **用量和费用**对已确认在调用模型前被拦截的请求显示为零。缺少用量证据的请求仍显示待对账或不可用。
 
 ## 核心能力
 
@@ -180,7 +180,7 @@ git diff --check
 
 Bicep 模板会创建 PostgreSQL、Event Hubs、Storage、Key Vault、Application Insights、Web App、Functions 和 APIM 集成等 Turnstile 平台资源，但不会创建 Azure AI Foundry 项目或提供商模型部署。
 
-对于 **Turnstile v1.5.6**，请先选择对应路径：
+对于 **Turnstile v1.5.7**，请先选择对应路径：
 
 - **升级已有安装：**核对[基础设施与协议升级要求](docs/deployment.md#prepare-for-v14)。保留原部署状态、数据库、账本、APIM、身份和历史；除应用包外，还需应用待执行迁移和必要的基础设施配置。
 - **完全从零安装：**按照官网[部署指南](https://turn-stile.com/docs/deployment)逐步操作（仓库参考：[全新部署指南](docs/deployment.md#deploy-v11-from-zero)）。使用独立前缀和新状态，默认新建 StandardV2 APIM；提供商模型与凭据需要另行准备。

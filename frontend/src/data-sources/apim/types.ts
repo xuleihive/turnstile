@@ -111,6 +111,7 @@ export type UsageRequestSummary = {
   usage_available?: boolean
   platform_outcome?: "dispatched" | "succeeded" | "failed" | null
   gateway_status_code?: number | null
+  admission_denial_code?: string | null
   upstream_request_id?: string | null
   timestamp: string
   organization_id: string

@@ -1363,16 +1363,25 @@ function RequestTrace({
   );
 }
 
-// Only the degraded outcomes are listed. `ok` means the ledger answered and `null` means the
-// request never reached admission at all (subscription callers, pre-rollout rows); neither is
-// worth an alert, and rendering one for them would train people to ignore the real ones.
-// Only the degraded outcomes are listed, on the same rule as the budget markers: 'ok',
-// 'policy_unconfigured' and null are the normal states and rendering a bar for them would
-// train people to ignore the ones that matter.
-const modelAdmissionWarnings: Record<string, { title: string; detail: string; tone: string }> = {
+type AdmissionWarning = { title: string; detail: string; tone: "blocked" | "warning"; code?: string };
+
+const modelAdmissionWarnings: Record<string, AdmissionWarning> = {
   denied: {
     title: "模型未授权",
-    detail: "该人员的模型访问策略不包含此模型，网关在调用模型前就拒绝了请求。未产生任何 Token 与费用。",
+    detail: "该人员无权使用此模型",
+    code: "model_not_assigned",
+    tone: "blocked",
+  },
+  application_model_not_assigned: {
+    title: "模型未授权",
+    detail: "该应用无权使用此模型。",
+    code: "application_model_not_assigned",
+    tone: "blocked",
+  },
+  model_disabled: {
+    title: "模型已停用",
+    detail: "该模型已停用，请选择其他模型。",
+    code: "model_disabled",
     tone: "blocked",
   },
   ledger_unavailable: {
@@ -1387,7 +1396,15 @@ const modelAdmissionWarnings: Record<string, { title: string; detail: string; to
   },
 };
 
-const budgetAdmissionWarnings: Record<string, { title: string; detail: string; tone: string }> = {
+const budgetDenialDetails: Record<string, string> = {
+  budget_request_bound_exceeds_balance: "剩余预算不足以覆盖本次请求的预留额度。请缩短输入或降低最大输出 Token 数。",
+  budget_exhausted: "预算已用尽。",
+  budget_temporarily_reserved: "其他请求正在占用预算，请稍后重试。",
+  budget_consumer_disabled: "该预算已停用。",
+  application_monthly_token_budget_exhausted: "应用本月剩余预算不足以执行本次请求。",
+};
+
+const budgetAdmissionWarnings: Record<string, AdmissionWarning> = {
   denied: {
     title: "预算拦截",
     detail: "该人员本月额度已用尽，网关在调用模型前就拒绝了请求。未产生任何 Token 与费用。",
@@ -1404,6 +1421,17 @@ const budgetAdmissionWarnings: Record<string, { title: string; detail: string; t
     tone: "warning",
   },
 };
+
+function TraceAdmissionWarning({ warning }: { warning: AdmissionWarning }) {
+  return <div className="trace-error" data-tone={warning.tone}>
+    <CircleAlert size={15} />
+    <div>
+      <b>{warning.title}</b>
+      <span>{warning.detail}</span>
+      {warning.code && <span data-no-localize>{warning.code}</span>}
+    </div>
+  </div>;
+}
 
 const routerDecisionLabels: Record<string, string> = {
   model_based_selection: "AI 判路由选中",
@@ -1491,10 +1519,13 @@ function RequestTraceDetail({
       { label: "缓存读取", value: cacheRead, className: "cached" },
       { label: "输出", value: request.completion_tokens, className: "completion" },
     ];
-  // The gateway admission check fails open so a ledger outage cannot stop employees working.
-  // That trade-off is only acceptable while it stays visible: a degraded request must not look
-  // identical to one that was actually checked against a budget.
-  const admissionWarning = budgetAdmissionWarnings[request.budget_admission ?? ""];
+  const budgetCode = request.budget_admission ?? "";
+  const budgetBlocked = (request.ingest_source === "eventhub"
+    && request.ingest_error === "budget_pre_dispatch_denial" && budgetCode.startsWith("budget_"))
+    || budgetCode === "application_monthly_token_budget_exhausted";
+  const admissionWarning: AdmissionWarning | undefined = budgetBlocked
+    ? { title: "预算拦截", detail: budgetDenialDetails[budgetCode] ?? "预算校验未通过，请求在调用模型前被拦截。", tone: "blocked", code: budgetCode }
+    : budgetAdmissionWarnings[budgetCode];
   const modelWarning = modelAdmissionWarnings[request.model_admission ?? ""];
   const blockedBeforeModel = admissionWarning?.tone === "blocked" || modelWarning?.tone === "blocked";
   // Gateway-log reconciliation measures input/output but cannot measure streamed cache usage.
@@ -1648,9 +1679,9 @@ function RequestTraceDetail({
       <div><b data-no-localize>{request.selected_model_name ?? request.model_name}</b><small>{new Date(request.timestamp).toLocaleString(getIntlLocale())}</small></div>
       <strong>{formatLatency(request.latency_ms)}</strong>
     </div>
-    {errorMessage && <div className="trace-error"><CircleAlert size={15} /><div><b>{request.ingest_source === "policy" ? "策略拒绝" : "请求失败"}</b><span>{errorMessage}</span></div></div>}
-    {admissionWarning && <div className="trace-error" data-tone={admissionWarning.tone}><CircleAlert size={15} /><div><b>{admissionWarning.title}</b><span>{admissionWarning.detail}</span></div></div>}
-    {modelWarning && <div className="trace-error" data-tone={modelWarning.tone}><CircleAlert size={15} /><div><b>{modelWarning.title}</b><span>{modelWarning.detail}</span></div></div>}
+    {errorMessage && !admissionWarning?.code && !modelWarning?.code && <div className="trace-error"><CircleAlert size={15} /><div><b>{request.ingest_source === "policy" ? "策略拒绝" : "请求失败"}</b><span>{errorMessage}</span></div></div>}
+    {admissionWarning && <TraceAdmissionWarning warning={admissionWarning} />}
+    {modelWarning && <TraceAdmissionWarning warning={modelWarning} />}
     {request.platform_outcome && <TraceFacts title="调用结果" facts={[
       ["Turnstile", request.platform_outcome === "failed" ? "失败" : request.platform_outcome === "succeeded" ? "成功" : "未知"],
       ["Gateway", request.gateway_status_code == null ? request.ingest_source === "platform" ? "网关记录未匹配" : "未知" : String(request.gateway_status_code)],
@@ -1811,7 +1842,7 @@ function RequestTraceDetail({
         <div className="trace-token-cost">
           <dt>估算费用</dt>
           <dd>{!inputOutputMeasured ? usagePlaceholder : costAvailable || blockedBeforeModel ? `${cacheUsageUnmeasured ? "≥ " : ""}${requestCost.format(request.estimated_cost)}` : "未计价"}</dd>
-          {inputOutputMeasured && costAvailable && <dd className="trace-cost-calculation"><RequestCostCalculation request={request} /></dd>}
+          {inputOutputMeasured && costAvailable && !blockedBeforeModel && <dd className="trace-cost-calculation"><RequestCostCalculation request={request} /></dd>}
         </div>
       </dl>
       {cacheUsageUnmeasured && <p className="trace-token-note"><CircleAlert size={13} />流式缓存用量未实测；当前 Token 总量与费用均为下限。</p>}
@@ -1889,8 +1920,6 @@ export function TraceRow({
   costAvailable: boolean;
   attempt: { index: number; total: number } | undefined;
 }) {
-  // The list contract carries no `estimated` flag, but a successful call never truly consumes zero
-  // tokens: those zeros identify a row that is still waiting for reconciliation.
   const state = usageState(!(item.usage_available ?? item.total_tokens > 0), item.timestamp);
   const placeholder = state === "pending" ? "待对账" : "不可用";
   return (

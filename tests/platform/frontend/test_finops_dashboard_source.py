@@ -237,9 +237,10 @@ def test_distribution_rankings_keep_same_named_models_apart() -> None:
 def test_mobile_trace_header_keeps_every_text_block_in_the_content_column() -> None:
     styles = read_frontend_styles()
     mobile = styles.split(
-        ".trace-detail-hero, .trace-detail-hero.has-router { grid-template-columns: 38px", 1,
+        ".trace-detail-hero, .trace-detail-hero.has-router { grid-template-columns: "
+        "minmax(38px,max-content) minmax(0, 1fr)", 1,
     )[1]
-    # The model/time block has no class; it must not fall into the 38px status column.
+    # The model/time block must stay in the content column even for a localized denial badge.
     assert ".trace-detail-hero > div, .trace-detail-hero > strong { grid-column: 2;" in mobile
 
 

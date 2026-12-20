@@ -132,6 +132,7 @@ class UsageRequestSummary(StrictModel):
     usage_available: bool = True
     platform_outcome: Literal["dispatched", "succeeded", "failed"] | None = None
     gateway_status_code: int | None = Field(default=None, ge=100, le=599)
+    admission_denial_code: str | None = None
     upstream_request_id: str | None = None
     timestamp: datetime
     organization_id: str

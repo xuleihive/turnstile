@@ -48,6 +48,7 @@ from .repository_support import (
     cache_scope_for_filters,
     conversation_for_creator,
     enrich_router_attempts,
+    project_trace_admission,
     report_for_viewer,
 )
 from .repository_support import (
@@ -1305,6 +1306,14 @@ class PostgreSqlOpsDbProxy(
             row["breakdown"] = grouped.get((str(row["id"]), parent_name), [])
         return rows
 
+    _REQUEST_TRACE_ADMISSION_SQL = """
+        usage.ingest_source, usage.ingest_error, usage.budget_admission, usage.model_admission,
+        CASE WHEN usage.gateway_status_code = 403 THEN (
+            SELECT attribution.application_admission
+            FROM token_usage_application_attribution attribution
+            WHERE attribution.usage_id = usage.id
+        ) END AS application_admission"""
+
     _REQUEST_TRACE_ROW_FILTER_SQL = """
         AND usage.usage_domain = 'apim'
         AND NOT EXISTS (
@@ -1405,7 +1414,8 @@ class PostgreSqlOpsDbProxy(
                               AND usage.output_price_per_million IS NOT NULL)))
                          OR (COALESCE(routed.usage_available, FALSE)
                              AND COALESCE(routed.cost_available, FALSE))) AS cost_available,
-                        usage.error_message, decision.router_id,
+                        usage.error_message, {self._REQUEST_TRACE_ADMISSION_SQL},
+                        decision.router_id,
                         decision.router_name, decision.router_version,
                         decision.selected_model_id,
                         decision.selected_model_name
@@ -1467,12 +1477,12 @@ class PostgreSqlOpsDbProxy(
                     ORDER BY usage.ts DESC, usage.trace_id DESC LIMIT %s""",
                 [from_, to, *filter_parameters, limit],
             ).fetchall()
-        return cast(Sequence[dict[str, Any]], rows)
+        return [project_trace_admission(dict(row), summary=True) for row in rows]
 
     def get_usage_request(self, request_id: str) -> dict[str, Any] | None:
         with self._connection() as connection:
             row = connection.execute(
-                """SELECT
+                f"""SELECT
                         usage.request_id, usage.correlation_id,
                         usage.trace_id, usage.usage_available, usage.platform_outcome,
                         NULLIF(usage.gateway_status_code, 0) AS gateway_status_code,
@@ -1517,9 +1527,8 @@ class PostgreSqlOpsDbProxy(
                         usage.output_price_per_million,
                         usage.price_context_tier,
                         usage.price_context_snapshot,
-                        usage.ingest_source, usage.ingest_error,
-                        usage.reconciled_at, usage.budget_admission,
-                        usage.model_admission, decision.router_id,
+                        {self._REQUEST_TRACE_ADMISSION_SQL},
+                        usage.reconciled_at, decision.router_id,
                         decision.router_name, decision.router_version,
                         decision.selected_model_id,
                         decision.selected_model_name,
@@ -1565,7 +1574,7 @@ class PostgreSqlOpsDbProxy(
             attempts = enrich_router_attempts(attempts, usage_by_request)
             apply_router_totals(result, attempts)
             result["router_attempts"] = attempts
-        return result
+        return project_trace_admission(result, summary=False)
 
     def observed_users(self) -> Sequence[dict[str, Any]]:
         """People who actually called the gateway, newest attribution wins.

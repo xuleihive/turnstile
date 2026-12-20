@@ -18,8 +18,9 @@ from tests.backend.model_platform.test_apim_target_client_factory import registe
 from tests.backend.model_platform.test_gateway_targets import TARGET, deployment, target
 from tests.backend.model_platform.test_model_runtime import _foundry_route, request
 from turnstile_core.config import Settings
+from turnstile_core.domain.application_access import UsageApplicationAttribution
 from turnstile_core.domain.gateway_targets import ApimTargetRouteBinding, GatewayDeploymentScope
-from turnstile_core.domain.models import TokenUsageRecord, UsageRequestDetail
+from turnstile_core.domain.models import TokenUsageRecord, UsageRequestDetail, UsageRequestSummary
 from turnstile_core.domain.runtime_models import (
     ChatMessage,
     InvocationMetadata,
@@ -363,6 +364,73 @@ def test_trace_distinguishes_measured_zero_from_unknown_usage(estimated: bool) -
     detail = UsageRequestDetail.model_validate(repository.get_usage_request(record.correlation_id))
     assert detail.usage_available is not estimated
     assert detail.cost_available is not estimated
+
+
+@pytest.mark.parametrize("status,marker,code", [
+    (400, "budget", "budget_request_bound_exceeds_balance"),
+    (403, "budget", "budget_exhausted"),
+    (429, "budget", "budget_temporarily_reserved"),
+    (403, "person", "model_not_assigned"),
+    (403, "application", "application_model_not_assigned"),
+    (403, "application", "application_monthly_token_budget_exhausted"),
+    (403, "disabled", "model_disabled"),
+    (400, None, "Platform invocation http_error"),
+    (403, None, "Platform invocation http_error"),
+])
+def test_trace_requires_admission_evidence_for_zero_usage(
+    status: int, marker: str | None, code: str,
+) -> None:
+    repository = InMemoryRepository()
+    attempt = invocation_attempt()
+    repository.begin_platform_invocation(attempt)
+    repository.finish_platform_invocation(PlatformInvocationCompletion(
+        request_id=attempt.request_id, completed_at=datetime.now(UTC), outcome="failed",
+        status_code=status, latency_ms=10, failure_kind="http_error",
+        gateway_correlation_id="unit-correlation",
+    ))
+    ingest_errors: dict[str | None, str] = {
+        "budget": "budget_pre_dispatch_denial",
+        "disabled": "model_availability_pre_dispatch_denial",
+    }
+    model_admissions: dict[str | None, str] = {"person": "denied", "disabled": "model_disabled"}
+    usage = formal_usage(attempt).model_copy(update={
+        "status": str(status), "status_code": status, "estimated": True,
+        "input_tokens": 0, "output_tokens": 0, "et": 0, "estimated_cost": 0,
+        "input_price_per_million": None, "output_price_per_million": None,
+        "ingest_error": ingest_errors.get(marker),
+        "budget_admission": code if marker == "budget" else None,
+        "model_admission": model_admissions.get(marker),
+        "error_message": "original telemetry",
+    })
+    application = None
+    if marker == "application":
+        application = UsageApplicationAttribution(
+            application_id=UUID(int=5), application_subscription_id=UUID(int=6),
+            application_name_snapshot="Unit app", apim_subscription_id="unit",
+            actor_type="service", actor_id="service:unit", application_admission=code,
+        )
+    repository.write_token_usage(usage, application)
+    [summary] = repository.list_usage_requests(
+        attempt.started_at - timedelta(seconds=1), datetime.now(UTC), UsageFilters(), 10,
+    )
+    detail = repository.get_usage_request(summary["trace_id"])
+    assert detail is not None
+    UsageRequestSummary.model_validate(summary)
+    UsageRequestDetail.model_validate(detail)
+    assert "application_admission" not in summary and "application_admission" not in detail
+    if marker == "application":
+        field = (
+            "model_admission" if code == "application_model_not_assigned" else "budget_admission"
+        )
+        assert detail[field] == code
+    for row in (summary, detail):
+        assert row["status_code"] == row["gateway_status_code"] == status
+        assert row["error_message"] == code
+        assert row.get("admission_denial_code") == (code if marker else None)
+        assert row["usage_available"] is row["cost_available"] is (marker is not None)
+        assert row["total_tokens"] == row["estimated_cost"] == 0
+    assert repository.usage_records[0].error_message == "original telemetry"
+    assert repository.usage_records[0].estimated
 
 
 def test_postgresql_trace_queries_preserve_unique_trace_identity_and_filters() -> None:
