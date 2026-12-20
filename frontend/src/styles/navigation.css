@@ -64,6 +64,7 @@
 }
 .sidebar-menu-button > svg { width: 16px; height: 16px; flex: 0 0 16px; }
 .sidebar-menu-button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-locale="en"] .sidebar-search-menu .sidebar-menu-button,
 [data-locale="en"] .sidebar-content .sidebar-menu-button { font-size: 13px; }
 .sidebar-menu-button:hover { background: color-mix(in oklch, var(--sidebar-accent) 70%, transparent); color: var(--sidebar-accent-foreground); }
 .sidebar-menu-button.active { background: var(--sidebar-accent); color: var(--sidebar-accent-foreground); font-weight: 500; }
@@ -140,7 +141,7 @@
 .sidebar-header .workspace-switcher {
 	height: 32px;
 	min-height: 32px;
-	flex: 0 0 32px;
+	flex: 1 1 auto;
 	gap: 8px;
 	padding: 8px;
 	border: 0;
@@ -233,6 +234,44 @@
 /* The account fills the row and pushes help to the right; `min-width: 0` on the text is
    what lets a long address ellipsis instead of widening the sidebar. */
 .sidebar-footer-actions { display: flex; align-items: center; gap: 4px; }
+.sidebar-tooltip-positioner { z-index: 90; }
+.sidebar-tooltip-popup { max-width: calc(100vw - 24px); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; background: var(--popover); color: var(--popover-foreground); box-shadow: 0 4px 16px oklch(0 0 0 / 14%); font-size: 14px; line-height: 20px; white-space: nowrap; }
+.sidebar-header .sidebar-header-toggle[data-slot="button"][data-variant="ghost"] { width: 32px; height: 32px; flex: 0 0 32px; padding: 0; color: var(--muted-foreground); }
+@media (max-width: 767px) {
+	.sidebar-header .workspace-menu-item { padding-right: 36px; }
+}
+@media (min-width: 768px) {
+	.app-shell .finops-sidebar-trigger[data-slot="button"],
+	.app-shell .model-mobile-sidebar-toggle[data-slot="button"] { display: none !important; }
+	.sidebar-peer[data-state="collapsed"] > aside { padding: 4px; }
+	.sidebar-peer[data-state="collapsed"] .sidebar-header { padding: 12px 0; }
+	.sidebar-peer[data-state="collapsed"] .workspace-menu-item { flex-direction: column; gap: 4px; }
+	.sidebar-peer[data-state="collapsed"] .workspace-switcher { display: none; }
+	.sidebar-peer[data-state="collapsed"] .workspace-source-switcher {
+		width: 40px;
+		min-width: 40px;
+		height: 40px;
+		min-height: 40px;
+		flex-basis: 40px;
+		margin-left: 0;
+		padding: 10px;
+	}
+	.sidebar-peer[data-state="collapsed"] .sidebar-header-toggle[data-slot="button"] { width: 40px; height: 40px; min-height: 40px; flex-basis: 40px; }
+	.sidebar-peer[data-state="collapsed"] .workspace-source-logo > svg,
+	.sidebar-peer[data-state="collapsed"] .sidebar-header-toggle > svg { width: 17px; height: 17px; }
+	.sidebar-peer[data-state="collapsed"] .workspace-switcher-chevron { display: none; }
+	.sidebar-peer[data-state="collapsed"] .sidebar-menu-button { width: 40px; height: 40px; min-height: 40px; margin-inline: auto; padding: 11.5px; gap: 0; justify-content: center; border-radius: 8px; }
+	.sidebar-peer[data-state="collapsed"] .sidebar-menu-button > svg { width: 17px; height: 17px; flex-basis: 17px; }
+	.sidebar-peer[data-state="collapsed"] .sidebar-menu-button > span,
+	.sidebar-peer[data-state="collapsed"] .sidebar-menu-button > kbd,
+	.sidebar-peer[data-state="collapsed"] .sidebar-menu-button > em,
+	.sidebar-peer[data-state="collapsed"] .sidebar-account-text { display: none; }
+	.sidebar-peer[data-state="collapsed"] .sidebar-account { width: 40px; flex: 0 0 40px; margin-inline: auto; padding: 0; justify-content: center; }
+	.sidebar-peer[data-state="collapsed"] .sidebar-avatar { width: 32px; height: 32px; font-size: 14px; }
+	.sidebar-peer[data-state="collapsed"] .sidebar-content { overflow-x: hidden; }
+	.sidebar-peer[data-state="collapsed"] .sidebar-group > .nav-label { visibility: hidden; overflow: hidden; }
+	.sidebar-peer[data-state="collapsed"] .sidebar-resize-rail { display: none; }
+}
 .sidebar-account {
 	flex: 1 1 auto;
 	min-width: 0;
@@ -268,8 +307,6 @@ img.sidebar-avatar { object-fit: cover; background: var(--accent); }
 .sidebar-account-text { min-width: 0; display: grid; }
 .sidebar-account-text b { font-size: 12px; line-height: 16px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar-account-text small { font-size: 11px; line-height: 14px; color: var(--muted-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Collapsed to the rail there is no room for text; the avatar alone still says who. */
-.sidebar-peer[data-state="collapsed"] .sidebar-account-text { display: none; }
 .sidebar-help-menu { min-width: 160px; }
 .nav-group.sidebar-group {
 	position: relative;
@@ -338,7 +375,7 @@ img.sidebar-avatar { object-fit: cover; background: var(--accent); }
 }
 .pinned-group:hover .pinned-group-count,
 .pinned-group-trigger:focus-visible .pinned-group-count { opacity: 1; }
-.sidebar-nav-menu { gap: 4px; }
+.sidebar-search-menu, .sidebar-nav-menu { gap: 4px; }
 .sidebar-nav-menu .sidebar-menu-button em {
 	margin-left: auto;
 	color: var(--muted-foreground);

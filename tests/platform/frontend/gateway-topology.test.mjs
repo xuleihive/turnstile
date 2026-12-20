@@ -44,7 +44,7 @@ const queryCode = await compile("../../../frontend/src/data-sources/apim/queries
 const onboardingCode = await compile("../../../frontend/src/components/model-management/apim-onboarding-dialog.tsx")
 const creationCode = await compile("../../../frontend/src/components/model-management/self-hosted-gateway-dialog.tsx")
 const workspaceCode = await compile("../../../frontend/src/components/model-management/apim-gateway-workspace.tsx", ["ApimTable", "GatewayTable", "GatewayChildRow", "InfrastructureActions", "ApimEditor", "GatewayEditor", "GatewayAssociationEditor", "InfrastructureNameEditor", "RemovalDialog", "InfrastructureTableLoading"])
-const pageCode = await compile("../../../frontend/src/pages/model-management-page.tsx", ["ModelWorkspace", "modelManagementTabFromUrl", "ConnectionGatewayCell", "ModelTargetGatewayCell", "ConnectionRow", "RuntimeHealth"])
+const pageCode = await compile("../../../frontend/src/pages/model-management-page.tsx", ["ModelWorkspace", "ModelRow", "RuntimeDetailView", "modelManagementTabFromUrl", "ConnectionGatewayCell", "ModelTargetGatewayCell", "ConnectionRow", "ConnectionGatewayChildRow", "GatewayCompatibilityRow", "RuntimeHealth"])
 const releaseCode = await compile("../../../frontend/src/pages/gateway-releases-page.tsx", ["PublicationFailureNotice", "ChangeColumn"])
 const publicationCode = await compile("../../../frontend/src/components/model-management/model-publication-dialog.tsx")
 const publicationExports = {}
@@ -321,6 +321,133 @@ test("connection row opens diagnostics without an independent default-connection
   assert.equal(checks, 1)
 })
 
+test("catalogue managers retain the full model view while only Owner gets model write controls", () => {
+  const runtime = { id: "connection", name: "Connection", provider_id: "provider", gateway_profile_id: "first",
+    brand_key: "microsoft_foundry", runtime_kind: "foundry", enabled: true, config: { auth_strategy: "named_value_api_key" } }
+  const registry = { gateways: [{ id: "first", name: "Gateway", implementation: "apim", enabled: true }],
+    providers: [{ id: "provider", name: "Foundry", enabled: true }],
+    runtimes: [runtime], models: ["alpha", "beta"].map(id => ({ id, model_key: `gpt-${id}`, display_name: id,
+      provider_id: "provider", runtime_id: runtime.id, capabilities: ["chat"], enabled: true, publication_id: `publication-${id}` })) }
+  for (const role of ["owner", "member"]) {
+    const workspace = componentHarness("ModelWorkspace", { readOnly: false, registry, publications: [],
+      topology: null, topologyAvailable: true, tab: "models", onOpenAvailability() {} }, { code: pageCode, role })
+    const rows = workspace.all().filter(node => node.type?.name === "ModelRow")
+    assert.equal(rows.length, 2)
+    assert.deepEqual(workspace.all().filter(node => node.props?.["data-tab"]).map(node => node.props["data-tab"]),
+      ["models", "connections", "gateways", "apim"])
+    assert.equal(workspace.all().some(node => node.props?.["aria-label"] === "操作"), role === "owner")
+    const row = componentHarness("ModelRow", { ...rows[0].props, onEdit() {}, onDelete() {}, onRotateCredential() {} },
+      { code: pageCode, role })
+    assert.equal(Boolean(row.find(node => node.props?.className === "model-edit-action")), role === "owner")
+    assert.equal(Boolean(row.find(node => node.props?.className === "model-delete-action")), role === "owner")
+    assert.equal(Boolean(row.find(node => node.props?.className === "model-credential-action")), role === "owner")
+    assert.equal(typeof row.find(node => node.type === "ModelAvailabilityStatus").props.onOpen, "function")
+  }
+})
+
+test("connection and compatibility gateway write controls follow Owner authority", () => {
+  const runtime = { id: "runtime", name: "Connection", runtime_kind: "foundry", enabled: true,
+    is_default: false, config: {}, health_message: null }
+  for (const role of ["owner", "member"]) {
+    const connection = componentHarness("ConnectionRow", { runtime, models: [{ enabled: true }], profiles: [],
+      topology: null, busy: false, checking: false, onEdit() {}, onToggle() {}, onDelete() {}, onCheck() {} },
+      { code: pageCode, role })
+    assert.equal(Boolean(connection.find(node => node.props?.className === "model-row-actions")), role === "owner")
+    const child = componentHarness("ConnectionGatewayChildRow", {
+      runtime, gateway: { id: "gateway", nativeId: "managed", name: "Managed", kind: "managed" },
+      checking: false, checkingGatewayDeploymentId: null, disabled: false, modelCount: 1, onCheck() {},
+    }, { code: pageCode, role })
+    assert.equal(Boolean(child.find(node => node.props?.className === "connection-gateway-diagnostic")), role === "owner")
+    const gateway = componentHarness("GatewayCompatibilityRow", {
+      gateway: { id: "first", name: "Gateway", implementation: "apim", enabled: true, base_url: "https://gateway.example.test" },
+      runtimeCount: 0, busy: false, onEdit() {}, onToggle() {}, onDefault() {}, onDelete() {},
+    }, { code: pageCode, role })
+    assert.equal(Boolean(gateway.find(node => node.props?.className === "model-edit-action")), role === "owner")
+    assert.equal(Boolean(gateway.find(node => node.props?.className === "model-delete-action")), role === "owner")
+  }
+})
+
+test("read-only connection grids retain the provider disclosure track when resized", () => {
+  const runtime = { id: "connection", name: "Connection", provider_id: "provider",
+    runtime_kind: "foundry", enabled: true, config: {} }
+  const registry = { providers: [{ id: "provider", name: "Foundry", provider_kind: "foundry", enabled: true }],
+    runtimes: [runtime], gateways: [], models: [] }
+  const view = componentHarness("ModelWorkspace", { readOnly: false, registry, publications: [],
+    topology: null, topologyAvailable: false, tab: "connections" }, { code: pageCode, role: "member" })
+  const table = view.find(node => node.type === "ResizableGridTable")
+  const provider = view.find(node => node.props?.className === "connection-provider-heading")
+  const headers = view.all().filter(node => node.props?.role === "columnheader")
+  assert.equal(table.props.minWidths.length, provider.props.children.length)
+  assert.equal(headers.length, provider.props.children.length)
+  assert.equal(view.find(node => node.type?.name === "ConnectionRow").props.canManage, false)
+})
+
+test("read-only compatibility gateway grids omit the unused action track at both breakpoints", () => {
+  const rules = new Map()
+  frontendRequire("postcss").parse(readFileSync(new URL("../../../frontend/src/styles/model-platform.css", import.meta.url), "utf8"))
+    .walkRules(rule => {
+      const media = rule.parent.type === "atrule" ? `${rule.parent.params}|` : ""
+      for (const selector of rule.selectors) rules.set(media + selector,
+        Object.fromEntries(rule.nodes.filter(node => node.type === "decl").map(node => [node.prop, node.value])))
+    })
+  const selector = ".model-table.gateways[data-read-only]"
+  for (const child of [".model-table-head", ".gateway-api-row"]) {
+    assert.equal(rules.get(`${selector} ${child}`)?.["grid-template-columns"],
+      "var(--resizable-table-columns, var(--model-table-name-column, minmax(280px, 1.2fr)) minmax(170px, .8fr) minmax(220px, 1fr) var(--model-table-status-width, 100px))")
+    assert.equal(rules.get(`(max-width: 760px)|${selector} ${child}`)?.["grid-template-columns"], "minmax(0, 1fr) 100px")
+  }
+  assert.equal(rules.get(selector)?.["--model-table-min-width"]?.includes("--model-table-actions-width"), false)
+  const registry = { providers: [], runtimes: [], models: [], gateways: [
+    { id: "gateway", name: "Gateway", implementation: "apim", enabled: true },
+  ] }
+  for (const role of ["owner", "member"]) {
+    const view = componentHarness("ModelWorkspace", { readOnly: false, registry, publications: [],
+      topology: null, topologyAvailable: false, tab: "gateways" }, { code: pageCode, role })
+    const table = view.find(node => node.type === "ResizableGridTable")
+    assert.equal(table.props["data-read-only"], role === "owner" ? undefined : true)
+    assert.equal(table.props.minWidths.length, role === "owner" ? 5 : 4)
+    assert.equal(view.all().filter(node => node.props?.role === "columnheader").length, table.props.minWidths.length)
+  }
+})
+
+test("read-only model grids retain only visible column tracks through the full mobile breakpoint", () => {
+  const styles = frontendRequire("postcss").parse(readFileSync(new URL("../../../frontend/src/styles/model-platform.css", import.meta.url), "utf8"))
+  for (const [breakpoint, visibleColumns] of [[760, [1, 3, 5]], [639, [1, 5]]]) {
+    for (const suffix of [".model-table-head", ".model-list-row"]) {
+      let rule
+      styles.walkRules(candidate => {
+        if (candidate.selector.includes(`.model-table.models[data-read-only] ${suffix}`)
+          && candidate.parent.type === "atrule"
+          && candidate.parent.params.replace(/\s+/g, "") === `(max-width:${breakpoint}px)`) rule = candidate
+      })
+      assert.ok(rule)
+      const grid = rule.nodes.find(node => node.prop === "grid-template-columns").value
+      for (let column = 1; column <= 6; column++)
+        assert.equal(grid.includes(`--resizable-column-${column}`), visibleColumns.includes(column))
+    }
+  }
+  const registry = { providers: [], runtimes: [], models: [], gateways: [] }
+  for (const role of ["owner", "member"]) {
+    const view = componentHarness("ModelWorkspace", { readOnly: false, registry, publications: [],
+      topology: null, topologyAvailable: false, tab: "models" }, { code: pageCode, role })
+    assert.equal(view.find(node => node.type === "ResizableGridTable").props["data-read-only"],
+      role === "owner" ? undefined : true)
+  }
+})
+
+test("runtime detail retains diagnostic and price information without non-Owner write actions", () => {
+  const runtime = { id: "runtime", name: "Connection", runtime_kind: "foundry", enabled: true,
+    config: {}, health_status: "unknown", health_message: null }
+  const registry = { models: [{ id: "model", model_key: "unpriced", runtime_id: runtime.id, enabled: true }] }
+  for (const role of ["owner", "member"]) {
+    const view = componentHarness("RuntimeDetailView", { runtime, registry, busy: false, checking: false,
+      onEdit() {}, onEditModel() {}, onCheck() {}, onToggle() {}, onToggleSidebar() {} }, { code: pageCode, role })
+    assert.ok(view.find(node => node.props?.className === "runtime-price-warning"))
+    assert.equal(Boolean(view.find(node => node.props?.children === "设置自定义价格")), role === "owner")
+    assert.equal(Boolean(view.find(node => node.props?.className === "diagnostic-action")), role === "owner")
+  }
+})
+
 test("budget verification dialog binds validated candidates and prevents duplicate dispatch", async () => {
   const requests = []
   const registry = { gateways: [{ id: "target", name: "Unit APIM", enabled: true, implementation: "apim" }], runtimes: [{ id: "runtime", enabled: true, gateway_profile_id: "target" }], models: [{ id: "model", display_name: "Unit model", enabled: true, capabilities: ["chat"], runtime_id: "runtime" }] }
@@ -437,7 +564,7 @@ test("invocation options require model membership and never replace a missing ex
 })
 
 test("invocation waits for person permissions in every mode and surfaces permission failures", async () => {
-  const entities = { organizations: [{ id: "org" }], departments: [{ id: "dept" }],
+  const entities = { organizations: [{ id: "org" }], departments: [{ id: "dept", parent_id: "org" }],
     projects: [{ id: "project", parent_id: "dept" }], agents: [{ id: "agent", parent_id: "project" }],
     users: [{ id: "owner@example.test" }] }
   const models = ["chat", "image_generation", "decision"].flatMap(capability =>
@@ -489,7 +616,7 @@ test("invocation waits for person permissions in every mode and surfaces permiss
 })
 
 test("invocation costs match Trace rounding and retain unpriced results", async () => {
-  const entities = { organizations: [{ id: "org" }], departments: [{ id: "dept" }],
+  const entities = { organizations: [{ id: "org" }], departments: [{ id: "dept", parent_id: "org" }],
     projects: [{ id: "project", parent_id: "dept" }], agents: [{ id: "agent", parent_id: "project" }],
     users: [{ id: "owner@example.test" }] }
   for (const [amount, expected] of [[0.0000874, "$0.000087"], [0.0000875, "$0.000088"], [0.0000876, "$0.000088"], [0, "$0.00"], [null, "未计价"]]) {
@@ -616,6 +743,8 @@ test("Gateway creation uses an idempotency header and bootstrap is never cacheab
 })
 
 function componentHarness(exportName, props, { operation = null, queryData = {}, queryStates = {}, mutationPending = false, code = workspaceCode, api = {}, role = "owner", locale = "en-US", globals = {}, client = null } = {}) {
+  if (["ModelWorkspace", "ModelRow", "ConnectionRow", "ConnectionGatewayChildRow", "GatewayCompatibilityRow", "RuntimeDetailView"].includes(exportName))
+    props = { canManage: role === "owner", ...props }
   if (exportName === "ModelWorkspace") props = { checkingRuntimeIds: new Set(), availabilityByModel: new Map(), ...props }
   const slots = []
   let cursor = 0
@@ -712,6 +841,7 @@ function componentHarness(exportName, props, { operation = null, queryData = {},
     "../../lib/runtime-health": runtimeHealth,
     "../lib/runtime-health": runtimeHealth,
     "../lib/time": { formatTimeAgo },
+    "../lib/pricing": { hasModelPrices: () => false },
     "../locales/index": { useLocale: () => ({ locale }), getIntlLocale: () => locale },
     "../locales": { getIntlLocale: () => locale },
     "./dashboard-shared": {
@@ -725,10 +855,16 @@ function componentHarness(exportName, props, { operation = null, queryData = {},
     "../hooks/use-mobile": { useIsMobile: () => false },
     "../../providers/auth-provider": { useAuth: () => ({ user: { role } }) },
     "../providers/auth-provider": { useAuth: () => ({ user: { role } }) },
-    "../data-sources/apim/api": { dataSource: api, ApiError },
+    "../data-sources/apim/api": { dataSource: api, ApiError, usageWindow: () => ({
+      from: "2026-01-01T00:00:00Z", to: "2026-02-01T00:00:00Z",
+    }) },
     "../../api/client": { ApiError },
     "../data-sources/apim/queries": { ...queryHarness(), finopsQueries: {
       entities: () => ({ queryKey: ["entities"] }),
+      executiveOverview: () => ({ queryKey: ["overview"] }),
+      usageActivity: () => ({ queryKey: ["activity"] }),
+      distribution: () => ({ queryKey: ["distribution"] }),
+      requests: () => ({ queryKey: ["requests"] }),
       registry: () => ({ queryKey: ["registry"] }),
       gatewayApplications: () => ({ queryKey: ["applications"] }),
       gatewayReleases: () => ({ queryKey: ["releases"] }),
@@ -739,13 +875,22 @@ function componentHarness(exportName, props, { operation = null, queryData = {},
     "../../locales": { useLocale: () => ({ locale }), translateForLocale: async value => value },
     "../../providers/timezone-provider": { useTimezone: () => ({ timezone: "UTC" }) },
     "../providers/timezone-provider": { useTimezone: () => ({ timezone: "UTC" }) },
-    "../components/brand-logos": new Proxy({ providerBrandFromIdentity: () => "generic", gatewayBrandFromIdentity: () => "generic" }, { get: (target, name) => target[name] ?? name }),
+    "../components/brand-logos": new Proxy({ providerBrandFromIdentity: () => "generic", providerBrandFromMetadata: () => "generic", gatewayBrandFromIdentity: () => "generic" }, { get: (target, name) => target[name] ?? name }),
     "../components/model-management/apim-gateway-workspace": { MODEL_MANAGEMENT_TABS: ["models", "connections", "gateways", "apim"] },
     "../components/model-management/model-publication-dialog": {
       publicationCapabilityMessage: profile => `capability ${profile}`,
       publicationFailureMessage: publicationExports.publicationFailureMessage,
     },
     "../components/model-management/model-vendor-select": vendorExports,
+    "../components/model-management/model-usage-detail": {
+      modelDetailHref: id => `/?page=models&model=${id}`, openModelDetailLink() {},
+    },
+    "../components/model-management/model-availability": {
+      useModelAvailabilityCommand: () => ({ submitting: false, inFlight: false, change() {} }),
+      ModelAvailabilityStatus: "ModelAvailabilityStatus", ModelAvailabilitySwitch: "ModelAvailabilitySwitch",
+    },
+    "../components/finops/chart-legend": { useSeriesToggle: () => ({ hiddenSeries: [], toggleSeries() {} }) },
+    "../components/finops/usage-activity-card": { aggregateActivity: () => [] },
     "../components/ui/use-resizable-pane": { useResizablePane: () => ({ width: 336, minWidth: 272, maxWidth: 460 }) },
   }
   const bootstrapExports = {}
@@ -1072,6 +1217,27 @@ test("the page routes apim URLs and preserves source three-tab compatibility for
   assert.deepEqual(harness.all().filter(node => node.props?.["data-tab"]).map(node => node.props["data-tab"]), ["models", "connections", "gateways", "apim"])
   harness.props.topologyAvailable = false
   assert.deepEqual(harness.all().filter(node => node.props?.["data-tab"]).map(node => node.props["data-tab"]), ["models", "connections", "gateways"])
+})
+
+test("full catalogue readers retain their view without owner mutation controls", () => {
+  const registry = {
+    models: [{ id: "model", model_key: "unit", display_name: "Unit", runtime_id: "runtime", capabilities: [], enabled: true }],
+    runtimes: [{ id: "runtime", name: "Unit runtime", provider_id: "provider", config: {}, enabled: true }],
+    providers: [{ id: "provider", name: "Unit", provider_kind: "foundry", enabled: true }],
+    gateways: [],
+  }
+  for (const role of ["owner", "member"]) {
+    const view = componentHarness("ModelWorkspace", {
+      readOnly: false, registry, topology: null, topologyAvailable: false,
+      tab: "models", publications: [],
+    }, { code: pageCode, role })
+    assert.deepEqual(view.all().filter(node => node.props?.["data-tab"]).map(node => node.props["data-tab"]),
+      ["models", "connections", "gateways"])
+    assert.equal(view.find(node => node.type?.name === "ModelRow").props.readOnly, false)
+    assert.equal(view.find(node => node.type?.name === "ModelRow").props.canManage, role === "owner")
+    view.props.tab = "connections"
+    assert.equal(view.find(node => node.type?.name === "ConnectionRow").props.canManage, role === "owner")
+  }
 })
 
 test("model workspace applies filters and search to models, pending rows, empty states and totals", () => {

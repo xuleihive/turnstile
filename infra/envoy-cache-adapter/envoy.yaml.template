@@ -62,6 +62,7 @@ static_resources:
                           cache_read_tokens_fallback: "%DYNAMIC_METADATA(turnstile.usage:cache_read_tokens_fallback)%"
                           cache_write_tokens: "%DYNAMIC_METADATA(turnstile.usage:cache_write_tokens)%"
                           output_tokens: "%DYNAMIC_METADATA(turnstile.usage:output_tokens)%"
+                          reasoning_tokens: "%DYNAMIC_METADATA(turnstile.usage:reasoning_tokens)%"
                           total_tokens: "%DYNAMIC_METADATA(turnstile.usage:total_tokens)%"
                           last_event_type: "%DYNAMIC_METADATA(turnstile.usage:last_event_type)%"
                           response_type: "%DYNAMIC_METADATA(turnstile.usage:response_type)%"
@@ -100,6 +101,11 @@ static_resources:
                             idle_timeout: 0s
                           request_headers_to_remove:
                             - x-turnstile-upstream-host
+                            - x-turnstile-event-schema-version
+                            - x-person-id
+                            - x-application-id
+                            - x-organization-id
+                            - x-user-email
                             - client-ip
                             - disguised-host
                             - was-default-hostname
@@ -134,6 +140,7 @@ static_resources:
                       request_rules:
                         - { header: x-request-id, on_header_present: { metadata_namespace: turnstile.request, key: request_id, type: STRING }, remove: true }
                         - { header: x-turnstile-correlation-id, on_header_present: { metadata_namespace: turnstile.request, key: correlation_id, type: STRING }, remove: true }
+                        - { header: x-turnstile-display-metadata-encoding, on_header_present: { metadata_namespace: turnstile.request, key: display_metadata_encoding, type: STRING }, remove: true }
                         - { header: x-turnstile-budget-execution, on_header_present: { metadata_namespace: turnstile.request, key: budget_execution, type: STRING }, remove: true }
                         - { header: x-turnstile-gateway-profile-id, on_header_present: { metadata_namespace: turnstile.request, key: gateway_profile_id, type: STRING }, remove: true }
                         - { header: x-turnstile-native-gateway-id, on_header_present: { metadata_namespace: turnstile.request, key: native_gateway_id, type: STRING }, remove: true }
@@ -146,7 +153,6 @@ static_resources:
                         - { header: x-turnstile-apim-subscription-id, on_header_present: { metadata_namespace: turnstile.request, key: apim_subscription_id, type: STRING }, remove: true }
                         - { header: x-turnstile-application-actor-type, on_header_present: { metadata_namespace: turnstile.request, key: application_actor_type, type: STRING }, remove: true }
                         - { header: x-turnstile-application-actor-id, on_header_present: { metadata_namespace: turnstile.request, key: application_actor_id, type: STRING }, remove: true }
-                        - { header: x-turnstile-display-metadata-encoding, on_header_present: { metadata_namespace: turnstile.request, key: display_metadata_encoding, type: STRING }, remove: true }
                         - { header: x-org-name, on_header_present: { metadata_namespace: turnstile.request, key: organization, type: STRING }, remove: true }
                         - { header: x-org-id, on_header_present: { metadata_namespace: turnstile.request, key: organization_id, type: STRING }, remove: true }
                         - { header: x-department-name, on_header_present: { metadata_namespace: turnstile.request, key: department, type: STRING }, remove: true }
@@ -241,6 +247,7 @@ static_resources:
                               - rule: { selectors: [{ key: usage }, { key: prompt_tokens_details }, { key: cached_tokens }], on_present: { metadata_namespace: turnstile.usage, key: cache_read_tokens, type: NUMBER } }
                               - rule: { selectors: [{ key: usage }, { key: prompt_tokens_details }, { key: cache_write_tokens }], on_present: { metadata_namespace: turnstile.usage, key: cache_write_tokens, type: NUMBER } }
                               - rule: { selectors: [{ key: usage }, { key: completion_tokens }], on_present: { metadata_namespace: turnstile.usage, key: output_tokens, type: NUMBER } }
+                              - rule: { selectors: [{ key: usage }, { key: completion_tokens_details }, { key: reasoning_tokens }], on_present: { metadata_namespace: turnstile.usage, key: reasoning_tokens, type: NUMBER } }
                               - rule: { selectors: [{ key: message }, { key: usage }, { key: input_tokens }], on_present: { metadata_namespace: turnstile.usage, key: prompt_tokens, type: NUMBER } }
                               - rule: { selectors: [{ key: message }, { key: usage }, { key: cache_read_input_tokens }], on_present: { metadata_namespace: turnstile.usage, key: cache_read_tokens, type: NUMBER } }
                               - rule: { selectors: [{ key: message }, { key: usage }, { key: cache_creation_input_tokens }], on_present: { metadata_namespace: turnstile.usage, key: cache_write_tokens, type: NUMBER } }
@@ -261,6 +268,9 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata
                       response_rules:
+                        allow_content_types_regex:
+                          google_re2: {}
+                          regex: '(?i)^application/json(?:[ \t]*;.*)?$'
                         rules:
                           - selectors: [{ key: type }]
                             on_present: { metadata_namespace: turnstile.usage, key: response_type, type: STRING }
@@ -280,6 +290,8 @@ static_resources:
                             on_present: { metadata_namespace: turnstile.usage, key: cache_write_tokens, type: NUMBER }
                           - selectors: [{ key: usage }, { key: completion_tokens }]
                             on_present: { metadata_namespace: turnstile.usage, key: output_tokens, type: NUMBER }
+                          - selectors: [{ key: usage }, { key: completion_tokens_details }, { key: reasoning_tokens }]
+                            on_present: { metadata_namespace: turnstile.usage, key: reasoning_tokens, type: NUMBER }
                           - selectors: [{ key: usage }, { key: input_tokens }]
                             on_present: { metadata_namespace: turnstile.usage, key: prompt_tokens, type: NUMBER }
                           - selectors: [{ key: usage }, { key: input_tokens_details }, { key: cached_tokens }]

@@ -41,6 +41,7 @@ from .apim_control_plane_contract import PolicyCompilationError
 from .apim_policy_components import (
     NATIVE_STREAM_REQUEST,
     OBSERVER_DISPLAY_ENCODING_HEADER,
+    OBSERVER_DISPLAY_HEADERS,
     component_digest,
     encode_policy_xml,
     expression_token_spans,
@@ -53,6 +54,7 @@ from .apim_policy_components import (
     validate_parent_policy,
     validate_policy_upload,
 )
+from .budget_delegation_headers import DELEGATION_INTERNAL_HEADERS
 
 
 class FixedProgramReader(Protocol):
@@ -162,6 +164,7 @@ class FixedProgramVerifier:
             "OAuth": installed.oauth_enabled, "Pool": installed.pool_enabled,
             "Decision": installed.decision_enabled,
             "Router": installed.router_enabled,
+            "PersonalRouter": installed.personal_router_enabled,
             "ModelAdditions": installed.model_additions_enabled,
             "NativeGatewayScope": installed.native_gateway_scope,
         }.items():
@@ -324,6 +327,7 @@ class FixedRouteBinding(RouteModel):
     oauth_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     pool_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     router_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
+    personal_router_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     decision_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     model_additions_enabled: bool = Field(default=False, exclude_if=lambda value: value is False)
     native_gateway_scope: bool = Field(default=False, exclude_if=lambda value: value is False)
@@ -349,6 +353,10 @@ class FixedRouteBinding(RouteModel):
 
     @model_validator(mode="after")
     def validate_storage(self) -> FixedRouteBinding:
+        if self.personal_router_enabled and (
+            not self.router_enabled or self.observer_key_named_value is None
+        ):
+            raise ValueError("PERSONAL_ROUTER_PROGRAM_REQUIRES_GATEWAY_PROOF_KEY")
         if self.legacy_program_sha256 is not None and not self.model_additions_enabled:
             raise ValueError("MODEL_ADDITION_LEGACY_PROGRAM_REQUIRES_CAPABILITY")
         if self.predecessor_program_sha256 and (
@@ -1230,6 +1238,8 @@ def fixed_reader(binding: FixedRouteBinding) -> ET.Element:
         variable(branch, name, value)
     if binding.router_enabled:
         variable(branch, "routeRouterEnabled", "@(true)")
+    if binding.personal_router_enabled:
+        variable(branch, "routePersonalRouterEnabled", "@(true)")
     if binding.native_gateway_scope:
         variable(branch, "routeNativeGatewayScopeEnabled", "@(true)")
     if binding.decision_enabled:
@@ -1879,9 +1889,37 @@ def observer_headers(parent: ET.Element) -> None:
         )
 
 
+def encode_responses_display_headers(source: str) -> str:
+    root = parse_policy(source)
+    required = {"x-turnstile-correlation-id", "x-turnstile-api-format", "x-user-name"}
+    branches = [
+        branch for branch in root.findall("./inbound//when")
+        if required <= {node.get("name") for node in branch.findall("set-header")}
+    ]
+    if len(branches) != 1:
+        raise PolicyCompilationError("Responses display encoding requires a unique Observer branch")
+    branch = branches[0]
+    headers = {node.get("name"): node for node in branch.findall("set-header")}
+    if (OBSERVER_DISPLAY_ENCODING_HEADER in headers
+            or "openai_responses" not in headers["x-turnstile-api-format"].findtext("value", "")
+            or "telemetryUser" not in headers["x-user-name"].findtext("value", "")):
+        raise PolicyCompilationError("Responses display encoding requires the legacy Observer headers")
+    for name in OBSERVER_DISPLAY_HEADERS & headers.keys():
+        value = headers[name].find("value")
+        if value is None or value.text is None or "Uri.EscapeDataString(" in value.text:
+            raise PolicyCompilationError("Responses display encoding requires raw display values")
+        value.text = observer_display_header_value(name, value.text)
+    header_value(branch, OBSERVER_DISPLAY_ENCODING_HEADER, "percent-v1")
+    marker = branch[-1]
+    branch.remove(marker)
+    branch.insert(list(branch).index(headers["x-turnstile-correlation-id"]), marker)
+    return serialize_policy(root)
+
+
 def fixed_operation(
     operation: str, binding: FixedRouteBinding, *, logger_id: str = "__LOGGER_ID__",
     usage_identity: str = "__ROUTER_USAGE_IDENTITY__",
+    user_gateway_policy: str | None = None,
 ) -> str:
     if operation not in FIXED_OPERATIONS or (
         operation == "microsoft-decision" and not binding.decision_enabled
@@ -1890,15 +1928,28 @@ def fixed_operation(
     root = ET.Element("policies")
     inbound = ET.SubElement(root, "inbound")
     router_outbound = None
+    if binding.personal_router_enabled and operation in {"chat-completions", "microsoft-decision"}:
+        from .apim_router_global_policy import fixed_router_user_admission
+        from .client_gateway_policy import gateway_user_router_guard
+
+        if gateway_user_router_guard(user_gateway_policy, binding.scope.target_id) is None:
+            raise PolicyCompilationError("Personal Router requires its verified user gateway parent")
+        assert binding.observer_key_named_value is not None
+        inbound.append(fixed_router_user_admission(
+            binding.scope.target_id, binding.scope.api_id, binding.observer_key_named_value,
+        ))
     if binding.router_enabled and operation == "chat-completions":
         from .apim_router_global_policy import fixed_router_operation_stages
 
         router_inbound, router_outbound = fixed_router_operation_stages(
             binding.ledger_table_endpoint, binding.ledger_table_name, binding.scope.api_id,
             binding.scope.target_id, logger_id=logger_id, usage_identity=usage_identity,
+            user_gateway_policy=user_gateway_policy if binding.personal_router_enabled else None,
+            proof_key=binding.observer_key_named_value,
         )
         variable(inbound, "turnstileRouterEngineVersion", "@(2)")
         inbound.append(router_inbound)
+    variable(inbound, "executionDispatchDeferred", "@(true)")
     ET.SubElement(inbound, "base")
     if operation == "images-generations" and binding.image_limits is None:
         deny(inbound, "@(true)", "route_image_capacity_unavailable")
@@ -2077,6 +2128,26 @@ def fixed_operation(
     header_value(candidate, "x-turnstile-route-version", '@((string)JObject.Parse((string)context.Variables["routeHead"])["approval"]["route_version"])')
     if binding.pool_enabled:
         header_value(candidate, "x-turnstile-route-member", '@(context.Variables.GetValueOrDefault<string>("routeCandidateMember", ""))')
+    from .apim_budget_execution import budget_dispatch_authorization, complete_pre_dispatch_return
+
+    complete_pre_dispatch_return(
+        inbound, logger_id=logger_id, gateway_profile_id=binding.scope.target_id,
+    )
+    authorization = budget_dispatch_authorization({
+        "__LEDGER_TABLE_ENDPOINT__": binding.ledger_table_endpoint,
+        "__LEDGER_TABLE_NAME__": binding.ledger_table_name,
+        "__LOGGER_ID__": logger_id,
+        "__GATEWAY_PROFILE_ID__": binding.scope.target_id,
+    })
+    authorized = authorization.find(".//send-request[@response-variable-name='executionDispatchAuthorized']")
+    if authorized is None:
+        raise PolicyCompilationError("Fixed route dispatch authorization is missing")
+    dispatch_parent = next(node for node in authorization.iter() if authorized in list(node))
+    dispatch_parent.insert(list(dispatch_parent).index(authorized), route_dispatch_guard())
+    complete_pre_dispatch_return(
+        authorization, logger_id=logger_id, gateway_profile_id=binding.scope.target_id,
+    )
+    inbound.append(authorization)
     ET.SubElement(ET.SubElement(root, "on-error"), "base")
     return serialize_policy(root)
 
@@ -2475,6 +2546,25 @@ def _baseline_root(source: str, binding: FixedRouteBinding | None = None) -> ET.
     return root
 
 
+def _refresh_execution_decisions(actual: ET.Element, expected: ET.Element) -> None:
+    from .apim_budget_execution import LEGACY_EXECUTION_DECISION
+
+    path = ".//set-variable[@name='executionDecision']"
+    decisions = actual.findall(path)
+    expected_decisions = expected.findall(path)
+    if len(decisions) != len(expected_decisions):
+        raise PolicyCompilationError("Fixed admission control flow changed")
+    legacy = component_digest(ET.Element("set-variable", {
+        "name": "executionDecision", "value": LEGACY_EXECUTION_DECISION,
+    }), normalize_text_defaults=False)
+    for observed, current in zip(decisions, expected_decisions, strict=True):
+        digest = component_digest(observed, normalize_text_defaults=False)
+        if digest == legacy:
+            observed.set("value", current.attrib["value"])
+        elif digest != component_digest(current, normalize_text_defaults=False):
+            raise PolicyCompilationError("Fixed admission control flow changed")
+
+
 def upgrade_fixed_program_parent(
     source: str, binding: FixedRouteBinding, canonical_parent: str,
     previous_document_sha256: str,
@@ -2484,9 +2574,21 @@ def upgrade_fixed_program_parent(
     from .apim_budget_execution import _admission, _completion, budget_execution_fence
     from .apim_model_availability import _admission_locations, admission_guard
     from .apim_policy_components import compose_image_parent_policy
+    from .client_gateway_policy import (
+        compose_gateway_user_policy,
+        split_verified_gateway_user_policy,
+    )
 
     if policy_document_digest(source) != previous_document_sha256:
         raise PolicyCompilationError("Fixed program upgrade source policy changed")
+    expected_canonical = canonical_parent
+    source, installed_user_configuration = split_verified_gateway_user_policy(source)
+    canonical_parent, user_configuration = split_verified_gateway_user_policy(canonical_parent)
+    if installed_user_configuration is not None and user_configuration is None:
+        user_configuration = installed_user_configuration
+        expected_canonical = compose_gateway_user_policy(
+            canonical_parent, **installed_user_configuration,
+        )
     root = _baseline_root(source)
     inbound = root.find("inbound")
     assert inbound is not None
@@ -2505,6 +2607,8 @@ def upgrade_fixed_program_parent(
     admission = _admission().find("when")
     if admission is None or parent.tag != "when" or container.tag != "choose":
         raise PolicyCompilationError("Fixed program upgrade admission shape changed")
+    # Verify the installed diagnostics before replacing the entire admission branch.
+    _refresh_execution_decisions(parent, admission)
     position = list(container).index(parent)
     container.remove(parent)
     container.insert(position, deepcopy(admission))
@@ -2526,6 +2630,22 @@ def upgrade_fixed_program_parent(
         ) if root.find("inbound/set-variable[@name='imageGenerationPolicyVersion']") is not None
         else canonical_parent
     )
+    on_error = root.find("on-error")
+    expected_error = outcome_template.find("on-error")
+    assert on_error is not None and expected_error is not None
+    declarations = [
+        node for node in on_error
+        if node.find("./when/set-variable[@name='usagePayload']") is not None
+    ]
+    expected_declarations = [
+        node for node in expected_error
+        if node.find("./when/set-variable[@name='usagePayload']") is not None
+    ]
+    if len(declarations) > 1 or len(expected_declarations) != 1:
+        raise PolicyCompilationError("Fixed program upgrade pre-dispatch completion is ambiguous")
+    for node in declarations:
+        on_error.remove(node)
+    on_error.insert(0, deepcopy(expected_declarations[0]))
     usage_nodes = root.findall("./outbound//set-variable[@name='usagePayload']")
     expected_usage = outcome_template.findall("./outbound//set-variable[@name='usagePayload']")
     if len(usage_nodes) != len(expected_usage):
@@ -2537,6 +2657,14 @@ def upgrade_fixed_program_parent(
     if len(mapping_nodes) != 1 or len(expected_mapping) != 1:
         raise PolicyCompilationError("Fixed program upgrade subscription mapping is ambiguous")
     mapping_nodes[0].set("value", expected_mapping[0].attrib["value"])
+    consumers = [policy.findall(".//set-variable[@name='consumerId']")
+                 for policy in (root, outcome_template)]
+    if [len(nodes) for nodes in consumers] != [1, 1]:
+        raise PolicyCompilationError("Fixed program upgrade subscription rate is ambiguous")
+    actual_rate = parents[consumers[0][0]]
+    expected_rate = expected_parents[consumers[1][0]]
+    rate_parent = parents[actual_rate]
+    rate_parent[list(rate_parent).index(actual_rate)] = deepcopy(expected_rate)
     application_states = root.findall(".//set-variable[@name='applicationLedgerState']")
     expected_states = outcome_template.findall(".//set-variable[@name='applicationLedgerState']")
     if len(application_states) != 1 or len(expected_states) != 1:
@@ -2573,12 +2701,18 @@ def upgrade_fixed_program_parent(
             raise PolicyCompilationError(f"Fixed program upgrade name capture is ambiguous: {name}")
         if expected_captures[0].get("value") is None:
             raise PolicyCompilationError(f"Fixed program upgrade name capture is missing: {name}")
+        expected_capture = expected_captures[0].attrib["value"]
+        header_fallback = f'context.Request.Headers.GetValueOrDefault("{header}", "unattributed")'
+        # Main's existing captures precede the directory and user-gateway name producers.
+        main_capture = expected_capture.replace(
+            f'context.Variables.GetValueOrDefault("{name}", {header_fallback})', header_fallback,
+        )
         if actual_captures:
             if (actual_captures[0].get("value") is None
                 or list(actual_owner).index(actual_captures[0])
                 >= list(actual_owner).index(actual_headers[0])
                 or expression_tokens(actual_captures[0].attrib["value"])
-                != expression_tokens(expected_captures[0].attrib["value"])):
+                not in {expression_tokens(expected_capture), expression_tokens(main_capture)}):
                 raise PolicyCompilationError(f"Fixed program upgrade name capture is invalid: {name}")
             actual_owner.remove(actual_captures[0])
         elif f'"{name}"' in expression_tokens(actual_headers[0].findtext("value", "")):
@@ -2632,7 +2766,8 @@ def upgrade_fixed_program_parent(
         list(source_parent).index(source_headers[0][0]), deepcopy(source_snapshots[1][0]),
     )
     for name in (
-        "telemetryOrganization", "telemetryDepartment", "telemetryAgent", "telemetryRequestSource",
+        "telemetryUser", "telemetryOrganization", "telemetryDepartment",
+        "telemetryAgent", "telemetryRequestSource",
     ):
         actual_snapshots = inbound.findall(f"set-variable[@name='{name}']")
         expected_snapshots = outcome_template.findall(f"./inbound/set-variable[@name='{name}']")
@@ -2706,8 +2841,33 @@ def upgrade_fixed_program_parent(
         if node.text:
             for parameter, replacement in values.items():
                 node.text = node.text.replace(parameter, replacement)
+    if inbound.find("set-header[@name='x-turnstile-metadata-encoding']") is None:
+        position = next(index for index, node in enumerate(inbound) if (
+            node.tag == "set-header" and node.get("name") == "x-turnstile-delegation-token"
+        ))
+        inbound.insert(position + 1, ET.Element("set-header", {
+            "name": "x-turnstile-metadata-encoding", "exists-action": "delete",
+        }))
+    expected_inbound = outcome_template.find("inbound")
+    assert expected_inbound is not None
+    for index, node in enumerate(expected_inbound):
+        if (node.tag != "set-header" or node.get("name") not in DELEGATION_INTERNAL_HEADERS
+                or inbound.find(f"set-header[@name='{node.get('name')}']") is not None):
+            continue
+        following = next((
+            actual for sibling in list(expected_inbound)[index + 1:]
+            if sibling.tag == "set-header" for actual in inbound
+            if actual.tag == sibling.tag and actual.attrib == sibling.attrib
+        ), None)
+        inbound.insert(
+            list(inbound).index(following) if following is not None else len(inbound),
+            deepcopy(node),
+        )
     candidate = serialize_policy(root)
     validate_parent_policy(candidate, canonical_parent, image_program_profiles(binding))
+    if user_configuration is not None:
+        candidate = compose_gateway_user_policy(candidate, **user_configuration)
+        validate_parent_policy(candidate, expected_canonical, image_program_profiles(binding))
     validate_policy_upload(
         candidate, gateway_profile_id=UUID(binding.scope.target_id),
         api_id=binding.scope.api_id, api_revision=binding.api_revision,
@@ -2782,6 +2942,9 @@ def prepare_budget_delegation_upgrade(
             },
             **({"pool_enabled": True} if enable_pool or enable_router else {}),
             **({"router_enabled": True} if enable_router else {}),
+            **({"personal_router_enabled": True} if root.find(
+                ".//set-variable[@name='routePersonalRouterEnabled'][@value='@(true)']",
+            ) is not None else {}),
             **capabilities,
         }),
     )
@@ -2825,6 +2988,7 @@ def prepare_capability_upgrade(
         if component_digest(parse_policy(operations[name][2]), normalize_text_defaults=False) != (
             component_digest(parse_policy(fixed_operation(
                 name, previous, logger_id=logger_id, usage_identity=usage_identity,
+                user_gateway_policy=parent,
             )), normalize_text_defaults=False)
         ):
             raise PolicyCompilationError(
@@ -2836,6 +3000,7 @@ def prepare_capability_upgrade(
     ):
         policies[name] = compact_fixed_policy(fixed_operation(
             name, enabled, logger_id=logger_id, usage_identity=usage_identity,
+            user_gateway_policy=parent,
         ))
     baseline = serialize_policy(_without_fixed_route_parent(parent, previous))
     contracts = fixed_operation_contracts(
@@ -2855,11 +3020,64 @@ def prepare_capability_upgrade(
 def refresh_fixed_budget_execution_policy(
     source: str, binding: FixedRouteBinding, canonical_parent: str,
 ) -> str:
-    from .apim_budget_execution import eventhub_logger_id
+    from copy import deepcopy
+
+    from .apim_budget_execution import budget_execution_fence, eventhub_logger_id
     from .apim_model_availability import _admission_locations, admission_guard
 
     current = refresh_fixed_connection_approval_policy(source, binding)
     root = _without_fixed_route_parent(current, binding)
+    logger_id = eventhub_logger_id(root)
+
+    def refresh_events(actual: ET.Element, expected: ET.Element) -> ET.Element:
+        serialized = serialize_policy(expected)
+        for parameter, value in (
+            ("__LOGGER_ID__", logger_id),
+            ("__GATEWAY_PROFILE_ID__", binding.scope.target_id),
+            ("__LEDGER_TABLE_ENDPOINT__", binding.ledger_table_endpoint),
+            ("__LEDGER_TABLE_NAME__", binding.ledger_table_name),
+        ):
+            serialized = serialized.replace(parameter, value)
+        expected = parse_policy(serialized)
+        rewritten = deepcopy(actual)
+        _refresh_execution_decisions(rewritten, expected)
+        events = rewritten.findall(".//log-to-eventhub")
+        expected_events = expected.findall(".//log-to-eventhub")
+        if len(events) != len(expected_events):
+            raise PolicyCompilationError("Fixed admission telemetry location changed")
+        for event, expected_event in zip(events, expected_events, strict=True):
+            event.text = expected_event.text
+        if component_digest(rewritten, normalize_text_defaults=False) != component_digest(
+            expected, normalize_text_defaults=False,
+        ):
+            raise PolicyCompilationError("Fixed admission control flow changed")
+        return rewritten
+
+    inbound = root.find("inbound")
+    assert inbound is not None
+    delegation = (
+        './inbound/choose/when'
+        '[@condition=\'@((bool)context.Variables["budgetDelegationPresented"])\']'
+    )
+    observed_delegation = root.findall(delegation)
+    expected_delegation = parse_policy(canonical_parent).findall(delegation)
+    if len(observed_delegation) != 1 or len(expected_delegation) != 1:
+        raise PolicyCompilationError("Trusted budget delegation integrity mismatch")
+    owner = next(node for node in root.iter() if observed_delegation[0] in list(node))
+    owner[list(owner).index(observed_delegation[0])] = refresh_events(
+        observed_delegation[0], expected_delegation[0],
+    )
+    for index, node in enumerate(inbound):
+        if node.find(".//send-request[@response-variable-name='budgetExecutionFenceRead']") is not None:
+            inbound[index] = refresh_events(node, budget_execution_fence([binding.scope.api_id]))
+    for branch, anchor in _admission_locations(root):
+        index = list(branch).index(anchor) + 1
+        if branch[index].find(".//log-to-eventhub") is not None:
+            branch[index] = refresh_events(
+                branch[index], admission_guard(
+                    native_gateway_scope=binding.native_gateway_scope, logger_id=logger_id,
+                ),
+            )
     if binding.native_gateway_scope:
         guards = [serialize_policy(admission_guard(
             native_gateway_scope=native, logger_id=eventhub_logger_id(root),
@@ -3096,7 +3314,7 @@ def installed_route_binding(
     values = installation.model_dump(mode="python", include={
         "publisher_subscription_id", "supported_profiles", "image_limits", "oauth_enabled",
         "pool_enabled", "decision_enabled", "model_additions_enabled", "native_gateway_scope",
-        "router_enabled",
+        "router_enabled", "personal_router_enabled",
         "legacy_program_sha256", "predecessor_program_sha256", "supported_adapters",
         "trusted_vault_origins", "retired_operations",
     })
@@ -3146,6 +3364,7 @@ def upgrade_fixed_pool_program(
     enabled = binding.model_copy(update={
         "pool_enabled": True, **({"router_enabled": True} if enable_router else {}),
     })
+    enabled = _personal_router_binding(enabled, source)
     root = parse_policy(source)
     inbound = root.find("inbound")
     assert inbound is not None
@@ -3165,10 +3384,12 @@ def upgrade_fixed_pool_program(
     operations = {
         name: compact_fixed_policy(
             fixed_operation(name, enabled, logger_id=eventhub_logger_id(root),
-                            usage_identity=usage_identity_expression(root))
+                            usage_identity=usage_identity_expression(root),
+                            user_gateway_policy=source)
             if name in FIXED_OPERATIONS else
             retired_operation() if name in binding.retired_operations else
-            models_operation(enabled) if name == "models" else auxiliary_operation()
+            models_operation(enabled, user_gateway_policy=source)
+            if name == "models" else auxiliary_operation()
         ) for name, _, _ in contracts
     }
     digest = fixed_program_digest(
@@ -3184,6 +3405,8 @@ def upgrade_fixed_pool_program(
         baseline, normalize_text_defaults=False,
     ):
         raise PolicyCompilationError("Pool upgrade changed protected authentication or accounting")
+    if any(len(policy.encode()) > MAX_POLICY_BYTES for policy in (parent, *operations.values())):
+        raise PolicyCompilationError("Fixed program upgrade exceeds the per-policy byte limit")
     return FixedRouteProgram(
         enabled, text_digest(serialize_policy(baseline)), parent, tuple(operations.items()), contracts,
     )
@@ -3255,33 +3478,35 @@ def compact_fixed_policy(source: str) -> str:
         pieces: list[str] = []
         previous_end = 0
         previous_token = ""
-        preserve_line_end = False
         delimiters = {"{", "}", "(", ")", "[", "]", ";", ","}
         operators = {"=", "!", "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "?", ":"}
+        compound_operators = {
+            "==", "!=", "<=", ">=", "++", "--", "&&", "||", "??", "<<", ">>", "=>",
+            "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "->", "::", "/*", "//",
+        }
         for token, start, end in expression_token_spans(value):
-            if start > previous_end and pieces:
-                newline = preserve_line_end and "\n" in value[previous_end:start]
-                if newline:
-                    pieces.append("\n")
-                    preserve_line_end = False
-                elif (
-                    previous_token not in delimiters and token not in delimiters
-                    and not (token == "." and previous_token.isidentifier())
-                    and not (previous_token == "." and token.isidentifier())
-                    and not (previous_token in {"return", "case"}
-                             and token.startswith(('"', '@"', "'")))
-                    and not (token in operators and (
-                        previous_token.isidentifier() or previous_token.isdecimal()
-                        or previous_token.startswith(('"', '@"', "'"))
-                    ))
-                    and not (previous_token in operators and (
-                        token.isidentifier() or token.isdecimal()
-                        or token.startswith(('"', '@"', "'"))
-                    ))
-                ):
-                    pieces.append(" ")
+            if (
+                start > previous_end and pieces
+                and previous_token not in delimiters and token not in delimiters
+                and not (token == "." and previous_token.isidentifier())
+                and not (previous_token == "." and token.isidentifier())
+                and not (previous_token in {"return", "case"}
+                         and token.startswith(('"', '@"', "'")))
+                and not (token in operators and (
+                    previous_token.isidentifier() or previous_token.isdecimal()
+                    or previous_token.startswith(('"', '@"', "'"))
+                ))
+                and not (previous_token in operators and (
+                    token.isidentifier() or token.isdecimal()
+                    or token.startswith(('"', '@"', "'"))
+                ))
+                and not (
+                    previous_token in operators and token in operators
+                    and previous_token + token not in compound_operators
+                )
+            ):
+                pieces.append(" ")
             pieces.append(token)
-            preserve_line_end = preserve_line_end or "//" in token
             previous_end = end
             previous_token = token
         return "".join(pieces)
@@ -3315,7 +3540,9 @@ def auxiliary_operation() -> str:
     return serialize_policy(root)
 
 
-def models_operation(binding: FixedRouteBinding) -> str:
+def models_operation(
+    binding: FixedRouteBinding, *, user_gateway_policy: str | None = None,
+) -> str:
     root = parse_policy(auxiliary_operation())
     if binding.router_enabled:
         from .apim_router_global_policy import fixed_router_catalog_stage
@@ -3325,6 +3552,7 @@ def models_operation(binding: FixedRouteBinding) -> str:
         inbound.insert(0, fixed_router_catalog_stage(
             binding.ledger_table_endpoint, binding.ledger_table_name,
             binding.scope.api_id, binding.scope.target_id, binding.models_path,
+            user_gateway_policy=user_gateway_policy if binding.personal_router_enabled else None,
         ))
     return serialize_policy(root)
 
@@ -3379,6 +3607,7 @@ class FixedRouteProgram:
             oauth_enabled=self.binding.oauth_enabled,
             pool_enabled=self.binding.pool_enabled,
             router_enabled=self.binding.router_enabled,
+            personal_router_enabled=self.binding.personal_router_enabled,
             decision_enabled=self.binding.decision_enabled,
             model_additions_enabled=self.binding.model_additions_enabled,
             native_gateway_scope=self.binding.native_gateway_scope,
@@ -3435,15 +3664,29 @@ def fixed_program_digest(
     )
 
 
+def _personal_router_binding(binding: FixedRouteBinding, source: str) -> FixedRouteBinding:
+    from .client_gateway_policy import gateway_user_router_guard
+
+    ready = (
+        binding.router_enabled and binding.observer_key_named_value is not None
+        and gateway_user_router_guard(source, binding.scope.target_id) is not None
+    )
+    if binding.personal_router_enabled and not ready:
+        raise PolicyCompilationError("Personal Router gateway authentication is unavailable")
+    return binding.model_copy(update={"personal_router_enabled": ready})
+
+
 def compile_fixed_route_program(
     baseline: str,
     binding: FixedRouteBinding,
     *,
     canonical_parent: str,
+    initial_installation: bool = True,
 ) -> FixedRouteProgram:
     from .apim_budget_execution import eventhub_logger_id, usage_identity_expression
 
     binding = FixedRouteBinding.model_validate_json(binding.model_dump_json(), strict=True)
+    binding = _personal_router_binding(binding, baseline)
     validate_parent_policy(baseline, canonical_parent, image_program_profiles(binding))
     baseline_root = _baseline_root(baseline)
     if len(baseline_root.findall(".//set-variable[@name='budgetExecutionFence']")) != 1:
@@ -3460,12 +3703,14 @@ def compile_fixed_route_program(
         name: compact_fixed_policy(fixed_operation(
             name, binding, logger_id=eventhub_logger_id(baseline_root),
             usage_identity=usage_identity_expression(baseline_root),
+            user_gateway_policy=baseline,
         )) for name in FIXED_OPERATIONS
         if name != "microsoft-decision" or binding.decision_enabled
     }
     operations.update(
         {name: compact_fixed_policy(
-            models_operation(binding) if name == "models" else auxiliary_operation(),
+            models_operation(binding, user_gateway_policy=baseline)
+            if name == "models" else auxiliary_operation(),
         ) for name in AUXILIARY_OPERATIONS}
     )
     operations.update({
@@ -3489,7 +3734,10 @@ def compile_fixed_route_program(
         tuple(operations.items()),
         contracts,
     )
-    validate_fixed_route_program(candidate, baseline, bound, canonical_parent=canonical_parent)
+    validate_fixed_route_program(
+        candidate, baseline, bound, canonical_parent=canonical_parent,
+        initial_installation=initial_installation,
+    )
     return candidate
 
 
@@ -3499,6 +3747,7 @@ def validate_fixed_route_program(
     expected: FixedRouteBinding,
     *,
     canonical_parent: str,
+    initial_installation: bool = True,
 ) -> None:
     from .apim_budget_execution import eventhub_logger_id, usage_identity_expression
 
@@ -3532,10 +3781,12 @@ def validate_fixed_route_program(
     for name, policy in operations.items():
         expected_policy = (
             fixed_operation(name, expected, logger_id=eventhub_logger_id(baseline_root),
-                            usage_identity=usage_identity_expression(baseline_root))
+                            usage_identity=usage_identity_expression(baseline_root),
+                            user_gateway_policy=baseline)
             if name in FIXED_OPERATIONS
             else retired_operation() if name in expected.retired_operations
-            else models_operation(expected) if name == "models" else auxiliary_operation()
+            else models_operation(expected, user_gateway_policy=baseline)
+            if name == "models" else auxiliary_operation()
         )
         validate_executable_policy(policy)
         from .apim_policy_components import validate_native_stream_policy

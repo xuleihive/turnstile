@@ -667,6 +667,15 @@ def _admission_locations(root: ET.Element) -> list[tuple[ET.Element, ET.Element]
             locations.append((branch, marker))
     if len(locations) != 2:
         raise PolicyCompilationError("Availability requires both authenticated admission paths")
+    if root.find(".//set-variable[@name='gatewayUserPolicyVersion']") is not None:
+        from .client_gateway_policy import split_verified_gateway_user_policy
+
+        try:
+            base, unused_configuration = split_verified_gateway_user_policy(serialize_policy(root))
+        except ValueError as error:
+            raise PolicyCompilationError("User gateway authentication integrity changed") from error
+        _admission_locations(parse_policy(base))
+        return locations
     for parent, anchor in locations:
         earlier = list(parent)[: list(parent).index(anchor)]
         if any(

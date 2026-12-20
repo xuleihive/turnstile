@@ -99,7 +99,13 @@ def settle_budget_requests(timer: func.TimerRequest) -> None:
             BudgetScopeService(repository, store).prepare()
             if not isinstance(repository, BudgetRecoveryRepository):
                 raise RuntimeError("Budget recovery requires a durable repository")
-            recovery = BudgetRecoveryService(repository, store)
+            terminal_log = (
+                LogAnalyticsReservationTerminalLog(
+                    settings.log_analytics_workspace_id, settings.apim_api_id, timeout=5,
+                )
+                if settings.log_analytics_workspace_id else None
+            )
+            recovery = BudgetRecoveryService(repository, store, terminal_log=terminal_log)
             recovery.policies()
             recovery.recover()
             recovery.completions()

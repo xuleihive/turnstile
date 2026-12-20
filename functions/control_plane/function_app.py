@@ -30,8 +30,8 @@ from turnstile_core.domain.model_availability import (
     ModelAvailabilityUnavailable,
 )
 from turnstile_core.domain.storage_routes import (
-    FixedProgramCutover,
     FixedProgramInstallation,
+    PublisherProgramCutover,
     canonical_document,
     document_digest,
 )
@@ -54,6 +54,7 @@ from turnstile_core.integrations.apim_target_client_factory import (
 from turnstile_core.integrations.atomic_ledger import AtomicTableLedger
 from turnstile_core.integrations.ledger import TableStorageLedger
 from turnstile_core.integrations.publisher_queue import PUBLISHER_QUEUE, PublisherWork
+from turnstile_core.persistence.client_gateway_store import ClientGatewayStore
 from turnstile_core.persistence.factory import create_repository
 from turnstile_core.persistence.repository import QueryRepository
 from turnstile_core.security import CredentialCipher
@@ -71,6 +72,13 @@ from turnstile_core.services.budget_settlement import (
     BudgetScopeService,
     initialize_model_prices,
 )
+from turnstile_core.services.client_gateway_authorization import (
+    GatewayUserAuthorizationWorker,
+    UserGatewayPublisher,
+    configured_gateway_user_parent,
+    gateway_user_program_ready,
+)
+from turnstile_core.services.client_gateway_projection import GatewayUserGrantProjection
 from turnstile_core.services.gateway_publication_worker import GatewayPublicationWorker
 from turnstile_core.services.gateway_release_operation_worker import (
     GatewayReleaseOperationWorker,
@@ -97,6 +105,9 @@ _model_availability_context_lock = Lock()
 def process_publisher_work(message: func.QueueMessage) -> None:
     work = PublisherWork.model_validate_json(message.get_body())
     settings = get_settings()
+    if work.kind in {"directory_sync", "directory_projection", "user_gateway"}:
+        _process_directory_work(work, settings)
+        return
     if (not settings.control_plane_enabled
             or (work.kind in {"publication", "bootstrap"}
                 and not settings.gateway_publication_worker_enabled)
@@ -121,6 +132,35 @@ def process_publisher_work(message: func.QueueMessage) -> None:
         with psycopg.connect(settings.database_url, connect_timeout=10) as connection:
             connection.execute(
                 "SELECT defer_unclaimed_publisher_work(%s, %s)", (work.kind, work.work_id),
+            )
+
+
+def _process_directory_work(work: PublisherWork, settings: Settings) -> None:
+    enabled = {
+        "directory_sync": settings.directory_sync_enabled,
+        "directory_projection": settings.directory_identity_projection_enabled,
+        "user_gateway": settings.control_plane_enabled,
+    }
+    if not enabled[work.kind]:
+        return
+    if not settings.database_url:
+        raise RuntimeError("Directory Publisher work requires its database")
+    delay = 20 if work.kind == "user_gateway" else 0
+    try:
+        if work.kind == "directory_sync":
+            synchronize_directory(work.work_id)
+        elif work.kind == "directory_projection":
+            project_directory_identities(work.work_id)
+        else:
+            process_user_gateway_authorizations(work.work_id)
+    except Exception:
+        delay = 30
+        raise
+    finally:
+        with psycopg.connect(settings.database_url, connect_timeout=10) as connection:
+            connection.execute(
+                "SELECT schedule_directory_publisher_work(%s,%s,%s)",
+                (work.kind, work.work_id, delay),
             )
 
 
@@ -176,7 +216,7 @@ def cutover_gateway_program(request: func.HttpRequest) -> func.HttpResponse:
     expected = request.headers.get("If-Match", "")
     try:
         target = UUID(request.route_params.get("target_id", ""))
-        write = FixedProgramCutover.model_validate_json(request.get_body())
+        write = PublisherProgramCutover.model_validate_json(request.get_body())
         if len(expected) != 64 or any(
             character not in "0123456789abcdef" for character in expected
         ):
@@ -193,6 +233,8 @@ def cutover_gateway_program(request: func.HttpRequest) -> func.HttpResponse:
             expected_parent_etag=write.expected_parent_etag,
             operation_policies=write.operation_policies or None,
             expected_operation_etags=write.expected_operation_etags or None,
+            original_parent_policy=write.original_parent_policy,
+            responses_display_encoding_source=write.responses_display_encoding_source,
         )
         return func.HttpResponse(
             write.upgrade.model_dump_json(), mimetype="application/json",
@@ -425,6 +467,10 @@ def _parent_policy_overrides(
             if target in overrides:
                 raise ValueError("Initialized APIM cannot use a manual parent override")
             overrides[target] = onboarding_canonical_parent(source, request.api_id)
+    if getattr(settings, "client_gateway_enabled", False):
+        for target, parent in list(overrides.items()):
+            if repository is not None and gateway_user_program_ready(repository, target):
+                overrides[target] = configured_gateway_user_parent(parent, target, settings)
     return overrides
 
 
@@ -590,6 +636,111 @@ def _enroll_gateway_protocol(
         )
 
 
+def project_directory_identities(instance_id: UUID) -> None:
+    settings = get_settings()
+    if not settings.directory_identity_projection_enabled:
+        return
+    from turnstile_core.integrations.directory_identity_table import TableDirectoryIdentityStore
+    from turnstile_core.persistence.directory_store import directory_store
+    from turnstile_core.services.directory_projection import DirectoryProjectionWorker
+
+    if not settings.database_url or not settings.ledger_table_endpoint:
+        logger.error("Directory identity projection requires PostgreSQL and the existing ledger")
+        return
+    store = directory_store(settings.database_url)
+    if store.state()["instance_id"] != instance_id:
+        raise ValueError("Directory projection event belongs to another instance")
+    with TableDirectoryIdentityStore(
+        settings.ledger_table_endpoint, settings.ledger_table_name
+    ) as writer:
+        result = DirectoryProjectionWorker(store, writer).run_once(
+            worker_id=os.environ.get("WEBSITE_INSTANCE_ID", "directory-projector-local")[:128],
+        )
+    if result:
+        logger.info("Directory projection %s advanced to %s", result["id"], result["status"])
+
+
+def synchronize_directory(connection_id: UUID) -> None:
+    settings = get_settings()
+    if not settings.directory_sync_enabled:
+        return
+    from turnstile_core.integrations.entra_directory import GraphDirectoryClient
+    from turnstile_core.persistence.directory_store import directory_store
+    from turnstile_core.services.directory_sync_worker import DirectorySyncWorker
+
+    if not settings.database_url:
+        logger.error("Directory synchronization requires PostgreSQL")
+        return
+    worker = DirectorySyncWorker(
+        directory_store(settings.database_url),
+        lambda connection: GraphDirectoryClient(
+            connection,
+            managed_identity_tenant_id=settings.directory_managed_identity_tenant_id,
+            deployment_cloud=settings.directory_deployment_cloud,
+        ),
+        CredentialCipher.from_settings(settings),
+    )
+    worker.enqueue_due(connection_id=connection_id)
+    result = worker.run_once(
+        worker_id=os.environ.get("WEBSITE_INSTANCE_ID", "directory-local")[:128],
+        connection_id=connection_id,
+    )
+    if result:
+        logger.info("Directory sync %s advanced to %s", result["id"], result["status"])
+
+
+def process_user_gateway_authorizations(grant_id: UUID) -> None:
+    settings = get_settings()
+    if not settings.control_plane_enabled:
+        return
+    if not settings.database_url or not settings.ledger_table_endpoint:
+        raise RuntimeError("User gateway authorization requires its database and ledger")
+    repository = create_repository(settings, autocommit=True)
+    try:
+        with ExitStack() as resources:
+            store = ClientGatewayStore(settings.database_url, pool_min_size=0, pool_max_size=2)
+            resources.callback(store.close)
+            configurations = apim_target_client_config_resolver(repository, settings)
+            clients = AzureApimPublisherClientResolver(configurations)
+            resources.callback(clients.close)
+            projection = GatewayUserGrantProjection(
+                settings.ledger_table_endpoint, settings.ledger_table_name, timeout=2,
+            )
+            resources.enter_context(projection)
+            binding = store.gateway_authorization(grant_id)
+            jwt_only = binding is not None and binding.get("credential_version", 1) == 2
+
+            def publisher(target_id: UUID) -> UserGatewayPublisher:
+                return cast(UserGatewayPublisher, clients.resolve(
+                    target_id, include_probe_credentials=jwt_only,
+                ).client)
+
+            worker = GatewayUserAuthorizationWorker(
+                store, repository, settings, projection, CredentialCipher.from_settings(settings),
+                publisher,
+            )
+            authorized = worker.refresh_authorizations(grant_id=grant_id)
+            grant = store.gateway_authorization(grant_id) if authorized else None
+            if grant is not None and grant["status"] in {"pending", "provisioning"}:
+                initialization = importlib.import_module("bootstrap_storage_route")
+                target = configurations.resolve(
+                    grant["gateway_profile_id"], include_probe_credentials=True,
+                )
+                initialization.configure_budget_delegation(
+                    repository, target.settings, grant["gateway_profile_id"],
+                )
+            for _ in range(8):
+                result = worker.run_once(_worker_id(), grant_id=grant_id)
+                if result is None:
+                    break
+                logger.info("User gateway authorization %s advanced to %s",
+                            result["grant_id"], result["status"])
+                if result["status"] == "pending":
+                    break
+    finally:
+        _close_repository(repository)
+
+
 def publish_gateway_changes(
     publication_id: UUID | None = None, *, bootstrap_target: UUID | None = None,
 ) -> bool:
@@ -622,7 +773,8 @@ def publish_gateway_changes(
                 document_digest(installed.model_dump(mode="json"))
             ):
                 raise PolicyCompilationError("Fixed installation descriptor changed")
-            if settings.budget_delegation_trust.get(target_id) is not None and any(
+            if (settings.budget_delegation_trust.get(target_id) is not None
+                or settings.client_gateway_enabled) and any(
                 profile.get("enabled") for profile in repository.get_gateway_profiles([target_id])
             ):
                 target_config = configurations.resolve(target_id)

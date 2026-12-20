@@ -24,7 +24,13 @@ def test_model_router_is_an_apim_model_platform_workspace() -> None:
     assert '{ label: "模型路由", icon: Workflow, page: "model-router" }' in app
     assert 'page === "model-router" && <ModelRouterPage routerDrawerOpen=' in app
     assert '"model-router",' in source
-    assert "finopsQueries.modelRouters()" in page
+    assert (
+        'queryKey: readOnly ? finopsKeys.assignedModelRouters(user?.id ?? "") '
+        ': finopsKeys.modelRouters'
+    ) in page
+    assert (
+        "readOnly ? await dataSource.assignedModelRouters() : await dataSource.modelRouters()"
+    ) in page
     assert "finopsQueries.modelRouterCatalog()" in page
     assert "allowedIds.has(model.id)" in page
     assert "useResizablePane" in page

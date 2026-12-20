@@ -91,11 +91,11 @@ class InMemoryRouterRepositoryMixin:
                 })
         return references
 
-    def list_model_routers(self, owner_id: UUID) -> list[dict[str, Any]]:
+    def list_model_routers(self, owner_id: UUID | None) -> list[dict[str, Any]]:
         rows = [
             row
             for row in self.model_routers
-            if row["owner_id"] == owner_id and row["deleted_at"] is None
+            if (owner_id is None or row["owner_id"] == owner_id) and row["deleted_at"] is None
         ]
         return [
             model_router_view(row)
@@ -103,14 +103,14 @@ class InMemoryRouterRepositoryMixin:
         ]
 
     def get_model_router(
-        self, router_id: UUID, owner_id: UUID
+        self, router_id: UUID, owner_id: UUID | None
     ) -> dict[str, Any] | None:
         row = next(
             (
                 item
                 for item in self.model_routers
                 if item["id"] == router_id
-                and item["owner_id"] == owner_id
+                and (owner_id is None or item["owner_id"] == owner_id)
                 and item["deleted_at"] is None
             ),
             None,
@@ -148,14 +148,14 @@ class InMemoryRouterRepositoryMixin:
         return model_router_view(row)
 
     def update_model_router(
-        self, router_id: UUID, owner_id: UUID, values: Mapping[str, Any]
+        self, router_id: UUID, owner_id: UUID | None, values: Mapping[str, Any]
     ) -> dict[str, Any] | None:
         row = next(
             (
                 item
                 for item in self.model_routers
                 if item["id"] == router_id
-                and item["owner_id"] == owner_id
+                and (owner_id is None or item["owner_id"] == owner_id)
                 and item["deleted_at"] is None
             ),
             None,
@@ -163,7 +163,7 @@ class InMemoryRouterRepositoryMixin:
         if row is None:
             return None
         if any(
-            item["owner_id"] == owner_id
+            item["owner_id"] == row["owner_id"]
             and item["deleted_at"] is None
             and item["id"] != router_id
             and str(item["name"]).casefold() == str(values["name"]).casefold()
@@ -180,7 +180,7 @@ class InMemoryRouterRepositoryMixin:
         return model_router_view(row)
 
     def publish_model_router(
-        self, router_id: UUID, owner_id: UUID, published_by: str,
+        self, router_id: UUID, owner_id: UUID | None, published_by: str,
         *, before_record: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any] | None:
         row = next(
@@ -188,7 +188,7 @@ class InMemoryRouterRepositoryMixin:
                 item
                 for item in self.model_routers
                 if item["id"] == router_id
-                and item["owner_id"] == owner_id
+                and (owner_id is None or item["owner_id"] == owner_id)
                 and item["deleted_at"] is None
             ),
             None,
@@ -224,14 +224,14 @@ class InMemoryRouterRepositoryMixin:
         return model_router_view(row)
 
     def disable_model_router(
-        self, router_id: UUID, owner_id: UUID, changed_by: str
+        self, router_id: UUID, owner_id: UUID | None, changed_by: str
     ) -> dict[str, Any] | None:
         row = next(
             (
                 item
                 for item in self.model_routers
                 if item["id"] == router_id
-                and item["owner_id"] == owner_id
+                and (owner_id is None or item["owner_id"] == owner_id)
                 and item["deleted_at"] is None
                 and item["status"] == "published"
                 and item["published_config"] is not None
@@ -243,13 +243,15 @@ class InMemoryRouterRepositoryMixin:
         row.update(status="disabled", updated_at=datetime.now(UTC), updated_by=changed_by)
         return model_router_view(row)
 
-    def delete_model_router(self, router_id: UUID, owner_id: UUID) -> bool:
+    def delete_model_router(
+        self, router_id: UUID, owner_id: UUID | None, *, changed_by: str | None = None,
+    ) -> bool:
         row = next(
             (
                 item
                 for item in self.model_routers
                 if item["id"] == router_id
-                and item["owner_id"] == owner_id
+                and (owner_id is None or item["owner_id"] == owner_id)
                 and item["deleted_at"] is None
             ),
             None,
@@ -257,7 +259,10 @@ class InMemoryRouterRepositoryMixin:
         if row is None:
             return False
         now = datetime.now(UTC)
-        row.update(deleted_at=now, updated_at=now)
+        row.update(
+            deleted_at=now, updated_at=now,
+            updated_by=changed_by if changed_by is not None else row["updated_by"],
+        )
         return True
 
     def project_published_model_router(
@@ -277,10 +282,7 @@ class InMemoryRouterRepositoryMixin:
         return [
             published_model_router_view(row)
             for row in sorted(self.model_routers, key=lambda item: str(item["name"]))
-            if (
-                row["id"] in assigned
-                or str(row.get("created_by") or "").strip().casefold() == folded_user
-            )
+            if row["id"] in assigned
             and row["status"] == "published"
             and row["deleted_at"] is None
             and row["published_config"] is not None
@@ -308,10 +310,7 @@ class InMemoryRouterRepositoryMixin:
                 item
                 for item in self.model_routers
                 if item["id"] == router_id
-                and (
-                    router_id in assigned
-                    or str(item.get("created_by") or "").strip().casefold() == folded_user
-                )
+                and router_id in assigned
                 and item["status"] == "published"
                 and item["deleted_at"] is None
                 and item["published_config"] is not None
@@ -340,11 +339,11 @@ class InMemoryRouterRepositoryMixin:
             return None
         return published_model_router_view(row)
 
-    def list_model_routers_v3(self, owner_id: UUID) -> list[dict[str, Any]]:
+    def list_model_routers_v3(self, owner_id: UUID | None) -> list[dict[str, Any]]:
         rows = [
             row
             for row in self.model_router_specs
-            if row["owner_id"] == owner_id
+            if (owner_id is None or row["owner_id"] == owner_id)
             and row["deleted_at"] is None
         ]
         return [
@@ -357,14 +356,14 @@ class InMemoryRouterRepositoryMixin:
         ]
 
     def get_model_router_v3(
-        self, router_id: UUID, owner_id: UUID
+        self, router_id: UUID, owner_id: UUID | None
     ) -> dict[str, Any] | None:
         row = next(
             (
                 item
                 for item in self.model_router_specs
                 if item["id"] == router_id
-                and item["owner_id"] == owner_id
+                and (owner_id is None or item["owner_id"] == owner_id)
                 and item["deleted_at"] is None
             ),
             None,
@@ -408,14 +407,14 @@ class InMemoryRouterRepositoryMixin:
         return model_router_v3_view(row)
 
     def update_model_router_v3(
-        self, router_id: UUID, owner_id: UUID, values: Mapping[str, Any]
+        self, router_id: UUID, owner_id: UUID | None, values: Mapping[str, Any]
     ) -> dict[str, Any] | None:
         row = next(
             (
                 item
                 for item in self.model_router_specs
                 if item["id"] == router_id
-                and item["owner_id"] == owner_id
+                and (owner_id is None or item["owner_id"] == owner_id)
                 and item["deleted_at"] is None
             ),
             None,
@@ -431,7 +430,7 @@ class InMemoryRouterRepositoryMixin:
         if published_alias is not None and alias != published_alias:
             return None
         if any(
-            item["owner_id"] == owner_id
+            item["owner_id"] == row["owner_id"]
             and item["deleted_at"] is None
             and item["id"] != router_id
             and (
@@ -454,7 +453,7 @@ class InMemoryRouterRepositoryMixin:
     def publish_model_router_v3(
         self,
         router_id: UUID,
-        owner_id: UUID,
+        owner_id: UUID | None,
         published_by: str,
         compiled_plan: Mapping[str, Any],
     ) -> dict[str, Any] | None:
@@ -463,7 +462,7 @@ class InMemoryRouterRepositoryMixin:
                 item
                 for item in self.model_router_specs
                 if item["id"] == router_id
-                and item["owner_id"] == owner_id
+                and (owner_id is None or item["owner_id"] == owner_id)
                 and item["deleted_at"] is None
             ),
             None,
@@ -504,14 +503,14 @@ class InMemoryRouterRepositoryMixin:
         return model_router_v3_view(row)
 
     def disable_model_router_v3(
-        self, router_id: UUID, owner_id: UUID, changed_by: str
+        self, router_id: UUID, owner_id: UUID | None, changed_by: str
     ) -> dict[str, Any] | None:
         row = next(
             (
                 item
                 for item in self.model_router_specs
                 if item["id"] == router_id
-                and item["owner_id"] == owner_id
+                and (owner_id is None or item["owner_id"] == owner_id)
                 and item["deleted_at"] is None
                 and item["status"] == "published"
                 and item["published_spec"] is not None
@@ -528,13 +527,15 @@ class InMemoryRouterRepositoryMixin:
         )
         return model_router_v3_view(row)
 
-    def delete_model_router_v3(self, router_id: UUID, owner_id: UUID) -> bool:
+    def delete_model_router_v3(
+        self, router_id: UUID, owner_id: UUID | None, *, changed_by: str | None = None,
+    ) -> bool:
         row = next(
             (
                 item
                 for item in self.model_router_specs
                 if item["id"] == router_id
-                and item["owner_id"] == owner_id
+                and (owner_id is None or item["owner_id"] == owner_id)
                 and item["deleted_at"] is None
             ),
             None,
@@ -542,7 +543,10 @@ class InMemoryRouterRepositoryMixin:
         if row is None:
             return False
         now = datetime.now(UTC)
-        row.update(deleted_at=now, updated_at=now)
+        row.update(
+            deleted_at=now, updated_at=now,
+            updated_by=changed_by if changed_by is not None else row["updated_by"],
+        )
         return True
 
     def list_model_router_context_fields(

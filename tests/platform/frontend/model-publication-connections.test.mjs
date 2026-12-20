@@ -15,6 +15,7 @@ import { consumeGatewayBootstrap, downloadGatewayEnvironment } from "../../../fr
 import * as gatewayTopology from "../../../frontend/src/lib/gateway-topology.ts"
 import { availabilityPresentation, availabilityRefetchInterval } from "../../../frontend/src/lib/model-availability.ts"
 import * as runtimeHealth from "../../../frontend/src/lib/runtime-health.ts"
+import * as usageFilterScope from "../../../frontend/src/lib/usage-filter-scope.ts"
 import { runtimeDiagnosticPrefix, runtimeHealthDescription, runtimeHealthState, runtimeWithTelemetryHealth } from "../../../frontend/src/lib/runtime-health.ts"
 
 import {
@@ -46,12 +47,27 @@ test("unverified Gateway capability without an operation is not an enabling or d
   }
 })
 
-test("help click opens a closed tooltip and keeps a focus-open tooltip visible", () => {
+test("help click opens a closed tooltip and keeps a focus-open tooltip visible", async () => {
   const source = readFileSync(new URL("../../../frontend/src/components/model-management/field-help.tsx", import.meta.url), "utf8")
-  const handler = source.match(/<Tooltip\.Trigger[^>]*onClick=\{([^}]+)\}/)
+  const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
+  const { parse } = await import(frontendRequire.resolve("rolldown/utils"))
+  const { program } = await parse("field-help.tsx", source)
+  let handler
+  const visit = node => {
+    if (!node || typeof node !== "object") return
+    if (node.type === "JSXOpeningElement" && node.name.type === "JSXMemberExpression"
+      && node.name.object.name === "Tooltip" && node.name.property.name === "Trigger") {
+      handler = node.attributes.find(attribute => attribute.name?.name === "onClick")?.value?.expression
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) value.forEach(visit)
+      else visit(value)
+    }
+  }
+  visit(program)
   assert.ok(handler)
   let open = false
-  const click = runInNewContext(`(${handler[1]})`, {
+  const click = runInNewContext(`(${source.slice(handler.start, handler.end)})`, {
     setOpen: (value) => { open = typeof value === "function" ? value(open) : value },
   })
   click()
@@ -235,6 +251,10 @@ const frontendRequire = createRequire(new URL("../../../frontend/package.json", 
 const { rolldown } = await import(frontendRequire.resolve("rolldown"))
 const queryLibrary = frontendRequire("@tanstack/react-query")
 const postcss = frontendRequire("postcss")
+const menuAccess = {}
+runInNewContext(await bundleModule("../../../frontend/src/lib/menu-access.ts"), {
+  exports: menuAccess, require: () => ({ canDownloadPlugin: () => false }),
+})
 
 test("sidebar sections collapse independently with right-aligned disclosure arrows", () => {
   const source = readFileSync(new URL("../../../frontend/src/app.tsx", import.meta.url), "utf8")
@@ -255,10 +275,19 @@ test("sidebar sections collapse independently with right-aligned disclosure arro
   toggle("AI 用量治理")
   assert.deepEqual({ ...state }, { "AI 用量治理": false, "模型平台": true })
   assert.match(source, /aria-expanded=\{!collapsedNavGroups\[group\.label\]\}/)
-  assert.match(source, /hidden=\{Boolean\(collapsedNavGroups\[group\.label\]\)\}/)
+  const hidden = source.match(/hidden=\{(\(sidebarOpen \|\| isMobile\) && Boolean\(collapsedNavGroups\[group\.label\]\))\}/)
+  assert.ok(hidden)
+  for (const [sidebarOpen, isMobile, expected] of [
+    [true, false, true], [false, false, false], [false, true, true],
+  ]) {
+    assert.equal(runInNewContext(hidden[1], {
+      sidebarOpen, isMobile, collapsedNavGroups: { group: true }, group: { label: "group" },
+    }), expected)
+  }
   assert.match(source, /aria-controls=\{`nav-group-\$\{index\}`\}/)
   assert.doesNotMatch(source, /group\.items\[0\]\.page/)
-  assert.equal((source.match(/size=\{14\} className="pinned-group-caret"/g) ?? []).length, 2)
+  assert.match(source, /className="nav-label nav-group-trigger"[\s\S]*?size=\{14\} className="pinned-group-caret"/)
+  assert.match(styles, /\.sidebar-nav-menu \.sidebar-menu-button em,[^}]+display: none;/)
   assert.match(styles, /\.pinned-group-caret\s*\{[^}]*margin-left: auto;/)
   assert.match(styles, /\.pinned-group-caret\s*\{[^}]*var\(--muted-foreground\) 70%, transparent/)
   const caret = postcss.parse(styles).nodes.find(rule => rule.selector === ".pinned-group-caret")
@@ -278,8 +307,30 @@ test("model-platform menu counts share page caches without polling or blocking l
   assert.equal(evaluate("github-copilot").enabled, false)
   assert.equal(options.staleTime, Infinity)
   for (const key of ["refetchOnMount", "refetchOnWindowFocus", "refetchInterval", "retry"]) assert.equal(options[key], false)
-  for (const query of ["registry", "modelBackendPools", "modelRouters", "gatewayReleases", "gatewayApplications"]) {
+  for (const query of ["registry", "modelBackendPools", "gatewayReleases", "gatewayApplications"]) {
     assert.ok(source.includes(`...finopsQueries.${query}(), ...menuQueryOptions`))
+  }
+  const routers = source.match(/const menuRouters = useQuery\(([\s\S]+?)\);/)
+  assert.ok(routers)
+  const routerKeys = { modelRouters: ["all-routers"], assignedModelRouters: id => ["assigned-routers", id] }
+  for (const [user, management] of [
+    [{ id: "owner", role: "owner" }, true],
+    [{ id: "manager", role: "member", menu_permissions: ["model-router"] }, true],
+    [{ id: "reader", role: "member", menu_permissions: [] }, false],
+  ]) {
+    const calls = []
+    const routerOptions = runInNewContext(stripTypeScriptTypes(`(${routers[1]})`), {
+      user, menuQueryOptions: options, finopsKeys: routerKeys,
+      hasMenuPermission: menuAccess.hasMenuPermission,
+      dataSource: {
+        modelRouters: () => { calls.push("all"); return { items: [] } },
+        assignedModelRouters: () => { calls.push("assigned"); return { items: [] } },
+      },
+    })
+    assert.deepEqual(routerOptions.queryKey, management ? routerKeys.modelRouters : routerKeys.assignedModelRouters(user.id))
+    for (const key of Object.keys(options)) assert.equal(routerOptions[key], options[key])
+    await routerOptions.queryFn()
+    assert.deepEqual(calls, [management ? "all" : "assigned"])
   }
   const releases = source.match(/const menuReleases = useQuery\(([\s\S]+?)\);/)
   assert.ok(releases)
@@ -380,7 +431,7 @@ test("selects and filter dropdowns share one compact theme contract", () => {
   }
   const declarations = Object.fromEntries(rule.nodes.filter(node => node.type === "decl").map(node => [node.prop, node.value]))
   const expected = {
-    height: "28px", "font-size": "12px", "font-weight": "500", border: "1px solid var(--border)",
+    height: "28px", "font-size": "12px", "font-weight": "400", border: "1px solid var(--border)",
     "border-radius": "7px", padding: "0 10px", background: "var(--background)", color: "var(--foreground)",
   }
   assert.deepEqual(Object.fromEntries(Object.keys(expected).map(name => [name, declarations[name]])), expected)
@@ -420,13 +471,15 @@ test("select page layouts do not override shared filter colors or density", () =
   }
 })
 
-test("timezone selection sizes to its content and adds four pixels of height only to that picker", () => {
+test("timezone and refresh preferences share compact sizing without changing model selectors", () => {
   const source = readFileSync(new URL("../../../frontend/src/pages/settings-page.tsx", import.meta.url), "utf8")
   assert.match(source, /aria-label="查看时区" className="settings-select-trigger settings-timezone-trigger"/)
+  assert.match(source, /aria-label="数据自动刷新频率" className="settings-select-trigger settings-refresh-trigger"/)
   assert.match(source, /aria-label="助手模型" className="settings-select-trigger"/)
   const styles = postcss.parse(readFileSync(new URL("../../../frontend/src/styles/base.css", import.meta.url), "utf8"))
-  const rule = styles.nodes.find(node => node.selector === '.settings-section .settings-timezone-trigger[data-slot="select-trigger"]')
+  const rule = styles.nodes.find(node => node.selectors?.includes('.settings-section .settings-timezone-trigger[data-slot="select-trigger"]'))
   assert.ok(rule)
+  assert.ok(rule.selectors.includes('.settings-section .settings-refresh-trigger[data-slot="select-trigger"]'))
   const declarations = Object.fromEntries(rule.nodes.map(node => [node.prop, node.value]))
   assert.equal(declarations.width, "fit-content")
   assert.equal(declarations.height, "32px")
@@ -442,52 +495,104 @@ test("settings navigation keeps two pixels between adjacent items", () => {
 test("scope filters keep muted labels beside selected values and disclosure icons across all dashboard pages", async () => {
   const code = await bundleModule("../../../frontend/src/components/finops/filter-menu-field.tsx")
   const exports = {}
-  const parts = ["DropdownMenu", "DropdownMenuContent", "DropdownMenuGroup", "DropdownMenuLabel", "DropdownMenuRadioGroup", "DropdownMenuRadioItem", "DropdownMenuTrigger"]
+  const parts = ["Button", "ChevronDown", "DropdownMenu", "DropdownMenuContent", "DropdownMenuGroup",
+    "DropdownMenuLabel", "DropdownMenuRadioGroup", "DropdownMenuRadioItem", "DropdownMenuTrigger"]
   runInNewContext(code, { exports, require: name => name === "react/jsx-runtime" ? frontendRequire(name)
-    : name === "lucide-react" ? { ChevronDown: "ChevronDown" }
-    : name === "../ui/button" ? { Button: "Button" }
     : Object.fromEntries(parts.map(part => [part, part])) })
   const nodes = node => [node, ...frontendRequire("react").Children.toArray(node?.props?.children).flatMap(nodes)]
   const changes = []
   const props = { label: "组织", icon: "UnitIcon", localizeOptions: false, options: [{ value: "unit-org", label: "Unit organization" }], onChange: value => changes.push(value) }
   for (const [value, expected] of [[undefined, "全部"], ["unit-org", "Unit organization"]]) {
     const tree = exports.FilterMenuField({ ...props, value, showLabel: true })
-    const button = nodes(tree).find(node => node?.type === "DropdownMenuTrigger").props.render
+    const elements = nodes(tree)
+    const button = elements.find(node => node?.type === "DropdownMenuTrigger").props.render
     const children = nodes(button)
+    assert.equal(button.props["aria-label"], "组织")
     assert.equal(children.find(node => node?.props?.className === "finops-scope-filter-label").props.children, "组织")
     const selected = children.find(node => node?.props?.className === "finops-scope-filter-value")
     assert.equal(value ? selected.props.children.props.children : selected.props.children, expected)
     assert.equal(selected.props["data-no-localize"], undefined)
     if (value) assert.equal(selected.props.children.props["data-no-localize"], true)
     assert.equal(children.filter(node => node?.type === "ChevronDown").length, 1)
-    const options = nodes(tree).find(node => node?.type === "DropdownMenuRadioGroup")
-    options.props.onValueChange("unit-org")
-    options.props.onValueChange("__all__")
+    const choice = elements.find(node => node?.type === "DropdownMenuRadioGroup")
+    assert.equal(choice.props.value, value ?? "__all__")
+    choice.props.onValueChange("unit-org")
+    choice.props.onValueChange("__all__")
   }
   assert.deepEqual(changes, ["unit-org", undefined, "unit-org", undefined])
   const regular = exports.FilterMenuField(props)
   const regularButton = nodes(regular).find(node => node?.type === "DropdownMenuTrigger").props.render
   assert.equal(regularButton.props.className, "finops-filter-menu-trigger")
   assert.equal(nodes(regularButton).filter(node => node?.type === "ChevronDown").length, 0)
-  const period = exports.FilterMenuField({ ...props, label: "时间范围", localizeOptions: true, value: "month", allowAll: false,
+  const period = exports.FilterMenuField({ ...props, label: "时间范围", localizeOptions: true, value: "month", active: false, allowAll: false,
     options: [{ value: "month", label: "本月" }], showChevron: true })
-  const periodButton = nodes(period).find(node => node?.type === "DropdownMenuTrigger").props.render
-  assert.equal(nodes(periodButton).filter(node => node?.type === "ChevronDown").length, 1)
+  const periodNodes = nodes(period)
+  const periodButton = periodNodes.find(node => node?.type === "DropdownMenuTrigger").props.render
+  assert.match(periodButton.props.className, /finops-scope-filter-trigger/)
+  assert.equal(periodButton.props["data-active"], undefined)
   assert.equal(nodes(periodButton).filter(node => node?.props?.className === "finops-scope-filter-label").length, 0)
   assert.ok(nodes(periodButton).some(node => node?.props?.children === "本月"))
+  assert.equal(nodes(periodButton).filter(node => node?.type === "ChevronDown").length, 1)
+  const periodItems = periodNodes.filter(node => node?.type === "DropdownMenuRadioItem")
+  assert.equal(periodItems.length, 1)
+  assert.equal(periodItems[0].props.value, "month")
+  assert.ok(nodes(periodItems[0]).some(node => node?.type === "UnitIcon"))
   const page = readFileSync(new URL("../../../frontend/src/data-sources/apim/pages/dashboard-page.tsx", import.meta.url), "utf8")
-  assert.equal((page.match(/<FilterMenuField label="(?:组织|部门|智能体|人员)" showLabel localizeOptions=\{false\} icon=/g) ?? []).length, 4)
+  assert.equal((page.match(/<MultiSelectFilterField label="(?:组织|部门|智能体|人员)" icon=/g) ?? []).length, 4)
   assert.match(page, /label="时间范围" showChevron icon=/)
   const styles = postcss.parse(readFileSync(new URL("../../../frontend/src/styles/finops.css", import.meta.url), "utf8"))
+  const rules = selector => styles.nodes.find(rule => rule.selector === selector).nodes
+  assert.equal(rules(".finops-filter-menu-trigger.finops-scope-filter-trigger").find(node => node.prop === "height").value, "32px")
+  const labelRule = styles.nodes.find(rule => rule.selectors?.includes(".finops-scope-filter-trigger .finops-scope-filter-label"))
+  assert.equal(labelRule.nodes.find(node => node.prop === "color").value, "var(--muted-foreground)")
   const activeColors = styles.nodes.filter(rule => rule.selectors?.some(selector => selector.includes(".finops-filter-menu-trigger")
     && selector.includes('[data-active="true"]')))
   assert.ok(activeColors.length > 0)
   assert.ok(activeColors.every(rule => rule.selectors.every(selector => selector.includes(":not(.finops-scope-filter-trigger)"))))
   assert.ok(!styles.nodes.some(rule => rule.selectors?.some(selector => selector.includes('.finops-scope-filter-trigger[data-active="true"]'))))
-  const sizing = styles.nodes.find(rule => rule.selector === ".finops-filter-menu-trigger.finops-scope-filter-trigger")
-  const dimensions = Object.fromEntries(sizing.nodes.map(node => [node.prop, node.value]))
-  assert.equal(dimensions.height, "32px")
-  assert.equal(dimensions.padding, "2px 10px")
+  assert.equal(Object.fromEntries(rules(".finops-filter-menu-trigger.finops-scope-filter-trigger").map(node => [node.prop, node.value])).padding, "2px 10px")
+})
+
+test("multiselect scope filters reuse the main menu surface and preserve all and checkbox semantics", async () => {
+  const code = await bundleModule("../../../frontend/src/components/finops/filter-menu-field.tsx")
+  const { usageSelection } = await import("../../../frontend/src/lib/usage-filter-scope.ts")
+  const exports = {}
+  const parts = ["Button", "ChevronDown", "DropdownMenu", "DropdownMenuCheckboxItem", "DropdownMenuContent",
+    "DropdownMenuGroup", "DropdownMenuLabel", "DropdownMenuTrigger"]
+  runInNewContext(code, { exports, require: name => name === "react/jsx-runtime" ? frontendRequire(name)
+    : name.includes("usage-filter-scope") ? { usageSelection }
+    : Object.fromEntries(parts.map(part => [part, part])) })
+  const nodes = node => [node, ...frontendRequire("react").Children.toArray(node?.props?.children).flatMap(nodes)]
+  const changes = []
+  const props = { label: "归档状态", icon: "ArchiveIcon", options: [
+    { value: "active", label: "启用" }, { value: "archived", label: "已归档" },
+  ], onChange: value => changes.push(value), translateValues: true }
+  const render = value => nodes(exports.MultiSelectFilterField({ ...props, value }))
+  const choices = tree => tree.filter(node => node?.type === "DropdownMenuCheckboxItem")
+  for (const value of [[], ["active"], ["active", "archived"]]) {
+    const tree = render(value)
+    const menu = tree.find(node => node?.type === "DropdownMenuContent")
+    assert.equal(menu.props.className, "finops-filter-menu-options")
+    const button = tree.find(node => node?.type === "DropdownMenuTrigger").props.render
+    assert.equal(button.props.className, "finops-filter-menu-trigger finops-scope-filter-trigger")
+    assert.equal(button.props["aria-label"], "归档状态")
+    const items = choices(tree)
+    assert.equal(items.length, 3)
+    assert.equal(items[0].props.checked, value.length === 0)
+    assert.ok(items.every(item => item.props.closeOnClick === false))
+    assert.equal(items[1].props.checked, value.includes("active"))
+    assert.equal(items[2].props.checked, value.includes("archived"))
+  }
+  choices(render([]))[1].props.onCheckedChange(true)
+  choices(render(["active"]))[2].props.onCheckedChange(true)
+  choices(render(["active", "archived"]))[2].props.onCheckedChange(false)
+  choices(render(["active"]))[0].props.onCheckedChange(true)
+  assert.deepEqual(changes.map(value => [...value]), [["active"], ["active", "archived"], ["active"], []])
+  const styles = postcss.parse(readFileSync(new URL("../../../frontend/src/styles/finops.css", import.meta.url), "utf8"))
+  const declarations = rule => Object.fromEntries(rule.nodes.filter(node => node.type === "decl").map(node => [node.prop, node.value]))
+  const reference = styles.nodes.find(rule => rule.selector === '[data-slot="dropdown-menu-radio-item"], [data-slot="dropdown-menu-item"]')
+  const checkbox = styles.nodes.find(rule => rule.selector === '.finops-filter-menu-options [data-slot="dropdown-menu-checkbox-item"]')
+  assert.deepEqual(declarations(checkbox), declarations(reference))
 })
 
 async function bundleModule(relative, define = {}) {
@@ -688,6 +793,7 @@ runInNewContext(modelDetailModule, {
   },
   require: name => ["react", "react/jsx-runtime", "lucide-react"].includes(name) ? frontendRequire(name)
     : name === "../../lib/navigation" ? { FINOPS_NAVIGATE_EVENT: "finops:navigate" }
+      : name === "../../providers/auth-provider" ? { useAuth: () => ({ user: { role: "owner" } }) }
       : new Proxy({}, { get: (_target, key) => key }),
 })
 const modelPageComponents = {}
@@ -921,7 +1027,7 @@ test("Foundry model-router and Decision use their existing official icons withou
     const original = JSON.stringify(model)
     const availability = { model_id: model.id, desired_enabled: true, command_ready: true }
     const runtime = runtimeKind ? { runtime_kind: runtimeKind } : undefined
-    const row = components.ModelRow({ model, runtime,
+    const row = components.ModelRow({ canManage: true, model, runtime,
       availability, busy: false, removing: false, publication: null, canRotateCredential: false,
       deleteDisabledReason: null })
     const icon = row.props.children[0].props.children[0]
@@ -2125,10 +2231,44 @@ function availabilityCommandHarness(enabled, role = "owner") {
   return { client, cache, calls, tasks, initial, read, update, mount, prepare, ApiError }
 }
 
-for (const role of ["owner", "member", null]) {
+test("personal model rows retain status evidence and errors without exposing management controls", () => {
+  const components = {}
+  runInNewContext(modelPageModule + "\nexports.ModelRow = ModelRow", {
+    exports: components,
+    require: name => name === "react/jsx-runtime" || name === "lucide-react" ? frontendRequire(name)
+      : name === "../components/model-management/model-availability" ? {
+        useModelAvailabilityCommand: () => ({ submitting: false, inFlight: false, error: null }),
+        ModelAvailabilitySwitch: "ModelAvailabilitySwitch", ModelAvailabilityStatus: "ModelAvailabilityStatus",
+      } : name === "../components/model-management/model-usage-detail" ? modelDetailExports
+        : name === "../lib/model-inventory-filters" ? { modelInventoryFamily: () => "generic" }
+          : name === "../components/brand-logos" ? {
+            providerBrandFromIdentity: () => "generic", gatewayBrandFromIdentity: () => "generic",
+          }
+            : new Proxy({}, { get: (_target, key) => key }),
+  })
+  const model = { id: "personal-model", model_key: "personal-model", display_name: "Personal model",
+    runtime_name: "Runtime", provider_name: "Provider", capabilities: ["chat"], enabled: true }
+  const availability = { model_id: model.id, desired_enabled: true, effective_enabled: true,
+    desired_revision: 2, effective_revision: 2, verified_at: "2026-12-02T00:00:00Z",
+    status: "succeeded", command_ready: false, operation: null }
+  for (const availabilityReadError of [null, "Status read failed"]) {
+    const row = components.ModelRow({ readOnly: true, canManage: false, model, availability,
+      availabilityLoading: true, availabilityReadError, busy: false, removing: false, publication: null })
+    const status = row.props.children[4].props.children
+    assert.equal(status.type, "ModelAvailabilityStatus")
+    assert.equal(status.props.readback, availability)
+    assert.equal(status.props.loading, true)
+    assert.equal(status.props.readError, availabilityReadError)
+    assert.equal(status.props.onOpen, undefined)
+    assert.equal(row.props.children[5], false)
+  }
+})
+
+for (const [role, permissions] of [["owner", []], ["member", ["models"]], ["member", []], [null, []]]) {
   for (const publicationId of [null, "publication-a"]) {
-  test(`model queries respect ${role ?? "anonymous"} permissions with publication ${publicationId}`, () => {
+  test(`model queries respect ${role ?? "anonymous"} permissions [${permissions}] with publication ${publicationId}`, () => {
     const components = {}, seen = [], stop = new Error("query inspected")
+    const personalAvailability = () => ({ items: [] })
     runInNewContext(modelPageModule, {
       exports: components,
       URL,
@@ -2143,10 +2283,17 @@ for (const role of ["owner", "member", null]) {
       } : name === "react" ? {
         useState: value => [typeof value === "function" ? value() : value, () => {}],
         useEffect() {},
-      } : name === "../providers/auth-provider" ? { useAuth: () => ({ user: role ? { role } : null }) }
+      } : name === "../providers/auth-provider" ? { useAuth: () => ({ user: role ? { id: "current-user", role, menu_permissions: permissions } : null }) }
+        : name === "../lib/menu-access" ? menuAccess
+        : name === "../api/user-settings" ? { userSettingsApi: {
+          models: () => ({ items: [] }), modelAvailability: personalAvailability,
+        } }
         : name === "../data-sources/apim/queries" ? { finopsQueries: {
           registry: () => ({ queryKey: ["registry"] }),
-          modelAvailability: () => ({ queryKey: ["availability"] }),
+          modelAvailability: userId => ({ queryKey: userId
+            ? ["user-settings", userId, "model-availability"] : ["availability"],
+            ...(userId ? { queryFn: personalAvailability } : {}),
+          }),
           apimTargetTopologies: () => ({ queryKey: ["topology"] }),
           gatewayPublications: () => ({ queryKey: ["publications"] }),
           gatewayPublication: id => ({ queryKey: ["publication", id], enabled: Boolean(id) }),
@@ -2157,7 +2304,15 @@ for (const role of ["owner", "member", null]) {
           : new Proxy({}, { get: (_target, key) => key }),
     })
     assert.throws(() => components.ModelManagementPage({ onToggleSidebar() {} }), error => error === stop)
-    assert.equal(seen.find(options => options.queryKey[0] === "availability").enabled, role !== null)
+    const management = role === "owner" || permissions.includes("models")
+    const stateQuery = seen.find(options => options.queryKey[0] === "availability"
+      || options.queryKey.at(-1) === "model-availability")
+    assert.equal(stateQuery.enabled, Boolean(role))
+    if (role && !management) {
+      assert.deepEqual([...stateQuery.queryKey], ["user-settings", "current-user", "model-availability"])
+      assert.equal(stateQuery.queryFn, personalAvailability)
+    } else assert.equal(stateQuery.queryKey[0], "availability")
+    assert.equal(seen.find(options => options.queryKey[0] === "topology").enabled, management)
     assert.equal(seen.find(options => options.queryKey[0] === "publications").enabled, role === "owner")
     assert.equal(seen.find(options => options.queryKey[0] === "publication").enabled,
       role === "owner" && Boolean(publicationId))
@@ -2523,6 +2678,7 @@ test("diagnostic mutation refuses unsupported execution and a server-recorded pe
 
 test("connection row shows checking without old timestamps and locks only its own metadata", () => {
   const render = checking => modelPageComponents.ConnectionRow({
+    canManage: true,
     runtime: healthRuntime({ name: "Connection A", diagnostic: { runtime_id: "connection-a",
       status: "available", outcome: "passed", checked_at: "2026-09-24T00:59:00Z" }, config: {} }),
     models: [{ id: "model-a", enabled: true }], profiles: [], topology: null, busy: false, checking,
@@ -3270,8 +3426,12 @@ function inventoryHarness(request) {
   const queryImports = {
     "@tanstack/react-query": queryLibrary,
     "../../api/cache-policies": { cachePolicies },
+    "../../api/user-settings": { userSettingsApi: {
+      modelAvailability: () => { throw new Error("Unexpected personal status read in inventory test") },
+    } },
     "../../lib/model-availability": { availabilityRefetchInterval },
     "../../lib/timezone": { resolveTimezone: () => "UTC" },
+    "../../lib/usage-filter-scope": usageFilterScope,
     "./api": api,
   }
   runInNewContext(queriesModule, { exports: queries, require: name => {

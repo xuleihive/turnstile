@@ -1,4 +1,97 @@
 paths:
+  /api/v1/auth/registration/config:
+    get:
+      summary: Read invited registration availability and password policy
+      operationId: getRegistrationConfiguration
+      tags:
+      - Authentication
+      security: []
+      responses:
+        '200':
+          description: No-store registration availability and policy
+          content:
+            application/json:
+              schema:
+                $ref: ../../openapi.yaml#/components/schemas/RegistrationConfiguration
+        default:
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+  /api/v1/auth/registration/code:
+    post:
+      summary: Send an email verification code for a valid invitation
+      description: Requires the invitation credential and its matching receiving email.
+        Codes expire after ten minutes. Five requests per hour and a sixty-second resend
+        interval apply. An unconfirmed SMTP send is an explicit error.
+      operationId: sendRegistrationCode
+      tags:
+      - Authentication
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/RegistrationCodeWrite
+      responses:
+        '200':
+          description: SMTP accepted the verification email
+          content:
+            application/json:
+              schema:
+                $ref: ../../openapi.yaml#/components/schemas/RegistrationCodeResult
+        '400':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '409':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '422':
+          description: Redacted validation error without submitted credentials
+          content:
+            application/json:
+              schema:
+                $ref: ../../openapi.yaml#/components/schemas/HTTPValidationError
+        '429':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '503':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        default:
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+  /api/v1/auth/registration:
+    post:
+      summary: Activate an invited employee account
+      description: Atomically consumes a valid mailbox code, creates a Member account and
+        links the existing directory person. Passwords require 12–256 characters and
+        matching confirmation. Existing accounts and governance identities are preserved.
+        No session is issued; the employee signs in with the chosen password afterwards.
+      operationId: completeInvitedRegistration
+      tags:
+      - Authentication
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/RegistrationWrite
+      responses:
+        '200':
+          description: Existing employee linked to the new account
+          content:
+            application/json:
+              schema:
+                $ref: ../../openapi.yaml#/components/schemas/RegistrationResult
+        '400':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '409':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '422':
+          description: Redacted validation error without submitted credentials
+          content:
+            application/json:
+              schema:
+                $ref: ../../openapi.yaml#/components/schemas/HTTPValidationError
+        '503':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        default:
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
   /api/v1/auth/login:
     post:
       summary: Start a password session

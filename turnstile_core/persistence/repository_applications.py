@@ -16,6 +16,7 @@ from ..domain.application_access import (
     application_organization,
 )
 from ..domain.ledger import validate_application_snapshot
+from .repository_budgets import _lock_directory_state
 from .repository_support import budget_usage_cost_sql
 
 
@@ -412,6 +413,7 @@ class PostgreSqlApplicationRepositoryMixin:
         owner_id: str | None = None, update_owner: bool = False,
     ) -> dict[str, Any] | None:
         with self._connection() as connection, connection.transaction():
+            directory_active = _lock_directory_state(connection)
             application = connection.execute(
                 "SELECT id, department_id, owner_id FROM gateway_application WHERE id = %s FOR UPDATE",
                 (application_id,),
@@ -430,9 +432,30 @@ class PostgreSqlApplicationRepositoryMixin:
             previous_owner = application.get("owner_id")
             if not update_owner:
                 owner_id = previous_owner if previous == organization_id and previous_department == department_id else None
-            application_organization(
-                {"organization_id": organization_id} if organization_id else {}, department_id,
-            )
+            if directory_active:
+                if organization_id is None and department_id is not None:
+                    raise ValueError("Application department requires an organization")
+                if organization_id is not None:
+                    organization = connection.execute(
+                        "SELECT id FROM directory_organization WHERE id=%s AND status='active' FOR SHARE",
+                        (organization_id,),
+                    ).fetchone()
+                    if organization is None:
+                        raise ValueError("Unknown application organization")
+                if department_id is not None:
+                    department = connection.execute(
+                        "SELECT organization_id,kind,status FROM directory_unit WHERE id=%s FOR SHARE",
+                        (department_id,),
+                    ).fetchone()
+                    if (department is None or department["kind"] != "department"
+                            or department["status"] != "active"):
+                        raise ValueError("Unknown application department")
+                    if department["organization_id"] != organization_id:
+                        raise ValueError("Application department does not belong to the selected organization")
+            else:
+                application_organization(
+                    {"organization_id": organization_id} if organization_id else {}, department_id,
+                )
             if previous != organization_id or previous_department != department_id or previous_owner != owner_id:
                 if organization_id is None:
                     tags.pop("organization_id", None)
@@ -581,7 +604,8 @@ class PostgreSqlApplicationRepositoryMixin:
                        enforce = EXCLUDED.enforce,
                        warning_threshold_percent = EXCLUDED.warning_threshold_percent,
                        updated_by = EXCLUDED.updated_by,
-                       updated_at = now()
+                       updated_at = GREATEST(clock_timestamp(),
+                           gateway_application_budget.updated_at + interval '1 microsecond')
                    RETURNING *""",
                 (
                     period_start,
@@ -1121,8 +1145,25 @@ class PostgreSqlApplicationRepositoryMixin:
                    JOIN gateway_application_subscription subscription
                      ON subscription.application_id = application.id
                    WHERE application.gateway_profile_id = %s
-                   ORDER BY subscription.apim_subscription_id""",
-                (gateway_profile_id,),
+                                     UNION ALL
+                                     SELECT application.id AS application_id,
+                                                    application.display_name AS application_name,
+                                                    application.application_type,
+                                                    application.status AS application_status,
+                                                    subscription.id AS application_subscription_id,
+                                                    binding.apim_subscription_id,
+                                                    subscription.state AS subscription_state,
+                                                    subscription.scope_exists
+                                     FROM client_gateway_binding binding
+                                     JOIN gateway_application application ON application.id = binding.application_id
+                                         AND application.gateway_profile_id = binding.gateway_profile_id
+                                     JOIN gateway_application_subscription subscription
+                                         ON subscription.id = binding.source_subscription_id
+                                         AND subscription.application_id = application.id
+                                         AND subscription.gateway_profile_id = binding.gateway_profile_id
+                                     WHERE binding.gateway_profile_id = %s
+                                     ORDER BY apim_subscription_id""",
+                                (gateway_profile_id, gateway_profile_id),
             ).fetchall()
         return cast(Sequence[dict[str, Any]], rows)
 
@@ -1189,7 +1230,7 @@ class PostgreSqlApplicationRepositoryMixin:
                           application.status,
                           budget.budget_mode, budget.token_limit, budget.usd_limit,
                           budget.tokens_per_minute,
-                          budget.enforce,
+                          budget.enforce, budget.updated_at AS quota_updated_at,
                           CASE WHEN EXISTS (
                             SELECT 1 FROM budget_evidence_policy
                             WHERE version = 2 AND effective_at <= CURRENT_TIMESTAMP
@@ -1251,7 +1292,7 @@ class PostgreSqlApplicationRepositoryMixin:
                           application.status,
                           budget.budget_mode, budget.token_limit, budget.usd_limit,
                           budget.tokens_per_minute,
-                          budget.enforce
+                          budget.enforce, budget.updated_at AS quota_updated_at
                    FROM gateway_application_budget budget
                    JOIN gateway_application application
                      ON application.id = budget.application_id

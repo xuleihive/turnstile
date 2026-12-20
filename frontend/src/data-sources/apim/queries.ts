@@ -1,8 +1,11 @@
 import { infiniteQueryOptions, queryOptions, type QueryClient } from "@tanstack/react-query"
 
 import { cachePolicies } from "../../api/cache-policies"
+import { userSettingsApi } from "../../api/user-settings"
+import type { BudgetDirectoryPeople } from "../../lib/budget-directory"
 import { availabilityRefetchInterval } from "../../lib/model-availability"
 import { resolveTimezone } from "../../lib/timezone"
+import { usageFacetWindow, usageSelection } from "../../lib/usage-filter-scope"
 import { dataSource, usageWindow, type UsageWindowRange } from "./api"
 import type {
   DistributionDimension,
@@ -18,7 +21,7 @@ import type {
   TokenBudgetResponse,
   TrendDimension,
   UsageFilters,
-  UsageRequestPage,
+  UsageDirectoryStatus,
 } from "./types"
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -26,31 +29,38 @@ const DAY_MS = 24 * 60 * 60 * 1000
 type UsageScope = {
   days: UsageWindowRange
   window?: Pick<UsageFilters, "from" | "to">
-  organizationId: string | null
-  departmentId: string | null
-  projectId: string | null
-  agentId: string | null
-  modelId: string | null
-  userId: string | null
+  organizationId: string[] | null
+  departmentId: string[] | null
+  projectId: string[] | null
+  agentId: string[] | null
+  modelId: string[] | null
+  userId: string[] | null
   runtime: string[] | null
   statusCode: number | null
+  directoryStatus: UsageDirectoryStatus[] | null
 }
 
 function scopeFromFilters(filters: UsageFilters, windowMode: "rolling" | "fixed" = "rolling"): UsageScope {
   const duration = Date.parse(filters.to) - Date.parse(filters.from)
+  const selection = (value: string | string[] | undefined) => {
+    const normalized = usageSelection(value)
+    return normalized.length ? normalized : null
+  }
   return {
     days: filters.range ?? Math.max(1, Math.round(duration / DAY_MS)),
     ...(windowMode === "fixed" ? { window: { from: filters.from, to: filters.to } } : {}),
-    organizationId: filters.organization_id ?? null,
-    departmentId: filters.department_id ?? null,
-    projectId: filters.project_id ?? null,
-    agentId: filters.agent_id ?? null,
-    modelId: filters.model_id ?? null,
-    userId: filters.user_id ?? null,
+    organizationId: selection(filters.organization_id),
+    departmentId: selection(filters.department_id),
+    projectId: selection(filters.project_id),
+    agentId: selection(filters.agent_id),
+    modelId: selection(filters.model_id),
+    userId: selection(filters.user_id),
     // Sorted so two selections of the same channel share one cache entry regardless of the
     // order the registry happened to return its runtimes in.
     runtime: filters.runtime?.length ? [...filters.runtime].sort() : null,
     statusCode: filters.status_code ?? null,
+    directoryStatus: filters.directory_status?.length
+      ? [...new Set(filters.directory_status)].sort() : null,
   }
 }
 
@@ -65,6 +75,7 @@ function filtersFromScope(scope: UsageScope): UsageFilters {
     user_id: scope.userId ?? undefined,
     runtime: scope.runtime ?? undefined,
     status_code: scope.statusCode ?? undefined,
+    directory_status: scope.directoryStatus ?? undefined,
   }
 }
 
@@ -80,14 +91,15 @@ export function withWindowDays(filters: UsageFilters, days: number, windowMode: 
 // production traffic, 98.8% of tokens have no project, so ranking by it ranks 1.2% of the
 // spend. The filter and the column stay in the data path for customers who do send it.
 export function trendDimensionForFilters(filters: UsageFilters): TrendDimension {
-  if (filters.agent_id || filters.user_id) return "model"
-  if (filters.department_id) return "agent"
+  if (usageSelection(filters.agent_id).length || usageSelection(filters.user_id).length) return "model"
+  if (usageSelection(filters.department_id).length) return "agent"
   return "department"
 }
 
 export const finopsKeys = {
   all: ["finops"] as const,
   entities: ["reference", "enterprise-entities"] as const,
+  queryEntities: (filters: UsageFilters) => ["reference", "enterprise-query-entities", scopeFromFilters(usageFacetWindow(filters))] as const,
   registry: ["reference", "model-registry"] as const,
   modelAvailability: ["model-platform", "model-availability"] as const,
   modelRouters: ["model-platform", "model-routers"] as const,
@@ -132,7 +144,8 @@ export const finopsKeys = {
     ["finops", "usage-activity", interval, timezone, scope] as const,
   anomalies: (scope: UsageScope) => ["finops", "anomalies", scope] as const,
   anomalyRules: ["finops", "anomaly-rules"] as const,
-  trends: (scope: UsageScope, groupBy: TrendDimension, interval: "hour" | "day" | "week") => ["finops", "trends", groupBy, interval, scope] as const,
+  trends: (scope: UsageScope, groupBy: TrendDimension, interval: "hour" | "day" | "week", timezone: string) =>
+    ["finops", "trends", groupBy, interval, timezone, scope] as const,
   requestDetail: (requestId: string) => ["finops", "request-detail", requestId] as const,
   budgets: (period: string) => ["finops", "budgets", period] as const,
   peopleBudgets: (
@@ -217,6 +230,20 @@ export async function storeGatewayApplicationBudget(queryClient: QueryClient, ap
   void queryClient.invalidateQueries({ queryKey, exact: true })
 }
 
+function includesBudgetDepartment(key: readonly unknown[], departmentId: string) {
+  return key[4] === departmentId || (key[4] === "directory-scope"
+    && Array.isArray(key[5]) && key[5].includes(departmentId))
+}
+
+export function invalidatePeopleBudgetDepartment(
+  queryClient: QueryClient, period: string, departmentId: string,
+) {
+  return queryClient.invalidateQueries({
+    queryKey: ["finops", "budgets", "people", period],
+    predicate: query => includesBudgetDepartment(query.queryKey, departmentId),
+  })
+}
+
 export async function storePeopleModelPolicy(
   queryClient: QueryClient,
   period: string,
@@ -226,26 +253,46 @@ export async function storePeopleModelPolicy(
   if (write.model_ids == null || result.period !== period || result.department_id !== write.department_id
     || result.updated_count === 0 || result.model_policy_updated_count !== result.updated_count
     || (write.selection === "ids" && result.updated_count !== new Set(write.user_ids).size)) return
-  const peopleKey = ["finops", "budgets", "people", period, write.department_id]
+  const peopleKey = ["finops", "budgets", "people", period]
+  const matches = (query: { queryKey: readonly unknown[] }) =>
+    includesBudgetDepartment(query.queryKey, write.department_id)
   await Promise.all([
-    queryClient.cancelQueries({ queryKey: peopleKey }),
+    queryClient.cancelQueries({ queryKey: peopleKey, predicate: matches }),
     queryClient.cancelQueries({ queryKey: finopsKeys.budgets(period) }),
   ])
   const wholeDepartment = write.selection === "all_matching" && !write.query && write.status === "all"
+  const validAggregateIds = write.query ? [] : queryClient.getQueriesData<BudgetDirectoryPeople>({
+    queryKey: [...peopleKey, "directory-scope"],
+    predicate: query => matches(query) && !query.state.isInvalidated && query.state.status === "success",
+  }).flatMap(([, data]) => data?.departments
+    .filter(department => department.department_id === write.department_id)
+    .flatMap(department => department.items.filter(item => write.status === "all"
+      || (write.status === "assigned"
+        ? (item.budget_mode === "usd" ? item.usd_limit != null : item.token_limit != null)
+        : item.status === write.status)).map(item => item.scope_id)) ?? [])
   const userIds = new Set(write.selection === "ids" ? write.user_ids
-    : queryClient.getQueriesData<TokenBudgetPeopleResponse>({
-      queryKey: peopleKey,
+    : [...validAggregateIds, ...queryClient.getQueriesData<TokenBudgetPeopleResponse>({
+      queryKey: [...peopleKey, write.department_id],
       predicate: query => !query.state.isInvalidated && query.state.status === "success",
     }).flatMap(([key, data]) =>
       key[5] === (write.query ?? "") && key[6] === write.status
-        ? data?.items.map(item => item.scope_id) ?? [] : []))
+        ? data?.items.map(item => item.scope_id) ?? [] : [])])
   const updateItems = (items: TokenBudgetItem[]) => items.map(item =>
     item.scope_type === "user" && item.parent_scope_id === write.department_id
       && (wholeDepartment || userIds.has(item.scope_id))
       ? { ...item, model_policy_configured: true, allowed_model_ids: [...write.model_ids!] } : item)
-  queryClient.setQueriesData<TokenBudgetPeopleResponse>({ queryKey: peopleKey }, current => current ? {
-    ...current, items: updateItems(current.items),
-  } : current)
+  queryClient.setQueriesData<TokenBudgetPeopleResponse | BudgetDirectoryPeople>({
+    queryKey: peopleKey, predicate: matches,
+  }, current => {
+    if (!current) return current
+    if ("departments" in current) return {
+      ...current, items: updateItems(current.items),
+      departments: current.departments.map(department => ({
+        ...department, items: updateItems(department.items),
+      })),
+    }
+    return { ...current, items: updateItems(current.items) }
+  })
   queryClient.setQueriesData<TokenBudgetResponse>({ queryKey: finopsKeys.budgets(period) }, current => current ? {
     ...current, items: updateItems(current.items),
   } : current)
@@ -257,10 +304,15 @@ export const finopsQueries = {
     queryFn: dataSource.entities,
     ...cachePolicies.reference,
   }),
+  queryEntities: (filters: UsageFilters) => queryOptions({
+    queryKey: finopsKeys.queryEntities(filters),
+    queryFn: () => dataSource.queryEntities(usageFacetWindow(filters)),
+    ...cachePolicies.reference,
+  }),
   registry: registryQuery,
-  modelAvailability: () => queryOptions({
-    queryKey: finopsKeys.modelAvailability,
-    queryFn: dataSource.modelAvailability,
+  modelAvailability: (userId?: string) => queryOptions({
+    queryKey: userId ? ["user-settings", userId, "model-availability"] as const : finopsKeys.modelAvailability,
+    queryFn: userId ? userSettingsApi.modelAvailability : dataSource.modelAvailability,
     retry: false,
     staleTime: 0,
     refetchOnWindowFocus: false,
@@ -512,11 +564,12 @@ export const finopsQueries = {
     filters: UsageFilters,
     groupBy: TrendDimension,
     interval: "hour" | "day" | "week",
+    timezone: string,
   ) => {
     const scope = scopeFromFilters(filters)
     return queryOptions({
-      queryKey: finopsKeys.trends(scope, groupBy, interval),
-      queryFn: () => dataSource.trendPoints(filtersFromScope(scope), groupBy, interval),
+      queryKey: finopsKeys.trends(scope, groupBy, interval, timezone),
+      queryFn: () => dataSource.trendPoints(filtersFromScope(scope), groupBy, interval, timezone),
       ...cachePolicies.aggregate,
     })
   },
@@ -607,7 +660,7 @@ export function prefetchPage(
     void queryClient.prefetchQuery(finopsQueries.distribution(filters, "model"))
     void queryClient.prefetchQuery(finopsQueries.requests(filters))
   } else if (page === "finops-trends") {
-    void queryClient.prefetchQuery(finopsQueries.trends(filters, trendDimensionForFilters(filters), "hour"))
+    void queryClient.prefetchQuery(finopsQueries.trends(filters, trendDimensionForFilters(filters), "hour", resolveTimezone()))
     void queryClient.prefetchQuery(finopsQueries.requests(filters))
   } else if (page === "finops-governance") {
     void queryClient.prefetchQuery(finopsQueries.anomalyRules())

@@ -85,7 +85,8 @@ async def _send_pending(
                           GREATEST(0, ceil(EXTRACT(EPOCH FROM
                               available_at - clock_timestamp())))::int
                    FROM publisher_work_delivery
-                   WHERE kind NOT IN ('native_gateway', 'bootstrap')
+                   WHERE kind NOT IN ('native_gateway', 'bootstrap', 'directory_sync',
+                                      'directory_projection', 'user_gateway')
                       OR available_at <= clock_timestamp()
                    ORDER BY available_at, kind, work_id LIMIT 1 FOR UPDATE""",
             )
@@ -128,6 +129,7 @@ async def _send_due_availability_rechecks(
 
 async def _relay(
     database_url: str, queue: PublisherQueue, bootstrap_target: UUID | None,
+    directory_workers: tuple[bool, bool, bool] = (False, False, False),
 ) -> None:
     program_sync_requested = False
     while True:
@@ -137,6 +139,9 @@ async def _relay(
                 autocommit=True, row_factory=tuple_row,
             ) as connection:
                 await connection.execute("LISTEN turnstile_publisher_work")
+                await connection.execute(
+                    "SELECT configure_directory_publisher_work(%s,%s,%s)", directory_workers,
+                )
                 # Bootstrap also synchronizes an installed program with the running code.
                 if bootstrap_target is not None and not program_sync_requested:
                     await connection.execute(
@@ -154,7 +159,8 @@ async def _relay(
                                    min(available_at) - clock_timestamp()))::float
                            FROM (
                                SELECT available_at FROM publisher_work_delivery
-                               WHERE kind IN ('native_gateway', 'bootstrap')
+                               WHERE kind IN ('native_gateway', 'bootstrap', 'directory_sync',
+                                              'directory_projection', 'user_gateway')
                                UNION ALL SELECT available_at FROM model_availability_target_recovery
                            ) scheduled
                            HAVING count(*) > 0""",
@@ -185,7 +191,10 @@ async def publisher_delivery(settings: Settings) -> AsyncIterator[None]:
     with httpx.Client(timeout=10, follow_redirects=False, trust_env=False) as client:
         queue = PublisherQueue(origin, client)
         relay = asyncio.create_task(
-            _relay(settings.database_url, queue, settings.publisher_bootstrap_target_id),
+            _relay(settings.database_url, queue, settings.publisher_bootstrap_target_id, (
+                settings.directory_sync_enabled, settings.directory_identity_projection_enabled,
+                settings.client_gateway_enabled,
+            )),
         )
         try:
             yield

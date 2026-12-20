@@ -10,14 +10,17 @@ import type {
   PriceCatalogOptionsResponse,
   PriceSource,
   PriceSyncStatus,
+  PricePreviewRequest,
+  PricePreviewResponse,
 } from "../../data-sources/apim/types"
 import { ModelBrandLogo } from "../brand-logos"
 import { Button } from "../ui/button"
 import { ButtonGroup } from "../ui/button-group"
 import { Input } from "../ui/input"
-import { ResizableTable } from "../ui/resizable-table"
+import { ResizableGridTable, ResizableTable } from "../ui/resizable-table"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "../ui/select"
 import { FieldHelp } from "./field-help"
+import { PublicModelPricing } from "./public-model-pricing"
 import {
   applyCatalogOption,
   contextPriceRulePayload,
@@ -49,6 +52,9 @@ const SYNC_STATUS_LABEL: Record<PriceSyncStatus, string> = {
   stale: "来源读取失败，保留上次单价",
   review_needed: "官方价变动较大，待复核",
   superseded: "配置已更新，保留当前单价",
+  ambiguous: "待确认",
+  unsupported: "不支持",
+  deferred: "未执行",
 }
 
 function money(value: number | null | undefined): string {
@@ -79,7 +85,7 @@ async function loadModelPrices(candidate: ModelPriceCandidate): Promise<ModelPri
  * 24 to 28 regions it is sold in -- is a single choice with no region to pick, and a region is
  * asked for only where two regions genuinely disagree.
  */
-export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, modelName = "", runtimeId, draft, setDraft, busy, connectionDiscount, showAnthropic = true, imageGeneration = false, decision = false, initialSearch }: {
+export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, modelName = "", runtimeId, draft, setDraft, busy, connectionDiscount, showAnthropic = true, imageGeneration = false, decision = false, initialSearch, publicRequest }: {
   model?: ManagedModel
   modelName?: string
   runtimeId?: string
@@ -91,9 +97,10 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
   imageGeneration?: boolean
   decision?: boolean
   initialSearch?: string
+  publicRequest?: PricePreviewRequest
 }) {
   const restored = model ? restoreContextPrices(model) : null
-  const [query, setQuery] = useState<string | null>(() => restored?.model_entry.label ?? null)
+  const [query, setQuery] = useState<string | null>(() => initialSearch ?? restored?.model_entry.label ?? null)
   const [matches, setMatches] = useState<ModelPriceCandidate[] | null>(null)
   const [searching, setSearching] = useState(false)
   const [catalogOpen, setCatalogOpen] = useState(false)
@@ -109,7 +116,7 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
   const lastDiscount = useRef({ own: draft.discountPercent, connection: connectionDiscount })
   const matchedName = useRef(modelName)
 
-  const following = draft.priceSource !== "manual"
+  const following = draft.priceSource !== "manual" && draft.priceSource !== "models_dev"
   const discount = resolveDiscount(draft, connectionDiscount)
   const storedModelKey = draft.priceReference ? modelKeyFromReference(draft.priceReference) : null
   const searchQuery = query ?? (model?.display_name ?? modelName).split("·")[0].trim()
@@ -119,12 +126,13 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
   // Reopening the dialog on a model that already follows a list price should show what it
   // follows, not an empty picker.
   useEffect(() => {
-    if (!following || chosenModel || !storedModelKey || details) return
+    if (!following || chosenModel || !storedModelKey || details
+      || !storedModelKey.startsWith(`${draft.priceSource}:`)) return
     let cancelled = false
     setLoadingOptions(true)
     dataSource.priceCatalogOptions(storedModelKey)
       .then((response) => {
-        if (cancelled) return
+        if (cancelled || response.model_entry.source !== draft.priceSource) return
         setChosenModel(response.model_entry)
         setQuery(response.model_entry.label)
         setDetails(response)
@@ -132,7 +140,7 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
       .catch(() => undefined)
       .finally(() => { if (!cancelled) setLoadingOptions(false) })
     return () => { cancelled = true }
-  }, [following, storedModelKey, chosenModel, details])
+  }, [following, draft.priceSource, storedModelKey, chosenModel, details])
 
   // A stored reference names one region, while an option covers every region charging alike, so
   // matching on the option's own reference alone would fail to recognise a saved choice that is
@@ -164,7 +172,8 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
       lastDiscount.current = { own: draft.discountPercent, connection: connectionDiscount }
       return
     }
-    if (!selectedOption || !chosenModel || !details?.complete) return
+    if (!selectedOption || !chosenModel || !details?.complete
+      || chosenModel.source !== draft.priceSource) return
     lastDiscount.current = { own: draft.discountPercent, connection: connectionDiscount }
     if (selectedOption.contextPricing) {
       setDraft(current => ({ ...current, contextPriceRefresh: true }))
@@ -187,7 +196,8 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
     setAiAvailable(false)
     setError(null)
     setPreviewReference("")
-    setDraft(current => ({ ...resetContextPriceRule(current), priceReference: "", priceEntryDigest: undefined, contextPricingPreview: false,
+    setDraft(current => ({ ...resetContextPriceRule(current), priceReference: "", priceEntryDigest: "",
+      allowUnpriced: false, contextPricingPreview: false,
       contextPriceReferences: [], contextPriceTiers: [], contextPriceRefresh: false }))
   }
 
@@ -197,6 +207,7 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
   }
 
   const search = async (text = searchQuery, source: PriceSource = draft.priceSource) => {
+    if (source === "manual") return
     const version = ++requestVersion.current
     setSearching(true)
     setCatalogOpen(true)
@@ -245,6 +256,7 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
     try {
       const response = await loadModelPrices(candidate)
       if (version !== requestVersion.current) return
+      if (response.model_entry.source !== candidate.source) return
       setDetails(response)
       const selected = preserveSelection ? response.options.map(option => {
         const region = Object.entries(option.contextPricing?.regionalReferences ?? {})
@@ -364,7 +376,7 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
             clearSelection()
             setManualFromCatalog(source === "manual")
             setDraft(current => ({ ...current, priceSource: source }))
-            if (source !== "manual") {
+            if (source !== "manual" && source !== "models_dev") {
               const text = !model && modelName.trim() ? modelName.trim() : searchQuery
               setQuery(text)
               if (text) void search(text, source)
@@ -376,6 +388,25 @@ export function ModelPriceSourceFields<Draft extends ModelPriceDraft>({ model, m
     </ButtonGroup>
     </div>
     {!following && manualFromCatalog && <p className="publication-form-note">已保留切换前的单价，保存后按手动价格计费，不再跟随官方价更新。</p>}
+
+    {draft.priceSource === "models_dev" &&
+      <PublicModelPricing
+        key={JSON.stringify(publicRequest ?? { model_id: model?.id })}
+        request={publicRequest ?? { model_id: model?.id,
+          operation: imageGeneration ? "image_generation" : model?.capabilities.includes("decision") ? "decision" : "chat" }}
+        draft={{ ...draft, contextWindow: draft.contextWindow ?? "" }}
+        onChange={updater => setDraft(current => ({
+          ...current, ...updater({ ...current, contextWindow: current.contextWindow ?? "" }),
+        }))}
+        busy={busy}
+        renderPricing={preview => <>
+          <DiscountField draft={draft} setDraft={setDraft} busy={busy} connectionDiscount={connectionDiscount} />
+          <PriceArithmetic model={model} draft={draft} setDraft={setDraft} busy={busy}
+            percent={preview?.status === "matched" && preview.effective_discount_percent !== undefined
+              ? preview.effective_discount_percent : discount.percent}
+            option={null} otherMeters={[]} imageGeneration={imageGeneration} decision={decision}
+            preview={preview} />
+        </>} />}
 
     {following && <div className="model-price-follow">
       <div className="model-price-catalog-fields">
@@ -778,7 +809,9 @@ function ContextPriceTable({ pricing, percent }: {
   </div>
 }
 
-function PriceArithmetic<Draft extends ModelPriceDraft>({ model, draft, setDraft, busy, percent, option, otherMeters, imageGeneration, decision, refreshAction }: {
+const priceArithmeticColumnMinWidths = [120, 100, 80, 120] as const
+
+function PriceArithmetic<Draft extends ModelPriceDraft>({ model, draft, setDraft, busy, percent, option, otherMeters, imageGeneration, decision, refreshAction, preview }: {
   model?: ManagedModel
   draft: Draft
   setDraft: (updater: (current: Draft) => Draft) => void
@@ -789,10 +822,18 @@ function PriceArithmetic<Draft extends ModelPriceDraft>({ model, draft, setDraft
   imageGeneration: boolean
   decision: boolean
   refreshAction?: ReactNode
+  preview?: PricePreviewResponse | null
 }) {
   // A freshly picked option wins over the last sync, so the list price and the charged rate in
   // each row always come from the same place and the multiplication reads true.
-  const list = option !== null ? {
+  const previewList = preview?.status === "matched" ? preview.list_prices : null
+  const previewRates = preview?.status === "matched" ? preview.effective_prices : null
+  const list = previewList ? {
+    input: previewList.input,
+    output: previewList.output,
+    cached: previewList.cached,
+    cacheWrite: previewList.cache_write,
+  } : option !== null ? {
     input: option.input_per_million,
     output: option.output_per_million,
     cached: option.cached_per_million,
@@ -803,7 +844,12 @@ function PriceArithmetic<Draft extends ModelPriceDraft>({ model, draft, setDraft
     cached: model?.list_cached_cost_per_million ?? null,
     cacheWrite: model?.list_cache_write_cost_per_million ?? null,
   }
-  const charged = {
+  const charged = previewRates ? {
+    input: previewRates.input,
+    output: previewRates.output,
+    cached: previewRates.cached,
+    cacheWrite: previewRates.cache_write,
+  } : {
     input: draft.inputPrice ? Number(draft.inputPrice) : null,
     output: draft.outputPrice ? Number(draft.outputPrice) : null,
     cached: draft.cacheReadPrice ? Number(draft.cacheReadPrice) : null,
@@ -831,22 +877,25 @@ function PriceArithmetic<Draft extends ModelPriceDraft>({ model, draft, setDraft
       {refreshAction}
     </div>
     {draft.contextPricingPreview && <ContextRuleFields draft={draft} setDraft={setDraft} busy={busy} />}
-    {option?.contextPricing ? <ContextPriceTable pricing={{ ...option.contextPricing, tiers: effectiveContextPriceTiers(draft) }} percent={percent} /> : <div className="model-price-grid">
-      <div className="model-price-grid-head">
+    {option?.contextPricing ? <ContextPriceTable pricing={{ ...option.contextPricing, tiers: effectiveContextPriceTiers(draft) }} percent={percent} /> : <div className="model-price-grid-scroll">
+      <ResizableGridTable role="table" className="model-price-grid" headerSelector=".model-price-grid-head" columnGap={10}
+        minWidths={priceArithmeticColumnMinWidths} resizeAtAllWidths aria-label="拟采用计费价">
+      <div className="model-price-grid-head" role="row">
         <span>计费项</span><span><ModelPriceText>目录价</ModelPriceText></span><span>折扣</span><span><ModelPriceText>拟采用计费价</ModelPriceText></span>
       </div>
       {rows.map(([label, listed, actual]) => (
-        <div className="model-price-grid-row" key={label}>
-          <span>{label}</span>
-          <span data-no-localize>{money(listed)}</span>
-          <span data-no-localize>{percent === null ? "—" : `${percent}%`}</span>
-          <span data-no-localize className="model-price-grid-actual">
+        <div className="model-price-grid-row" role="row" key={label}>
+          <span role="cell">{label}</span>
+          <span role="cell" data-no-localize>{money(listed)}</span>
+          <span role="cell" data-no-localize>{percent === null ? "—" : `${percent}%`}</span>
+          <span role="cell" data-no-localize className="model-price-grid-actual">
             {actual !== null
               ? money(actual)
               : listed !== null ? money(discountedRate(listed, percent)) : "—"}
           </span>
         </div>
       ))}
+      </ResizableGridTable>
     </div>}
     {option === null && model?.price_synced_at && <p className="publication-form-note">
       <RefreshCw size={12} /> 最近同步 {new Date(model.price_synced_at).toLocaleString()}

@@ -174,7 +174,10 @@ def _render_onboarding_parent(
         if node.tail:
             node.tail = bind(node.tail)
     parents = {child: parent for parent in root.iter() for child in parent}
-    employee_name = root.find("./inbound//set-variable[@name='employeeName']")
+    employee_name = next((
+        node for node in root.findall("./inbound//set-variable[@name='employeeName']")
+        if parents[node].find(".//validate-azure-ad-token") is not None
+    ), None)
     if employee_name is None:
         raise PolicyCompilationError("Employee organization attribution branch is missing")
     employee_parent = parents[employee_name]

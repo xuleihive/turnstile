@@ -27,10 +27,14 @@ function AlertDialogOverlay({ className, ...props }: AlertDialogPrimitive.Backdr
 function AlertDialogContent({
   className,
   size = "default",
+  forceRenderBackdrop = false,
   ...props
-}: AlertDialogPrimitive.Popup.Props & { size?: "default" | "sm" }) {
+}: AlertDialogPrimitive.Popup.Props & {
+  size?: "default" | "sm"; forceRenderBackdrop?: boolean
+}) {
   return <AlertDialogPortal>
-    <AlertDialogOverlay />
+    <AlertDialogOverlay forceRender={forceRenderBackdrop}
+      onMouseDown={forceRenderBackdrop ? event => event.preventDefault() : undefined} />
     <AlertDialogPrimitive.Popup
       data-slot="alert-dialog-content"
       data-size={size}

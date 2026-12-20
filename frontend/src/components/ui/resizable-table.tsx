@@ -302,12 +302,13 @@ type ResizableTableProps = TableHTMLAttributes<HTMLTableElement> & {
   children: ReactNode
   minWidths?: readonly number[]
   resizable?: boolean
+  resizeAtAllWidths?: boolean
 }
 
-export function ResizableTable({ children, minWidths, style, resizable = true, ...props }: ResizableTableProps) {
+export function ResizableTable({ children, minWidths, style, resizable = true, resizeAtAllWidths = false, ...props }: ResizableTableProps) {
   const tableRef = useRef<HTMLTableElement>(null)
-  const enabled = useDesktopColumnResize()
-  const resize = useResizableColumns({ rootRef: tableRef, headerSelector: "thead > tr", minWidths, enabled: enabled && resizable })
+  const enabled = useDesktopColumnResize(resizeAtAllWidths)
+  const resize = useResizableColumns({ rootRef: tableRef, headerSelector: "thead > tr", minWidths, enabled: enabled && resizable, resizeAtAllWidths })
   const activeWidths = resize.enabled ? resize.widths : null
   const contentWidth = activeWidths?.reduce((total, width) => total + width, 0)
 

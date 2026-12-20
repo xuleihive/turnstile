@@ -12,6 +12,7 @@ from uuid import UUID
 UTC = timezone.utc
 COUNTERS = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens", "total_tokens")
 MAX_TOKENS = 2**63 - 1
+MAX_EXECUTION_RECEIPT_HEADER = 16_384
 REJECTION_OPERATIONS = frozenset({
     "responses", "responses-compact", "chat-completions", "anthropic-messages",
     "images-generations",

@@ -37,19 +37,24 @@ paths:
         '401':
           description: Authentication required
         '403':
-          description: Owner session required
+          description: Owner session required in legacy mode; database mode requires models read access
         '503':
           description: Model availability storage is unavailable
       security:
       - sessionCookie: []
-      description: Owner-only consistent state and latest operation snapshot. Unknown or stale target
-        coverage never becomes verified success.
+      description: Owners can read consistent state and the latest operation snapshot. In database
+        directory mode, non-Owner readers with models access receive state without command readiness
+        or operation details. Legacy mode remains Owner-only. Unknown or stale target coverage never
+        becomes verified success.
       tags:
       - Model Control Plane
   /api/v1/model-management/models/{item_id}/availability:
     get:
       summary: Read one model's desired and verified state
       operationId: getModelAvailability
+      description: Owners can read state and the latest operation snapshot. In database directory
+        mode, non-Owner readers with models access receive state without command readiness or
+        operation details. Legacy mode remains Owner-only.
       parameters:
       - name: item_id
         in: path
@@ -79,7 +84,7 @@ paths:
         '401':
           description: Authentication required
         '403':
-          description: Owner session required
+          description: Owner session required in legacy mode; database mode requires models read access
         '404':
           description: Unknown model availability identity
         '503':
@@ -1451,12 +1456,13 @@ paths:
       - sessionCookie: []
   /api/v1/model-management/price-catalog/models:
     get:
-      summary: Search Price Catalog Models
-      operationId: search_price_catalog_models_api_v1_model_management_price_catalog_models_get
+      summary: Search public catalog model names
+      operationId: searchPriceCatalogModels
       parameters:
       - name: source
         in: query
         required: false
+        description: Read only this source; omission searches all sources for compatibility.
         schema:
           anyOf:
           - $ref: ../../openapi.yaml#/components/schemas/PriceSource
@@ -1471,7 +1477,7 @@ paths:
           title: Q
       responses:
         '200':
-          description: Successful Response
+          description: Catalog model names and unavailable sources
           content:
             application/json:
               schema:
@@ -1482,23 +1488,27 @@ paths:
             application/json:
               schema:
                 $ref: ../../openapi.yaml#/components/schemas/HTTPValidationError
+        '503':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
       security:
       - sessionCookie: []
+      tags:
+      - Model Platform
   /api/v1/model-management/price-catalog/options:
     get:
-      summary: Price Catalog Options
-      operationId: price_catalog_options_api_v1_model_management_price_catalog_options_get
+      summary: Read deployment-specific catalog pricing options
+      operationId: getPriceCatalogOptions
       parameters:
-      - name: model
-        in: query
+      - in: query
+        name: model
         required: true
         schema:
           type: string
-          maxLength: 300
+          maxLength: 1500
           title: Model
       responses:
         '200':
-          description: Successful Response
+          description: Catalog options, completeness and warnings
           content:
             application/json:
               schema:
@@ -1509,8 +1519,14 @@ paths:
             application/json:
               schema:
                 $ref: ../../openapi.yaml#/components/schemas/HTTPValidationError
+        '404':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '503':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
       security:
       - sessionCookie: []
+      tags:
+      - Model Platform
   /api/v1/model-management/price-match:
     post:
       summary: Match a public catalog price without saving configuration
@@ -1538,7 +1554,7 @@ paths:
           description: Invalid matching request
   /api/v1/model-management/price-sync:
     post:
-      summary: Sync Model Prices
+      summary: Synchronize each model using its configured pricing source
       operationId: sync_model_prices_api_v1_model_management_price_sync_post
       requestBody:
         content:
@@ -1548,9 +1564,10 @@ paths:
               - $ref: ../../openapi.yaml#/components/schemas/PriceSyncRequest
               - type: 'null'
               title: Request
+              $ref: ../../openapi.yaml#/components/schemas/PriceSyncRequest
       responses:
         '200':
-          description: Successful Response
+          description: Per-model outcomes and refreshed registry
           content:
             application/json:
               schema:
@@ -1561,8 +1578,16 @@ paths:
             application/json:
               schema:
                 $ref: ../../openapi.yaml#/components/schemas/HTTPValidationError
+        '403':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '404':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
       security:
       - sessionCookie: []
+      tags:
+      - Model Platform
+      description: Owner-only. Explicit manual models are skipped; absent configuration follows models.dev.
+        Context windows and routing are unchanged. dry_run performs no configuration writes or AI calls.
   /api/v1/model-management/models:
     post:
       summary: Create Model
@@ -3681,3 +3706,31 @@ paths:
       security:
       - sessionCookie: []
       description: Owner-only platform operation.
+  /api/v1/model-management/price-preview:
+    post:
+      tags:
+      - Model Platform
+      operationId: previewModelPrice
+      summary: Preview provider-specific pricing with bounded default-model matching
+      description: Owner-only; previews do not mutate model configuration. AI matching may incur usage.
+      security:
+      - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/PricePreviewRequest
+      responses:
+        '200':
+          description: Matching result, authoritative prices and source warnings
+          content:
+            application/json:
+              schema:
+                $ref: ../../openapi.yaml#/components/schemas/PricePreviewResponse
+        '403':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '404':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse
+        '422':
+          $ref: ../../openapi.yaml#/components/responses/ErrorResponse

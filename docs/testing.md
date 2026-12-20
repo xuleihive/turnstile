@@ -127,7 +127,59 @@ Validate cross-target foreign keys, the unique enabled default route, preserved 
 and transactional inventory replacement against a separately authorized PostgreSQL environment.
 Local domain and SQL-source tests are not evidence that a migration has been applied.
 
-For a clean installation, run `uv run python -m backend.migrate` against an authorized new PostgreSQL 16+ database. Verify one `schema_migration` row per numbered migration (currently `001_initial_schema`, `002_apim_request_attempt_identity`, `003_budget_reservation_finalization`, `004_apim_usage_identity_guard`, `005_billable_request_lifecycle`, `006_versioned_budget_evidence`, `007_model_price_source`, `008_price_review_and_guard`, `009_context_tier_pricing`, `010_budget_execution_protocol`, `011_gateway_targets`, `012_apim_onboarding`, `013_multi_target_rollout`, `014_self_hosted_gateway_provisioning`, `015_platform_invocation_trace`, `016_model_availability`, `017_budget_terminal_observation`, `018_budget_reservation_resolution`, `019_runtime_display_name`, `020_failed_publication_spec`, `021_usd_budget_reservations`, `022_subscription_tags`, `023_usd_reservation_resolution`, `024_gateway_usage_attribution`, `025_usage_cost_component_prices`, `026_invocation_trace_service_identity`, `027_product_schema_alignment`, `028_product_index_alignment`, `029_model_intelligent_router`, `030_transport_status_ingestion`, `031_model_price_provenance`, `032_publisher_work_delivery`, `033_publisher_work_recovery`, and `034_model_availability_target_recovery`), then run the command again and verify that no migration is reapplied.
+For a clean installation, run `uv run python -m backend.migrate` against an authorized new PostgreSQL 16+ database. Verify one `schema_migration` row per numbered migration (currently `001_initial_schema`, `002_apim_request_attempt_identity`, `003_budget_reservation_finalization`, `004_apim_usage_identity_guard`, `005_billable_request_lifecycle`, `006_versioned_budget_evidence`, `007_model_price_source`, `008_price_review_and_guard`, `009_context_tier_pricing`, `010_budget_execution_protocol`, `011_gateway_targets`, `012_apim_onboarding`, `013_multi_target_rollout`, `014_self_hosted_gateway_provisioning`, `015_platform_invocation_trace`, `016_model_availability`, `017_budget_terminal_observation`, `018_budget_reservation_resolution`, `019_runtime_display_name`, `020_failed_publication_spec`, `021_usd_budget_reservations`, `022_subscription_tags`, `023_usd_reservation_resolution`, `024_gateway_usage_attribution`, `025_usage_cost_component_prices`, `026_invocation_trace_service_identity`, `027_product_schema_alignment`, `028_product_index_alignment`, `029_model_intelligent_router`, `030_transport_status_ingestion`, `031_model_price_provenance`, `032_publisher_work_delivery`, `033_publisher_work_recovery`, `034_model_availability_target_recovery`, `035_assistant_api_format`, `036_models_dev_pricing`, `037_user_settings_profile`, `038_organization_directory`, `039_menu_permission_groups`, `040_multiple_menu_permission_groups`, `041_scoped_menu_administrators`, `042_organization_members`, `043_department_memberships`, `044_permission_management`, `045_client_user_authorization`, `046_plugin_download_permissions`, `047_entra_profile_departments`, `048_client_gateway_authorization`, `049_client_gateway_credentials`, `050_client_gateway_image_authorization`, `051_directory_publisher_work`, `052_user_invitations`, `053_preserve_legacy_manual_prices`, `054_password_client_revocation`, `055_user_gateway_retirement`, `056_client_jwt_only`, `057_client_jwt_preparation`), then run the command again and verify that no migration is reapplied.
+
+### JWT-only personal clients
+
+Run the existing backend, PostgreSQL and C# expression regressions plus the secure
+client fixture:
+
+```bash
+uv run --frozen --no-sync pytest -q tests/backend/model_platform/test_client_jwt_gateway.py \
+  tests/backend/model_platform/test_client_user_service.py \
+  tests/backend/persistence/test_client_user_grants.py \
+  tests/backend/persistence/test_upstream_merge_migration.py \
+  tests/platform/infrastructure/test_client_user_policy.py \
+  tests/platform/infrastructure/test_budget_execution_policy.py \
+  tests/platform/api/test_client_user_api.py tests/platform/contracts
+node --test tests/platform/frontend/client-jwt-only.test.mjs \
+  tests/platform/frontend/client-user-plugin.test.mjs
+```
+
+These cover content-addressed immutable JWT-only API activation, original budget scopes,
+key-client compatibility, atomic grant cutover and the non-downgradable credential floor,
+cross-process refresh coordination, stale account results, keyless image dispatch
+and observation-bounded projections. C# tests execute the adapted grant and budget
+expressions without a native subscription. They do not prove a deployed API.
+Preparation must complete without publishing a live user grant or replacing the
+old installation grant. Verify that a ready candidate survives queue rescheduling
+until activation, and that preparation failure, lease loss or a changed generation
+cannot force an early cutover. Native lock/login cases require Bun on macOS.
+Publisher tests check actual write actions against the configured base role plus its
+explicit JWT-only permission. The owned PostgreSQL fixture also interleaves two independently
+leased grants at the shared API's staging boundary: only one may publish, the other must
+defer and then read the activated immutable API without rewriting it. Verify lock release
+after failure and independence of different API targets. Also close the owned lock
+connection after a remote write has passed its local check, complete a successor
+publication, and only then apply the old write. Cover API creation and parent/operation
+policy writes: the successor must remain active with its identical verified policies, the
+old writer must fail its next lock check, and a normal retry must be read-only. Verify
+recovery of the exact known `503 Preparing` policy back to the deterministic executable
+policies, while unexpected active-policy changes remain explicit failures. Local
+connection checks alone are not evidence for this in-flight-write guarantee. Run the
+CI-pinned contract check too:
+
+```bash
+npx --yes @redocly/cli@2.38.0 lint contracts/openapi.yaml
+```
+
+Before enabling the opt-in, independently exercise native Magpie's complete account
+lifecycle with Keychain, including permission denial and the host's own credential
+writeback. Verify real APIM text/image/Router calls, unchanged budget accumulation and
+90-second revocation from the authoritative commit. Include a pre-revocation snapshot
+published late, capture the last accepted request and post-deadline rejections, and
+verify already admitted streams complete and settle. Use a reviewed, compatible
+JWT-only version for rollback; never restore retired grants or keys.
 
 The initial schema contains no users, credentials, provider connections, runtimes, business models, usage events, or customer data.
 

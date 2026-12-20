@@ -353,6 +353,7 @@ def test_anomaly_rules_support_owner_crud_and_validation() -> None:
         member_listed = client.get("/api/v1/anomaly-rules")
         assert member_listed.status_code == 200
         assert len(member_listed.json()["items"]) == 5
+        assert rule["id"] in {item["id"] for item in member_listed.json()["items"]}
         client.cookies.set("turnstile_session", OWNER_SESSION)
 
         removed = client.delete(
@@ -628,12 +629,12 @@ def test_monthly_token_budgets_track_usage_and_enforce_parent_limit() -> None:
             params={"period": "2026-07"},
         )
         assert member_view.status_code == 200
-        member_payload = member_view.json()
-        assert {
-            key: value for key, value in member_payload.items() if key != "generated_at"
-        } == {
-            key: value for key, value in compact_payload.items() if key != "generated_at"
-        }
+        member_write = client.put(
+            "/api/v1/budgets/department/department-commerce",
+            params={"period": "2026-07"},
+            json={"token_limit": 5_000, "warning_threshold_percent": 80},
+        )
+        assert member_write.status_code == 403
         client.cookies.set("turnstile_session", OWNER_SESSION)
 
         protected_parent = client.delete(
@@ -992,6 +993,19 @@ def test_budget_overview_with_people_reports_their_model_assignments() -> None:
             }
             assert people["test.user01@contoso.com"] == (True, [model_id])
             assert people["test.user02@contoso.com"] == (False, [])
+        denied_write = client.post(
+            "/api/v1/budgets/users/bulk",
+            params={"period": period},
+            json={
+                "department_id": "department-platform",
+                "selection": "ids",
+                "user_ids": ["test.user02@contoso.com"],
+                "status": "all",
+                "allocation_mode": "preserve",
+                "model_ids": [model_id],
+            },
+        )
+        assert denied_write.status_code == 403
     finally:
         client.cookies.set("turnstile_session", OWNER_SESSION)
         app.dependency_overrides.pop(get_repository, None)
@@ -1017,7 +1031,7 @@ def test_people_budget_directory_is_bounded_at_ten_thousand_users(
             for index in range(10_000)
         ],
     )
-    monkeypatch.setattr(budget_service, "enterprise_catalog", lambda: catalog)
+    monkeypatch.setattr(budget_service, "catalog_for", lambda *args, **kwargs: catalog)
     repository = InMemoryRepository()
     app.dependency_overrides[get_repository] = lambda: repository
     headers = {"X-Hive-Role": "owner"}

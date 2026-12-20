@@ -7,7 +7,8 @@ import { runInNewContext } from "node:vm"
 
 import * as connections from "../../../frontend/src/components/model-management/model-publication-connections.ts"
 import * as compatible from "../../../frontend/src/components/model-management/openai-compatible.ts"
-import * as pricing from "../../../frontend/src/components/model-management/model-edit-form.ts"
+import * as modelEditForm from "../../../frontend/src/components/model-management/model-edit-form.ts"
+const pricing = modelEditForm
 import * as gatewayTopology from "../../../frontend/src/lib/gateway-topology.ts"
 
 const frontendRequire = createRequire(new URL("../../../frontend/package.json", import.meta.url))
@@ -54,9 +55,12 @@ function text(value) {
   return value == null || typeof value === "boolean" ? "" : String(value)
 }
 
-function harness(rawRegistry = registry(), publication, publishFailure, targets = null) {
+function harness(rawRegistry = registry(), publication, publishFailure, targets = null, executeEffects = false) {
   const slots = []
+  const effects = []
+  const pendingEffects = []
   let cursor = 0
+  let effectCursor = 0
   const writes = []
   const queued = []
   const topology = { data: targets, isPending: false, error: null, refetch() {} }
@@ -73,29 +77,57 @@ function harness(rawRegistry = registry(), publication, publishFailure, targets 
       return [slots[index], next => { slots[index] = typeof next === "function" ? next(slots[index]) : next }]
     },
     useRef(initial) { return { current: initial } },
-    useEffect() {},
+    useEffect(callback, dependencies) {
+      if (!executeEffects) return
+      const index = effectCursor++
+      const previous = effects[index]
+      if (previous && dependencies?.every((value, position) => Object.is(value, previous.dependencies[position]))) return
+      effects[index] = { dependencies }
+      pendingEffects.push(() => {
+        previous?.cleanup?.()
+        effects[index].cleanup = callback()
+      })
+    },
   }
   const queryClient = { setQueryData() {}, invalidateQueries() {} }
   const exports = {}
   const imports = {
     react: hooks, "react/jsx-runtime": frontendRequire("react/jsx-runtime"),
-    "@tanstack/react-query": { useQuery: options => options.queryKey?.[0] === "program" ? program : ({ data: publication }), useQueryClient: () => queryClient },
+    "@tanstack/react-query": { useQuery: options => options.queryKey?.[0] === "targets" ? topology
+      : options.queryKey?.[0] === "program" ? program : ({ data: publication }), useQueryClient: () => queryClient },
     "../../data-sources/apim/api": { dataSource: {
       publishModel: async request => { writes.push(JSON.parse(JSON.stringify(request))); if (publishFailure) throw publishFailure; return { publication: { id: "accepted" } } },
       retryGatewayPublication: async (...args) => { writes.push(args); return { id: publication.id } },
     } },
     "../../data-sources/apim/queries": { finopsKeys: { gatewayPublication: id => [id] }, finopsQueries: {
       gatewayPublication: () => ({}), gatewayProgramUpgradePreview: id => ({ queryKey: ["program", id] }),
+  apimTargets: () => ({ queryKey: ["targets"] }),
     } },
     "../../lib/gateway-topology": gatewayTopology,
     "../../locales/index": { useLocale: () => ({ locale: "zh-CN" }), translateForLocale: async value => value },
     "./model-publication-connections": connections, "./openai-compatible": compatible,
     "./model-edit-form": pricing,
     "./model-vendor-select": vendors,
+    "./public-model-pricing": {
+      PublicModelPricing: "PublicModelPricing",
+      emptyPricingDraft: () => ({
+        priceSource: "models_dev", priceReference: "", priceEntryDigest: "",
+        allowUnpriced: false, discountPercent: "", contextWindow: "",
+        inputPrice: "", outputPrice: "", cacheReadPrice: "", cacheWritePrice: "",
+      }),
+    },
     "../brand-logos": { GatewayBrandLogo: "GatewayBrandLogo", ManagedGatewayLogo: "ManagedGatewayLogo", ProviderBrandLogo: "ProviderBrandLogo", gatewayBrandFromIdentity: () => "generic", providerBrandFromMetadata: () => "generic" },
   }
   runInNewContext(compiled, { exports, Error, require: name => imports[name] ?? primitives })
-  const render = () => { cursor = 0; return exports.ModelPublicationDialog(props) }
+  const render = () => {
+    cursor = 0
+    effectCursor = 0
+    props.topology = topology.data
+    props.topologyAvailable = topology.data?.deployment_scoping_available === true
+    const result = exports.ModelPublicationDialog(props)
+    for (const effect of pendingEffects.splice(0)) effect()
+    return result
+  }
   const find = predicate => nodes(render()).find(predicate)
   const input = (id, value) => {
     const control = find(node => node.type === "Input" && node.props.id === id)
@@ -113,10 +145,14 @@ function harness(rawRegistry = registry(), publication, publishFailure, targets 
     picker.props.setDraft(current => ({ ...current, priceSource: source }))
   }
   const submit = async () => {
-    find(node => node.type === "Button" && ["发布模型", "正在提交"].includes(text(node))).props.onClick()
+    const form = find(node => node.type === "form")
+    if (form) form.props.onSubmit({ preventDefault() {} })
+    else find(node => node.type === "Button" && ["发布模型", "正在提交"].includes(text(node))).props.onClick()
     await new Promise(resolve => setImmediate(resolve))
   }
-  return { props, topology, program, writes, queued, render, find, input, select, priceSource, submit }
+  const manual = () => find(node => node.type === "ModelPriceSourceFields").props.setDraft(current => ({ ...current, priceSource: "manual" }))
+  const publishButton = () => find(node => node.type === "Button" && Array.isArray(node.props.children) && node.props.children.includes("发布模型"))
+  return { props, topology, program, writes, queued, render, find, input, select, submit, priceSource, manual, publishButton }
 }
 
 test("publication requires current model-addition program evidence without dispatch", async () => {
@@ -198,6 +234,7 @@ test("self-hosted publication choices require an explicitly enabled capability",
 test("explicit deployment choice submits only its target and selected scope", async () => {
   const view = harness(registry(), undefined, undefined, readyTopology())
   view.select("gateway:managed", "gateway:edge")
+  view.manual()
   view.input("foundry-deployment", "unit-model")
   view.priceSource("manual")
   await view.submit()
@@ -220,16 +257,18 @@ test("a removed explicit deployment blocks publication without choosing another"
 
 test("disabled target scoping preserves the legacy publication payload", async () => {
   const view = harness(registry(), undefined, undefined, { deployment_scoping_available: false, items: [] })
+  view.manual()
   view.input("foundry-deployment", "unit-model")
   view.priceSource("manual")
   await view.submit()
   assert.equal(view.writes.length, 1)
-  assert.equal("deployment_scope" in view.writes[0], false)
+  assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(view.writes[0])), "deployment_scope"), false)
 })
 
 test("publication errors use the existing notice layout without shrinking long messages", async () => {
   const failure = new Error(`API 422: ${"price_source is not supported. ".repeat(30)}`)
   const view = harness(registry(), undefined, failure)
+  view.manual()
   view.input("foundry-deployment", "gpt-5.6-sol")
   view.priceSource("manual")
   await view.submit()
@@ -282,6 +321,7 @@ test("publication validation errors show fields and messages instead of raw resp
     type: "greater_than_equal", loc: ["body", "model", "context_window"], msg: "Input should be greater than or equal to 1", input: "do-not-display-input",
   }] })}`)
   const view = harness(registry(), undefined, failure)
+  view.manual()
   view.input("foundry-deployment", "gpt-5.6-sol")
   view.priceSource("manual")
   await view.submit()
@@ -310,6 +350,38 @@ test("normalized backend image capability controls the real component option", (
     const view = harness(registry({ image_generation_supported: enabled, image_configuration_schema_version: version }))
     assert.equal(view.find(node => node.type === "SelectItem" && node.props.value === "image_generation").props.disabled, disabled)
   }
+})
+
+test("public pricing remains selectable and its confirmed mapping accompanies publication", async () => {
+  const view = harness()
+  view.input("foundry-deployment", "gpt-5")
+  assert.equal(view.find(node => node.type === "ModelPriceSourceFields").props.draft.priceSource, "azure_retail")
+  view.priceSource("models_dev")
+  const pricing = view.find(node => node.type === "ModelPriceSourceFields")
+  assert.equal(pricing.props.draft.priceSource, "models_dev")
+  pricing.props.setDraft(current => ({
+    ...current, priceReference: "models_dev:openai:gpt-5", priceEntryDigest: "a".repeat(64),
+    contextWindow: "400000", inputPrice: "1.25", outputPrice: "10", cacheReadPrice: "0",
+  }))
+  await view.submit()
+  assert.equal(view.writes.length, 1)
+  assert.equal(view.writes[0].model.price_source, "models_dev")
+  assert.equal(view.writes[0].model.price_reference, "models_dev:openai:gpt-5")
+  assert.equal(view.writes[0].model.price_entry_digest, "a".repeat(64))
+  assert.equal(view.writes[0].model.context_window, 400000)
+  assert.equal(view.writes[0].model.cached_cost_per_million, 0)
+})
+
+test("switching to manual preserves prices and does not collapse pricing", () => {
+  const view = harness()
+  view.find(node => node.type === "ModelPriceSourceFields").props.setDraft(current => ({
+    ...current, inputPrice: "1.25", outputPrice: "10",
+  }))
+  view.find(node => node.type === "ModelPriceSourceFields").props.setDraft(current => ({ ...current, priceSource: "manual" }))
+  assert.ok(view.find(node => node.props?.className === "simple-model-section simple-pricing"))
+  const price = view.find(node => node.type === "Input" && node.props.id === "publication-input-price")
+  assert.equal(price.props.value, "1.25")
+  assert.equal(price.props.disabled, false)
 })
 
 test("single gateway uses summary, multiple gateways use a selector and empty stays blocked", () => {
@@ -389,6 +461,31 @@ test("image price states accept explicit zero and submit all three rates without
   assert.equal(sent.model.cache_write_cost_per_million, null)
 })
 
+test("image publication keeps the confirmed mapping when public pricing is selected", async () => {
+  const view = harness()
+  Object.assign(view.program.data.current_installation, {
+    supported_profiles: ["openai-v1", "anthropic-messages", "openai-images"],
+    image_limits: { max_request_bytes: 24576, max_response_bytes: 16777216, output_reservation_tokens: 8192, timeout_seconds: 180 },
+  })
+  view.select("chat", "image_generation")
+  view.input("foundry-deployment", "gpt-image-2.5-flare")
+  view.priceSource("models_dev")
+  const pricing = view.find(node => node.type === "ModelPriceSourceFields")
+  assert.equal(pricing.props.publicRequest.operation, "image_generation")
+  assert.equal(pricing.props.draft.priceSource, "models_dev")
+  await view.submit()
+  assert.equal(view.writes.length, 0)
+  pricing.props.setDraft(current => ({
+    ...current, priceReference: "models_dev:azure:gpt-image-2.5-flare",
+    priceEntryDigest: "a".repeat(64), inputPrice: "5", outputPrice: "30", cacheReadPrice: "1.25",
+  }))
+  await view.submit()
+  assert.equal(view.writes[0].model.price_source, "models_dev")
+  assert.equal(view.writes[0].model.price_reference, "models_dev:azure:gpt-image-2.5-flare")
+  assert.equal(view.writes[0].model.output_cost_per_million, 30)
+  assert.equal(view.writes[0].model.context_window, null)
+})
+
 test("connection changes clear credentials, model operation, prices and deployment", () => {
   const data = registry()
   data.runtimes[0].config = { ...data.runtimes[0].config, auth_strategy: "named_value_api_key", credential_provisioned: false }
@@ -401,6 +498,7 @@ test("connection changes clear credentials, model operation, prices and deployme
   view.input("publication-input-price", "5")
   view.select("connection", "second")
   for (const id of ["existing-connection-api-key", "foundry-deployment"]) assert.equal(view.find(node => node.type === "Input" && node.props.id === id).props.value, "")
+  assert.equal(view.find(node => node.type === "ModelPriceSourceFields").props.draft.inputPrice, "")
   assert.ok(view.find(node => node.type === "Select" && node.props.value === "chat"))
   const draft = view.find(node => node.type === "ModelPriceSourceFields").props.draft
   assert.equal(draft.priceSource, "azure_retail")
@@ -530,4 +628,36 @@ test("retry uses the current publication and credential kind without an implicit
   assert.deepEqual(view.writes[1], ["another-publication", undefined, "api_key"])
   const oldBackend = harness(registry(), { ...publication, retry_can_authorize_image_probes: undefined })
   assert.equal(oldBackend.find(node => node.type === "Checkbox" && node.props.id === "authorize-image-probes"), undefined)
+})
+
+test("changing a new model identity discards the previous public quote and digest", () => {
+  const view = harness(registry(), undefined, undefined, null, true)
+  view.input("foundry-deployment", "gpt-5")
+  view.render()
+  view.priceSource("models_dev")
+  view.find(node => node.type === "ModelPriceSourceFields").props.setDraft(current => ({
+    ...current, priceReference: "models_dev:openai:gpt-5", priceEntryDigest: "a".repeat(64),
+    inputPrice: "1.25", outputPrice: "10", cacheReadPrice: "0.125", cacheWritePrice: "1.5",
+    contextWindow: "400000", contextOrigin: "catalog", allowUnpriced: true,
+  }))
+  view.input("foundry-deployment", "gpt-6-astra")
+  view.render()
+  const picker = view.find(node => node.type === "ModelPriceSourceFields")
+  assert.equal(picker.props.publicRequest.deployment_name, "gpt-6-astra")
+  for (const field of ["priceReference", "priceEntryDigest", "inputPrice", "outputPrice", "cacheReadPrice", "cacheWritePrice", "contextWindow"]) {
+    assert.equal(picker.props.draft[field], "", field)
+  }
+  assert.equal(picker.props.draft.allowUnpriced, false)
+})
+
+test("an explicitly unpriced new model sends a null reference instead of an invalid empty string", async () => {
+  const view = harness()
+  view.input("foundry-deployment", "private-deployment")
+  view.priceSource("models_dev")
+  view.find(node => node.type === "ModelPriceSourceFields").props.setDraft(current => ({ ...current, allowUnpriced: true }))
+  await view.submit()
+  assert.equal(view.writes.length, 1)
+  assert.equal(view.writes[0].model.price_reference, null)
+  assert.equal(view.writes[0].model.input_cost_per_million, null)
+  assert.equal(view.writes[0].model.allow_unpriced, true)
 })

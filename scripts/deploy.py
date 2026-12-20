@@ -30,7 +30,7 @@ from xml.etree import ElementTree as ET
 
 import httpx
 from cryptography.fernet import Fernet
-from pydantic import HttpUrl
+from pydantic import HttpUrl, TypeAdapter
 
 from backend.bootstrap_storage_route import (
     FixedInstallationDescriptor,
@@ -52,6 +52,7 @@ from scripts.apim_upgrade import (
     validate_upgrade_what_if,
 )
 from scripts.stage_deployment import REPOSITORY_ROOT, stage_deployment, validate_source_snapshot
+from turnstile_core.config import core_runtime_digest
 from turnstile_core.domain.budget_delegation import BudgetDelegationTarget, BudgetDelegationTrust
 from turnstile_core.domain.gateway_targets import (
     ApimOnboardingConfiguration,
@@ -174,15 +175,20 @@ class DeploymentInputs:
             raise DeploymentError(
                 "Keep secure parameters out of the public parameter file: " + ", ".join(leaked)
             )
+        if _string_parameter(parameters, "apimSkuName", "StandardV2") not in {
+            "Developer", "StandardV2",
+        }:
+            raise DeploymentError(
+                "Private-ledger bootstrap supports Developer or StandardV2; "
+                "BasicV2 cannot reach the private ledger"
+            )
         resource_prefix = _required_string(parameters, "resourcePrefix")
         location = _required_string(parameters, "location")
         postgres_location = _string_parameter(parameters, "postgresLocation", location)
         postgres_sku_name = _string_parameter(
             parameters, "postgresSkuName", DEFAULT_POSTGRES_SKU_NAME
         )
-        postgres_tier = _string_parameter(
-            parameters, "postgresTier", DEFAULT_POSTGRES_TIER
-        )
+        postgres_tier = _string_parameter(parameters, "postgresTier", DEFAULT_POSTGRES_TIER)
         observer_plan_sku_name = _string_parameter(
             parameters, "observerPlanSkuName", DEFAULT_OBSERVER_PLAN_SKU_NAME
         )
@@ -257,15 +263,9 @@ class ExistingCore:
         }
         if not any(configured.values()):
             return None
-        missing = [
-            parameter
-            for parameter, field in fields.items()
-            if not configured[field]
-        ]
+        missing = [parameter for parameter, field in fields.items() if not configured[field]]
         if missing:
-            raise DeploymentError(
-                "Existing APIM adoption requires: " + ", ".join(sorted(missing))
-            )
+            raise DeploymentError("Existing APIM adoption requires: " + ", ".join(sorted(missing)))
         return cls(**configured)
 
 
@@ -358,7 +358,7 @@ def owner_credentials_password(path: Path, expected_email: str) -> str:
     if not isinstance(email, str) or email.strip().lower() != expected_email:
         raise DeploymentError("Owner credentials email does not match bootstrapOwnerEmail")
     if not isinstance(password, str) or len(password) < 12:
-        raise DeploymentError("Initial Owner password must be at least 12 characters")
+        raise DeploymentError("Owner password must be at least 12 characters")
     return password
 
 
@@ -380,12 +380,11 @@ def load_or_create_secret_material(
         except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
             raise DeploymentError(f"Invalid secret state: {state_path}") from error
         if not isinstance(values, dict) or any(
-            not isinstance(values.get(name), str) or not values[name]
-            for name in STATE_SECRET_NAMES
+            not isinstance(values.get(name), str) or not values[name] for name in STATE_SECRET_NAMES
         ):
             raise DeploymentError(f"Secret state is incomplete: {state_path}")
         if require_owner_password:
-            owner_password = read_password("Initial Owner password for verification: ")
+            owner_password = read_password("Owner password for verification: ")
         return SecretMaterial(dict(values), owner_password)
 
     owner_password = _read_owner_password(read_password)
@@ -415,6 +414,13 @@ def deployment_parameters(
     resume_existing_environment: bool = False,
 ) -> JsonObject:
     values = dict(inputs.parameters)
+    initialize_directory = values.get("directoryEmptyInitializationAllowed", False)
+    if not isinstance(initialize_directory, bool):
+        raise DeploymentError("directoryEmptyInitializationAllowed must be a boolean")
+    if initialize_directory:
+        if resume_existing_environment:
+            raise DeploymentError("Existing installations require a reviewed directory upgrade")
+        values["directoryExpectedCoreDigest"] = core_runtime_digest()
     for name in OBSERVER_ORCHESTRATOR_PARAMETERS:
         values.pop(name, None)
     if existing_core is not None and not resume_existing_environment:
@@ -446,9 +452,7 @@ def deployment_parameters(
         existingApimResourceGroupName=(
             existing_core.apim_resource_group_name if existing_core else ""
         ),
-        existingApimPrincipalId=(
-            existing_core.apim_principal_id if existing_core else ""
-        ),
+        existingApimPrincipalId=(existing_core.apim_principal_id if existing_core else ""),
         existingApimGatewayUrl=existing_core.apim_gateway_url if existing_core else "",
     )
     if observer is None:
@@ -477,8 +481,7 @@ def deployment_parameters(
 def _arm_parameter_document(values: Mapping[str, Any]) -> JsonObject:
     return {
         "$schema": (
-            "https://schema.management.azure.com/schemas/"
-            "2019-04-01/deploymentParameters.json#"
+            "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#"
         ),
         "contentVersion": "1.0.0.0",
         "parameters": {name: {"value": value} for name, value in values.items()},
@@ -504,15 +507,11 @@ def require_prerequisites(runner: CommandRunner, subscription: str) -> None:
     missing = [name for name in ("az", "git", "uv", "npm") if shutil.which(name) is None]
     if missing:
         raise DeploymentError("Missing required tools: " + ", ".join(missing))
-    runner.run_json(
-        ["az", "account", "show", "--subscription", subscription, "--output", "json"]
-    )
+    runner.run_json(["az", "account", "show", "--subscription", subscription, "--output", "json"])
     runner.run(["az", "bicep", "version"], capture=True)
 
 
-def validate_flex_consumption_capabilities(
-    runner: CommandRunner, inputs: DeploymentInputs
-) -> None:
+def validate_flex_consumption_capabilities(runner: CommandRunner, inputs: DeploymentInputs) -> None:
     provider = runner.run(
         [
             "az",
@@ -554,9 +553,7 @@ def validate_flex_consumption_capabilities(
         )
 
 
-def validate_postgres_capabilities(
-    runner: CommandRunner, inputs: DeploymentInputs
-) -> None:
+def validate_postgres_capabilities(runner: CommandRunner, inputs: DeploymentInputs) -> None:
     if inputs.parameters.get("provisionPostgres", True) is False:
         return
     capabilities = runner.run_json(
@@ -584,8 +581,7 @@ def validate_postgres_capabilities(
         reason = capabilities.get("reason")
         detail = f": {reason}" if isinstance(reason, str) and reason else ""
         raise DeploymentError(
-            f"PostgreSQL {POSTGRES_VERSION} is unavailable in "
-            f"{inputs.postgres_location}{detail}"
+            f"PostgreSQL {POSTGRES_VERSION} is unavailable in {inputs.postgres_location}{detail}"
         )
 
     combination_supported = False
@@ -681,9 +677,7 @@ def _what_if_counts(result: Mapping[str, Any]) -> Counter[str]:
     if not isinstance(changes, list):
         raise DeploymentError("Azure what-if returned an invalid changes value")
     counts = Counter(
-        str(change.get("changeType", "Unknown"))
-        for change in changes
-        if isinstance(change, dict)
+        str(change.get("changeType", "Unknown")) for change in changes if isinstance(change, dict)
     )
     print("What-if: " + ", ".join(f"{name}={count}" for name, count in sorted(counts.items())))
     # Reviewers need the actual creates, role assignments and network changes, not counts.
@@ -707,9 +701,7 @@ def what_if(
 ) -> Counter[str]:
     with temporary_parameter_file(parameters, inputs.state_path.parent) as parameter_file:
         result = runner.run_json(
-            _deployment_command(
-                "what-if", inputs, template, parameter_file, deployment_name
-            )
+            _deployment_command("what-if", inputs, template, parameter_file, deployment_name)
         )
     return _what_if_counts(result)
 
@@ -841,14 +833,11 @@ def linux_dependency_command(staged: Path) -> list[str]:
     ]
 
 
-def pip_linux_dependency_command(staged: Path, python: str) -> list[str]:
+def pip_linux_dependency_command(staged: Path, python: str | Sequence[str]) -> list[str]:
     target = staged / ".python_packages" / "lib" / "site-packages"
     target.mkdir(parents=True, exist_ok=True)
     return [
-        python,
-        "-I",
-        "-m",
-        "pip",
+        *([python, "-I", "-m", "pip"] if isinstance(python, str) else python),
         "install",
         "--disable-pip-version-check",
         "--no-compile",
@@ -896,7 +885,8 @@ def validate_packaged_dependencies(staged: Path) -> None:
                 "packages": dict(sorted(installed.items())),
             },
             indent=2,
-        ) + "\n",
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -904,8 +894,16 @@ def validate_packaged_dependencies(staged: Path) -> None:
 def _install_linux_dependencies(runner: CommandRunner, staged: Path) -> None:
     runner.run(
         [
-            "uv", "export", "--locked", "--no-dev", "--no-emit-project", "--no-hashes",
-            "--format", "requirements-txt", "--output-file", str(staged / "constraints.txt"),
+            "uv",
+            "export",
+            "--locked",
+            "--no-dev",
+            "--no-emit-project",
+            "--no-hashes",
+            "--format",
+            "requirements-txt",
+            "--output-file",
+            str(staged / "constraints.txt"),
         ],
         cwd=REPOSITORY_ROOT,
         capture=True,
@@ -913,13 +911,14 @@ def _install_linux_dependencies(runner: CommandRunner, staged: Path) -> None:
     try:
         runner.run(linux_dependency_command(staged), cwd=REPOSITORY_ROOT)
     except subprocess.CalledProcessError:
+        build_python = os.environ.get("TURNSTILE_BUILD_PYTHON") or sys.executable
         print("uv dependency installation failed; retrying with pip.")
         runner.run(
-            [sys.executable, "-I", "-m", "ensurepip", "--upgrade"],
+            [build_python, "-I", "-m", "ensurepip", "--upgrade"],
             cwd=REPOSITORY_ROOT,
         )
         runner.run(
-            pip_linux_dependency_command(staged, sys.executable),
+            pip_linux_dependency_command(staged, build_python),
             cwd=REPOSITORY_ROOT,
         )
     validate_packaged_dependencies(staged)
@@ -980,8 +979,7 @@ def deploy_webapp_package(
 ) -> None:
     access_token = _management_access_token(runner, inputs)
     publish_url = (
-        f"https://{app_name}.scm.azurewebsites.net/api/publish"
-        "?type=zip&clean=true&restart=true"
+        f"https://{app_name}.scm.azurewebsites.net/api/publish?type=zip&clean=true&restart=true"
     )
     try:
         payload = package.read_bytes()
@@ -1007,16 +1005,19 @@ def deploy_packages(
     inputs: DeploymentInputs,
     outputs: Mapping[str, Any],
     packages: Mapping[str, Path],
+    *,
+    defer_api_health: bool = False,
 ) -> None:
     resource_group = _output_string(outputs, "resourceGroupName")
     api_name = _output_string(outputs, "apiName")
     published_after = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
     deploy_webapp_package(runner, inputs, api_name, packages["api"])
-    wait_for_health(
-        _output_string(outputs, "apiUrl"),
-        timeout_seconds=1800,
-        startup_failure=_startup_failure_probe(runner, inputs, api_name, published_after),
-    )
+    if not defer_api_health:
+        wait_for_health(
+            _output_string(outputs, "apiUrl"),
+            timeout_seconds=1800,
+            startup_failure=_startup_failure_probe(runner, inputs, api_name, published_after),
+        )
     for output_name, package_name in (
         ("telemetryFunctionName", "telemetry"),
         ("controlPlaneFunctionName", "control-plane"),
@@ -1150,9 +1151,7 @@ def observer_parameters(
         acr_resource_group_name = _output_string(existing_observer, "acrResourceGroupName")
     else:
         acr_resource_group_name = apim_resource_group_name
-    adapter_key_named_value_name = platform_outputs.get(
-        "observerAdapterKeyNamedValueName"
-    )
+    adapter_key_named_value_name = platform_outputs.get("observerAdapterKeyNamedValueName")
     if not isinstance(adapter_key_named_value_name, str) or not adapter_key_named_value_name:
         adapter_key_named_value_name = "turnstile-envoy-adapter-key"
     return _arm_parameter_document(
@@ -1168,9 +1167,7 @@ def observer_parameters(
             "acrResourceGroupName": acr_resource_group_name,
             "provisionAcr": existing_observer is None,
             "imageTag": version,
-            "eventHubNamespaceName": _output_string(
-                platform_outputs, "eventHubNamespaceName"
-            ),
+            "eventHubNamespaceName": _output_string(platform_outputs, "eventHubNamespaceName"),
             "eventHubName": "token-usage",
             "apimName": _output_string(platform_outputs, "apimName"),
             "adapterKeyNamedValueName": adapter_key_named_value_name,
@@ -1258,6 +1255,24 @@ def runtime_release_parameters(
 ) -> JsonObject:
     api_settings = dict(current_api_settings)
     control_plane_settings = dict(current_control_plane_settings)
+    client_origin = api_settings.get("CLIENT_PLATFORM_ORIGIN", "").rstrip("/")
+    personal_client_enabled = TypeAdapter(bool).validate_python(
+        api_settings.get("CLIENT_USER_ENABLED", "false"),
+    )
+    client_gateway_enabled = TypeAdapter(bool).validate_python(api_settings.get(
+        "CLIENT_GATEWAY_ENABLED",
+        personal_client_enabled and api_settings.get("DIRECTORY_SOURCE") == "database"
+        and bool(client_origin),
+    ))
+    client_jwt_only_enabled = TypeAdapter(bool).validate_python(
+        api_settings.get("CLIENT_GATEWAY_JWT_ONLY_ENABLED", "false"),
+    )
+    for current in (api_settings, control_plane_settings):
+        current.update({
+            "CLIENT_GATEWAY_ENABLED": str(client_gateway_enabled).lower(),
+            "CLIENT_GATEWAY_JWT_ONLY_ENABLED": str(client_jwt_only_enabled).lower(),
+            "CLIENT_GATEWAY_ISSUER": client_origin if client_gateway_enabled else "",
+        })
     fixed_parameters: JsonObject = {}
     if delegation is not None:
         target = str(fixed_descriptor["registration"]["gateway_profile_id"]) if (
@@ -1279,26 +1294,47 @@ def runtime_release_parameters(
             trust[target] = delegation.model_dump(mode="json")
             current["BUDGET_EXECUTION_TARGET_IDS"] = json.dumps(selected)
             current["BUDGET_DELEGATION_TRUST"] = json.dumps(trust)
-    if fixed_descriptor is not None:
-        api_settings.update({
-            "APIM_PROBE_SUBSCRIPTION_KEY": secrets_.values["apimProbeSubscriptionKey"],
-            "APIM_PROBE_SUBSCRIPTION_ID": str(
-                fixed_descriptor["registration"]["probe_subscription_id"]
-            ),
-            "BUDGET_EXECUTION_ENABLED": "true",
-            "BUDGET_SETTLEMENT_ENABLED": "true",
-        })
-        control_plane_settings.update({
-            "BUDGET_EXECUTION_ENABLED": "true",
-            "TURNSTILE_FIXED_BOOTSTRAP_DESCRIPTOR": json.dumps(fixed_descriptor),
+    if fixed_descriptor is not None or any(
+        values.get("DIRECTORY_SOURCE") == "database"
+        for values in (api_settings, control_plane_settings)
+    ):
+        telemetry_settings = dict(current_telemetry_settings or {})
+        directory_runtime = {
+            "api": api_settings, "control-plane": control_plane_settings,
+            "telemetry": telemetry_settings,
+        }
+        if any(values.get("DIRECTORY_SOURCE") == "database"
+               for values in directory_runtime.values()):
+            validate_directory_runtime_release(
+                directory_runtime,
+                expected_core_digest=api_settings.get("DIRECTORY_EXPECTED_CORE_DIGEST", ""),
+            )
+            for values in directory_runtime.values():
+                values["DIRECTORY_EXPECTED_CORE_DIGEST"] = core_runtime_digest()
+        if fixed_descriptor is not None:
+            api_settings.update({
+                "APIM_PROBE_SUBSCRIPTION_KEY": secrets_.values["apimProbeSubscriptionKey"],
+                "APIM_PROBE_SUBSCRIPTION_ID": str(
+                    fixed_descriptor["registration"]["probe_subscription_id"]
+                ),
+                "BUDGET_EXECUTION_ENABLED": "true",
+                "BUDGET_SETTLEMENT_ENABLED": "true",
+            })
+            control_plane_settings.update({
+                "BUDGET_EXECUTION_ENABLED": "true",
+                "TURNSTILE_FIXED_BOOTSTRAP_DESCRIPTOR": json.dumps(fixed_descriptor),
+            })
+            telemetry_settings.update({
+                "BUDGET_EXECUTION_ENABLED": "true",
+                "BUDGET_SETTLEMENT_ENABLED": "true",
+            })
+        validate_directory_runtime_release({
+            "api": api_settings, "control-plane": control_plane_settings,
+            "telemetry": telemetry_settings,
         })
         fixed_parameters = {
             "telemetryFunctionName": _output_string(platform_outputs, "telemetryFunctionName"),
-            "currentTelemetrySettings": {
-                **dict(current_telemetry_settings or {}),
-                "BUDGET_EXECUTION_ENABLED": "true",
-                "BUDGET_SETTLEMENT_ENABLED": "true",
-            },
+            "currentTelemetrySettings": telemetry_settings,
         }
     return _arm_parameter_document(
         {
@@ -1602,9 +1638,7 @@ def verify_owner_login(
 
 
 def frontend_asset(index_path: Path = REPOSITORY_ROOT / "frontend" / "dist" / "index.html") -> str:
-    match = re.search(
-        r"assets/index-[A-Za-z0-9_-]+\.js", index_path.read_text(encoding="utf-8")
-    )
+    match = re.search(r"assets/index-[A-Za-z0-9_-]+\.js", index_path.read_text(encoding="utf-8"))
     if match is None:
         raise DeploymentError("Frontend index does not identify its built JavaScript asset")
     return match.group(0)
@@ -1866,41 +1900,65 @@ def gateway_upgrade(
         "applications": list(application_ids),
         "templates": {
             str(path.relative_to(REPOSITORY_ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (template, REPOSITORY_ROOT / "infra/modules/apim-upgrade.bicep",
-                         parent_path, denial_path, REPOSITORY_ROOT / "scripts/apim_upgrade.py",
-                         REPOSITORY_ROOT / "scripts/deploy.py")
+            for path in (
+                template,
+                REPOSITORY_ROOT / "infra/modules/apim-upgrade.bicep",
+                parent_path,
+                denial_path,
+                REPOSITORY_ROOT / "scripts/apim_upgrade.py",
+                REPOSITORY_ROOT / "scripts/deploy.py",
+            )
         },
     }
     directory = inputs.state_path.with_suffix(".upgrades") / UPGRADE_VERSION
-    credentials = runner.run_json([
-        "az", "account", "get-access-token", "--subscription", inputs.subscription,
-        "--resource", "https://management.azure.com/", "--output", "json",
-    ])
+    credentials = runner.run_json(
+        [
+            "az",
+            "account",
+            "get-access-token",
+            "--subscription",
+            inputs.subscription,
+            "--resource",
+            "https://management.azure.com/",
+            "--output",
+            "json",
+        ]
+    )
     token = credentials.pop("accessToken")
-    with _upgrade_lock(directory), httpx.Client(
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-        timeout=60, trust_env=False,
-    ) as client:
+    with (
+        _upgrade_lock(directory),
+        httpx.Client(
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=60,
+            trust_env=False,
+        ) as client,
+    ):
         token = ""
 
         def preview(
-            plan: ImageUpgradePlan, stage: str, revision: str, create_revision: bool,
+            plan: ImageUpgradePlan,
+            stage: str,
+            revision: str,
+            create_revision: bool,
         ) -> tuple[JsonObject, str]:
-            parameters = _arm_parameter_document(upgrade_parameters(
-                plan, stage, revision, create_revision=create_revision
-            ))
+            parameters = _arm_parameter_document(
+                upgrade_parameters(plan, stage, revision, create_revision=create_revision)
+            )
             name = f"apim-{document_digest(plan.document())[:24]}-{stage}"
             with temporary_parameter_file(parameters, directory) as parameter_file:
-                result = runner.run_json(_deployment_command(
-                    "what-if", inputs, template, parameter_file, name
-                ))
+                result = runner.run_json(
+                    _deployment_command("what-if", inputs, template, parameter_file, name)
+                )
             validate_upgrade_what_if(result, plan, stage, revision)
             _what_if_counts(result)
             _write_private_json(directory / f"what-if-{stage}.json", result)
             return parameters, name
 
         def deploy(
-            plan: ImageUpgradePlan, stage: str, revision: str, create_revision: bool,
+            plan: ImageUpgradePlan,
+            stage: str,
+            revision: str,
+            create_revision: bool,
         ) -> None:
             name = f"apim-{document_digest(plan.document())[:24]}-{stage}"
             prior = client.get(
@@ -1918,9 +1976,9 @@ def gateway_upgrade(
                 raise ApimUpgradeError("The previous ARM upgrade status could not be verified")
             parameters, name = preview(plan, stage, revision, create_revision)
             with temporary_parameter_file(parameters, directory) as parameter_file:
-                result = runner.run_json(_deployment_command(
-                    "create", inputs, template, parameter_file, name
-                ))
+                result = runner.run_json(
+                    _deployment_command("create", inputs, template, parameter_file, name)
+                )
             if result.get("properties", {}).get("provisioningState") != "Succeeded":
                 raise ApimUpgradeError("ARM upgrade has not completed successfully")
 
@@ -2052,9 +2110,10 @@ def gateway_upgrade(
                 )
             raw = document["plan"]
             plan = ImageUpgradePlan(**{**raw, "source": GatewaySnapshot(**raw["source"])})
-            if plan.document() != plan_image_upgrade(
-                resource_id, plan.source, canonical
-            ).document():
+            if (
+                plan.document()
+                != plan_image_upgrade(resource_id, plan.source, canonical).document()
+            ):
                 raise DeploymentError("The saved upgrade plan failed validation")
         else:
             if action != "plan-upgrade":
@@ -2070,7 +2129,8 @@ def gateway_upgrade(
             json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.exists() else None
         )
         if (
-            action != "rollback-upgrade" and journal is not None
+            action != "rollback-upgrade"
+            and journal is not None
             and journal.get("status") == "passed"
             and current.revision != plan.revision
             and not plan_image_upgrade(resource_id, current, canonical).required
@@ -2085,7 +2145,10 @@ def gateway_upgrade(
             return None
         _confirm_deployment(assume_yes)
         result = execute_image_upgrade(
-            plan, backend, denial, journal,
+            plan,
+            backend,
+            denial,
+            journal,
             lambda value: _write_private_json(journal_path, value),
             rollback=action == "rollback-upgrade",
         )
@@ -2249,12 +2312,32 @@ def initialize_fixed_program(
                 node.set(attribute, content.replace(marker, value))
             if node.text:
                 node.text = node.text.replace(marker, value)
+    from turnstile_core.integrations.apim_control_plane_contract import PolicyCompilationError
+    from turnstile_core.integrations.apim_policy_components import (
+        component_digest,
+        policy_document_digest,
+    )
+    from turnstile_core.integrations.apim_storage_routes import upgrade_fixed_program_parent
+
+    canonical_parent = compose_availability_parent(
+        onboarding_canonical_parent(canonical, api_id, delegation=delegation),
+    )
+    consumers = parent.findall(".//set-variable[@name='consumerId']")
+    expected_consumers = parse_policy(canonical_parent).findall(
+        ".//set-variable[@name='consumerId']",
+    )
+    if len(consumers) != 1 or len(expected_consumers) != 1 or component_digest(
+        consumers[0],
+    ) != component_digest(expected_consumers[0]):
+        raise PolicyCompilationError("Initial bootstrap subscription identity changed")
+    baseline = serialize_policy(parent)
+    baseline = upgrade_fixed_program_parent(
+        baseline, binding, canonical_parent, policy_document_digest(baseline),
+    )
     program = compile_fixed_route_program(
-        serialize_policy(parent),
+        baseline,
         binding,
-        canonical_parent=compose_availability_parent(
-            onboarding_canonical_parent(canonical, api_id, delegation=delegation),
-        ),
+        canonical_parent=canonical_parent,
     )
     installed = program.installation(
         route_document_digest(configuration), _output_string(outputs, "gatewayApiPath"),
@@ -2540,6 +2623,27 @@ def verify_initial_fixed_program(
             http.post("/api/v1/auth/logout")
 
 
+def validate_directory_runtime_release(
+    settings: Mapping[str, Mapping[str, Any]], *, expected_core_digest: str | None = None,
+) -> None:
+    if not any(values.get("DIRECTORY_SOURCE") == "database" for values in settings.values()):
+        return
+    expected = core_runtime_digest() if expected_core_digest is None else expected_core_digest
+    if re.fullmatch(r"[a-f0-9]{64}", expected) is None or (
+        set(settings) != {"api", "telemetry", "control-plane"}
+    ) or any(
+        values.get("DIRECTORY_SOURCE") != "database"
+        or values.get("DIRECTORY_EXPECTED_CORE_DIGEST") != expected
+        for values in settings.values()
+    ):
+        raise DeploymentError(
+            "Active database directory requires a compatible three-package maintenance update. "
+            "Do not publish a changed core against the old expected digest. "
+            "Deploy matching API, Control-plane and Telemetry packages "
+            "with the current core digest."
+        )
+
+
 def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
     inputs = DeploymentInputs.load(
         args.subscription,
@@ -2609,16 +2713,18 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
         if saved_outputs is not None
         else ExistingCore.from_parameters(inputs.parameters)
     )
-    base_parameters = deployment_parameters(
-        inputs,
-        secrets_,
-        existing_core=existing_core,
-        resume_existing_environment=saved_outputs is not None,
-    )
     main_template = REPOSITORY_ROOT / "infra" / "main.bicep"
     release_template = REPOSITORY_ROOT / "infra" / "runtime-release.bicep"
     publisher_template = REPOSITORY_ROOT / "infra" / "publisher-work-upgrade.bicep"
     publisher_parameters = None
+    directory_runtime_update = False
+    if saved_outputs is None or pending_installation or complete_installation:
+        base_parameters = deployment_parameters(
+            inputs,
+            secrets_,
+            existing_core=existing_core,
+            resume_existing_environment=saved_outputs is not None and not pending_installation,
+        )
     if saved_outputs is None:
         what_if(
             runner,
@@ -2650,7 +2756,7 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
                 runner, inputs, publisher_template, publisher_parameters,
                 f"{inputs.resource_prefix}-publisher-work",
             )
-        if pending_stage == "platform":
+        if pending_stage in {"platform", "observer"}:
             observer_document = observer_parameters(
                 inputs, platform_outputs, secrets_, observer_source_version(runner),
                 existing_observer=platform_outputs if "acrName" in platform_outputs else None,
@@ -2668,12 +2774,24 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
                 inputs,
                 _output_string(platform_outputs, "controlPlaneFunctionName"),
             )
+            telemetry_settings = None
+            if (
+                api_settings.get("DIRECTORY_SOURCE") == "database"
+                or control_plane_settings.get("DIRECTORY_SOURCE") == "database"
+            ):
+                telemetry_settings = current_app_settings(
+                    runner, inputs, _output_string(platform_outputs, "telemetryFunctionName"),
+                )
             release_parameters = runtime_release_parameters(
                 secrets_,
                 platform_outputs,
                 platform_outputs,
                 api_settings,
                 control_plane_settings,
+                current_telemetry_settings=telemetry_settings,
+            )
+            directory_runtime_update = telemetry_settings is not None and (
+                api_settings.get("DIRECTORY_EXPECTED_CORE_DIGEST") != core_runtime_digest()
             )
             what_if_resource_group(
                 runner,
@@ -2735,11 +2853,16 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
         _write_outputs(inputs, platform_outputs)
     build_and_start_observer(runner, inputs, observer_outputs, observer_version)
     wait_for_observer_health(_output_string(observer_outputs, "webAppUrl"))
-    deploy_packages(runner, inputs, platform_outputs, packages)
-
-    api_settings = current_app_settings(
-        runner, inputs, _output_string(platform_outputs, "apiName")
+    deploy_packages(
+        runner, inputs, platform_outputs, packages,
+        defer_api_health=directory_runtime_update or (
+            pending_installation and inputs.parameters.get(
+                "directoryEmptyInitializationAllowed",
+            ) is True
+        ),
     )
+
+    api_settings = current_app_settings(runner, inputs, _output_string(platform_outputs, "apiName"))
     control_plane_settings = current_app_settings(
         runner,
         inputs,
@@ -2757,6 +2880,10 @@ def execute(args: argparse.Namespace, runner: CommandRunner) -> None:
         fixed_descriptor = initialize_fixed_program(
             runner, inputs, {**platform_outputs, **observer_outputs}, api_settings, delegation,
         )
+    if fixed_descriptor is not None or any(
+        values.get("DIRECTORY_SOURCE") == "database"
+        for values in (api_settings, control_plane_settings)
+    ):
         telemetry_settings = current_app_settings(
             runner, inputs, _output_string(platform_outputs, "telemetryFunctionName"),
         )
@@ -2848,7 +2975,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--owner-credentials",
         type=Path,
-        help="Optional private 0600 JSON file containing the Owner email and password.",
+        help="Optional private 0600 JSON file containing the Owner email and current password.",
     )
     parser.add_argument(
         "--fixed-program-source", type=Path,
@@ -2895,7 +3022,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         execute(build_parser().parse_args(argv), CommandRunner())
     except (
-        DeploymentError, ApimUpgradeError, httpx.HTTPError, subprocess.CalledProcessError
+        DeploymentError,
+        ApimUpgradeError,
+        httpx.HTTPError,
+        subprocess.CalledProcessError,
     ) as error:
         print(f"Deployment failed: {error}", file=sys.stderr)
         # Captured az output is otherwise lost, and it holds the actual cause.

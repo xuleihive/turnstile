@@ -51,9 +51,6 @@ from turnstile_core.domain.control_plane import (
 )
 from turnstile_core.domain.enterprise import (
     configured_invocation_tester,
-    enterprise_catalog,
-    merge_application_owners,
-    merge_observed_users,
 )
 from turnstile_core.domain.gateway_targets import (
     ApimOnboardingPlan,
@@ -87,6 +84,7 @@ from turnstile_core.domain.model_availability import (
     ModelAvailabilityRetry,
     ModelAvailabilityUnavailable,
 )
+from turnstile_core.domain.models import EnterpriseEntity
 from turnstile_core.domain.runtime_models import (
     ChatCompletionsRequest,
     ChatCompletionsResponse,
@@ -106,6 +104,8 @@ from turnstile_core.domain.runtime_models import (
     PriceCatalogOptionsResponse,
     PriceMatchRequest,
     PriceMatchResponse,
+    PricePreviewRequest,
+    PricePreviewResponse,
     PriceSource,
     PriceSyncRequest,
     PriceSyncResponse,
@@ -138,6 +138,7 @@ from turnstile_core.services.control_plane import (
     ControlPlaneNotFoundError,
     ControlPlaneUnavailableError,
 )
+from turnstile_core.services.directory_catalog import catalog_for
 from turnstile_core.services.storage_route_publisher import (
     FixedProgramMigration,
     ManagedProgramInitialization,
@@ -161,6 +162,7 @@ from .session import (
     Config,
     CurrentSession,
     OwnerSession,
+    SessionIdentity,
     require_allowed_write_origin,
     require_authenticated_session,
 )
@@ -170,6 +172,7 @@ _BOOTSTRAP_HEADERS = {"Cache-Control": "no-store, private", "Pragma": "no-cache"
 InvocationRequest = TypeVar(
     "InvocationRequest", ModelInvocationRequest, ImageInvocationRequest, DecisionInvocationRequest,
 )
+
 
 class ModelPlatformRoute(APIRoute):
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
@@ -203,7 +206,7 @@ protected_router = APIRouter(
     dependencies=[
         Depends(require_authenticated_session),
         Depends(require_allowed_write_origin),
-    ]
+    ],
 )
 publication_router = APIRouter(route_class=ModelPlatformRoute)
 gateway_compat_router = APIRouter(
@@ -337,6 +340,18 @@ def update_model_connection(
 
 
 @protected_router.post(
+    "/api/v1/model-management/price-preview",
+    response_model=PricePreviewResponse,
+)
+def preview_model_price(
+    request: PricePreviewRequest,
+    service: RuntimeService,
+    identity: OwnerSession,
+) -> PricePreviewResponse:
+    return service.price_preview(request, user_id=identity.email)
+
+
+@protected_router.post(
     "/api/v1/model-management/connections/{runtime_id}/adopt",
     response_model=GatewayPublicationRequestAccepted,
     status_code=202,
@@ -349,7 +364,9 @@ def adopt_databricks_connection(
 ) -> GatewayPublicationRequestAccepted:
     try:
         publication = service.adopt_databricks_connection(
-            runtime_id, str(write.workspace_url), identity.email,
+            runtime_id,
+            str(write.workspace_url),
+            identity.email,
         )
     except ControlPlaneNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
@@ -411,7 +428,7 @@ def search_price_catalog_models(
 def price_catalog_options(
     service: RuntimeService,
     identity: CurrentSession,
-    model: Annotated[str, Query(max_length=300)],
+    model: Annotated[str, Query(max_length=1500)],
 ) -> PriceCatalogOptionsResponse:
     service.authorize(identity.role, manage=False)
     return service.price_catalog_options(model)
@@ -429,8 +446,10 @@ def sync_model_prices(
     service.authorize(identity.role, manage=True)
     return service.sync_prices(
         request.model_ids if request else None,
+        refresh=request.refresh if request else True,
         dry_run=request.dry_run if request else False,
         confirmation_digest=request.confirmation_digest if request else None,
+        user_id=identity.email,
     )
 
 
@@ -462,6 +481,17 @@ def _availability_for_reader(
     )
 
 
+def model_availability_reader(identity: CurrentSession, settings: Config) -> SessionIdentity:
+    if identity.role != "owner" and (
+        settings.directory_source == "legacy" or "models" not in identity.menu_permissions
+    ):
+        raise HTTPException(status_code=403, detail="Model management read access is not granted")
+    return identity
+
+
+ModelAvailabilityReader = Annotated[SessionIdentity, Depends(model_availability_reader)]
+
+
 @protected_router.post(
     "/api/v1/model-management/self-hosted-gateways/{deployment_id}/node-enrollments",
     response_model=ModelAvailabilityNodeEnrollment,
@@ -486,7 +516,9 @@ def enroll_controlled_gateway_fleet(
     "/api/v1/model-management/model-availability", response_model=ModelAvailabilityList,
 )
 def list_model_availability(
-    service: ModelAvailabilityServiceDependency, identity: OwnerSession, response: Response,
+    service: ModelAvailabilityServiceDependency,
+    identity: ModelAvailabilityReader,
+    response: Response,
 ) -> ModelAvailabilityList:
     response.headers["Cache-Control"] = "no-store"
     return ModelAvailabilityList(items=[
@@ -501,7 +533,7 @@ def list_model_availability(
 )
 def get_model_availability(
     item_id: UUID, service: ModelAvailabilityServiceDependency,
-    identity: OwnerSession, response: Response,
+    identity: ModelAvailabilityReader, response: Response,
 ) -> ModelAvailabilityReadback:
     response.headers["Cache-Control"] = "no-store"
     try:
@@ -710,9 +742,65 @@ def create_gateway_publication(
     write: GatewayPublicationCreate,
     service: ControlPlaneService,
     owner_email: PublicationOwner,
+    pricing_service: RuntimeService,
 ) -> GatewayPublicationRequestAccepted:
+    pricing_values = None
+    model = write.model
+    if (
+        model.price_source is not None and not model.context_price_references
+        and (model.price_source is PriceSource.MANUAL or write.runtime.existing_id is not None)
+    ):
+        pricing_values = {
+            "price_source": model.price_source.value,
+            "price_reference": model.price_reference,
+            "price_discount_percent": model.price_discount_percent,
+        }
+        if model.price_source is not PriceSource.MANUAL:
+            preview = pricing_service.price_preview(
+                PricePreviewRequest(
+                    runtime_id=write.runtime.existing_id,
+                    price_source=model.price_source,
+                    price_reference=model.price_reference,
+                    deployment_name=model.deployment_name,
+                    upstream_model_id=model.upstream_model_id,
+                    display_name=model.display_name,
+                    model_key=model.model_key,
+                    operation=model.operation,
+                    price_discount_percent=model.price_discount_percent,
+                ),
+                user_id=owner_email,
+            )
+            if preview.status == "stale":
+                raise HTTPException(
+                    status_code=503, detail="The selected price source is unavailable",
+                )
+            if preview.status == "matched" and preview.match:
+                if model.price_entry_digest and model.price_entry_digest not in (
+                    preview.entry_digest, preview.source_metadata.get("entry_digest"),
+                ):
+                    raise HTTPException(status_code=409, detail="目录价格已变化，请重新同步并确认")
+                accepted = pricing_service._accepted_price_values(preview)
+                write = write.model_copy(
+                    update={
+                        "model": model.model_copy(
+                            update={
+                                key: accepted[key]
+                                for key in (
+                                    "input_cost_per_million",
+                                    "output_cost_per_million",
+                                    "cached_cost_per_million",
+                                    "cache_write_cost_per_million",
+                                )
+                            }
+                        )
+                    }
+                )
+                pricing_values.update(accepted)
+                pricing_values["price_reference"] = preview.match.reference
+            elif not model.allow_unpriced or model.operation == "image_generation":
+                raise HTTPException(status_code=422, detail="请同步定价或明确确认暂不计价")
     try:
-        publication = service.publish(write, owner_email)
+        publication = service.publish(write, owner_email, pricing_values=pricing_values)
     except ControlPlaneUnavailableError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     except ControlPlaneConflictError as error:
@@ -1865,7 +1953,7 @@ def list_gateway_models(
         str(http_request.headers.get("x-user-id") or "").strip()
         if identity.role == "owner"
         else ""
-    ) or identity.email
+    ) or identity.effective_user_id
     allowed_models = (
         set(identity.allowed_model_ids)
         if identity.allowed_model_ids is not None
@@ -1953,11 +2041,7 @@ def chat_completions(
     repository: Repository,
     settings: Config,
 ) -> ChatCompletionsResponse:
-    catalog = merge_application_owners(
-        merge_observed_users(enterprise_catalog(), repository.observed_users()),
-        repository.application_owners(),
-    )
-    organization = catalog.organizations[0]
+    catalog = catalog_for(repository, settings)
     requested_user = (
         str(
             http_request.headers.get("x-user-id")
@@ -1966,49 +2050,63 @@ def chat_completions(
         ).strip()
         if identity.role == "owner"
         else ""
-    ) or identity.email
+    ) or identity.effective_user_id
     user_entry = next(
         (u for u in catalog.users if u.id.casefold() == requested_user.casefold()),
         None,
     )
-    default_dept_id = (
-        user_entry.parent_id
-        if user_entry and user_entry.parent_id
-        else catalog.departments[0].id
-    )
-    dept_id = str(
-        http_request.headers.get("x-department-id")
-        or request.router_context.get("department_id")
-        or default_dept_id
-    )
-    department = next(
-        (d for d in catalog.departments if d.id == dept_id),
-        catalog.departments[0],
-    )
-    dept_projects = [
-        p for p in catalog.projects if p.parent_id == department.id
-    ] or list(catalog.projects)
-    proj_id = str(
-        http_request.headers.get("x-project-id")
-        or request.router_context.get("project_id")
-        or dept_projects[0].id
-    )
-    project = next(
-        (p for p in catalog.projects if p.id == proj_id),
-        dept_projects[0],
-    )
-    proj_agents = [
-        a for a in catalog.agents if a.parent_id == project.id
-    ] or list(catalog.agents)
-    agent_id = str(
-        http_request.headers.get("x-agent-id")
-        or request.router_context.get("agent_id")
-        or proj_agents[0].id
-    )
-    agent = next(
-        (a for a in catalog.agents if a.id == agent_id),
-        proj_agents[0],
-    )
+    if settings.directory_source == "database":
+        organization = department = EnterpriseEntity(id="unattributed", name="unattributed")
+        proj_id = str(
+            http_request.headers.get("x-project-id")
+            or request.router_context.get("project_id") or "unattributed"
+        )
+        project = next(
+            (p for p in catalog.projects if p.id == proj_id),
+            EnterpriseEntity(id=proj_id, name="unattributed"),
+        )
+        agent_id = str(
+            http_request.headers.get("x-agent-id")
+            or request.router_context.get("agent_id") or "unattributed"
+        )
+        agent = next(
+            (a for a in catalog.agents if a.id == agent_id),
+            EnterpriseEntity(id=agent_id, name="unattributed"),
+        )
+    else:
+        organization = catalog.organizations[0]
+        default_dept_id = (
+            user_entry.parent_id
+            if user_entry and user_entry.parent_id
+            else catalog.departments[0].id
+        )
+        dept_id = str(
+            http_request.headers.get("x-department-id")
+            or request.router_context.get("department_id")
+            or default_dept_id
+        )
+        department = next(
+            (d for d in catalog.departments if d.id == dept_id),
+            catalog.departments[0],
+        )
+        dept_projects = [
+            p for p in catalog.projects if p.parent_id == department.id
+        ] or list(catalog.projects)
+        proj_id = str(
+            http_request.headers.get("x-project-id")
+            or request.router_context.get("project_id")
+            or dept_projects[0].id
+        )
+        project = next((p for p in catalog.projects if p.id == proj_id), dept_projects[0])
+        proj_agents = [
+            a for a in catalog.agents if a.parent_id == project.id
+        ] or list(catalog.agents)
+        agent_id = str(
+            http_request.headers.get("x-agent-id")
+            or request.router_context.get("agent_id")
+            or proj_agents[0].id
+        )
+        agent = next((a for a in catalog.agents if a.id == agent_id), proj_agents[0])
     interaction_id = (
         str(
             http_request.headers.get("x-interaction-id")
@@ -2101,6 +2199,8 @@ def chat_completions(
         response_format=normalized_format,
         stream=request.stream,
     )
+    if settings.directory_source == "database":
+        invocation = _bind_invocation_identity(invocation, identity, repository, settings)
     allowed_models = (
         set(identity.allowed_model_ids)
         if identity.allowed_model_ids is not None
@@ -2248,7 +2348,7 @@ def check_gateway_budget_readiness(
     response: Response,
 ) -> BudgetDelegationReadiness:
     response.headers["Cache-Control"] = "no-store"
-    return service.check_budget_delegation(gateway_profile_id, identity.email)
+    return service.check_budget_delegation(gateway_profile_id, identity.effective_user_id)
 
 
 @protected_router.post(
@@ -2266,7 +2366,7 @@ def verify_gateway_budget_execution(
     response.headers["Cache-Control"] = "no-store"
     try:
         return service.check_budget_execution(
-            gateway_profile_id, write, identity.email, applications,
+            gateway_profile_id, write, identity.effective_user_id, applications,
         )
     except ControlPlaneNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from None
@@ -2299,23 +2399,120 @@ def _bind_invocation_identity(
     settings: Config,
 ) -> InvocationRequest:
     diagnostic_user = request.metadata.user_id.casefold() in {
-        "system-runtime-health-check", "system-runtime-diagnostic",
+        "system-runtime-diagnostic", "system-runtime-health-check",
     }
     diagnostic_source = request.metadata.request_source.casefold() in {
-        "runtime-health-check", "runtime-diagnostic",
+        "runtime-diagnostic", "runtime-health-check",
     }
     if diagnostic_user or diagnostic_source:
-        raise HTTPException(status_code=403, detail="Use the Owner runtime diagnostic endpoint")
+        raise HTTPException(status_code=403, detail="Reserved runtime diagnostic identity")
+    if isinstance(request, ModelInvocationRequest):
+        request = request.model_copy(
+            update={
+                "router_context": {
+                    key: value
+                    for key, value in request.router_context.items()
+                    if not key.startswith("_") and key != "subscription_key_authenticated"
+                }
+            }
+        )
+    if settings.directory_source == "database":
+        catalog = catalog_for(repository, settings)
+        requested = request.metadata.user_id.casefold()
+        self_ids = {identity.email.casefold(), identity.effective_user_id.casefold()}
+        if requested in self_ids:
+            if not identity.governance_user_id or identity.directory_person_active is not True:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Link an active person before model invocation",
+                )
+            effective = identity.governance_user_id
+        else:
+            if identity.role != "owner" and identity.directory_person_active is False:
+                raise HTTPException(status_code=403, detail="Person is inactive")
+            tester = configured_invocation_tester(
+                catalog,
+                settings.delegated_invocation_tester_ids,
+                requested,
+            )
+            if tester is None:
+                raise HTTPException(status_code=403, detail="Invocation identity is not allowed")
+            effective = tester.id
+        person = next(
+            (row for row in catalog.users if row.id.casefold() == effective.casefold()),
+            None,
+        )
+        if person is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Person must be linked to an active department",
+            )
+        department = next((row for row in catalog.departments if row.id == person.parent_id), None)
+        organization = next(
+            (
+                row
+                for row in catalog.organizations
+                if department is not None and row.id == department.parent_id
+            ),
+            None,
+        )
+        if department is None or organization is None:
+            raise HTTPException(status_code=409, detail="Person directory hierarchy is incomplete")
+        if identity.data_scope is not None:
+            allowed = identity.data_scope.allows(department.id, person.id)
+        else:
+            allowed = (
+                identity.directory_department_ids is None
+                or department.id in identity.directory_department_ids
+            )
+        if not allowed:
+            raise HTTPException(
+                status_code=403,
+                detail="Invocation is outside the allowed department",
+            )
+        project = next(
+            (row for row in catalog.projects if row.id == request.metadata.project_id),
+            None,
+        )
+        if request.metadata.project_id != "unattributed" and (
+            project is None or project.parent_id != department.id
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Project is outside the effective department",
+            )
+        agent = next(
+            (row for row in catalog.agents if row.id == request.metadata.agent_id), None,
+        )
+        if request.metadata.agent_id != "unattributed" and (
+            agent is None or project is None or agent.parent_id != project.id
+        ):
+            raise HTTPException(
+                status_code=422, detail="Agent is outside the effective project",
+            )
+        return request.model_copy(
+            update={
+                "metadata": request.metadata.model_copy(
+                    update={
+                        "user_id": person.id,
+                        "user": person.name,
+                        "department_id": department.id,
+                        "department": department.name,
+                        "organization_id": organization.id,
+                        "organization": organization.name,
+                        "project": project.name if project is not None else "unattributed",
+                        "agent": agent.name if agent is not None else "unattributed",
+                    }
+                )
+            }
+        )
     if identity.role != "owner":
         requested_user_id = request.metadata.user_id.casefold()
         if requested_user_id == identity.email.casefold():
             effective_user_id = identity.email
             effective_user_name = identity.name or identity.email
         else:
-            catalog = merge_application_owners(
-                merge_observed_users(enterprise_catalog(), repository.observed_users()),
-                repository.application_owners(),
-            )
+            catalog = catalog_for(repository, settings)
             tester = configured_invocation_tester(
                 catalog,
                 settings.delegated_invocation_tester_ids,
@@ -2343,20 +2540,6 @@ def _bind_invocation_identity(
                 "metadata": request.metadata.model_copy(
                     update={"user_id": effective_user_id, "user": effective_user_name}
                 )
-            }
-        )
-    if isinstance(request, ModelInvocationRequest) and any(
-        key.startswith("_") or key == "subscription_key_authenticated"
-        for key in request.router_context
-    ):
-        request = request.model_copy(
-            update={
-                "router_context": {
-                    key: value
-                    for key, value in request.router_context.items()
-                    if not key.startswith("_")
-                    and key != "subscription_key_authenticated"
-                }
             }
         )
     return request

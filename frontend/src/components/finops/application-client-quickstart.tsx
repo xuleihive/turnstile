@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { Check, Code2, Copy, WrapText } from "lucide-react"
 import hljs from "highlight.js/lib/core"
 import bash from "highlight.js/lib/languages/bash"
 import javascript from "highlight.js/lib/languages/javascript"
+import powershell from "highlight.js/lib/languages/powershell"
 import python from "highlight.js/lib/languages/python"
 
 import type {
@@ -25,6 +26,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 
 hljs.registerLanguage("bash", bash)
 hljs.registerLanguage("javascript", javascript)
+hljs.registerLanguage("powershell", powershell)
 hljs.registerLanguage("python", python)
 
 const languageOptions: Array<{ id: ClientSampleLanguage; label: string }> = [
@@ -33,17 +35,23 @@ const languageOptions: Array<{ id: ClientSampleLanguage; label: string }> = [
   { id: "javascript", label: "JavaScript" },
 ]
 
-export function ClientSampleCode({
-  endpoint,
-  sampleForLanguage,
+type SampleCodeLanguage = ClientSampleLanguage | "powershell"
+
+export function SampleCodeBlock<Language extends SampleCodeLanguage>({
+  language,
+  languageOptions,
+  onLanguageChange,
+  sample,
+  children,
 }: {
-  endpoint: string
-  sampleForLanguage: (language: ClientSampleLanguage) => string
+  language: Language
+  languageOptions: readonly { id: Language; label: string }[]
+  onLanguageChange: (language: Language) => void
+  sample: string
+  children?: ReactNode
 }) {
-  const [language, setLanguage] = useState<ClientSampleLanguage>("bash")
   const [copyState, setCopyState] = useState<{ sample: string; error: boolean } | null>(null)
   const [wrapCode, setWrapCode] = useState(false)
-  const sample = sampleForLanguage(language)
   const copied = copyState?.sample === sample && !copyState.error
   const copyError = copyState?.sample === sample && copyState.error
   const highlightedSample = sample ? hljs.highlight(sample, { language }).value : ""
@@ -64,24 +72,40 @@ export function ClientSampleCode({
   }
 
   return <>
-    <div className="application-quickstart-endpoint"><span>API Base URL</span><code title={endpoint}>{endpoint}</code></div>
     <div className="application-quickstart-code-toolbar">
       <div className="application-quickstart-languages" role="group" aria-label="代码语言">
-        {languageOptions.map((option) => <button type="button" key={option.id} className={language === option.id ? "active" : ""} aria-pressed={language === option.id} onClick={() => { setLanguage(option.id); setCopyState(null) }}>{option.label}</button>)}
+        {languageOptions.map((option) => <button type="button" key={option.id} data-no-localize className={language === option.id ? "active" : ""} aria-pressed={language === option.id} onClick={() => { onLanguageChange(option.id); setCopyState(null) }}>{option.label}</button>)}
       </div>
     </div>
     {sample ? <div className="application-quickstart-code-block">
-      <pre className="application-quickstart-code" data-wrap={wrapCode}><code className={`hljs language-${language}`} dangerouslySetInnerHTML={{ __html: highlightedSample }} /></pre>
+      <pre className="application-quickstart-code" data-wrap={wrapCode} data-no-localize><code className={`hljs language-${language}`} dangerouslySetInnerHTML={{ __html: highlightedSample }} /></pre>
       <div className="application-quickstart-code-actions">
         <Button className="application-quickstart-wrap" type="button" variant="ghost" size="icon-sm" aria-label="自动换行" aria-pressed={wrapCode} title={wrapCode ? "取消自动换行" : "自动换行"} onClick={() => setWrapCode(!wrapCode)}><WrapText size={14} /></Button>
         <Button className="application-quickstart-copy" type="button" variant="ghost" size="icon-sm" aria-label="复制代码" title={copied ? "代码已复制" : "复制代码"} onClick={() => void copySample()}>{copied ? <Check size={14} /> : <Copy size={14} />}</Button>
       </div>
     </div> : <div className="application-quickstart-code-empty">选择接口后显示对应调用示例</div>}
-    <footer className="application-quickstart-footer">
-      <span>使用安全的环境变量 TURNSTILE_APIM_KEY 提供订阅密钥；请勿将密钥写入示例代码。</span>
-    </footer>
+    {children}
     {copied && <span className="application-quickstart-status" role="status"><Check size={13} />代码已复制</span>}
     {copyError && <span className="application-quickstart-status error" role="alert">无法访问剪贴板，请手动复制。</span>}
+  </>
+}
+
+export function ClientSampleCode({
+  endpoint,
+  sampleForLanguage,
+}: {
+  endpoint: string
+  sampleForLanguage: (language: ClientSampleLanguage) => string
+}) {
+  const [language, setLanguage] = useState<ClientSampleLanguage>("bash")
+  return <>
+    <div className="application-quickstart-endpoint"><span>API Base URL</span><code title={endpoint}>{endpoint}</code></div>
+    <SampleCodeBlock language={language} languageOptions={languageOptions}
+      onLanguageChange={setLanguage} sample={sampleForLanguage(language)}>
+      <footer className="application-quickstart-footer">
+        <span>使用安全的环境变量 TURNSTILE_APIM_KEY 提供订阅密钥；请勿将密钥写入示例代码。</span>
+      </footer>
+    </SampleCodeBlock>
   </>
 }
 

@@ -1,0 +1,424 @@
+paths:
+  /api/v1/client-auth/session-state:
+    get:
+      tags: [Client User]
+      summary: Current installation authorization
+      operationId: session_state_api_v1_client_auth_session_state_get
+      security: [{clientBearer: []}]
+      description: Returns the active grant and installation generation. Never activates a grant.
+      responses:
+        '200':
+          description: Active installation identity; no credentials.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant_id, user_id, installation_id, generation]
+                properties:
+                  grant_id: {type: string, format: uuid}
+                  user_id: {type: string, format: uuid}
+                  installation_id: {type: string, format: uuid}
+                  generation: {type: integer, minimum: 1}
+        '401':
+          description: Expired, revoked or replaced installation.
+  /api/v1/client-auth/jwt-credentials:
+    post:
+      tags: [Client User]
+      summary: JWT-only model credentials
+      operationId: jwt_credentials_api_v1_client_auth_jwt_credentials_post
+      security: [{clientBearer: []}]
+      description: Requires a version-two grant and verified independent user API. No subscription key is returned.
+      responses:
+        '200':
+          description: Verified preactivation readiness without credentials, or an active short-lived model JWT.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        '202':
+          description: Publication is pending; no usable credentials.
+          headers:
+            Retry-After:
+              schema: {type: integer, const: 20}
+        '401': {description: Unauthorized.}
+        '409': {description: Reauthorization or gateway publication required.}
+  /api/v1/client-auth/image-jwt-credentials:
+    post:
+      tags: [Client User]
+      summary: JWT-only image credentials
+      operationId: image_jwt_credentials_api_v1_client_auth_image_jwt_credentials_post
+      security: [{clientBearer: []}]
+      description: Requires an image-only capability. Returns no OAuth refresh token or subscription key.
+      responses:
+        '200':
+          description: Short-lived image-operation JWT and its verified binding.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        '202':
+          description: Publication is pending; no usable credentials.
+          headers:
+            Retry-After:
+              schema: {type: integer, const: 20}
+        '401': {description: Unauthorized.}
+        '409': {description: Reauthorization or gateway publication required.}
+  /api/v1/client-downloads/user-options:
+    get:
+      tags:
+      - Client User
+      summary: User Options
+      operationId: user_options_api_v1_client_downloads_user_options_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                additionalProperties: true
+                type: object
+                title: Response User Options Api V1 Client Downloads User Options
+                  Get
+      security:
+      - sessionCookie: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-downloads/magpie-user:
+    post:
+      tags:
+      - Client User
+      summary: Download
+      operationId: download_api_v1_client_downloads_magpie_user_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/UserDownload'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+      security:
+      - sessionCookie: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-auth/device-authorizations:
+    post:
+      tags:
+      - Client User
+      summary: Device
+      operationId: device_api_v1_client_auth_device_authorizations_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/DeviceRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '../../openapi.yaml#/components/schemas/HTTPValidationError'
+      security: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-auth/verification:
+    get:
+      tags:
+      - Client User
+      summary: Verification
+      operationId: verification_api_v1_client_auth_verification_get
+      parameters:
+      - name: user_code
+        in: query
+        required: true
+        schema:
+          type: string
+          title: User Code
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '../../openapi.yaml#/components/schemas/HTTPValidationError'
+      security:
+      - sessionCookie: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-auth/decision:
+    post:
+      tags:
+      - Client User
+      summary: Decision
+      operationId: decision_api_v1_client_auth_decision_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/Decision'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '../../openapi.yaml#/components/schemas/HTTPValidationError'
+      security:
+      - sessionCookie: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-auth/token:
+    post:
+      tags:
+      - Client User
+      summary: Token
+      operationId: token_api_v1_client_auth_token_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '../../openapi.yaml#/components/schemas/TokenRequest'
+        required: true
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '../../openapi.yaml#/components/schemas/HTTPValidationError'
+      security: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-auth/revoke:
+    post:
+      tags:
+      - Client User
+      summary: Revoke
+      operationId: revoke_api_v1_client_auth_revoke_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+      security:
+      - clientBearer: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-auth/gateway-credentials:
+    post:
+      tags: [Client User]
+      summary: Issue short-lived direct gateway credentials
+      operationId: gateway_credentials_api_v1_client_auth_gateway_credentials_post
+      description: Control-plane operation requiring the current personal tsca_ bearer.
+        Returns a gateway-bound JWT and independent per-grant consumer Key only after
+        controlled publication and current authorization readback. It accepts no model
+        request and never forwards inference. Responses are private and no-store.
+      security:
+      - clientBearer: []
+      responses:
+        '200':
+          description: Active user, installation, application and gateway-bound credentials
+          content:
+            application/json:
+              schema: {}
+        '202':
+          description: Publication is pending; no JWT or consumer Key is returned
+          headers:
+            Retry-After:
+              schema:
+                type: string
+                enum: ['20']
+        '401':
+          description: Missing, expired, revoked or foreign personal authorization
+        '403':
+          description: Current person, download permission or application access is unavailable
+        '409':
+          description: Direct authorization is unavailable or its binding changed
+  /api/v1/client-auth/image-gateway-credentials:
+    post:
+      tags: [Client User]
+      summary: Issue image-only direct gateway credentials
+      operationId: image_gateway_credentials_api_v1_client_auth_image_gateway_credentials_post
+      description: Control-plane operation requiring a current image-only tsci_ capability.
+        Returns an image-operation JWT bound to the current image authorization revision
+        and the grant's independent consumer Key. It does not disclose the main refresh
+        token or accept image content. Responses are private and no-store.
+      security:
+      - clientBearer: []
+      responses:
+        '200':
+          description: Active image-only, installation, application and gateway-bound credentials
+          content:
+            application/json:
+              schema: {}
+        '202':
+          description: Publication is pending; no JWT or consumer Key is returned
+          headers:
+            Retry-After:
+              schema:
+                type: string
+                enum: ['20']
+        '401':
+          description: Missing, expired, revoked or changed image capability
+        '403':
+          description: Current person or application access is unavailable
+        '409':
+          description: Direct authorization is unavailable or its binding changed
+  /api/v1/client-runtime/catalog:
+    get:
+      tags:
+      - Client User
+      summary: Catalog
+      operationId: catalog_api_v1_client_runtime_catalog_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+      security:
+      - clientBearer: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-runtime/usage:
+    get:
+      tags:
+      - Client User
+      summary: Usage
+      operationId: usage_api_v1_client_runtime_usage_get
+      parameters:
+      - name: fresh
+        in: query
+        required: false
+        description: Bypass the 60-second usage cache for an explicit quota-control decision; ordinary polling keeps the cache.
+        schema:
+          type: boolean
+          default: false
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+      security:
+      - clientBearer: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-runtime/refresh-models:
+    post:
+      tags: [Client User]
+      summary: Refresh the bound subscription's model catalog without reauthentication
+      operationId: refresh_models_api_v1_client_runtime_refresh_models_post
+      responses:
+        '200':
+          description: Latest authorized catalog for the existing binding
+          content:
+            application/json:
+              schema: {}
+      security:
+      - clientBearer: []
+  /api/v1/client-runtime/image-capabilities:
+    post:
+      tags:
+      - Client User
+      summary: Image Capability
+      operationId: image_capability_api_v1_client_runtime_image_capabilities_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+      security:
+      - clientBearer: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-runtime/v1/models:
+    get:
+      tags:
+      - Client User
+      summary: Models
+      operationId: models_api_v1_client_runtime_v1_models_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+      security:
+      - clientBearer: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-runtime/models:
+    get:
+      tags:
+      - Client User
+      summary: Models
+      operationId: models_api_v1_client_runtime_models_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+      security:
+      - clientBearer: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.
+  /api/v1/client-runtime/{path}:
+    post:
+      tags:
+      - Client User
+      summary: Proxy
+      operationId: proxy_api_v1_client_runtime__path__post
+      parameters:
+      - name: path
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Path
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '410':
+          description: Direct gateway mode is enabled; update the user plugin instead of proxying inference
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '../../openapi.yaml#/components/schemas/HTTPValidationError'
+      security:
+      - clientBearer: []
+      description: Private desktop client endpoint; credentials and authorization
+        are never inferred from caller identity headers.

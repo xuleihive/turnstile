@@ -246,6 +246,25 @@ finally { await bundle.close() }
 const exports = {}
 runInNewContext(code, { exports })
 const translate = exports.translateToEnglish
+assert.equal(translate("账号"), "Account")
+assert.equal(translate("本地"), "Local")
+assert.equal(translate("邮箱"), "Email")
+assert.equal(translate("已启用"), "Enabled")
+assert.equal(translate("已停用"), "Disabled")
+assert.equal(translate("暂无人员"), "No People")
+assert.equal(translate("组映射"), "Group Mappings")
+assert.equal(translate("包含来宾"), "Include Guests")
+assert.equal(translate("指定组"), "Selected Groups")
+assert.equal(translate("组 ID"), "Group ID")
+assert.equal(translate("个人"), "Personal")
+assert.equal(translate("平台管理员"), "Platform Owner")
+assert.equal(translate("新增组织"), "Add Organization")
+assert.equal(translate("编辑组织"), "Edit Organization")
+assert.equal(translate("编辑部门"), "Edit Department")
+assert.equal(translate("编辑团队"), "Edit Team")
+assert.equal(translate("编辑人员"), "Edit Person")
+assert.equal(translate("预算使用率"), "Budget utilization")
+assert.equal(translate("加载中"), "Loading")
 assert.equal(translate("发现 1 个配置问题。"), "1 configuration issue found.")
 assert.equal(translate("发现 3 个配置问题。"), "3 configuration issues found.")
 assert.equal(translate("A model still uses it；Detach it first"),
@@ -389,6 +408,7 @@ def test_standalone_labels_have_exact_catalog_entries() -> None:
         "Router 决策",
         "耗时",
         "正在读取",
+        "加载中",
         "模型负载均衡",
         "打开模型负载均衡列表",
         "负载均衡配置",

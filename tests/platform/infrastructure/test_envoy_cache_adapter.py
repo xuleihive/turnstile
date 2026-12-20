@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from decimal import Decimal
@@ -174,6 +175,86 @@ def execution_row(**overrides: object) -> dict[str, object]:
     return row
 
 
+@pytest.mark.parametrize("budgeted", [False, True])
+def test_observer_decodes_display_metadata_once_without_changing_identity(
+    budgeted: bool,
+) -> None:
+    display = {
+        "user": "演示 · 使用者 %2F", "organization": "组织 %25",
+        "department": "部门", "project": "项目", "agent": "代理",
+        "workflow": "交互调用", "model": "模型 · Mini", "runtime": "运行时",
+        "request_source": "调用页面",
+    }
+    row = (execution_row if budgeted else access_row)(
+        display_metadata_encoding="percent-v1",
+        **{key: quote(value, safe="") for key, value in display.items()},
+    )
+    event = load_shipper().normalize_access_row(row)
+    assert event is not None
+    for key, value in display.items():
+        assert event[key] == value
+    assert event["team"] == display["department"]
+    for key in ("user_id", "organization_id", "department_id", "model_id", "run_id"):
+        assert event[key] == row[key]
+
+
+def test_observer_keeps_unmarked_legacy_percent_sequences_literal() -> None:
+    event = load_shipper().normalize_access_row(access_row(
+        user="legacy%2Fname", model="legacy%2525", user_id="person%2F@example.test",
+    ))
+    assert event is not None
+    assert event["user"] == "legacy%2Fname"
+    assert event["model"] == "legacy%2525"
+    assert event["user_id"] == "person%2F@example.test"
+
+
+@pytest.mark.parametrize("encoding,user", [("unknown", "name"), ("percent-v1", "%FF")])
+def test_observer_rejects_unsupported_or_invalid_display_encoding(
+    encoding: str, user: str,
+) -> None:
+    with pytest.raises(ValueError):
+        load_shipper().normalize_access_row(access_row(
+            display_metadata_encoding=encoding, user=user,
+        ))
+
+
+@pytest.mark.parametrize("display", ["\u6f14\u793a \u00b7 \u666e\u901a\u5458\u5de5", "A+B 100%"])
+def test_observer_decodes_display_metadata_without_changing_budget_identity(display: str) -> None:
+    from turnstile_core.domain.ledger import LedgerAdmissionReceipt
+
+    original = execution_row()
+    row = execution_row(
+        display_metadata_encoding="percent-v1", user=quote(display, safe=""),
+        department=quote(display, safe=""), request_source=quote(display, safe=""),
+    )
+    event = load_shipper().normalize_access_row(row)
+    assert event is not None
+    assert event["user"] == event["department"] == event["request_source"] == display
+    assert event["user_id"] == original["user_id"]
+    assert event["model_id"] == original["model_id"]
+    original_receipts = json.loads(base64.b64decode(str(original["budget_execution"])))
+    normalized = [
+        LedgerAdmissionReceipt.model_validate(value) for value in event["budget_execution"]
+    ]
+    assert normalized == [
+        LedgerAdmissionReceipt.model_validate(value) for value in original_receipts
+    ]
+    UsageEvent.model_validate(event)
+
+
+def test_observer_keeps_unmarked_display_percent_sequences_literal() -> None:
+    event = load_shipper().normalize_access_row(access_row(user="A%20B+100%"))
+    assert event is not None and event["user"] == "A%20B+100%"
+
+
+@pytest.mark.parametrize(("encoding", "user"), [("unknown", "name"), ("percent-v1", "%FF")])
+def test_observer_rejects_invalid_display_encoding(encoding: str, user: str) -> None:
+    with pytest.raises(ValueError):
+        load_shipper().normalize_access_row(
+            access_row(display_metadata_encoding=encoding, user=user),
+        )
+
+
 @pytest.mark.parametrize("protocol", ["openai_chat", "openai_responses", "anthropic_messages"])
 def test_observer_execution_requires_complete_protocol_usage(protocol: str) -> None:
     row = execution_row(api_format=protocol, response_status="completed",
@@ -324,6 +405,56 @@ def test_observer_responses_scalar_selectors_preserve_cache_read_and_write(
     assert "PROTOBUF_VALUE" not in (ADAPTER / "envoy.yaml.template").read_text()
 
 
+@pytest.mark.parametrize("completion,total,reasoning,expected", [
+    (1, 52, 43, 44),
+    (44, 52, 43, 44),
+    (1, 9, None, 1),
+])
+def test_chat_reasoning_is_counted_only_when_the_reported_total_requires_it(
+    completion: int, total: int, reasoning: int | None, expected: int,
+) -> None:
+    event = load_shipper().normalize_access_row(execution_row(
+        prompt_tokens=8, cache_read_tokens=0, cache_write_tokens=0,
+        output_tokens=completion, total_tokens=total, reasoning_tokens=reasoning,
+    ))
+    assert event is not None and event["usage_complete"] is True
+    assert event["input_tokens"] == 8 and event["output_tokens"] == expected
+    assert event["tokens_consumed"] == total
+    UsageEvent.model_validate(event)
+
+
+@pytest.mark.parametrize("reasoning", [None, -1, True, 42.5, 42])
+def test_chat_reasoning_never_fills_an_unproven_token_difference(reasoning: object) -> None:
+    event = load_shipper().normalize_access_row(execution_row(
+        prompt_tokens=8, cache_read_tokens=0, cache_write_tokens=0,
+        output_tokens=1, total_tokens=52, reasoning_tokens=reasoning,
+    ))
+    assert event is not None and event["usage_complete"] is False
+    assert event["tokens_consumed"] is None and event["estimated"] is True
+
+
+def test_usd_chat_reasoning_uses_the_admitted_output_price() -> None:
+    from turnstile_core.domain.budget_completion import usd_completion_charge
+
+    model_id = UUID(int=4)
+    admitted = identity(model_id=str(model_id))
+    projection = BudgetPriceProjection.create(model_id, ModelPrice(
+        input_price_per_million=2, cached_price_per_million=0.5,
+        cache_write_price_per_million=0, output_price_per_million=6,
+    ), admitted.admitted_at)
+    receipt = LedgerAdmissionReceipt(identity=admitted, epoch=EPOCH, reserved_tokens=2000,
+        budget_mode="usd", reserved_usd=Decimal("3"), price_snapshot=projection)
+    encoded = base64.b64encode(json.dumps([receipt.model_dump(mode="json")]).encode()).decode()
+    event = load_shipper().normalize_access_row(execution_row(
+        model_id=str(model_id), budget_execution=encoded,
+        prompt_tokens=8, cache_read_tokens=0, cache_write_tokens=0,
+        output_tokens=1, total_tokens=52, reasoning_tokens=43,
+    ))
+    assert event is not None and event["usage_complete"] is True
+    assert event["output_tokens"] == 44 and event["tokens_consumed"] == 52
+    assert usd_completion_charge(projection.model_dump(mode="json"), event) == Decimal("0.000280")
+
+
 @pytest.mark.parametrize("changes", [
     {"response_flags": "UC"}, {"response_flags": None}, {"response_code": 503},
     {"prompt_tokens": 12.5}, {"prompt_tokens": True}, {"output_tokens": None},
@@ -398,13 +529,34 @@ def test_observer_budget_headers_are_removed_before_upstream_and_only_fixed_usag
     config = listener["filter_chains"][0]["filters"][0]["typed_config"]
     filters = {item["name"]: item["typed_config"] for item in config["http_filters"]}
     rules = filters["envoy.filters.http.header_to_metadata"]["request_rules"]
+    rule_headers = [rule["header"] for rule in rules]
+    assert len(rule_headers) == len(set(rule_headers))
     for name in ("budget-execution", "gateway-profile-id", "native-gateway-id",
                  "usage-id", "native-gateway-instance-id", "gateway-is-managed",
                  "apim-service-id", "apim-region", "api-revision",
-                 "apim-subscription-id", "application-actor-type", "application-actor-id"):
+                 "apim-subscription-id", "application-actor-type", "application-actor-id",
+                 "display-metadata-encoding"):
         rule = next(rule for rule in rules if rule["header"] == "x-turnstile-" + name)
         assert rule["remove"] is True
+    routes = config["route_config"]["virtual_hosts"][0]["routes"]
+    forward_route = next(route for route in routes if "request_headers_to_remove" in route)
+    removed_headers = {
+        *(rule["header"].lower() for rule in rules if rule.get("remove") is True),
+        *(header.lower() for header in forward_route["request_headers_to_remove"]),
+    }
+    for name in (
+        "x-turnstile-event-schema-version",
+        "x-turnstile-upstream-host",
+        "x-person-id",
+        "x-application-id",
+        "x-organization-id",
+        "x-user-email",
+    ):
+        assert name in removed_headers
     logged = config["access_log"][0]["typed_config"]["log_format"]["json_format"]
+    assert logged["display_metadata_encoding"] == (
+        "%DYNAMIC_METADATA(turnstile.request:display_metadata_encoding)%"
+    )
     assert logged["response_flags"] == "%RESPONSE_FLAGS%"
     assert "last_event_type" in logged and "budget_execution" in logged
     assert not {"body", "messages", "prompt", "tools", "authorization"}.intersection(logged)
@@ -492,6 +644,29 @@ def test_only_exact_pool_runtime_metadata_is_authoritative(runtime: object) -> N
     assert load_shipper().normalize_access_row(access_row(
         response_code=503, pool_runtime=runtime,
     )) is None
+
+
+@pytest.mark.parametrize("content_type,allowed", [
+    ("application/json", True),
+    ("application/json; charset=utf-8", True),
+    ("application/json;charset=UTF-8", True),
+    ('Application/JSON ; Charset="utf-8"', True),
+    ("text/event-stream", False),
+    ("text/html", False),
+    ("application/jsonp", False),
+    ("", False),
+])
+def test_json_usage_metadata_accepts_json_media_type_parameters_only(
+    content_type: str, allowed: bool,
+) -> None:
+    template = yaml.safe_load((ADAPTER / "envoy.yaml.template").read_text())
+    filters = template["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0][
+        "typed_config"
+    ]["http_filters"]
+    json_filter = next(item["typed_config"] for item in filters
+                       if item["name"] == "envoy.filters.http.json_to_metadata")
+    pattern = json_filter["response_rules"]["allow_content_types_regex"]["regex"]
+    assert bool(re.fullmatch(pattern, content_type)) is allowed
 
 
 def test_observer_keeps_fallback_cache_and_pool_identity_in_separate_metadata() -> None:

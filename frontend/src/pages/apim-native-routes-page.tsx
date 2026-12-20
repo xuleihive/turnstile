@@ -153,7 +153,7 @@ export function ApimNativeRoutesPage({
   const queryClient = useQueryClient()
   const { user } = useAuth()
   const isMobile = useIsMobile()
-  const registry = useQuery(finopsQueries.registry())
+  const registry = useQuery({ ...finopsQueries.registry(), meta: { automaticRefresh: true } })
   const pools = useQuery(finopsQueries.modelBackendPools())
   const [search, setSearch] = useState("")
   const [selectedModelId, setSelectedModelIdState] = useState<string | null>(readSelectedModelId)
@@ -294,7 +294,7 @@ export function ApimNativeRoutesPage({
 
   const routeListContent = (closeOnSelect: boolean) => <>
     <div className="router-list-controls apim-native-route-list-controls">
-      <label className="smh-search"><Search size={14} /><input value={search} disabled={routeStateLoading} onChange={(event) => setSearch(event.target.value)} placeholder="搜索后端池..." aria-label="搜索 APIM 后端池" /></label>
+      <label className="smh-search"><Search size={14} /><input value={search} disabled={routeStateLoading} onChange={(event) => setSearch(event.target.value)} placeholder="搜索后端池..." aria-label="搜索负载均衡" /></label>
     </div>
     <div className="router-list-scroll" role="list" aria-label="APIM 后端池列表">
       {routeStateLoading ? <div className="apim-native-route-drawer-state"><RefreshCw className="spin" size={18} />加载 APIM 后端池列表</div> : routeStateError ? <div className="apim-native-route-drawer-state error">无法加载 APIM 后端池</div> : <>{routes.map((model) => {
@@ -332,13 +332,13 @@ export function ApimNativeRoutesPage({
       <div><span className="smh-header-icon"><Network size={17} /></span><h1>模型负载均衡</h1><span>{routeStateLoading ? "—" : activeRoutes.length}</span></div>
       {user?.role === "owner" && <div className="smh-header-actions"><button type="button" disabled={!registry.data || routeStateLoading || Boolean(routeStateError)} onClick={() => onAddOpenChange(true)}><Plus size={14} />添加后端池</button></div>}
     </header>
-    {routeStateLoading ? <div className="registry-loading"><RefreshCw className="spin" />加载 APIM 后端池列表</div> : routeStateError || !registry.data ? <div className="registry-error">无法加载 APIM 后端池：{String(routeStateError)}</div> : <div className="router-split apim-native-routes-layout" style={{ "--router-pane-width": `${paneWidth}px` } as CSSProperties}>
+    {routeStateLoading ? <div className="registry-loading"><RefreshCw className="spin" />加载负载均衡列表</div> : routeStateError || !registry.data ? <div className="registry-error">无法加载负载均衡：{String(routeStateError)}</div> : <div className="router-split apim-native-routes-layout" style={{ "--router-pane-width": `${paneWidth}px` } as CSSProperties}>
       {!isMobile && <aside className="router-list-pane apim-native-route-list">{routeListContent(false)}</aside>}
       <button
         className="runtime-pane-handle"
         type="button"
         role="separator"
-        aria-label="调整 APIM 后端池列表宽度"
+        aria-label="调整负载均衡列表宽度"
         aria-orientation="vertical"
         aria-valuemin={paneMinWidth}
         aria-valuemax={paneMaxWidth}

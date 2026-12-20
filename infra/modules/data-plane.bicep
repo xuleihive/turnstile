@@ -1,15 +1,10 @@
 targetScope = 'resourceGroup'
 
 param location string
-param provisionApimOutboundNetwork bool = false
-@allowed([
-  'Developer'
-  'StandardV2'
-])
-param apimSkuName string
 param postgresLocation string
 param resourcePrefix string
 param suffix string
+param virtualNetworkName string
 param postgresAdministratorLogin string
 @secure()
 param postgresAdministratorPassword string
@@ -42,6 +37,9 @@ param entraAllowedEmailDomains array = []
 param bootstrapOwnerEmail string
 @secure()
 param bootstrapOwnerPasswordHash string
+param directoryEmptyInitializationAllowed bool = false
+param directoryExpectedCoreDigest string = ''
+param clientGatewayJwtOnlyEnabled bool = false
 
 var storageName = 'st${resourcePrefix}${take(suffix, 10)}'
 var ledgerStorageName = 'st${resourcePrefix}ledger${take(suffix, 4)}'
@@ -59,14 +57,9 @@ var planName = 'plan-${resourcePrefix}-${suffix}'
 var telemetryPlanName = 'plan-${resourcePrefix}-telemetry-${suffix}'
 var apiName = 'api-${resourcePrefix}-${suffix}'
 var functionName = 'func-${resourcePrefix}-telemetry-${suffix}'
-var virtualNetworkName = 'vnet-${resourcePrefix}-${suffix}'
 var telemetryFunctionSubnetName = 'snet-flex-telemetry'
-var controlFunctionSubnetName = 'snet-flex-control'
 var privateEndpointSubnetName = 'snet-private-endpoints'
 var apiSubnetName = 'snet-api'
-// Developer has no outbound integration; classic External injection gives its gateway line of sight to the private ledger.
-var apimOutboundIntegration = provisionApimOutboundNetwork && apimSkuName == 'StandardV2'
-var apimVirtualNetworkInjection = provisionApimOutboundNetwork && apimSkuName == 'Developer'
 var telemetryDeploymentContainerName = 'deploy-telemetry'
 var blobPrivateDnsZoneName = 'privatelink.blob.${environment().suffixes.storage}'
 var queuePrivateDnsZoneName = 'privatelink.queue.${environment().suffixes.storage}'
@@ -332,191 +325,23 @@ resource routeTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023
 
 var ledgerTableEndpoint = 'https://${ledgerStorage.name}.table.${environment().suffixes.storage}'
 
-resource virtualNetwork 'Microsoft.Network/virtualNetworks@2024-05-01' = {
+resource virtualNetwork 'Microsoft.Network/virtualNetworks@2024-05-01' existing = {
   name: virtualNetworkName
-  location: location
-  properties: {
-    addressSpace: {
-      addressPrefixes: [
-        '10.42.0.0/16'
-      ]
-    }
-  }
 }
 
-resource telemetryFunctionSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' = {
+resource telemetryFunctionSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' existing = {
   parent: virtualNetwork
   name: telemetryFunctionSubnetName
-  properties: {
-    addressPrefix: '10.42.3.0/27'
-    delegations: [
-      {
-        name: 'flex-consumption-delegation'
-        properties: {
-          serviceName: 'Microsoft.App/environments'
-        }
-      }
-    ]
-  }
-  dependsOn: [
-    virtualNetwork
-  ]
 }
 
-resource controlFunctionSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' = {
-  parent: virtualNetwork
-  name: controlFunctionSubnetName
-  properties: {
-    addressPrefix: '10.42.3.32/27'
-    delegations: [
-      {
-        name: 'flex-consumption-delegation'
-        properties: {
-          serviceName: 'Microsoft.App/environments'
-        }
-      }
-    ]
-  }
-  dependsOn: [
-    telemetryFunctionSubnet
-  ]
-}
-
-resource privateEndpointSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' = {
+resource privateEndpointSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' existing = {
   parent: virtualNetwork
   name: privateEndpointSubnetName
-  properties: {
-    addressPrefix: '10.42.2.0/24'
-    privateEndpointNetworkPolicies: 'Disabled'
-  }
-  dependsOn: [
-    controlFunctionSubnet
-  ]
 }
 
-resource apiSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' = {
+resource apiSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' existing = {
   parent: virtualNetwork
   name: apiSubnetName
-  properties: {
-    addressPrefix: '10.42.3.64/27'
-    delegations: [
-      {
-        name: 'app-service-delegation'
-        properties: {
-          serviceName: 'Microsoft.Web/serverFarms'
-        }
-      }
-    ]
-  }
-  dependsOn: [
-    privateEndpointSubnet
-  ]
-}
-
-resource apimOutboundSecurityGroup 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (apimOutboundIntegration) {
-  name: 'nsg-${resourcePrefix}-apim-outbound-${suffix}'
-  location: location
-  properties: {
-    securityRules: [
-      {
-        name: 'allow-key-vault-outbound'
-        properties: {
-          priority: 100
-          direction: 'Outbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: 'VirtualNetwork'
-          sourcePortRange: '*'
-          destinationAddressPrefix: 'AzureKeyVault'
-          destinationPortRange: '443'
-        }
-      }
-    ]
-  }
-}
-
-resource apimOutboundSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' = if (apimOutboundIntegration) {
-  parent: virtualNetwork
-  name: 'snet-apim-outbound'
-  properties: {
-    addressPrefix: '10.42.3.96/27'
-    networkSecurityGroup: {
-      id: apimOutboundSecurityGroup!.id
-    }
-    delegations: [
-      {
-        name: 'apim-outbound-delegation'
-        properties: {
-          serviceName: 'Microsoft.Web/serverFarms'
-        }
-      }
-    ]
-  }
-  dependsOn: [
-    apiSubnet
-  ]
-}
-
-resource apimInjectionSecurityGroup 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (apimVirtualNetworkInjection) {
-  name: 'nsg-${resourcePrefix}-apim-injection-${suffix}'
-  location: location
-  properties: {
-    securityRules: [
-      {
-        name: 'allow-gateway-https-inbound'
-        properties: {
-          priority: 100
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: 'Internet'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '10.42.4.0/27'
-          destinationPortRange: '443'
-        }
-      }
-      {
-        name: 'allow-apim-management-inbound'
-        properties: {
-          priority: 110
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: 'ApiManagement'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '10.42.4.0/27'
-          destinationPortRange: '3443'
-        }
-      }
-      {
-        name: 'allow-load-balancer-inbound'
-        properties: {
-          priority: 120
-          direction: 'Inbound'
-          access: 'Allow'
-          protocol: 'Tcp'
-          sourceAddressPrefix: 'AzureLoadBalancer'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '10.42.4.0/27'
-          destinationPortRange: '6390'
-        }
-      }
-    ]
-  }
-}
-
-resource apimInjectionSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' = if (apimVirtualNetworkInjection) {
-  parent: virtualNetwork
-  name: 'snet-apim-injection'
-  properties: {
-    addressPrefix: '10.42.4.0/27'
-    networkSecurityGroup: {
-      id: apimInjectionSecurityGroup!.id
-    }
-  }
-  dependsOn: [
-    apiSubnet
-  ]
 }
 
 resource blobPrivateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = {
@@ -846,6 +671,17 @@ resource api 'Microsoft.Web/sites@2024-11-01' = {
         { name: 'BOOTSTRAP_OWNER_EMAIL', value: bootstrapOwnerEmail }
         { name: 'BOOTSTRAP_OWNER_PASSWORD_HASH', value: bootstrapOwnerPasswordHash }
         { name: 'PRODUCTION', value: 'true' }
+        { name: 'DIRECTORY_SOURCE', value: directoryEmptyInitializationAllowed ? 'database' : 'legacy' }
+        { name: 'DIRECTORY_EMPTY_INITIALIZATION_ALLOWED', value: string(directoryEmptyInitializationAllowed) }
+        { name: 'DIRECTORY_EXPECTED_CORE_DIGEST', value: directoryExpectedCoreDigest }
+        { name: 'ORGANIZATION_MANAGEMENT_ENABLED', value: string(directoryEmptyInitializationAllowed) }
+        { name: 'CLIENT_USER_ENABLED', value: string(directoryEmptyInitializationAllowed) }
+        { name: 'CLIENT_PLATFORM_ORIGIN', value: 'https://${apiName}.azurewebsites.net' }
+        { name: 'CLIENT_GATEWAY_ENABLED', value: string(directoryEmptyInitializationAllowed) }
+        { name: 'CLIENT_GATEWAY_JWT_ONLY_ENABLED', value: string(clientGatewayJwtOnlyEnabled) }
+        { name: 'CLIENT_GATEWAY_ISSUER', value: directoryEmptyInitializationAllowed ? 'https://${apiName}.azurewebsites.net' : '' }
+        { name: 'DIRECTORY_SYNC_ENABLED', value: 'false' }
+        { name: 'DIRECTORY_IDENTITY_PROJECTION_ENABLED', value: 'false' }
         { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
         { name: 'TRAFFIC_GENERATION_BUDGET_USD', value: '20' }
         { name: 'WEB_DIST_DIR', value: 'frontend/dist' }
@@ -912,6 +748,10 @@ resource functionApp 'Microsoft.Web/sites@2024-11-01' = {
         { name: 'DATABASE_URL', value: postgresConnectionString }
         { name: 'DATA_BACKEND', value: 'postgresql' }
         { name: 'PRODUCTION', value: 'true' }
+        { name: 'DIRECTORY_SOURCE', value: directoryEmptyInitializationAllowed ? 'database' : 'legacy' }
+        { name: 'DIRECTORY_EXPECTED_CORE_DIGEST', value: directoryExpectedCoreDigest }
+        { name: 'DIRECTORY_SYNC_ENABLED', value: 'false' }
+        { name: 'DIRECTORY_IDENTITY_PROJECTION_ENABLED', value: 'false' }
         { name: 'LOG_ANALYTICS_WORKSPACE_ID', value: workspace.properties.customerId }
         { name: 'APIM_API_ID', value: apimApiId }
         { name: 'CACHE_READ_BACKFILL_HOURS', value: '720' }
@@ -1195,7 +1035,6 @@ output eventHubName string = usageEventHub.name
 output applicationInsightsName string = appInsights.name
 output applicationInsightsConnectionString string = appInsights.properties.ConnectionString
 output ledgerStorageName string = ledgerStorage.name
-output apimOutboundSubnetId string = apimVirtualNetworkInjection ? apimInjectionSubnet!.id : apimOutboundIntegration ? apimOutboundSubnet!.id : ''
 output ledgerTableEndpoint string = ledgerTableEndpoint
 output ledgerTableResourceId string = ledgerTable.id
 output routeTableResourceId string = routeTable.id

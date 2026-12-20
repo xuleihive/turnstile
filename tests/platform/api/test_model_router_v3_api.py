@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from uuid import UUID
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from backend.api import app
 from backend.http.dependencies import get_repository
+from backend.http.menu_access import require_menu_access
 from backend.http.session import SessionIdentity, require_authenticated_session
 from tests.backend.model_platform.test_model_router_v3_service import (
     install_model_facts,
@@ -64,6 +69,36 @@ def test_v3_specs_are_hidden_while_no_model_facts_or_runtime_exist() -> None:
     finally:
         app.dependency_overrides.pop(get_repository, None)
         app.dependency_overrides.pop(require_authenticated_session, None)
+
+
+@pytest.mark.parametrize("method,suffix", [
+    ("GET", ""), ("GET", "/{id}"), ("POST", ""), ("PUT", "/{id}"),
+    ("POST", "/{id}/validate"), ("POST", "/{id}/publish"),
+    ("POST", "/{id}/disable"), ("DELETE", "/{id}"),
+])
+def test_v3_employee_management_denial_precedes_repository_changes(
+    v3_repository: tuple[InMemoryRepository, dict[str, SessionIdentity]],
+    method: str, suffix: str,
+) -> None:
+    repository, current = v3_repository
+    model_ids = tuple(UUID(str(model["id"])) for model in repository.models if model["enabled"])[:2]
+    write = v3_write(model_ids)
+    created = client.post("/api/v1/model-router-specs", json=write.model_dump(mode="json"))
+    assert created.status_code == 201
+    current["identity"] = replace(
+        identity(OWNER_ID, "employee@example.test"), role="member",
+        menu_permissions=("user-settings", "finops-invoke"),
+    )
+    path = "/api/v1/model-router-specs" + suffix.format(id=created.json()["id"])
+    before = deepcopy(repository.model_router_specs)
+    with pytest.raises(HTTPException) as denied:
+        require_menu_access(Request({
+            "type": "http", "method": method, "path": path, "headers": [],
+        }), current["identity"])
+    assert denied.value.status_code == 403
+    assert client.request(method, path, json=write.model_dump(mode="json")).status_code == 403
+    assert repository.model_router_specs == before
+    assert repository.model_router_spec_revisions == []
 
 
 def test_v3_api_compiles_and_publishes_without_entering_v2_surface(
@@ -133,6 +168,10 @@ def test_v3_api_enforces_owner_scope_alias_immutability_and_lifecycle(
     current["identity"] = identity(
         UUID("00000000-0000-4000-8000-000000000999"),
         "other@contoso.com",
+    )
+    assert client.get(f"/api/v1/model-router-specs/{router_id}").status_code == 200
+    current["identity"] = replace(
+        current["identity"], role="member", menu_permissions=("model-router",),
     )
     assert client.get(f"/api/v1/model-router-specs/{router_id}").status_code == 404
     current["identity"] = identity(OWNER_ID, "owner@contoso.com")

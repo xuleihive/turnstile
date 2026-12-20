@@ -411,9 +411,16 @@ export function ModelPublicationDialog({
   const [pricing, setPricing] = useState(() => createModelPriceDraft(registry.context_pricing_supported === true, registry.context_price_rules_supported === true))
   const contextWindow = pricing.contextWindow ?? ""
   const setContextWindow = (value: string) => setPricing(current => ({
-    ...current, contextWindow: value, contextWindowEdited: true,
+    ...current, contextWindow: value, contextWindowEdited: true, contextOrigin: "user",
   }))
   const { inputPrice, outputPrice, cacheReadPrice, cacheWritePrice } = pricing
+  useEffect(() => {
+    setPricing(current => current.priceSource === "models_dev" ? {
+      ...current, priceReference: "", priceEntryDigest: "", allowUnpriced: false,
+      inputPrice: "", outputPrice: "", cacheReadPrice: "", cacheWritePrice: "",
+      contextWindow: current.contextOrigin === "catalog" ? "" : current.contextWindow,
+    } : current)
+  }, [runtimeId, foundryDeployment, upstreamModelId, modelKey, modelOperation])
   const [formError, setFormError] = useState<string | null>(null)
   const [publishError, setPublishError] = useState<string | null>(null)
   const [publishing, setPublishing] = useState(false)
@@ -438,7 +445,9 @@ export function ModelPublicationDialog({
     connection: "由连接管理",
   }[selectedRuntime ? publicationConnectionAuth(selectedRuntime, selectedProvider) : "connection"]
   const priceValues = decision ? [inputPrice, outputPrice] : imageGeneration ? [inputPrice, outputPrice, cacheReadPrice] : [inputPrice, outputPrice, cacheReadPrice, cacheWritePrice]
-  const pricingStatus = pricing.contextPricingPreview ? pricing.contextPricingSupported ? "分档价格" : "分档价格预览" : pricing.priceSource !== "manual"
+  const pricingStatus = pricing.contextPricingPreview ? pricing.contextPricingSupported ? "分档价格" : "分档价格预览"
+    : pricing.priceSource === "models_dev" ? pricing.priceReference ? "价格已填写" : "价格未填写"
+    : pricing.priceSource !== "manual"
     ? pricing.priceReference ? "官方价已选择" : "请选择官方价"
     : priceValues.every((value) => value.trim())
     ? "价格已填写"
@@ -590,15 +599,16 @@ export function ModelPublicationDialog({
         output_cost_per_million: pricing.contextPricingPreview ? null : numberOrNull(outputPrice),
         cached_cost_per_million: decision || pricing.contextPricingPreview ? null : numberOrNull(cacheReadPrice),
         cache_write_cost_per_million: decision || imageGeneration || pricing.contextPricingPreview ? null : numberOrNull(cacheWritePrice),
+        ...(pricing.priceSource !== "manual" && !pricing.contextPricingPreview && pricing.priceEntryDigest
+          ? { price_entry_digest: pricing.priceEntryDigest } : {}),
+        ...(pricing.priceSource === "models_dev" ? { allow_unpriced: pricing.allowUnpriced } : {}),
         ...(pricing.contextPricingPreview ? {
           context_price_references: pricing.contextPriceReferences,
           ...(contextPriceRulePayload(pricing) ? { context_price_rule: contextPriceRulePayload(pricing) } : {}),
         } : {}),
         ...(pricing.priceSource !== "manual" || pricing.discountPercent.trim() ? {
           price_source: pricing.priceSource,
-          ...(pricing.priceEntryDigest && !pricing.contextPricingPreview
-            ? { price_entry_digest: pricing.priceEntryDigest } : {}),
-          price_reference: pricing.priceSource === "manual" || pricing.contextPricingPreview ? null : pricing.priceReference.trim(),
+          price_reference: pricing.priceSource === "manual" || pricing.contextPricingPreview ? null : pricing.priceReference.trim() || null,
           price_discount_percent: numberOrNull(pricing.discountPercent),
         } : {}),
       },
@@ -876,6 +886,11 @@ export function ModelPublicationDialog({
                 imageGeneration={imageGeneration}
                 decision={decision}
                 initialSearch={decision ? "Microsoft Decision" : undefined}
+                publicRequest={{ runtime_id: selectedRuntime.id, operation: imageGeneration ? "image_generation" : decision ? "decision" : "chat",
+                  deployment_name: foundry ? foundryDeployment : undefined,
+                  upstream_model_id: foundry ? undefined : upstreamModelId,
+                  model_key: foundry ? undefined : effectiveModelKey,
+                  display_name: foundry ? undefined : effectiveDisplayName }}
                 connectionDiscount={selectedRuntime.price_discount_percent ?? null} />
               {!imageGeneration && (!decision || pricing.priceSource !== "manual") && <div className="form-grid">
                 <label className="registry-field"><span className="registry-field-label">上下文窗口</span><Input id="publication-context-window" type="number" min="1" value={contextWindow} onChange={(event) => setContextWindow(event.target.value)} disabled={publishing} /></label>

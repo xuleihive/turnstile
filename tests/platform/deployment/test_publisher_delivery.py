@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from threading import Event
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid4
 from xml.etree import ElementTree
@@ -25,11 +25,13 @@ from backend.services.publisher_delivery import (
     publisher_delivery,
     submit_model_availability,
 )
+from tests.backend.governance.test_directory_projection import MemoryIdentityWriter, mapped_person
 from tests.backend.model_platform.test_gateway_targets import target
 from tests.backend.persistence.test_price_sync_concurrency import (
     pricing_postgres as pricing_postgres,
 )
-from turnstile_core.config import Settings
+from turnstile_core.config import Settings, core_runtime_digest
+from turnstile_core.domain.directory import DirectoryError, DirectoryPrincipal
 from turnstile_core.domain.model_availability import (
     ModelAvailabilityCommand,
     ModelAvailabilityConflict,
@@ -38,8 +40,15 @@ from turnstile_core.domain.model_availability import (
     ModelAvailabilityUnavailable,
 )
 from turnstile_core.integrations.publisher_queue import PublisherQueue, PublisherWork
+from turnstile_core.persistence.client_gateway_store import ClientGatewayStore
+from turnstile_core.persistence.directory_store import DirectoryStore
 from turnstile_core.persistence.pool_health import CONNECTION_HEALTH
 from turnstile_core.persistence.repository import PostgreSqlOpsDbProxy
+from turnstile_core.services.client_gateway_authorization import GatewayUserAuthorizationWorker
+from turnstile_core.services.client_gateway_projection import GatewayUserGrantProjection
+from turnstile_core.services.directory_projection import DirectoryProjectionWorker
+from turnstile_core.services.directory_service import DirectoryService
+from turnstile_core.services.directory_upgrade import DirectoryUpgrade, digest
 
 
 def test_publisher_queue_uses_scoped_storage_origin_and_exact_delayed_work(
@@ -85,6 +94,531 @@ def test_partially_configured_publisher_delivery_cannot_start() -> None:
         asyncio.run(start())
 
 
+@pytest.mark.parametrize("kind", [
+    "native_gateway", "bootstrap", "directory_sync", "directory_projection", "user_gateway",
+])
+def test_keyed_delayed_work_stays_in_postgres_until_due(
+    pricing_postgres: tuple[str, Event],
+    kind: Literal[
+        "native_gateway", "bootstrap", "directory_sync", "directory_projection", "user_gateway"
+    ],
+) -> None:
+    database_url, _ = pricing_postgres
+    subject = uuid4()
+    queue = Mock()
+
+    async def run() -> None:
+        async with (
+            await psycopg.AsyncConnection.connect(database_url) as connection,
+            connection.transaction(force_rollback=True),
+        ):
+            await connection.execute("DELETE FROM publisher_work_delivery")
+            await connection.execute(
+                "INSERT INTO publisher_work_delivery(kind,work_id,available_at) "
+                "VALUES (%s,%s,clock_timestamp()+interval '5 minutes')",
+                (kind, subject),
+            )
+            await _send_pending(connection, queue)
+            queue.send.assert_not_called()
+            cursor = await connection.execute(
+                "SELECT count(*) FROM publisher_work_delivery WHERE kind=%s AND work_id=%s",
+                (kind, subject),
+            )
+            assert await cursor.fetchone() == (1,)
+            await connection.execute(
+                "UPDATE publisher_work_delivery SET available_at=clock_timestamp() "
+                "WHERE kind=%s AND work_id=%s", (kind, subject),
+            )
+            await _send_pending(connection, queue)
+            queue.send.assert_called_once_with(PublisherWork(kind=kind, work_id=subject), 0)
+            cursor = await connection.execute(
+                "SELECT count(*) FROM publisher_work_delivery WHERE kind=%s AND work_id=%s",
+                (kind, subject),
+            )
+            assert await cursor.fetchone() == (0,)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["unverified", "bff_only", "identity_v1"])
+def test_directory_work_is_disabled_until_its_workers_are_configured(
+    pricing_postgres: tuple[str, Event], mode: str,
+) -> None:
+    info, _ = pricing_postgres
+    organization, connection_id = "org-disabled-" + uuid4().hex, uuid4()
+    with psycopg.connect(info) as db, db.transaction(force_rollback=True):
+        db.execute(
+            "UPDATE directory_control_state SET source='database',phase='fresh_empty_ready',"
+            "person_admission_mode=%s", (mode,),
+        )
+        db.execute(
+            "INSERT INTO directory_organization(id,code,name,updated_by) "
+            "VALUES (%s,%s,'Unit','test')", (organization, organization),
+        )
+        db.execute(
+            "INSERT INTO directory_connection(id,organization_id,name,tenant_id,updated_by,"
+            "enabled,validated_revision) VALUES (%s,%s,'Unit',%s,'test',true,1)",
+            (connection_id, organization, uuid4()),
+        )
+        db.execute(
+            "INSERT INTO directory_outbox(entity_id,directory_version) VALUES (%s,0)",
+            (organization,),
+        )
+        db.execute("SELECT seed_directory_publisher_work()")
+        assert db.execute(
+            "SELECT count(*) FROM publisher_work_delivery WHERE kind LIKE 'directory_%%'",
+        ).fetchone() == (0,)
+        db.execute("SELECT configure_directory_publisher_work(true,true,false)")
+        assert db.execute(
+            "SELECT kind FROM publisher_work_delivery WHERE kind LIKE 'directory_%%' ORDER BY kind",
+        ).fetchall() == [("directory_projection",), ("directory_sync",)]
+        db.execute("SELECT configure_directory_publisher_work(false,false,false)")
+        assert db.execute(
+            "SELECT count(*) FROM publisher_work_delivery WHERE kind LIKE 'directory_%%'",
+        ).fetchone() == (0,)
+
+
+@pytest.mark.parametrize("mode", ["unverified", "bff_only"])
+def test_directory_projection_prepares_admission_and_maintains_direct_employee_identities(
+    pricing_postgres: tuple[str, Event], monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    info, _ = pricing_postgres
+    account = uuid4()
+    store = DirectoryStore(info)
+    try:
+        with psycopg.connect(info, row_factory=dict_row) as db, db.transaction(force_rollback=True):
+            monkeypatch.setattr(store, "connection", lambda: nullcontext(db))
+            store.initialize_empty(person_admission_mode=mode)
+            db.execute(
+                "INSERT INTO app_user(id,email,display_name,role) VALUES (%s,%s,'Unit','owner')",
+                (account, str(account) + "@example.test"),
+            )
+            owner = DirectoryPrincipal(account_id=account, email=str(account) + "@example.test",
+                                       role="owner")
+            mapped_person(DirectoryService(store), owner)
+            db.execute("SELECT configure_directory_publisher_work(false,true,false)")
+            state = store.state()
+            evidence = {
+                "person_admission_mode": "identity_v1",
+                "captured_at": datetime.now(UTC).isoformat(),
+                "instance_digest": digest(str(state["instance_id"])),
+                "expected_directory_version": state["active_version"],
+                "api_directory_admission_protocol": 1,
+                "core_digest": core_runtime_digest(),
+                "apim_policy_fingerprint": "a" * 64,
+                "directory_identity_policy_protocol": 1,
+                "identity_gateway_probes_verified": True,
+            }
+            upgrade = DirectoryUpgrade(store, Mock())
+            with pytest.raises(DirectoryError, match="admission-path evidence"):
+                upgrade.configure_admission(evidence, approved=True, actor="test")
+            writer = MemoryIdentityWriter()
+            worker = DirectoryProjectionWorker(store, writer)
+            result = worker.run_once(worker_id="test")
+            assert result is not None and result["status"] == "completed"
+            db.execute("SELECT seed_directory_publisher_work()")
+            assert db.execute(
+                "SELECT 1 FROM publisher_work_delivery WHERE kind='directory_projection'",
+            ).fetchone() is None
+            upgrade.configure_admission(evidence, approved=True, actor="test")
+            assert store.state()["person_admission_mode"] == "identity_v1"
+            result = worker.run_once(worker_id="test")
+            assert result is not None and result["status"] == "completed"
+            sequence = writer.items[-1].projection_sequence
+            db.execute(
+                "UPDATE directory_control_state SET "
+                "projected_at=clock_timestamp()-interval '10 minutes'",
+            )
+            pending = db.execute(
+                "SELECT available_at<=clock_timestamp() AS due FROM publisher_work_delivery "
+                "WHERE kind='directory_projection'",
+            ).fetchone()
+            assert pending is not None and pending["due"]
+            result = worker.run_once(worker_id="test")
+            assert result is not None and result["status"] == "completed"
+            assert writer.items[-1].projection_sequence > sequence
+            assert not writer.items[-1].disabled
+            due = db.execute(
+                "SELECT available_at FROM publisher_work_delivery "
+                "WHERE kind='directory_projection'",
+            ).fetchone()
+            assert due is not None and due["available_at"] > datetime.now(UTC)
+            db.execute("SELECT seed_directory_publisher_work()")
+            assert db.execute(
+                "SELECT available_at FROM publisher_work_delivery "
+                "WHERE kind='directory_projection'",
+            ).fetchone() == due
+    finally:
+        store.close()
+
+
+def test_directory_work_is_keyed_lease_aware_and_stops_for_disabled_connections(
+    pricing_postgres: tuple[str, Event],
+) -> None:
+    info, _ = pricing_postgres
+    organization, connection_id, job = "org-queue-" + uuid4().hex, uuid4(), uuid4()
+    with psycopg.connect(info) as db, db.transaction(force_rollback=True):
+        db.execute(
+            "UPDATE directory_control_state SET source='database',phase='fresh_empty_ready',"
+            "person_admission_mode='identity_v1'",
+        )
+        db.execute("SELECT configure_directory_publisher_work(true,true,false)")
+        state = db.execute("SELECT instance_id FROM directory_control_state").fetchone()
+        assert state is not None
+        instance = state[0]
+        assert db.execute(
+            "SELECT kind,work_id FROM publisher_work_delivery WHERE kind LIKE 'directory_%%'",
+        ).fetchall() == [("directory_projection", instance)]
+        db.execute(
+            "INSERT INTO directory_organization(id,code,name,updated_by) "
+            "VALUES (%s,%s,'Unit','test')",
+            (organization, organization),
+        )
+        db.execute(
+            "INSERT INTO directory_connection(id,organization_id,name,tenant_id,updated_by,"
+            "enabled,validated_revision) VALUES (%s,%s,'Unit',%s,'test',true,1)",
+            (connection_id, organization, uuid4()),
+        )
+        assert db.execute(
+            "SELECT work_id,available_at<=clock_timestamp() FROM publisher_work_delivery "
+            "WHERE kind='directory_sync'",
+        ).fetchone() == (connection_id, True)
+        db.execute(
+            "INSERT INTO directory_sync_job(id,connection_id,connection_revision,"
+            "directory_version,mode,requested_by,idempotency_key,status,lease_expires_at) "
+            "VALUES (%s,%s,1,0,'delta','test',%s,'running',now()+interval '5 minutes')",
+            (job, connection_id, str(job)),
+        )
+        assert db.execute(
+            "SELECT available_at>=now()+interval '5 minutes' FROM publisher_work_delivery "
+            "WHERE kind='directory_sync' AND work_id=%s", (connection_id,),
+        ).fetchone() == (True,)
+        db.execute("UPDATE directory_sync_job SET status='awaiting_review' WHERE id=%s", (job,))
+        assert db.execute(
+            "SELECT 1 FROM publisher_work_delivery WHERE kind='directory_sync' AND work_id=%s",
+            (connection_id,),
+        ).fetchone() is None
+        db.execute(
+            "INSERT INTO directory_outbox(entity_id,directory_version) VALUES (%s,0)",
+            (organization,),
+        )
+        assert db.execute(
+            "SELECT work_id FROM publisher_work_delivery WHERE kind='directory_projection'",
+        ).fetchone() == (instance,)
+        db.execute("UPDATE directory_connection SET enabled=false WHERE id=%s", (connection_id,))
+        assert db.execute(
+            "SELECT 1 FROM publisher_work_delivery WHERE kind='directory_sync' AND work_id=%s",
+            (connection_id,),
+        ).fetchone() is None
+
+
+@pytest.mark.parametrize("inactive", [None, "revoked", "disabled", "expired"])
+def test_user_gateway_refresh_window_preserves_subscription_retirement_work(
+    pricing_postgres: tuple[str, Event], monkeypatch: pytest.MonkeyPatch, inactive: str | None,
+) -> None:
+    info, _ = pricing_postgres
+    user, grant, installation = uuid4(), uuid4(), uuid4()
+    store = ClientGatewayStore(info, pool_min_size=0, pool_max_size=2)
+    try:
+        with psycopg.connect(info) as db, db.transaction(force_rollback=True):
+            monkeypatch.setattr(store, "_connection", lambda: nullcontext(db))
+            db.execute(
+                "UPDATE directory_control_state SET source='database',phase='fresh_empty_ready'",
+            )
+            db.execute("SELECT configure_directory_publisher_work(false,false,true)")
+            db.execute(
+                "INSERT INTO app_user(id,email,display_name,role) VALUES (%s,%s,'Unit','owner')",
+                (user, str(user) + '@example.test'),
+            )
+            db.execute(
+                "INSERT INTO client_user_grant(id,user_id,installation_id,method,access_digest,"
+                "refresh_digest,access_expires_at,refresh_expires_at,expires_at,activated) "
+                "VALUES (%s,%s,%s,'password',%s,%s,now()+interval '15 minutes',"
+                "now()+interval '7 days',now()+interval '30 days',true)",
+                (grant, user, installation, str(grant), str(installation)),
+            )
+            db.execute(
+                "INSERT INTO client_gateway_binding(grant_id,application_id,source_subscription_id,"
+                "subscription_id,gateway_profile_id,apim_subscription_id,primary_key_cipher,"
+                "secondary_key_cipher,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'active')",
+                (grant, uuid4(), uuid4(), uuid4(), uuid4(), 'turnstile-user-' + grant.hex,
+                 b'unit-primary', b'unit-secondary'),
+            )
+            until = datetime.now(UTC) + timedelta(minutes=5)
+            store.record_gateway_token_expiry(grant, until)
+            store.record_gateway_token_expiry(grant, until - timedelta(minutes=1))
+            assert db.execute(
+                "SELECT projection_refresh_until FROM client_gateway_binding WHERE grant_id=%s",
+                (grant,),
+            ).fetchone() == (until,)
+            db.execute("SELECT schedule_directory_publisher_work('user_gateway',%s,20)", (grant,))
+            assert db.execute(
+                "SELECT available_at>now() AND "
+                "available_at<=clock_timestamp()+interval '20 seconds' "
+                "FROM publisher_work_delivery WHERE kind='user_gateway' AND work_id=%s", (grant,),
+            ).fetchone() == (True,)
+            if inactive is not None:
+                if inactive == "revoked":
+                    db.execute("UPDATE client_user_grant SET revoked=true WHERE id=%s", (grant,))
+                elif inactive == "disabled":
+                    db.execute("UPDATE app_user SET enabled=false WHERE id=%s", (user,))
+                else:
+                    db.execute(
+                        "UPDATE client_user_grant "
+                        "SET expires_at=clock_timestamp()-interval '1 second' WHERE id=%s",
+                        (grant,),
+                    )
+                db.execute(
+                    "UPDATE client_gateway_binding SET "
+                    "projection_refresh_until=clock_timestamp()-interval '1 hour' "
+                    "WHERE grant_id=%s",
+                    (grant,),
+                )
+                for delay in (0, 20, 30):
+                    db.execute(
+                        "SELECT schedule_directory_publisher_work('user_gateway',%s,%s)",
+                        (grant, delay),
+                    )
+                    assert db.execute(
+                        "SELECT 1 FROM publisher_work_delivery "
+                        "WHERE kind='user_gateway' AND work_id=%s", (grant,),
+                    ).fetchone() == (1,)
+                db.execute(
+                    "UPDATE client_gateway_binding SET projection_refresh_until=%s "
+                    "WHERE grant_id=%s", (until, grant),
+                )
+                db.execute("DELETE FROM publisher_work_delivery WHERE kind='user_gateway'")
+                db.execute(
+                    "SELECT schedule_directory_publisher_work('user_gateway',%s,30)", (grant,),
+                )
+                assert db.execute(
+                    "SELECT available_at>clock_timestamp() AND "
+                    "available_at<=clock_timestamp()+interval '30 seconds' "
+                    "FROM publisher_work_delivery WHERE kind='user_gateway' AND work_id=%s",
+                    (grant,),
+                ).fetchone() == (True,)
+                versions = db.execute(
+                    "SELECT g.gateway_revision,u.client_authorization_revision,"
+                    "d.permission_revision,g.image_revision FROM client_user_grant g "
+                    "JOIN app_user u ON u.id=g.user_id CROSS JOIN directory_control_state d "
+                    "WHERE g.id=%s",
+                    (grant,),
+                ).fetchone()
+                assert versions is not None
+                with patch.object(db, "row_factory", dict_row):
+                    observed = store.gateway_authorization(grant)
+                assert observed is not None
+                store.record_gateway_token_expiry(grant, until)
+                directory, projection = Mock(), Mock()
+                directory.principal.return_value.permission_revision = versions[2]
+                projection.revoke.return_value = True
+                worker = GatewayUserAuthorizationWorker(
+                    store, Mock(), Settings(database_url=info), projection, Mock(), Mock(),
+                )
+                with patch(
+                    "turnstile_core.services.client_gateway_authorization.directory_store",
+                    return_value=directory,
+                ):
+                    worker._revoke(observed)
+                assert db.execute(
+                    "SELECT projection_refresh_until FROM client_gateway_binding WHERE grant_id=%s",
+                    (grant,),
+                ).fetchone() == (until,)
+                with patch.object(db, "row_factory", dict_row):
+                    current = store.gateway_authorization(grant)
+                assert current is not None
+                refresh_revision = current["projection_refresh_revision"]
+                store.complete_gateway_revocation(
+                    grant, versions[0] - 1, versions[1], versions[2], versions[3], refresh_revision,
+                )
+                assert db.execute(
+                    "SELECT projection_refresh_until FROM client_gateway_binding WHERE grant_id=%s",
+                    (grant,),
+                ).fetchone() == (until,)
+                db.execute(
+                    "UPDATE client_user_grant SET image_digest=%s,"
+                    "image_expires_at=clock_timestamp()+interval '1 minute' WHERE id=%s",
+                    ("rotated-image-" + grant.hex, grant),
+                )
+                store.complete_gateway_revocation(
+                    grant, versions[0], versions[1], versions[2], versions[3], refresh_revision,
+                )
+                assert db.execute(
+                    "SELECT projection_refresh_until FROM client_gateway_binding WHERE grant_id=%s",
+                    (grant,),
+                ).fetchone() == (until,)
+                versions = (*versions[:3], versions[3] + 1)
+                db.execute(
+                    "UPDATE directory_control_state SET permission_revision=permission_revision+1",
+                )
+                store.complete_gateway_revocation(
+                    grant, versions[0], versions[1], versions[2], versions[3], refresh_revision,
+                )
+                assert db.execute(
+                    "SELECT projection_refresh_until FROM client_gateway_binding WHERE grant_id=%s",
+                    (grant,),
+                ).fetchone() == (until,)
+                store.record_gateway_token_expiry(grant, until + timedelta(seconds=1))
+                store.complete_gateway_revocation(
+                    grant, versions[0], versions[1], versions[2] + 1, versions[3], refresh_revision,
+                )
+                assert db.execute(
+                    "SELECT projection_refresh_until FROM client_gateway_binding WHERE grant_id=%s",
+                    (grant,),
+                ).fetchone() == (until + timedelta(seconds=1),)
+                with patch.object(db, "row_factory", dict_row):
+                    current = store.gateway_authorization(grant)
+                assert current is not None
+                missing_projection = object.__new__(GatewayUserGrantProjection)
+                worker.projection = missing_projection
+                directory.principal.return_value.permission_revision = versions[2] + 1
+                with (
+                    patch.object(missing_projection, "_read", return_value=None),
+                    patch(
+                        "turnstile_core.services.client_gateway_authorization.directory_store",
+                        return_value=directory,
+                    ),
+                ):
+                    worker._revoke(current)
+                assert db.execute(
+                    "SELECT projection_refresh_until FROM client_gateway_binding WHERE grant_id=%s",
+                    (grant,),
+                ).fetchone() == (None,)
+                assert db.execute(
+                    "SELECT 1 FROM publisher_work_delivery "
+                    "WHERE kind='user_gateway' AND work_id=%s", (grant,),
+                ).fetchone() is None
+                return
+            db.execute(
+                "UPDATE client_gateway_binding "
+                "SET projection_refresh_until=now()-interval '1 second' "
+                "WHERE grant_id=%s", (grant,),
+            )
+            db.execute("DELETE FROM publisher_work_delivery WHERE kind='user_gateway'")
+            db.execute("SELECT seed_directory_publisher_work()")
+            assert db.execute(
+                "SELECT w.available_at=LEAST(g.expires_at,g.refresh_expires_at) "
+                "FROM publisher_work_delivery w JOIN client_user_grant g ON g.id=w.work_id "
+                "WHERE w.kind='user_gateway' AND w.work_id=%s",
+                (grant,),
+            ).fetchone() == (True,)
+            db.execute(
+                "UPDATE client_gateway_binding SET projection_refresh_until=NULL WHERE grant_id=%s",
+                (grant,),
+            )
+            db.execute(
+                "UPDATE directory_control_state SET publisher_user_gateway_enabled=false",
+            )
+            assert db.execute(
+                "SELECT available_at<=clock_timestamp() FROM publisher_work_delivery "
+                "WHERE kind='user_gateway' AND work_id=%s", (grant,),
+            ).fetchone() == (True,)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("status", ["pending", "ready"])
+def test_unactivated_jwt_candidate_keeps_preparation_work_without_live_projection_polling(
+    pricing_postgres: tuple[str, Event], status: str,
+) -> None:
+    info, _ = pricing_postgres
+    user, installation, grant, application, source, gateway = (uuid4() for _ in range(6))
+    with psycopg.connect(info) as db, db.transaction(force_rollback=True):
+        db.execute("UPDATE directory_control_state SET source='database',phase='fresh_empty_ready'")
+        db.execute("SELECT configure_directory_publisher_work(false,false,true)")
+        db.execute(
+            "INSERT INTO app_user(id,email,role) VALUES (%s,%s,'owner')",
+            (user, str(user) + "@example.test"),
+        )
+        db.execute(
+            "INSERT INTO client_user_installation(user_id,installation_id) VALUES (%s,%s)",
+            (user, installation),
+        )
+        db.execute(
+            "INSERT INTO client_user_grant(id,user_id,installation_id,method,access_digest,"
+            "refresh_digest,access_expires_at,refresh_expires_at,expires_at,credential_version,"
+            "selection,expected_generation) VALUES (%s,%s,%s,'password',%s,%s,"
+            "now()+interval '15 minutes',now()+interval '7 days',now()+interval '30 days',2,%s,0)",
+            (grant, user, installation, str(grant), str(installation), Jsonb({
+                "application_id": str(application), "subscription_id": str(source),
+                "gateway_id": str(gateway),
+            })),
+        )
+        db.execute(
+            "INSERT INTO client_gateway_binding(grant_id,application_id,source_subscription_id,"
+            "subscription_id,gateway_profile_id,apim_subscription_id,credential_version,status,"
+            "jwt_gateway_url,jwt_program_digest,jwt_source_program_digest,jwt_signing_key_id) "
+            "VALUES (%s,%s,%s,%s,%s,%s,2,%s,%s,%s,%s,%s)",
+            (grant, application, source, uuid4(), gateway, "turnstile-user-" + grant.hex, status,
+             "https://gateway.example/api-users", "a" * 64, "b" * 64, uuid4()),
+        )
+        db.execute(
+            "DELETE FROM publisher_work_delivery WHERE kind='user_gateway' AND work_id=%s",
+            (grant,),
+        )
+        db.execute("SELECT schedule_directory_publisher_work('user_gateway',%s,20)", (grant,))
+        scheduled = db.execute(
+            "SELECT available_at>clock_timestamp()+interval '1 day',"
+            "available_at<=clock_timestamp()+interval '20 seconds' "
+            "FROM publisher_work_delivery WHERE kind='user_gateway' AND work_id=%s", (grant,),
+        ).fetchone()
+        assert scheduled == ((False, True) if status == "pending" else (True, False))
+        assert db.execute(
+            "SELECT active_grant,generation FROM client_user_installation "
+            "WHERE user_id=%s AND installation_id=%s", (user, installation),
+        ).fetchone() == (None, 0)
+
+
+@pytest.mark.parametrize("failure", [None, "publisher_start", "lifespan_body"])
+def test_api_lifespan_keeps_directory_and_client_cleanup_with_publisher(
+    monkeypatch: pytest.MonkeyPatch, failure: str | None,
+) -> None:
+    from fastapi import FastAPI
+
+    from backend import api
+
+    settings = Settings.model_construct(
+        production=False, directory_source="database", database_url="postgresql://offline/unit",
+        directory_empty_initialization_allowed=True,
+    )
+    directory = Mock()
+    upstream = Mock(aclose=AsyncMock())
+    close_store = Mock()
+    entered = Mock()
+    monkeypatch.setattr(api, "get_settings", lambda: settings)
+    monkeypatch.setattr(api, "validate_production_web_dist", Mock())
+    monkeypatch.setattr(api, "get_repository", Mock())
+    monkeypatch.setattr(api, "directory_store", Mock(return_value=directory))
+    monkeypatch.setattr(api, "create_client_runtime_http", Mock(return_value=upstream))
+    monkeypatch.setattr(api, "close_client_store", close_store)
+
+    @asynccontextmanager
+    async def delivery(configured: Settings) -> AsyncIterator[None]:
+        entered(configured)
+        if failure == "publisher_start":
+            raise RuntimeError("Offline Publisher startup failure")
+        yield
+
+    monkeypatch.setattr(api, "publisher_delivery", delivery)
+    application = FastAPI()
+
+    async def run() -> None:
+        async with api.lifespan(application):
+            assert application.state.client_runtime_http is upstream
+            if failure == "lifespan_body":
+                raise RuntimeError("Offline lifespan body failure")
+
+    with pytest.raises(RuntimeError, match="Offline") if failure else nullcontext():
+        asyncio.run(run())
+    directory.state.assert_called_once_with()
+    directory.initialize_empty.assert_called_once_with()
+    directory.require_ready.assert_called_once_with()
+    entered.assert_called_once_with(settings)
+    upstream.aclose.assert_awaited_once_with()
+    close_store.assert_called_once_with()
+    assert not hasattr(application.state, "client_runtime_http")
+
+
 def test_publisher_listener_uses_the_api_postgres_connection_health(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -115,12 +649,16 @@ def test_publisher_relay_requests_program_sync_once_per_api_start(
 ) -> None:
     pending: dict[UUID, PublisherWork] = {}
     sent: list[PublisherWork] = []
+    configured: list[tuple[object, ...]] = []
     installed_state = installed
     drains = 0
 
-    async def execute(statement: str, parameters: tuple[UUID, ...] = ()) -> Mock:
+    async def execute(statement: str, parameters: tuple[object, ...] = ()) -> Mock:
+        if statement == "SELECT configure_directory_publisher_work(%s,%s,%s)":
+            configured.append(parameters)
         if statement.lstrip().startswith("INSERT INTO publisher_work_delivery"):
             subject, = parameters
+            assert isinstance(subject, UUID)
             pending.setdefault(subject, PublisherWork(kind="bootstrap", work_id=subject))
         return Mock(fetchone=AsyncMock(return_value=(1,) if installed_state else None))
 
@@ -143,9 +681,12 @@ def test_publisher_relay_requests_program_sync_once_per_api_start(
     monkeypatch.setattr("backend.services.publisher_delivery._send_pending", drain)
     monkeypatch.setattr("backend.services.publisher_delivery.asyncio.sleep", AsyncMock())
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(_relay("postgresql://nobody@127.0.0.1:1/unit", Mock(), bootstrap_target))
+        asyncio.run(_relay(
+            "postgresql://nobody@127.0.0.1:1/unit", Mock(), bootstrap_target, (True, True, True),
+        ))
 
     assert connect.await_count == 2
+    assert configured == [(True, True, True), (True, True, True)]
     assert sent == (
         [PublisherWork(kind="bootstrap", work_id=bootstrap_target)]
         if bootstrap_target is not None else []
@@ -490,7 +1031,14 @@ def test_published_model_readback_tracks_initialization_without_unlocking_new_to
             with patch.dict(app.dependency_overrides, {
                 get_repository: lambda: repository, get_auth_store: StubAuthStore,
             }):
-                denied = client.get(path, headers={"Authorization": f"Bearer {MEMBER_SESSION}"})
+                read_only = client.get(path, headers={"Authorization": f"Bearer {MEMBER_SESSION}"})
+                denied = client.put(
+                    f"/api/v1/model-management/models/{third}/availability",
+                    headers={"Authorization": f"Bearer {MEMBER_SESSION}"},
+                    json={"enabled": False, "expected_revision": 1,
+                          "idempotency_key": str(uuid4())},
+                )
+            assert read_only.status_code == 403
             assert denied.status_code == 403
             prepare.assert_not_called()
     finally:

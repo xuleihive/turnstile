@@ -15,6 +15,7 @@ import { ModelPriceText } from "./model-price-source"
 const outcomes: Record<string, string> = {
   updated: "可更新", unchanged: "未变化", unmapped: "未匹配", stale: "来源不可用",
   review_needed: "待复核", superseded: "配置已变化", ok: "已同步",
+  ambiguous: "待确认", unsupported: "不支持", deferred: "未执行", unknown: "未知",
 }
 
 const priceBuckets = ["input", "output", "cached", "cache_write"] as const
@@ -100,7 +101,7 @@ export function ModelPriceSyncDialog({ onComplete }: { onComplete?: (registry: M
               <colgroup><col className="price-sync-model-column" /><col className="price-sync-tier-column" /><col /><col /><col /><col /><col className="price-sync-result-column" /></colgroup>
               <thead><tr><th>模型</th><th><ModelPriceText>计价档位</ModelPriceText></th><th>输入</th><th>输出</th><th>缓存读取</th><th>缓存写入</th><th>结果</th></tr></thead>
               {details.map(detail => {
-                const outcome = detail.outcome ?? detail.status
+                const outcome = detail.outcome ?? detail.status ?? "unknown"
                 const model = result.registry.models.find(item => item.id === detail.model_id)
                 const labels = priceSyncChangeLabels(detail, model, !result.dry_run && outcome === "updated")
                 const contextRows = priceSyncContextRows(detail)

@@ -50,6 +50,7 @@ def _exact_counter(row: dict[str, Any], key: str, *, optional: bool = False) -> 
 
 def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
     from turnstile_core.domain.budget_completion import (
+        MAX_EXECUTION_RECEIPT_HEADER,
         exact_integer,
         exact_usd_amount,
         normalized_identity,
@@ -58,7 +59,7 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
     )
 
     encoded = row.get("budget_execution")
-    if not isinstance(encoded, str) or not 1 <= len(encoded) <= 16384:
+    if not isinstance(encoded, str) or not 1 <= len(encoded) <= MAX_EXECUTION_RECEIPT_HEADER:
         raise ValueError("Execution receipt header is invalid")
     receipts = json.loads(base64.b64decode(encoded, validate=True).decode("utf-8"))
     if not isinstance(receipts, list) or not 1 <= len(receipts) <= 2:
@@ -89,6 +90,7 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
                 "input_tokens": 0, "cached_tokens": 0,
                 "cache_write_tokens": 0, "output_tokens": 0,
             })
+        receipt["identity"] = identity
         scope = identity["scope"]
         if (scope["scope_type"] in seen or any(identity[field] != row.get(field) for field in (
                 "gateway_profile_id", "native_gateway_id", "correlation_id", "model_id",
@@ -159,10 +161,19 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
         write = _exact_counter(
             row, "cache_write_tokens", optional=api_format != "anthropic_messages",
         )
+        advertised_total = None
+        if api_format != "anthropic_messages":
+            advertised_total = _exact_counter(row, "total_tokens")
+            if api_format == "openai_chat" and advertised_total != prompt + output:
+                # Some Chat APIs exclude reasoning from completion_tokens but include it
+                # in total_tokens. Never add it twice or infer an unexplained difference.
+                reasoning = _exact_counter(row, "reasoning_tokens", optional=True)
+                if advertised_total == prompt + output + reasoning:
+                    output += reasoning
         cached = read + write
         input_tokens = prompt if api_format == "anthropic_messages" else prompt - cached
         total = input_tokens + cached + output
-        if api_format != "anthropic_messages" and _exact_counter(row, "total_tokens") != total:
+        if advertised_total is not None and advertised_total != total:
             return result
         evidence = validate_completion({
             "source": "observer", "observed_at": row["timestamp"],
@@ -186,6 +197,8 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_access_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    if _text(row, "display_metadata_encoding", "") not in ("", "percent-v1"):
+        raise ValueError("Unsupported Observer display metadata encoding")
     request_id = _text(row, "request_id", "")
     execution = (_execution_usage(row)
                  if row.get("budget_execution") not in (None, "", "-") else None)
