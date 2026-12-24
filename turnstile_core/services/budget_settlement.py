@@ -321,26 +321,20 @@ class BudgetRecoveryService:
                         return recovered
                     if plan.state == "preparing" and plan.expires_at > datetime.now(UTC):
                         continue
-                    if plan.state in {"preparing", "cancelled"}:
-                        if not self._ledger.cancel_dispatch(plan, recovery=True):
-                            continue
-                        self._ledger.compensate_dispatch(plan)
-                        receipts = []
-                        for receipt in plan.receipts:
-                            retained = self._ledger.read_attempt(receipt)
-                            receipts.append(LedgerAdmissionReceipt(
-                                identity=receipt.identity, epoch=receipt.epoch,
-                                reserved_tokens=receipt.reserved_tokens,
-                                budget_mode=retained.budget_mode,
-                                reserved_usd=retained.reserved_usd,
-                                price_snapshot=retained.price_snapshot,
-                            ))
-                        registered = plan.model_copy(update={"receipts": receipts})
-                    else:
+                    try:
                         registered = plan
-                    self._repository.register_budget_dispatch(registered)
-                    self._ledger.finish_dispatch_recovery(plan)
-                    recovered += 1
+                        if plan.state in {"preparing", "cancelled"}:
+                            if not self._ledger.cancel_dispatch(plan, recovery=True):
+                                continue
+                            registered = self._ledger.compensate_dispatch(plan)
+                        self._repository.register_budget_dispatch(registered)
+                        self._ledger.finish_dispatch_recovery(plan)
+                        recovered += 1
+                    except Exception as error:
+                        # Failed rows remain pending for the next scan. Keep processing this page.
+                        logger.warning(
+                            "Budget dispatch recovery deferred error_type=%s", type(error).__name__
+                        )
                 self._repository.advance_budget_recovery(cursor, next_partition, next_row)
             except Exception as error:
                 logger.warning(

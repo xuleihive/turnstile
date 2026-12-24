@@ -30,8 +30,10 @@ from turnstile_core.domain.ledger import (
     LedgerAttempt,
     LedgerAttemptIdentity,
     LedgerCharge,
+    LedgerDispatch,
     LedgerPolicyUpdate,
     LedgerProtocolConflict,
+    LedgerRecoveryCursor,
     LedgerScope,
     LedgerScopeSeed,
     LedgerSettlementTask,
@@ -44,7 +46,11 @@ from turnstile_core.domain.ledger import (
     update_ledger_policy,
 )
 from turnstile_core.domain.models import ModelPrice
-from turnstile_core.integrations.atomic_ledger import AtomicTableLedger, LedgerUnavailable
+from turnstile_core.integrations.atomic_ledger import (
+    AtomicTableLedger,
+    ConditionalEntity,
+    LedgerUnavailable,
+)
 from turnstile_core.integrations.budget_completion import BudgetCompletionClient
 from turnstile_core.integrations.table_batch import (
     TableBatchConflict,
@@ -394,6 +400,80 @@ def test_complete_response_dominates_acknowledgement(ack_first: bool) -> None:
     assert current.confirmed_tokens == 100 and current.active_reserved_tokens == 0
     with pytest.raises(LedgerProtocolConflict):
         settle_ledger(current, attempt, charge(101, revision=2), NOW)
+
+
+@pytest.mark.parametrize("personal_usd", [True, False])
+@pytest.mark.parametrize("application_usd", [True, False])
+def test_cancelled_dispatch_recovery_retains_actual_reservation_across_replay(
+    personal_usd: bool, application_usd: bool,
+) -> None:
+    model_id = UUID(int=5)
+    application = LedgerScope(
+        scope_type="application", scope_id=str(UUID(int=6)), period_start=SCOPE.period_start,
+    )
+    price = BudgetPriceProjection.create(model_id, ModelPrice.model_validate(
+        usd_projection()["price"],
+    ), NOW)
+    account = summary(budget_mode="usd", usd_limit=Decimal("1")) if personal_usd else summary()
+    app = summary(scope=application, budget_mode="usd", usd_limit=Decimal("1")) \
+        if application_usd else summary(scope=application)
+    plans = []
+    rows: dict[tuple[str, str], Any] = {(application.partition, "S"): app}
+    for i in (1, 2):
+        person = identity(str(i), model_id=str(model_id))
+        receipts = [LedgerAdmissionReceipt(
+            identity=person.model_copy(update={"scope": scope}), epoch=EPOCH, reserved_tokens=200,
+        ) for scope in (SCOPE, application)]
+        plan = LedgerDispatch(
+            owner=UUID(int=i), state="cancelled", receipts=receipts,
+            expires_at=NOW + timedelta(seconds=45), updated_at=NOW,
+        )
+        account, held = reserve_ledger(
+            account, person, 200, NOW, reserved_usd=Decimal("0.01") if personal_usd else None,
+            price_snapshot=price if personal_usd else None,
+        )
+        rows[SCOPE.partition, person.row_key] = held
+        rows[SCOPE.partition, plan.row_key] = plan
+        plans.append(plan)
+    rows[SCOPE.partition, "S"] = account
+
+    def read(scope: LedgerScope, key: str) -> tuple[dict[str, Any], str] | None:
+        row = rows.get((scope.partition, key))
+        return (row.model_dump(mode="json"), "etag") if row else None
+
+    def commit(scope: LedgerScope, entities: list[ConditionalEntity]) -> None:
+        for entity in entities:
+            rows[scope.partition, entity.row_key] = entity.document
+
+    repository = Mock()
+    repository.budget_recovery_scopes.return_value = [LedgerRecoveryCursor(
+        scope=SCOPE, epoch=EPOCH, version=0,
+    )]
+    repository.register_budget_dispatch.side_effect = [
+        RuntimeError("registration lost"), None, None,
+    ]
+    ledger = AtomicTableLedger("https://ledger.example", "Unit", Mock(), Mock())
+    with patch.object(ledger, "_read", side_effect=read), patch.object(
+        ledger, "_commit", side_effect=commit,
+    ), patch.object(ledger, "pending_dispatch_page") as page:
+        service = BudgetRecoveryService(repository, ledger)
+        page.return_value = (plans, None, None)
+        assert service.recover() == 1
+        assert not rows[SCOPE.partition, plans[0].row_key].recovery_complete
+        assert rows[SCOPE.partition, plans[1].row_key].recovery_complete
+        page.return_value = ([plans[0]], None, None)
+        assert service.recover() == 1
+        assert all(rows[SCOPE.partition, p.row_key].recovery_complete for p in plans)
+        restored = ledger.read_summary(SCOPE)
+        assert restored.active_reserved_usd == restored.active_reserved_tokens == 0
+        assert ledger.read_summary(application).available_usd == app.available_usd
+        for call in repository.register_budget_dispatch.call_args_list:
+            registered = call.args[0]
+            assert registered.state == "cancelled"
+            actual = ledger.read_attempt(registered.receipts[0])
+            assert actual.state == "cancelled" and actual.budget_mode == account.budget_mode
+            assert actual.price_snapshot == (price if personal_usd else None)
+            assert ledger.read_attempt(registered.receipts[1]).state == "cancelled"
 
 
 def test_unknown_execution_cannot_release_reservation() -> None:

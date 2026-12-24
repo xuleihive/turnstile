@@ -13,7 +13,7 @@
 <p align="center"><strong>Governed AI access, spend, and operations through one self-hosted control plane.</strong></p>
 
 <p align="center">
-   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.7"><img alt="Turnstile release v1.5.7" src="https://img.shields.io/badge/release-v1.5.7-2f6fdd.svg"></a>
+   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.8"><img alt="Turnstile release v1.5.8" src="https://img.shields.io/badge/release-v1.5.8-2f6fdd.svg"></a>
    <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2f6fdd.svg"></a>
    <a href="#prerequisites"><img alt="Python 3.11 or newer" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white"></a>
    <a href="#prerequisites"><img alt="Node.js 20.19.x or 22.12 and newer" src="https://img.shields.io/badge/Node.js-20.19.x%20%7C%2022.12%2B-339933?logo=node.js&amp;logoColor=white"></a>
@@ -32,7 +32,7 @@
 Turnstile is a self-hosted control plane for governed AI model access. It combines an Azure API Management gateway, token and cost telemetry, budgets, application access, model onboarding, release controls, and an operational web console.
 
 > [!NOTE]
-> **Turnstile v1.5.7** fixes missing reasons and pending usage in Request Trace for calls blocked by budget or model access rules. See the [changelog](https://turn-stile.com/docs/changelog/v1.5.7) and [GitHub Release](https://github.com/xuleihive/turnstile/releases/tag/v1.5.7).
+> **Turnstile v1.5.8** fixes budget recovery after a rejected request and corrects reservation estimates and USD pricing. See the [GitHub Release](https://github.com/xuleihive/turnstile/releases/tag/v1.5.8).
 
 > [!IMPORTANT]
 > The included infrastructure templates deploy only the Turnstile platform. They do not create an Azure AI Foundry project, deploy provider models, or preload customer connections and models. Operators connect their own Foundry or compatible provider resources after the platform is running.
@@ -44,11 +44,14 @@ Turnstile is a self-hosted control plane for governed AI model access. It combin
 </p>
 <p align="center"><sub>Model management graph across provider connections, models, and gateways.</sub></p>
 
-## Bug fixes in v1.5.7
+## Bug fixes in v1.5.8
 
-- **Request Trace** shows the numeric HTTP status in the list and detail header. Open a request to see why a budget rule, missing model access or a disabled model blocked it, along with the original gateway error code.
-- **Budget diagnostics** distinguish a reservation that exceeds the balance (400), an exhausted budget (403) and concurrent requests holding funds (429). For a reservation that exceeds the balance, reduce the input or the maximum output tokens.
-- **Usage and cost** show zero for confirmed blocks before model dispatch. Requests without usage evidence keep their pending or unavailable state.
+- **Budget recovery** preserves the original USD amount and price when an application rejects a request after a personal reservation. A failed recovery no longer blocks later requests on the same page.
+- **Monthly budgets** use the UTC admission month for both the ledger and the receipt, including requests that span a month boundary.
+- **Responses estimates** ignore JSON formatting outside text. Verified multimodal requests retain the approved input ceiling unless a trusted counter provides a tighter bound. This can increase reservations for images.
+- **USD reservations** exclude pricing tiers that a verified input or total token limit cannot reach.
+
+For an existing v1.5.7 installation, update Telemetry and the Control Plane and verify that the gateway policy refresh completes. This patch adds no database migration.
 
 ## Core capabilities
 
@@ -183,7 +186,7 @@ In-memory repositories are used only for isolated unit tests. Integration and en
 
 The Bicep templates create Turnstile platform resources such as PostgreSQL, Event Hubs, Storage, Key Vault, Application Insights, Web App, Functions, and APIM integration. The deployment does not create an Azure AI Foundry project or provider model deployment.
 
-For **Turnstile v1.5.7**, choose the matching deployment path:
+For **Turnstile v1.5.8**, choose the matching deployment path:
 
 - **Upgrading an existing installation:** review the [infrastructure and protocol upgrade requirements](docs/deployment.md#prepare-for-v14). Keep the original state, database, ledger, APIM, identities and history; apply pending migrations and the required infrastructure changes as well as the application packages.
 - **Installing from zero:** follow the step-by-step [website deployment guide](https://turn-stile.com/docs/deployment) (repository reference: [fresh-install guide](docs/deployment.md#deploy-v11-from-zero)). Use a unique prefix and new state; a new StandardV2 APIM is the default. Provider models and credentials must already be available separately.

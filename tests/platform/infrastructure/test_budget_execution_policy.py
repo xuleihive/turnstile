@@ -2533,7 +2533,7 @@ def test_responses_forwarded_output_limit_uses_contract_ceiling(
     if mode == "passthrough":
         reserved = 32000
     elif mode == "legacy":
-        reserved = len(case["body"].encode()) + 4096
+        reserved = len(json.dumps(body, separators=(",", ":")).encode()) + 4096
     else:
         assert expected is not None
         reserved = 10000 + expected
@@ -2566,7 +2566,8 @@ def test_legacy_output_estimate_is_not_an_openai_forwarded_limit(
     assert plan["error"] == "" and plan["count_assurance"] == "estimate"
     output = requested if requested is not None else 4096
     assert plan["output_limit"] == plan["output_reserve_tokens"] == output
-    assert plan["receipts"][0]["reserved_tokens"] == len(case["body"].encode()) + output
+    counted = json.dumps(body, separators=(",", ":")) if operation == "responses" else case["body"]
+    assert plan["receipts"][0]["reserved_tokens"] == len(counted.encode()) + output
     inject = requested is not None or operation == "anthropic-messages"
     assert plan["output_field"] == (field if inject else "")
     forward = next(node.text for node in compiler._admission().iter("set-body")
@@ -2718,7 +2719,8 @@ def test_responses_compaction_trigger_allows_missing_output_requirement(
         assert plan["count_assurance"] == "estimate"
         assert plan["output_field"] == ""
         assert plan["output_limit"] == plan["output_reserve_tokens"] == 4096
-        assert plan["receipts"][0]["reserved_tokens"] == len(case["body"].encode()) + 4096
+        size = len(json.dumps(body, separators=(",", ":")).encode())
+        assert plan["receipts"][0]["reserved_tokens"] == size + 4096
         assert forwarded == body
         assert "max_output_tokens" not in forwarded
     elif mode == "verified":
@@ -2771,7 +2773,7 @@ def test_responses_compaction_trigger_enforces_configured_output_requirement(
         expected_output = requested if requested is not None else minimum
         assert plan["output_limit"] == plan["output_reserve_tokens"] == expected_output
         assert plan["receipts"][0]["reserved_tokens"] == (
-            len(case["body"].encode()) + expected_output
+            len(json.dumps(body, separators=(",", ":")).encode()) + expected_output
         )
         if requested is None:
             assert plan["output_field"] == ""
@@ -3059,6 +3061,22 @@ def _responses_usd_case(
 _UNIT_MODEL_ID = UUID("90000000-0000-4000-8000-000000000003")
 
 
+@pytest.mark.parametrize("control", [False, True])
+def test_responses_estimate_uses_serialized_body(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, control: bool,
+) -> None:
+    body, case = _responses_usd_case("legacy", include_trigger=control)
+    body["input"][0]["content"] = "keep  whitespace inside text"
+    compact = json.dumps(body, separators=(",", ":"))
+    cases = [{**case, "body": raw} for raw in (compact, json.dumps(body, indent=4))]
+    plans = run_cases(compiled_expressions, tmp_path, cases)
+    for raw_case, plan in zip(cases, plans, strict=True):
+        assert plan["error"] == "" and plan["count_assurance"] == "estimate"
+        assert plan["input_reserve_tokens"] == len(compact.encode())
+        assert plan["receipts"][0]["reserved_tokens"] == len(compact.encode()) + 4096
+        assert _forward_plan_body(compiled_expressions, tmp_path, raw_case, plan) == body
+
+
 def _unit_usd_price_projection(
     *,
     model_id: UUID = _UNIT_MODEL_ID,
@@ -3169,7 +3187,7 @@ def test_request_total_ceiling_usd_reservation_chain_and_neighbors(
     tokens = (
         expected_tokens
         if expected_tokens is not None
-        else len(case["body"].encode()) + 4096
+        else len(json.dumps(body, separators=(",", ":")).encode()) + 4096
     )
     usd = (
         expected_usd
@@ -3242,13 +3260,21 @@ def test_request_total_ceiling_usd_reservation_chain_and_neighbors(
     assert token_reserved["attempt"]["reserved_tokens"] == tokens
 
 
-def test_request_total_ceiling_usd_reservation_uses_highest_applicable_rate(
+@pytest.mark.parametrize("mode,start,expected", [
+    ("passthrough", 128000, "0.32"),
+    ("passthrough", 32001, "0.32"),
+    ("passthrough", 32000, "0.40"),
+    ("passthrough", 31999, "0.40"),
+    ("verified", 10001, "0.17"),
+    ("verified", 10000, "0.285"),
+])
+def test_usd_reservation_prices_only_reachable_input_tiers(
     compiled_expressions: tuple[Path, str],
-    tmp_path: Path,
+    tmp_path: Path, mode: str, start: int, expected: str,
 ) -> None:
     from turnstile_core.domain.models import ModelPriceTier
 
-    _, case = _responses_usd_case("passthrough", include_trigger=True)
+    _, case = _responses_usd_case(mode, include_trigger=True)
     tiered_price = ModelPrice(
         input_price_per_million=1,
         cached_price_per_million=1,
@@ -3258,7 +3284,7 @@ def test_request_total_ceiling_usd_reservation_uses_highest_applicable_rate(
             ModelPriceTier(
                 key="base",
                 min_input_tokens=0,
-                max_input_tokens=127999,
+                max_input_tokens=start - 1,
                 input_price_per_million=1,
                 cached_price_per_million=1,
                 cache_write_price_per_million=1,
@@ -3266,7 +3292,7 @@ def test_request_total_ceiling_usd_reservation_uses_highest_applicable_rate(
             ),
             ModelPriceTier(
                 key="long",
-                min_input_tokens=128000,
+                min_input_tokens=start,
                 max_input_tokens=None,
                 input_price_per_million=2,
                 cached_price_per_million=1,
@@ -3280,7 +3306,7 @@ def test_request_total_ceiling_usd_reservation_uses_highest_applicable_rate(
         limit=0,
         scope=_application_scope(),
         budget_mode="usd",
-        usd_limit=Decimal("5"),
+        usd_limit=Decimal(expected),
         require_verified_bound=True,
     )
     reserved = run_cases(
@@ -3289,8 +3315,39 @@ def test_request_total_ceiling_usd_reservation_uses_highest_applicable_rate(
         [_usd_policy_chain_case(case, usd_state, stored_response(projection))],
     )[0]
     assert reserved["error"] == ""
-    assert Decimal(reserved["attempt"]["reserved_usd"]) == Decimal("0.40")
-    assert Decimal(reserved["summary"]["active_reserved_usd"]) == Decimal("0.40")
+    assert Decimal(reserved["attempt"]["reserved_usd"]) == Decimal(expected)
+    assert Decimal(reserved["summary"]["active_reserved_usd"]) == Decimal(expected)
+
+
+@pytest.mark.parametrize("algorithm,expected", [
+    ("request_total_ceiling_v1", "0.000065"),
+    ("context_input_ceiling_v1", "0.000090"),
+    ("provider_input_count_v1", "0.000090"),
+    ("legacy_request_estimate_v1", "0.000990"),
+])
+def test_usd_reservation_keeps_rates_in_one_tier(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, algorithm: str, expected: str,
+) -> None:
+    # With ten total tokens the most expensive mix is five inputs and five outputs.
+    # With ten inputs and six outputs allowed independently, both can reach their caps.
+    tiers = [
+        {"min_input_tokens": lo, "max_input_tokens": hi, "input_rate_units": rate * 10**8,
+         "output_rate_units": output * 10**8, "cached_rate_units": 0, "cache_write_rate_units": 0}
+        for lo, hi, rate, output in [(0, 4, 6, 1), (5, 10, 3, 10), (11, None, 99, 99)]
+    ]
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(compiler.USD_RESERVATION), "body": "{}",
+        "variables": {
+            "executionPriceProjection": {"error": "", "document": {"rate_schedules": tiers}},
+            "executionPlan": {
+                "algorithm": algorithm, "input_reserve_tokens": 10, "output_limit": 6,
+                "output_samples": 1, "request_token_ceiling": 10,
+                "receipts": [{"reserved_tokens": 10}],
+            },
+        },
+    }])[0]
+    assert result["error"] == ""
+    assert Decimal(str(result["reserved_usd"])) == Decimal(expected)
 
 
 def test_request_total_ceiling_usd_reservation_rejections_remain_strict(
@@ -4522,13 +4579,17 @@ def test_dispatch_lease_uses_fresh_admission_timestamp_after_slow_request_upload
     assert dispatch_node is not None and etag_node is not None
     case = planned_case({"messages": [{"role": "user", "content": "unit"}], "max_tokens": 32})
     case["variables"]["requestStarted"] = (
-        datetime.now(UTC) - timedelta(seconds=900)
+        datetime.now(UTC).replace(day=1) - timedelta(days=2)
     ).isoformat()
+    case["variables"].update(hasEmployeeToken=True, employeeName="unit-person")
     case["variables"]["callerRequestId"] = "caller-slow-upload"
     case["steps"].append({"expression": expression_id(compiler.PLAN), "variable": "executionPlan"})
     case["expression"] = expression_id(dispatch_node.attrib["value"])
     dispatch_raw = run_cases(compiled_expressions, tmp_path, [case])[0]
     validated = LedgerDispatch.model_validate(dispatch_raw)
+    assert len(validated.receipts) == 2
+    order = [node.get("name") for node in admission.iter("set-variable")]
+    assert order.index("executionDispatch") < order.index("executionCoordinatorPartition")
     assert validated.expires_at - validated.receipts[0].identity.admitted_at == timedelta(
         seconds=45
     )
@@ -4617,16 +4678,13 @@ def test_multimodal_reservation_bounds_base64_and_url_without_byte_inflation(
         == legacy_uncompressed["receipts"][0]["reserved_tokens"]
     )
 
-    # 3. Verified context_input_ceiling_v1 with multimodal_item_ceiling = 1700 bounds all three
-    # to non_media_body_bytes_estimate + 1700 + 4096 with verified_upper_bound assurance.
+    # A per-image ceiling does not establish a token bound for the remaining JSON.
     for verified in (verified_uncompressed, verified_compressed, verified_url):
         assert verified["error"] == ""
         assert verified["count_assurance"] == "verified_upper_bound"
         assert verified["media_reserve_tokens"] == 1700
-        assert (
-            verified["receipts"][0]["reserved_tokens"]
-            == verified["non_media_body_bytes_estimate"] + 1700 + 4096
-        )
+        assert verified["input_reserve_tokens"] == 10000
+        assert verified["receipts"][0]["reserved_tokens"] == 10000 + 4096
 
 
 def test_hard_budget_rejects_legacy_estimate_and_denial_includes_media_diagnostics(

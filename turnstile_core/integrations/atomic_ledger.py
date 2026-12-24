@@ -548,7 +548,7 @@ class AtomicTableLedger(TableStorageLedger):
             return True
         raise LedgerUnavailable("Dispatch cancellation exhausted its bounded retries")
 
-    def compensate_dispatch(self, plan: LedgerDispatch) -> int:
+    def compensate_dispatch(self, plan: LedgerDispatch) -> LedgerDispatch:
         current = self._read(plan.scope, plan.row_key)
         if current is None:
             raise LedgerUnavailable("Dispatch compensation requires its durable plan")
@@ -559,7 +559,7 @@ class AtomicTableLedger(TableStorageLedger):
             or stored.receipts != plan.receipts
         ):
             raise LedgerProtocolConflict("Unknown dispatch outcome cannot release reservations")
-        released = 0
+        receipts = []
         for admission in stored.receipts:
             for retry in range(3):
                 current_summary = self._read(admission.identity.scope, SUMMARY_ROW)
@@ -578,59 +578,61 @@ class AtomicTableLedger(TableStorageLedger):
                         attempt.identity != admission.identity
                         or attempt.epoch != admission.epoch
                         or attempt.reserved_tokens != admission.reserved_tokens
-                        or attempt.budget_mode != summary.budget_mode
+                        # A cancelled placeholder never held funds. It retains the
+                        # preparing receipt even if the scope is denominated in USD.
+                        or (attempt.budget_mode != summary.budget_mode and not (
+                            attempt.state == "cancelled"
+                            and attempt.budget_mode == admission.budget_mode == "tokens"
+                        ))
                         or (admission.budget_mode == "usd" and (
                             attempt.reserved_usd != admission.reserved_usd
                             or attempt.price_snapshot != admission.price_snapshot
                         ))
                     ):
                         raise LedgerProtocolConflict("Cancelled reservation identity changed")
-                    if attempt.state not in {"settled", "cancelled"}:
-                        self._update_attempt(
-                            admission.identity,
-                            lambda current, retained, moment: transition_ledger_attempt(
-                                current,
-                                retained,
-                                "cancelled",
-                                moment,
-                            ),
-                        )
-                        released += 1
-                    break
-                now = datetime.now(UTC)
-                tombstone = LedgerAttempt(
-                    identity=admission.identity,
-                    epoch=admission.epoch,
-                    state="cancelled",
-                    reserved_tokens=admission.reserved_tokens,
-                    budget_mode=admission.budget_mode or "tokens",
-                    reserved_usd=admission.reserved_usd,
-                    price_snapshot=admission.price_snapshot,
-                    updated_at=now,
-                )
-                advanced = LedgerSummary.model_validate(
-                    {
-                        **summary.model_dump(),
-                        "version": summary.version + 1,
-                        "updated_at": now,
-                    }
-                )
+                    if attempt.state in {"settled", "cancelled"}:
+                        break
+                    advanced, attempt = transition_ledger_attempt(
+                        summary, attempt, "cancelled", datetime.now(UTC),
+                    )
+                else:
+                    now = datetime.now(UTC)
+                    attempt = LedgerAttempt(
+                        identity=admission.identity, epoch=admission.epoch, state="cancelled",
+                        reserved_tokens=admission.reserved_tokens,
+                        budget_mode=admission.budget_mode,
+                        reserved_usd=admission.reserved_usd,
+                        price_snapshot=admission.price_snapshot, updated_at=now,
+                    )
+                    advanced = LedgerSummary.model_validate({
+                        **summary.model_dump(), "version": summary.version + 1, "updated_at": now,
+                    })
                 try:
                     self._commit(
                         admission.identity.scope,
                         [
                             ConditionalEntity(SUMMARY_ROW, advanced, current_summary[1]),
-                            ConditionalEntity(admission.identity.row_key, tombstone, None),
+                            ConditionalEntity(
+                                admission.identity.row_key, attempt,
+                                existing[1] if existing else None,
+                            ),
                         ],
                     )
                 except (LedgerCompareFailed, httpx.TransportError):
                     if retry == 2:
                         raise LedgerUnavailable(
-                            "Cancellation tombstone was not confirmed"
+                            "Cancellation was not confirmed"
                         ) from None
                     continue
                 break
-        return released
+            # Dispatch receives USD evidence only after every scope succeeds.
+            # A cancelled partial admission must use the actual stored reservation.
+            receipts.append(LedgerAdmissionReceipt(
+                identity=attempt.identity, epoch=attempt.epoch,
+                reserved_tokens=attempt.reserved_tokens, budget_mode=attempt.budget_mode,
+                reserved_usd=attempt.reserved_usd, price_snapshot=attempt.price_snapshot,
+            ))
+        return stored.model_copy(update={"receipts": receipts})
 
     def pending_dispatch_page(
         self,

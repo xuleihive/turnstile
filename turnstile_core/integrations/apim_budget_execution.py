@@ -662,9 +662,11 @@ PLAN = """@{
         if (!string.IsNullOrEmpty(field)) { body[field] = output; }
         normalizedBody = body.ToString(Newtonsoft.Json.Formatting.None);
       }
-      long bodyBytes = normalizedBody == null
+      var countedBody = legacyEstimate && operation == "responses"
+        ? body.ToString(Newtonsoft.Json.Formatting.None) : normalizedBody;
+      long bodyBytes = countedBody == null
         ? context.Request.Body.As<byte[]>(preserveContent: true).LongLength
-        : Encoding.UTF8.GetByteCount(normalizedBody);
+        : Encoding.UTF8.GetByteCount(countedBody);
       long mediaItemCount = checked(inlineMediaCount + remoteMediaCount);
       long mediaPayloadBytes = checked(inlineMediaBytes + remoteMediaBytes);
       long nonMediaBodyBytes = Math.Max(0L, bodyBytes - mediaPayloadBytes);
@@ -687,9 +689,6 @@ PLAN = """@{
         }
       } else if (passthrough) {
         inputReserveTokens = requestTokenCeiling;
-      } else if (mediaItemCount > 0 && contract["multimodal_item_ceiling"]?.Type == JTokenType.Integer
-        && requiredFeatures.All(feature => feature == "multimodal_input")) {
-        inputReserveTokens = Math.Min((long)contract["input_ceiling"], checked(nonMediaBodyBytes + mediaReserveTokens));
       } else {
         inputReserveTokens = (long)contract["input_ceiling"];
       }
@@ -699,8 +698,7 @@ PLAN = """@{
         && (string)applicationMapping["applicationType"] == "system") {
         result["error"] = ""; result["bypass"] = true; result["receipts"] = new JArray(); return result;
       }
-      var now = (DateTime)context.Variables["requestStarted"];
-      var admissionStarted = DateTime.UtcNow;
+      var admissionStarted = (DateTime)context.Variables["requestStarted"];
       var scopes = new JArray();
       if (context.Variables.GetValueOrDefault<bool>("hasEmployeeToken", false)) {
         if (context.Variables.GetValueOrDefault<string>("modelAdmission", "") == "ledger_unavailable") {
@@ -729,7 +727,7 @@ PLAN = """@{
           parts.ToString(Newtonsoft.Json.Formatting.None)))).Replace("-", "").ToLowerInvariant();
       }
       foreach (JObject scope in scopes) {
-        scope["period_start"] = now.ToString("yyyy-MM-01");
+        scope["period_start"] = admissionStarted.ToString("yyyy-MM-01");
         receipts.Add(new JObject(new JProperty("epoch", epoch), new JProperty("reserved_tokens", bound),
           new JProperty("identity", new JObject(new JProperty("scope", scope),
             new JProperty("gateway_profile_id", "__GATEWAY_PROFILE_ID__"),
@@ -900,6 +898,8 @@ USD_PRICE_PROJECTION = """@{
     } catch { return result; }
 }"""
 
+# For a whole-request ceiling the cost is linear within each reachable tier.
+# Assign the remaining tokens to the more expensive side, respecting the tier endpoints.
 USD_RESERVATION = """@{
     var result = new JObject(new JProperty("error", "budget_price_unavailable"));
     try {
@@ -907,31 +907,38 @@ USD_RESERVATION = """@{
       if (!string.IsNullOrEmpty((string)projection["error"])) { return result; }
       var document = (JObject)projection["document"];
       var plan = (JObject)context.Variables["executionPlan"];
-      decimal maxInputRate = 0m, maxOutputRate = 0m, maxAnyRate = 0m;
-      foreach (JObject tier in (JArray)document["rate_schedules"]) {
-        var rates = new[] { "input_rate_units", "cached_rate_units", "cache_write_rate_units", "output_rate_units" }
-          .Select(field => (decimal)tier[field]).ToArray();
-        maxInputRate = Math.Max(maxInputRate, Math.Max(rates[0], Math.Max(rates[1], rates[2])));
-        maxOutputRate = Math.Max(maxOutputRate, rates[3]);
-        maxAnyRate = Math.Max(maxAnyRate, rates.Max());
-      }
-      decimal amount;
-      if ((string)plan["algorithm"] == "context_input_ceiling_v1"
-        || (string)plan["algorithm"] == "provider_input_count_v1") {
-        long input = checked((long)(plan["input_reserve_tokens"] ?? plan["input_ceiling"]));
-        long output = checked((long)plan["output_limit"] * (long)plan["output_samples"]);
-        amount = (input * maxInputRate + output * maxOutputRate) / 100000000000000m;
-      } else if ((string)plan["algorithm"] == "request_total_ceiling_v1") {
+      var algorithm = (string)plan["algorithm"];
+      bool total = algorithm == "request_total_ceiling_v1";
+      bool estimate = algorithm == "legacy_request_estimate_v1";
+      long input, output = 0L;
+      if (total) {
         if (plan["request_token_ceiling"]?.Type != JTokenType.Integer
           || (long)plan["request_token_ceiling"] <= 0) {
           result["error"] = "budget_count_bound_unavailable"; return result;
         }
-        amount = (long)plan["request_token_ceiling"] * maxAnyRate / 100000000000000m;
-      } else if ((string)plan["algorithm"] == "legacy_request_estimate_v1") {
-        amount = (long)((JObject)((JArray)plan["receipts"])[0])["reserved_tokens"]
-          * maxAnyRate / 100000000000000m;
-      } else { result["error"] = "budget_count_bound_unavailable"; return result; }
-      amount = Math.Ceiling(amount * 100000000000000m) / 100000000000000m;
+        input = (long)plan["request_token_ceiling"];
+      } else if (estimate) {
+        input = (long)plan["receipts"][0]["reserved_tokens"];
+      } else if (algorithm == "context_input_ceiling_v1" || algorithm == "provider_input_count_v1") {
+        input = (long)(plan["input_reserve_tokens"] ?? plan["input_ceiling"]);
+        output = checked((long)plan["output_limit"] * (long)plan["output_samples"]);
+      } else { return result; }
+      decimal amount = 0m;
+      foreach (JObject tier in (JArray)document["rate_schedules"]) {
+        decimal inputRate = Math.Max((decimal)tier["input_rate_units"],
+          Math.Max((decimal)tier["cached_rate_units"], (decimal)tier["cache_write_rate_units"]));
+        decimal outputRate = (decimal)tier["output_rate_units"];
+        if (estimate) {
+          amount = Math.Max(amount, input * Math.Max(inputRate, outputRate));
+          continue;
+        }
+        long low = (long)tier["min_input_tokens"];
+        if (low > input) { break; }
+        long high = Math.Min(input, (long?)tier["max_input_tokens"] ?? input);
+        long used = total && outputRate > inputRate ? low : high;
+        amount = Math.Max(amount, used * inputRate + (total ? input - used : output) * outputRate);
+      }
+      amount /= 100000000000000m;
       if (amount < 0m) { return result; }
       result["error"] = ""; result["reserved_usd"] = amount;
       result["price_snapshot"] = document.DeepClone();
@@ -1866,23 +1873,13 @@ def _admission() -> ET.Element:
     _native_count(branch)
     _variable(
         branch,
-        "executionReceipt",
-        '@((JObject)((JArray)((JObject)context.Variables["executionPlan"])["receipts"])[0])',
-    )
-    _variable(branch, "executionPartition", SCOPE_PARTITION)
-    _variable(
-        branch,
-        "executionCoordinatorPartition",
-        '@((string)context.Variables["executionPartition"])',
-    )
-    _variable(
-        branch,
         "executionDispatch",
         """@{
       var plan = (JObject)context.Variables["executionPlan"];
       var admissionStarted = DateTime.UtcNow;
       foreach (JObject receipt in (JArray)plan["receipts"]) {
         receipt["identity"]["admitted_at"] = admissionStarted.ToString("o");
+        receipt["identity"]["scope"]["period_start"] = admissionStarted.ToString("yyyy-MM-01");
       }
       var counting = new JObject();
       foreach (var field in new[] { "algorithm", "count_assurance", "body_bytes_estimate", "non_media_body_bytes_estimate", "inline_media_count", "inline_media_bytes", "remote_media_count", "remote_media_bytes", "media_sources", "media_reserve_tokens", "input_reserve_tokens", "output_reserve_tokens", "contract_sha256", "required_features", "input_ceiling", "output_limit", "output_samples", "input_estimate", "count_status", "count_fingerprint" }) {
@@ -1895,6 +1892,17 @@ def _admission() -> ET.Element:
         new JProperty("receipts", plan["receipts"].DeepClone()), new JProperty("state", "preparing"),
         new JProperty("expires_at", admissionStarted.AddSeconds(45).ToString("o")), new JProperty("updated_at", admissionStarted.ToString("o")));
     }""",
+    )
+    _variable(
+        branch,
+        "executionReceipt",
+        '@((JObject)((JArray)((JObject)context.Variables["executionPlan"])["receipts"])[0])',
+    )
+    _variable(branch, "executionPartition", SCOPE_PARTITION)
+    _variable(
+        branch,
+        "executionCoordinatorPartition",
+        '@((string)context.Variables["executionPartition"])',
     )
     initial_dispatch = '@(((JObject)context.Variables["executionDispatch"]).DeepClone())'
     _variable(branch, "executionDispatchInitial", initial_dispatch)
