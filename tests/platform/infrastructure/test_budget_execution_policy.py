@@ -4589,7 +4589,12 @@ def test_dispatch_lease_uses_fresh_admission_timestamp_after_slow_request_upload
     validated = LedgerDispatch.model_validate(dispatch_raw)
     assert len(validated.receipts) == 2
     order = [node.get("name") for node in admission.iter("set-variable")]
-    assert order.index("executionDispatch") < order.index("executionCoordinatorPartition")
+    assert order.index("executionDispatch") < order.index("executionPartition")
+    assert order.index("executionPartition") < order.index("executionCoordinatorPartition")
+    partitions = [idx for idx, key in enumerate(order) if key == "executionPartition"]
+    reservations = [idx for idx, key in enumerate(order) if key == "executionReservation"]
+    assert len(partitions) == len(reservations) == 2
+    assert partitions[0] < reservations[0] < partitions[1] < reservations[1]
     assert validated.expires_at - validated.receipts[0].identity.admitted_at == timedelta(
         seconds=45
     )

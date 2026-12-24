@@ -476,6 +476,42 @@ def test_cancelled_dispatch_recovery_retains_actual_reservation_across_replay(
             assert ledger.read_attempt(registered.receipts[1]).state == "cancelled"
 
 
+@pytest.mark.parametrize("invalid_first", [True, False])
+def test_legacy_cross_month_receipt_defers_only_its_own_recovery(invalid_first: bool) -> None:
+    def dispatch(correlation: str) -> LedgerDispatch:
+        return LedgerDispatch(
+            owner=UUID(int=1), state="dispatching", receipts=[LedgerAdmissionReceipt(
+                identity=identity(correlation), epoch=EPOCH, reserved_tokens=50,
+            )], expires_at=NOW + timedelta(seconds=45), updated_at=NOW,
+        )
+
+    old, valid = dispatch("old"), dispatch("valid")
+    document = old.model_dump(mode="json")
+    document["receipts"][0]["identity"]["admitted_at"] = "2026-10-01T00:00:00Z"
+    document.update(updated_at="2026-10-01T00:00:00Z", expires_at="2026-10-01T00:00:45Z")
+    rows = [
+        {"RowKey": old.row_key, "Document": json.dumps(document)},
+        {"RowKey": valid.row_key, "Document": valid.model_dump_json()},
+    ]
+    if not invalid_first:
+        rows.reverse()
+    page = httpx.Response(200, request=httpx.Request("GET", "https://ledger.example"),
+                          json={"value": rows})
+    cursor = LedgerRecoveryCursor(scope=SCOPE, epoch=EPOCH, version=0)
+    repository = Mock()
+    repository.budget_recovery_scopes.return_value = [cursor]
+    ledger = AtomicTableLedger("https://ledger.example", "Unit", Mock(), Mock())
+    with patch.object(ledger, "_request", return_value=page), patch.object(
+        ledger, "finish_dispatch_recovery",
+    ) as finish:
+        # Unit switches must still fail closed on unreadable financial evidence.
+        with pytest.raises(ValueError, match="UTC admission month"):
+            ledger.pending_dispatch_page(cursor)
+        assert BudgetRecoveryService(repository, ledger).recover() == 1
+        repository.register_budget_dispatch.assert_called_once_with(valid)
+        finish.assert_called_once_with(valid)
+
+
 def test_unknown_execution_cannot_release_reservation() -> None:
     current, attempt = reserve_ledger(summary(), identity(), 500, NOW)
     current, attempt = transition_ledger_attempt(current, attempt, "dispatching", NOW)

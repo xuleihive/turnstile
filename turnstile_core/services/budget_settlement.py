@@ -312,7 +312,9 @@ class BudgetRecoveryService:
             if time.monotonic() - started >= seconds:
                 break
             try:
-                plans, next_partition, next_row = self._ledger.pending_dispatch_page(cursor)
+                plans, next_partition, next_row = self._ledger.pending_dispatch_page(
+                    cursor, defer_invalid=True,
+                )
                 for plan in plans:
                     if time.monotonic() - started >= seconds:
                         self._repository.advance_budget_recovery(

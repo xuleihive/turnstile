@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -35,6 +36,8 @@ from .table_batch import (
     conditional_batch,
     validate_batch_response,
 )
+
+logger = logging.getLogger(__name__)
 
 SUMMARY_ROW = "S"
 PRICE_ROW = "P"
@@ -639,6 +642,7 @@ class AtomicTableLedger(TableStorageLedger):
         cursor: LedgerRecoveryCursor,
         *,
         limit: int = 16,
+        defer_invalid: bool = False,
     ) -> tuple[list[LedgerDispatch], str | None, str | None]:
         partition = cursor.scope.partition.replace("'", "''")
         params = {
@@ -658,13 +662,20 @@ class AtomicTableLedger(TableStorageLedger):
             raise LedgerUnavailable("Recovery page is malformed or exceeds its bounded size")
         plans = []
         for row in rows:
-            plan = LedgerDispatch.model_validate_json(row["Document"])
-            if (
-                plan.scope != cursor.scope
-                or plan.receipts[0].epoch != cursor.epoch
-                or plan.row_key != row["RowKey"]
-            ):
-                raise LedgerProtocolConflict("Recovery row does not match its scope and epoch")
+            try:
+                plan = LedgerDispatch.model_validate_json(row["Document"])
+                if (
+                    plan.scope != cursor.scope
+                    or plan.receipts[0].epoch != cursor.epoch
+                    or plan.row_key != row["RowKey"]
+                ):
+                    raise LedgerProtocolConflict("Recovery row does not match its scope and epoch")
+            except (KeyError, TypeError, ValueError) as error:
+                if not defer_invalid:
+                    raise
+                # Leave the original row pending. Other attempts have independent evidence.
+                logger.warning("Budget recovery row deferred error_type=%s", type(error).__name__)
+                continue
             plans.append(plan)
         next_partition = response.headers.get("x-ms-continuation-NextPartitionKey")
         next_row = response.headers.get("x-ms-continuation-NextRowKey")

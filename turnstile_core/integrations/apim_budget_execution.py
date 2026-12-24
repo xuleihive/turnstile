@@ -1934,12 +1934,14 @@ def _admission() -> ET.Element:
                 "condition": f'@(((JArray)((JObject)context.Variables["executionPlan"])["receipts"]).Count > {index})',
             },
         )
-        _variable(
-            scope_branch,
-            "executionReceipt",
-            f'@((JObject)((JArray)((JObject)context.Variables["executionPlan"])["receipts"])[{index}])',
-        )
-        _variable(scope_branch, "executionPartition", SCOPE_PARTITION)
+        # The coordinator already selected the first receipt and its admission-month partition.
+        if index == 1:
+            _variable(
+                scope_branch,
+                "executionReceipt",
+                '@((JObject)((JArray)((JObject)context.Variables["executionPlan"])["receipts"])[1])',
+            )
+            _variable(scope_branch, "executionPartition", SCOPE_PARTITION)
         _variable(scope_branch, "executionWriteResult", "unavailable")
         retry = ET.SubElement(
             scope_branch,
