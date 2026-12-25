@@ -46,7 +46,7 @@ Turnstile is a self-hosted control plane for governed AI model access. It combin
 
 ## Bug fixes in v1.5.8
 
-- **Budget recovery** preserves the original USD amount and price when an application rejects a request after a personal reservation. A failed recovery no longer blocks later requests on the same page.
+- **Budget recovery** releases the request's personal reservation before the gateway returns a budget 429 for an application rejection. If the gateway cannot confirm the release, it returns 503 and leaves the record for recovery. The original USD amount and price are preserved.
 - **Monthly budgets** use the UTC admission month for both the ledger and the receipt, including requests that span a month boundary.
 - **Responses estimates** ignore JSON formatting outside text. Verified multimodal requests retain the approved input ceiling unless a trusted counter provides a tighter bound. This can increase reservations for images.
 - **USD reservations** exclude pricing tiers that a verified input or total token limit cannot reach.

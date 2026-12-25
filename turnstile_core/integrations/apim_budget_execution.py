@@ -1056,21 +1056,29 @@ RESERVATION = """@{
     } catch { return result; }
 }"""
 
-BATCH = """@{
-    var prepared = (JObject)context.Variables["executionReservation"];
+def _batch_body(*, cancel: bool) -> str:
+    # D shares the first reservation's partition. Only a rollback updates all three.
+    prepared = "executionRollback" if cancel else "executionReservation"
+    third = ', "D|" + attemptKey' if cancel else ""
+    dispatch = ', prepared["dispatch"]' if cancel else ""
+    tag = ', (string)context.Variables["executionCancelEtag"]' if cancel else ""
+    pending = 'if (index == 2) { entity["RecoveryPending"] = true; }' if cancel else ""
+    return """@{
+    var prepared = (JObject)context.Variables[""" + json.dumps(prepared) + """];
     var partition = (string)context.Variables["executionPartition"];
     var attemptKey = (string)((JObject)context.Variables["executionPlan"])["attempt_key"];
     var batch = (string)context.Variables["executionBoundary"];
     var changeset = "change_" + context.RequestId.ToString("N");
     var root = "__LEDGER_TABLE_ENDPOINT__/__LEDGER_TABLE_NAME__";
-    var names = new[] { "S", "A|" + attemptKey };
-    var documents = new[] { prepared["summary"], prepared["attempt"] };
-    var etags = new[] { (string)prepared["etag"], (string)prepared["attempt_etag"] };
+    var names = new[] { "S", "A|" + attemptKey""" + third + """ };
+    var documents = new[] { prepared["summary"], prepared["attempt"]""" + dispatch + """ };
+    var etags = new[] { (string)prepared["etag"], (string)prepared["attempt_etag"]""" + tag + """ };
     var text = new StringBuilder();
     text.Append("--" + batch + "\\r\\nContent-Type: multipart/mixed; boundary=" + changeset + "\\r\\n\\r\\n");
     for (int index = 0; index < names.Length; index++) {
       var entity = new JObject(new JProperty("PartitionKey", partition), new JProperty("RowKey", names[index]),
         new JProperty("Document", documents[index].ToString(Newtonsoft.Json.Formatting.None)));
+      """ + pending + """
       text.Append("--" + changeset + "\\r\\nContent-Type: application/http\\r\\nContent-Transfer-Encoding: binary\\r\\nContent-ID: " + (index + 1).ToString() + "\\r\\n\\r\\n");
       bool update = !string.IsNullOrEmpty(etags[index]);
       var address = update ? root + "(PartitionKey=\\u0027" + Uri.EscapeDataString(partition.Replace("\\u0027", "\\u0027\\u0027")) + "\\u0027,RowKey=\\u0027" + Uri.EscapeDataString(names[index]) + "\\u0027)" : root;
@@ -1082,21 +1090,64 @@ BATCH = """@{
     return text.ToString();
 }"""
 
-BATCH_RESULT = r"""@{
+def _batch_result(response_name: str, count: int) -> str:
+    return r"""@{
     try {
-      var response = (IResponse)context.Variables["executionWrite"];
+      var response = (IResponse)context.Variables[""" + json.dumps(response_name) + r"""];
       if (response == null || response.StatusCode != 202) { return "unavailable"; }
       var contentType = response.Headers.GetValueOrDefault("Content-Type", "");
-      if (!contentType.StartsWith("multipart/mixed", StringComparison.OrdinalIgnoreCase)) { return "unavailable"; }
       var body = response.Body.As<string>(preserveContent: true);
-      var statuses = body.Split(new[] { "\n" }, StringSplitOptions.None)
-        .Where(line => System.Text.RegularExpressions.Regex.IsMatch(line, @"^HTTP/1\.1 \d{3}[^\r\n]*\r?$"))
-        .Select(line => line.Substring(9, 3)).ToArray();
-      if (statuses.Any(value => value == "409" || value == "412")) { return "conflict"; }
-      return statuses.Length == 2 && statuses.All(value => value == "204")
-        ? "ok" : "unavailable";
+      var lines = body.Trim('\r', '\n').Split(new[] { "\r\n" }, StringSplitOptions.None);
+      var pattern = @"(?i)^multipart/mixed;\s*boundary=(?:""([\w.-]+)""|([\w.-]+))$";
+      var boundaries = new string[2];
+      if (!lines[1].StartsWith("Content-Type:", StringComparison.OrdinalIgnoreCase)
+        || lines[2] != "") { return "unavailable"; }
+      var types = new[] { contentType, lines[1].Substring(13).Trim() };
+      for (int n = 0; n < 2; n++) {
+        var match = System.Text.RegularExpressions.Regex.Match(types[n], pattern);
+        if (!match.Success) { return "unavailable"; }
+        boundaries[n] = "--" + match.Groups[1].Value + match.Groups[2].Value;
+      }
+      var outer = boundaries[0];
+      var change = boundaries[1];
+      if (outer == change || lines[0] != outer || lines[lines.Length - 1] != outer + "--") { return "unavailable"; }
+      int end = lines.Length - 2;
+      while (end > 2 && lines[end] == "") { end--; }
+      if (lines[end] != change + "--") { return "unavailable"; }
+      int i = 3, confirmed = 0;
+      while (i < end) {
+        if (lines[i++] != change) { return "unavailable"; }
+        bool http = false;
+        while (lines[i] != "") {
+          var header = lines[i++];
+          if (header.IndexOf(':') <= 0 || (header.StartsWith("Content-ID:", StringComparison.OrdinalIgnoreCase)
+            && header.Substring(11).Trim() != (confirmed + 1).ToString())) { return "unavailable"; }
+          if (header.StartsWith("Content-Type:", StringComparison.OrdinalIgnoreCase)) {
+            if (http || !header.Substring(13).Trim().Equals("application/http", StringComparison.OrdinalIgnoreCase)) { return "unavailable"; }
+            http = true;
+          }
+        }
+        var status = lines[++i];
+        if (!http || !System.Text.RegularExpressions.Regex.IsMatch(status, @"^HTTP/1\.1 [0-9]{3}( |$)")) { return "unavailable"; }
+        string code = status.Substring(9, 3);
+        if (code == "409" || code == "412") { return "conflict"; }
+        if (code != "204") { return "unavailable"; }
+        i++;
+        while (lines[i] != "") {
+          var header = lines[i++];
+          if (header.IndexOf(':') <= 0 || (header.StartsWith("Content-ID:", StringComparison.OrdinalIgnoreCase)
+            && header.Substring(11).Trim() != (confirmed + 1).ToString())) { return "unavailable"; }
+        }
+        while (lines[i] == "") { i++; }
+        confirmed++;
+      }
+      return i == end && confirmed == """ + str(count) + r""" ? "ok" : "unavailable";
     } catch { return "unavailable"; }
 }"""
+
+BATCH = _batch_body(cancel=False)
+BATCH_RESULT = _batch_result("executionWrite", 2)
+
 
 COMPLETE_USAGE = """@{
     var missing = new JObject(new JProperty("input_tokens", null), new JProperty("cached_tokens", null),
@@ -1578,7 +1629,71 @@ def _usd_price_read(parent: ET.Element) -> None:
     _variable(branch, "executionUsdReservation", USD_RESERVATION)
 
 
-def _cancel_preparing(parent: ET.Element) -> None:
+def _read_pair(parent: ET.Element) -> None:
+    for row, response in (("S", "executionSummaryRead"), ("A", "executionAttemptRead")):
+      suffix = (
+        '"S"'
+        if row == "S"
+        else '"A|" + (string)((JObject)context.Variables["executionPlan"])["attempt_key"]'
+      )
+      _send(
+        parent,
+        response,
+        "GET",
+        """@{
+        return "__LEDGER_TABLE_ENDPOINT__/__LEDGER_TABLE_NAME__(PartitionKey=\\u0027" + Uri.EscapeDataString(
+        ((string)context.Variables["executionPartition"]).Replace("\\u0027", "\\u0027\\u0027")) + "\\u0027,RowKey=\\u0027" + Uri.EscapeDataString("""
+        + suffix
+        + """) + "\\u0027)";
+      }""",
+        )
+
+
+ROLLBACK = r"""@{
+    var failed = new JObject(new JProperty("error", "budget_ledger_unavailable"));
+    try {
+      var sr = (IResponse)context.Variables["executionSummaryRead"];
+      var ar = (IResponse)context.Variables["executionAttemptRead"];
+      if (sr == null || ar == null || sr.StatusCode != 200 || ar.StatusCode != 200) { return failed; }
+      var summary = sr.Body.As<JObject>(preserveContent: true);
+      var attempt = ar.Body.As<JObject>(preserveContent: true);
+      var se = sr.Headers.GetValueOrDefault("ETag", (string)summary["odata.etag"] ?? "");
+      var ae = ar.Headers.GetValueOrDefault("ETag", (string)attempt["odata.etag"] ?? "");
+      if (new[] { se, ae }.Any(e => string.IsNullOrWhiteSpace(e) || e == "*" || e.Contains("\r") || e.Contains("\n"))) { return failed; }
+      var original = (string)context.Variables["executionFirstAttempt"];
+      if ((string)attempt["Document"] != original) { return failed; }
+      var a = JObject.Parse(original);
+      var s = JObject.Parse((string)summary["Document"]);
+      var mode = (string)a["budget_mode"] ?? "tokens";
+      if ((string)a["state"] != "reserved" || (int?)s["protocol_version"] != 2
+        || (string)s["epoch"] != (string)a["epoch"] || ((string)s["budget_mode"] ?? "tokens") != mode
+        || !JToken.DeepEquals(s["scope"], a["identity"]["scope"])
+        || s["version"]?.Type != JTokenType.Integer || (long)s["version"] < 0) { return failed; }
+      if (mode == "usd") {
+        var held = JsonConvert.DeserializeObject<decimal>((string)a["reserved_usd"]);
+        var current = JsonConvert.DeserializeObject<decimal>((string)s["active_reserved_usd"]);
+        if (held < 0m || held > current) { return failed; }
+        s["active_reserved_usd"] = JsonConvert.SerializeObject(current - held);
+      } else {
+        long held = (long)a["reserved_tokens"];
+        if (mode != "tokens" || s["active_reserved_tokens"]?.Type != JTokenType.Integer
+          || held <= 0 || held > (long)s["active_reserved_tokens"]) { return failed; }
+        s["active_reserved_tokens"] = (long)s["active_reserved_tokens"] - held;
+      }
+      var d = (JObject)((JObject)context.Variables["executionDispatch"]).DeepClone();
+      var now = DateTime.UtcNow.ToString("o");
+      s["version"] = checked((long)s["version"] + 1L);
+      s["updated_at"] = now;
+      a["state"] = "cancelled"; a["updated_at"] = now;
+      d["state"] = "cancelled"; d["updated_at"] = now;
+      return new JObject(new JProperty("error", ""), new JProperty("summary", s),
+        new JProperty("attempt", a), new JProperty("dispatch", d),
+        new JProperty("etag", se), new JProperty("attempt_etag", ae));
+    } catch { return failed; }
+}"""
+
+
+def _cancel_preparing(parent: ET.Element, *, release_first: bool = False) -> None:
     branch = ET.SubElement(ET.SubElement(parent, "choose"), "when", {"condition":
         '@(context.Variables.ContainsKey("executionDispatch") && context.Variables.ContainsKey("executionCoordinatorPartition"))'})
     _variable(branch, "executionCancelUrl", '''@{
@@ -1601,6 +1716,17 @@ def _cancel_preparing(parent: ET.Element) -> None:
     }''')
     confirmed = ET.SubElement(ET.SubElement(branch, "choose"), "when", {"condition":
         '@(!string.IsNullOrEmpty((string)context.Variables["executionCancelEtag"]))'})
+    if release_first:
+        _variable(confirmed, "executionPartition", '@((string)context.Variables["executionCoordinatorPartition"])')
+        _read_pair(confirmed)
+        _variable(confirmed, "executionRollback", ROLLBACK)
+        write = ET.SubElement(ET.SubElement(confirmed, "choose"), "when", {"condition":
+            '@((string)((JObject)context.Variables["executionRollback"])["error"] == "")'})
+        _variable(write, "executionBoundary", '@("batch_" + Guid.NewGuid().ToString("N"))')
+        _send(write, "executionCancelBatch", "POST", "__LEDGER_TABLE_ENDPOINT__/$batch",
+              body=_batch_body(cancel=True), batch=True)
+        _variable(write, "executionCancelResult", _batch_result("executionCancelBatch", 3))
+        return
     _send(confirmed, "executionCancelWrite", "PUT", '@((string)context.Variables["executionCancelUrl"])',
           etag='@((string)context.Variables["executionCancelEtag"])', body='''@{
       var plan = (JObject)((JObject)context.Variables["executionDispatch"]).DeepClone();
@@ -1695,9 +1821,21 @@ def pre_dispatch_denial_event(
 
 def _deny(
     parent: ET.Element, condition: str, code: str, *, cancel_preparing: bool = False,
+    release_first: bool = False,
 ) -> None:
     branch = ET.SubElement(ET.SubElement(parent, "choose"), "when", {"condition": condition})
     _variable(branch, "executionError", code)
+    if cancel_preparing:
+        _cancel_preparing(branch, release_first=release_first)
+        confirmed = (
+            'context.Variables.GetValueOrDefault<string>("executionCancelResult", "") == "ok"'
+            if release_first else
+            'context.Variables.GetValueOrDefault<IResponse>("executionCancelWrite", null)?.StatusCode == 204'
+        )
+        # An uncertain dispatch already has a dedicated 503 diagnostic.
+        if code != "budget_dispatch_unconfirmed":
+            _variable(branch, "executionError",
+                      f'@({confirmed} ? (string)context.Variables["executionError"] : "budget_ledger_unavailable")')
     _variable(
         branch,
         "executionStatus",
@@ -1748,8 +1886,6 @@ def _deny(
         "budget_admission": '(string)context.Variables["executionError"]',
         "error_message": '((JObject)context.Variables["executionDecision"]).ToString(Newtonsoft.Json.Formatting.None)',
     }))
-    if cancel_preparing:
-      _cancel_preparing(branch)
     response = ET.SubElement(branch, "return-response")
     ET.SubElement(
         response,
@@ -1964,13 +2100,8 @@ def _admission() -> ET.Element:
         )
         _usd_price_read(retry)
         _variable(retry, "executionReservation", RESERVATION)
-        _deny(
-            retry,
-          '@(!string.IsNullOrEmpty((string)((JObject)context.Variables["executionReservation"])["error"]) && (string)((JObject)context.Variables["executionReservation"])["error"] != "budget_temporarily_reserved")',
-            '@((string)((JObject)context.Variables["executionReservation"])["error"])',
-            cancel_preparing=True,
-        )
-        _variable(retry, "executionWriteResult", "pending")
+        _variable(retry, "executionWriteResult",
+                  '@((string)((JObject)context.Variables["executionReservation"])["error"] == "budget_temporarily_reserved" ? "pending" : "rejected")')
         available = ET.SubElement(ET.SubElement(retry, "choose"), "when", {"condition":
           '@((string)((JObject)context.Variables["executionReservation"])["error"] == "")'})
         _variable(available, "executionBoundary", '@("batch_" + Guid.NewGuid().ToString("N"))')
@@ -2001,9 +2132,16 @@ def _admission() -> ET.Element:
         _deny(
             scope_branch,
             '@((string)context.Variables["executionWriteResult"] != "ok")',
-          '@((string)context.Variables["executionWriteResult"] == "pending" ? "budget_temporarily_reserved" : "budget_ledger_unavailable")',
+          '''@{
+            var error = (string)((JObject)context.Variables["executionReservation"])["error"];
+            return string.IsNullOrEmpty(error) ? "budget_ledger_unavailable" : error;
+          }''',
             cancel_preparing=True,
+          release_first=index == 1,
         )
+        if index == 0:
+            _variable(scope_branch, "executionFirstAttempt",
+                      '@(((JObject)context.Variables["executionReservation"])["attempt"].ToString(Newtonsoft.Json.Formatting.None))')
     _variable(
         branch,
         "executionDispatchEvidence",
@@ -2160,23 +2298,7 @@ def _completion() -> ET.Element:
         "first-fast-retry": "true",
       },
     )
-    for row, response in (("S", "executionSummaryRead"), ("A", "executionAttemptRead")):
-      suffix = (
-        '"S"'
-        if row == "S"
-        else '"A|" + (string)((JObject)context.Variables["executionPlan"])["attempt_key"]'
-      )
-      _send(
-        retry,
-        response,
-        "GET",
-        """@{
-        return "__LEDGER_TABLE_ENDPOINT__/__LEDGER_TABLE_NAME__(PartitionKey=\\u0027" + Uri.EscapeDataString(
-        ((string)context.Variables["executionPartition"]).Replace("\\u0027", "\\u0027\\u0027")) + "\\u0027,RowKey=\\u0027" + Uri.EscapeDataString("""
-        + suffix
-        + """) + "\\u0027)";
-      }""",
-        )
+    _read_pair(retry)
     _variable(retry, "executionReservation", COMPLETION)
     write = ET.SubElement(
       ET.SubElement(retry, "choose"),

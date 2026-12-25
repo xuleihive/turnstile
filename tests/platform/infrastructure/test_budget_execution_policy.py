@@ -20,7 +20,14 @@ from scripts.prepare_budget_execution import CutoverReadback, render_candidate
 from tests.backend.persistence.test_price_sync_concurrency import (
     pricing_postgres as pricing_postgres,
 )
-from tests.backend.telemetry.test_atomic_ledger import EPOCH, NOW, completion, identity, summary
+from tests.backend.telemetry.test_atomic_ledger import (
+    EPOCH,
+    NOW,
+    batch_response,
+    completion,
+    identity,
+    summary,
+)
 from tests.platform.api.test_model_router_api import router_repository as router_repository
 from tests.platform.infrastructure.test_envoy_cache_adapter import execution_row, load_shipper
 from turnstile_core.domain.gateway_targets import canonical_usage_id_v2
@@ -29,6 +36,7 @@ from turnstile_core.domain.ledger import (
     LedgerAdmissionReceipt,
     LedgerAttempt,
     LedgerCharge,
+    LedgerDispatch,
     LedgerProtocolConflict,
     LedgerScope,
     LedgerSummary,
@@ -4033,12 +4041,181 @@ def test_batch_requires_both_successful_financial_writes(
                         "__response": True,
                         "status": 202,
                         "headers": {"Content-Type": "multipart/mixed; boundary=unit"},
-                        "body": "\r\n".join(f"HTTP/1.1 {status} Result" for status in statuses),
+                        "body": batch_response(statuses).decode(),
                     }
                 },
             }
         ],
     )[0]
+    assert result == expected
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_batch_checks_part_ids_and_allows_blank_lines_between_closing_boundaries(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, count: int,
+) -> None:
+    response = "executionWrite" if count == 2 else "executionCancelBatch"
+    body = batch_response([204] * count).decode()
+    spaced = body.replace("--change--\r\n", "--change--\r\n\r\n")
+    parts = spaced.replace("application/http", "application/http\r\nContent-ID: 1")
+    valid = parts.replace("Content-ID: 1", "Content-ID: {}", count).format(
+        *range(1, count + 1)
+    )
+    results = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(compiler._batch_result(response, count)),
+        "variables": {response: {
+            "__response": True, "status": 202,
+            "headers": {"Content-Type": "multipart/mixed; boundary=unit"}, "body": wire,
+        }},
+    } for wire in (spaced, valid, parts, body.replace("--unit--", "extra\r\n--unit--"),
+                   body.replace("application/http", "application/http\r\nContent-ID: 9", 1))])
+    assert results == ["ok", "ok", "unavailable", "unavailable", "unavailable"]
+
+
+def _second_denial() -> ET.Element:
+    root = compiler._admission()
+    reversals = root.findall(".//send-request[@response-variable-name='executionCancelBatch']")
+    assert len(reversals) == 1
+    return next(node for node in root.iter("when") if reversals[0] in node.iter()
+                and node.find("return-response") is not None)
+
+
+def test_second_denial_confirms_cancellation_before_reporting_budget_status() -> None:
+    refusal = _second_denial()
+    order = list(refusal.iter())
+    checkpoints = [refusal.find(f".//set-variable[@name='{name}']") for name in (
+        "executionCancelEtag", "executionRollback", "executionCancelResult",
+        "executionStatus", "executionDecision",
+    )]
+    checkpoints.insert(2, refusal.find(
+        ".//send-request[@response-variable-name='executionCancelBatch']"
+    ))
+    checkpoints.extend([refusal.find("log-to-eventhub"), refusal.find("return-response")])
+    positions = [order.index(node) for node in checkpoints if node is not None]
+    assert len(positions) == len(checkpoints) and positions == sorted(positions)
+    assert not refusal.findall(
+        ".//send-request[@response-variable-name='executionDispatchAuthorized']"
+    )
+
+
+@pytest.mark.parametrize("usd", [True, False])
+def test_second_denial_reverses_only_this_attempt_in_one_batch(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, usd: bool,
+) -> None:
+    person = identity(model_id=str(_UNIT_MODEL_ID))
+    first = summary(limit=200000, budget_mode="usd", usd_limit=Decimal("2")) if usd else (
+        summary(limit=200000)
+    )
+    held, attempt = reserve_ledger(
+        first, person, 95182, NOW, reserved_usd=Decimal("0.95182") if usd else None,
+        price_snapshot=_unit_usd_price_projection() if usd else None,
+    )
+    # Another reservation arrives after the first write, before the second denial.
+    current, _ = reserve_ledger(
+        held, identity("concurrent", model_id=str(_UNIT_MODEL_ID)), 8336, NOW,
+        reserved_usd=Decimal("0.12345678901234") if usd else None,
+        price_snapshot=_unit_usd_price_projection() if usd else None,
+    )
+    plan = LedgerDispatch(
+        owner=UUID(int=7), expires_at=NOW + timedelta(seconds=45), updated_at=NOW,
+        receipts=[LedgerAdmissionReceipt(
+            identity=person.model_copy(update={"scope": scope}), epoch=EPOCH, reserved_tokens=95182,
+        ) for scope in (person.scope, _application_scope())],
+    )
+    original = attempt.model_dump(mode="json")
+    variables = {
+        "executionFirstAttempt": json.dumps(original),
+        "executionSummaryRead": stored_response(current.model_dump(mode="json"), '"summary"'),
+        "executionAttemptRead": stored_response(original, '"attempt"'),
+        "executionCancelEtag": '"dispatch"', "executionDispatch": plan.model_dump(mode="json"),
+        "executionPlan": {"attempt_key": person.attempt_key},
+        "executionPartition": person.scope.partition, "executionBoundary": "batch_unit",
+    }
+    batch = _second_denial().findtext(
+        ".//send-request[@response-variable-name='executionCancelBatch']/set-body"
+    )
+    assert batch
+    wire = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "variables": variables,
+        "steps": [
+            {"expression": expression_id(compiler.ROLLBACK), "variable": "executionRollback"},
+        ],
+        "expression": expression_id(batch),
+    }])[0]
+    assert [line for line in wire.splitlines() if line.startswith("If-Match:")] == [
+        'If-Match: "summary"', 'If-Match: "attempt"', 'If-Match: "dispatch"',
+    ]
+    entities = [json.loads(line) for line in wire.splitlines() if line.startswith("{")]
+    assert [row["RowKey"] for row in entities] == ["S", person.row_key, plan.row_key]
+    assert all(row["PartitionKey"] == person.scope.partition for row in entities)
+    assert entities[2]["RecoveryPending"] is True
+    after = LedgerSummary.model_validate_json(entities[0]["Document"])
+    cancelled = LedgerAttempt.model_validate_json(entities[1]["Document"])
+    dispatch = LedgerDispatch.model_validate_json(entities[2]["Document"])
+    assert after.version == current.version + 1
+    assert after.active_reserved_usd == (Decimal("0.12345678901234") if usd else 0)
+    assert after.active_reserved_tokens == (0 if usd else 8336)
+    assert cancelled == attempt.model_copy(update={
+        "state": "cancelled", "updated_at": cancelled.updated_at,
+    })
+    assert dispatch == plan.model_copy(update={
+        "state": "cancelled", "updated_at": dispatch.updated_at,
+    })
+    invalid = [
+        {"executionAttemptRead": stored_response(cancelled.model_dump(mode="json"))},
+        {"executionAttemptRead": stored_response({**original, "reserved_tokens": 12})},
+        {"executionSummaryRead": stored_response(current.model_dump(mode="json"), "*")},
+        {"executionSummaryRead": stored_response(first.model_dump(mode="json"))},
+        {"executionSummaryRead": stored_response({
+            **current.model_dump(mode="json"), "epoch": str(UUID(int=100)),
+        })},
+    ]
+    errors = run_cases(compiled_expressions, tmp_path, [
+        {"body": "{}", "variables": {**variables, **override},
+         "expression": expression_id(compiler.ROLLBACK)} for override in invalid
+    ])
+    assert all(value == {"error": "budget_ledger_unavailable"} for value in errors)
+
+
+@pytest.mark.parametrize("body,expected", [
+    (batch_response([204, 204, 204]), 429),
+    (batch_response([204] * 3)
+     .replace(b"boundary=change", b'boundary="change"')
+     .replace(b"204 Result", b'204 No Content\r\nContent-ID: 1\r\nETag: W/"one"', 1), 429),
+    (batch_response([204] * 3).replace(b"204 Result", b"204 Result\r\nContent-ID: 1"), 503),
+    (batch_response([204, 204]), 503),
+    (batch_response([412]), 503),
+    (batch_response([204, 500, 204]), 503),
+    (b"", 503),
+    (b"HTTP/1.1 204 Result\r\n" * 3, 503),
+    (batch_response([204] * 3).replace(b"boundary=change", b"boundary=other"), 503),
+    (batch_response([204] * 3).replace(b"--unit", b"--wrong"), 503),
+    (batch_response([204] * 3).replace(b"--change--", b""), 503),
+    (batch_response([204] * 3).replace(b"application/http", b"text/plain", 1), 503),
+    (batch_response([204] * 3).replace(b"204 Result", b"2040 Result", 1), 503),
+])
+def test_second_denial_requires_confirmed_rollback(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, body: bytes, expected: int,
+) -> None:
+    nodes = _second_denial().iter("set-variable")
+    steps = [
+        {"expression": expression_id(node.attrib["value"]), "variable": node.attrib["name"]}
+        for node in nodes if node.attrib["name"] in {
+            "executionError", "executionCancelResult", "executionStatus",
+        }
+    ]
+    assert steps[-1]["variable"] == "executionStatus"
+    result = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": steps[-1]["expression"], "steps": steps[:-1],
+        "variables": {
+            "executionReservation": {"error": "budget_temporarily_reserved"},
+            "executionCancelBatch": {
+                "__response": True, "status": 202,
+                "headers": {"Content-Type": "multipart/mixed; boundary=unit"},
+                "body": body.decode(),
+            },
+        },
+    }])[0]
     assert result == expected
 
 
@@ -4571,8 +4748,6 @@ def test_dispatch_lease_uses_fresh_admission_timestamp_after_slow_request_upload
     compiled_expressions: tuple[Path, str],
     tmp_path: Path,
 ) -> None:
-    from turnstile_core.domain.ledger import LedgerDispatch
-
     admission = compiler._admission()
     dispatch_node = admission.find(".//set-variable[@name='executionDispatch']")
     etag_node = admission.find(".//set-variable[@name='executionDispatchEtag']")
@@ -4593,8 +4768,14 @@ def test_dispatch_lease_uses_fresh_admission_timestamp_after_slow_request_upload
     assert order.index("executionPartition") < order.index("executionCoordinatorPartition")
     partitions = [idx for idx, key in enumerate(order) if key == "executionPartition"]
     reservations = [idx for idx, key in enumerate(order) if key == "executionReservation"]
-    assert len(partitions) == len(reservations) == 2
+    assert len(partitions) == 3 and len(reservations) == 2
     assert partitions[0] < reservations[0] < partitions[1] < reservations[1]
+    assert reservations[1] < partitions[2] < order.index("executionRollback")
+    rollback_partition = _second_denial().find(".//set-variable[@name='executionPartition']")
+    assert rollback_partition is not None
+    assert rollback_partition.get("value") == (
+        '@((string)context.Variables["executionCoordinatorPartition"])'
+    )
     assert validated.expires_at - validated.receipts[0].identity.admitted_at == timedelta(
         seconds=45
     )
