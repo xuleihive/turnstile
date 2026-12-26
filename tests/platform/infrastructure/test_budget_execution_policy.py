@@ -3069,12 +3069,21 @@ def _responses_usd_case(
 _UNIT_MODEL_ID = UUID("90000000-0000-4000-8000-000000000003")
 
 
-@pytest.mark.parametrize("control", [False, True])
+@pytest.mark.parametrize("operation,control", [
+    ("responses", False), ("responses", True), ("responses-compact", False),
+])
 def test_responses_estimate_uses_serialized_body(
-    compiled_expressions: tuple[Path, str], tmp_path: Path, control: bool,
+    compiled_expressions: tuple[Path, str], tmp_path: Path, operation: str, control: bool,
 ) -> None:
     body, case = _responses_usd_case("legacy", include_trigger=control)
     body["input"][0]["content"] = "keep  whitespace inside text"
+    if operation == "responses-compact":
+        case = planned_case(body, operation, legacy=True)
+        fence = json.loads(case["variables"]["budgetExecutionFence"])
+        fence["model_contracts"]["unit-model"].update(
+            output_field="none", input_ceiling=0, output_ceiling=0, native_counter=None,
+        )
+        case["variables"]["budgetExecutionFence"] = json.dumps(fence)
     compact = json.dumps(body, separators=(",", ":"))
     cases = [{**case, "body": raw} for raw in (compact, json.dumps(body, indent=4))]
     plans = run_cases(compiled_expressions, tmp_path, cases)

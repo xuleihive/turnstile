@@ -662,7 +662,7 @@ PLAN = """@{
         if (!string.IsNullOrEmpty(field)) { body[field] = output; }
         normalizedBody = body.ToString(Newtonsoft.Json.Formatting.None);
       }
-      var countedBody = legacyEstimate && operation == "responses"
+      var countedBody = legacyEstimate && (operation == "responses" || operation == "responses-compact")
         ? body.ToString(Newtonsoft.Json.Formatting.None) : normalizedBody;
       long bodyBytes = countedBody == null
         ? context.Request.Body.As<byte[]>(preserveContent: true).LongLength
