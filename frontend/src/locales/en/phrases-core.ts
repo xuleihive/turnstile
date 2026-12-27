@@ -2910,6 +2910,7 @@ export const ENGLISH_CORE_PHRASES: Record<string, string> = {
   "来源不可用": "Source unavailable",
   "配置已变化": "Configuration changed",
   "上下文分档计价": "Context-tier pricing",
+  "等待用量回填": "Waiting for usage reconciliation",
   "模型 / 档位": "Model / Tier",
   "计价档位": "Pricing tier",
   "单档报价": "Flat rate",

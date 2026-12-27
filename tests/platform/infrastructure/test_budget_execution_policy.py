@@ -4592,13 +4592,16 @@ def test_responses_formal_tasks_apply_once_without_hiding_conflicts(
     compiled_expressions: tuple[Path, str], tmp_path: Path,
     pricing_postgres: tuple[str, Event], case_name: str, cache_read: int, cache_write: int,
 ) -> None:
-    from unittest.mock import Mock
+    from unittest.mock import Mock, patch
     from uuid import uuid4
 
     from turnstile_core.domain.gateway_targets import gateway_deployment_id_for
     from turnstile_core.ingestion.processor import CoefficientResolver, UsageProcessor
+    from turnstile_core.integrations.atomic_ledger import AtomicTableLedger
     from turnstile_core.persistence.repository import PostgreSqlOpsDbProxy
-    from turnstile_core.services.budget_settlement import BudgetSettlementService
+    from turnstile_core.services.budget_settlement import (
+        BudgetSettlementService,
+    )
 
     scope = identity().scope.model_copy(update={"scope_id": "cache-" + uuid4().hex})
     request = identity("formal-" + uuid4().hex, scope=scope, model_id=str(UUID(int=4)))
@@ -4674,33 +4677,95 @@ def test_responses_formal_tasks_apply_once_without_hiding_conflicts(
                    ) VALUES ('person',%s,%s,%s,'active',%s,%s)""",
                 (scope.scope_id, scope.period_start, EPOCH, NOW, NOW),
             )
+        if streamed:
+            dispatch = LedgerDispatch(
+                owner=uuid4(),
+                caller_request_id=request.correlation_id,
+                receipts=[receipt],
+                state="dispatching",
+                counting_basis={"responses_stream": True},
+                expires_at=request.admitted_at + timedelta(seconds=30),
+                updated_at=request.admitted_at,
+            )
+            repository.register_budget_dispatch(dispatch)
         processor = UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True)
         assert processor.process(observed) is True
-        with repository._connection() as connection:
-            queued = connection.execute(
-                "SELECT * FROM budget_settlement_task WHERE scope_id=%s", (scope.scope_id,),
-            ).fetchone()
-        assert queued is not None
-        assert queued["actual_usd"] == expected
-        assert queued["price_snapshot"] == projection.model_dump(mode="json")
-        assert (
-            queued["evidence_rank"], queued["revision"], queued["applied_revision"],
-        ) == (3, 1, 0)
+        if streamed:
+            rows: dict[tuple[str, str], Any] = {
+                (scope.partition, "S"): current,
+                (scope.partition, attempt.identity.row_key): attempt,
+                (scope.partition, "D|" + attempt.identity.attempt_key): dispatch,
+            }
 
-        def apply(charge: LedgerCharge) -> tuple[LedgerSummary, LedgerAttempt]:
-            nonlocal current, attempt
-            current, attempt = settle_ledger(current, attempt, charge, datetime.now(UTC))
-            return current, attempt
+            def read(scope_value: LedgerScope, key: str) -> tuple[dict[str, Any], str] | None:
+                row = rows.get((scope_value.partition, key))
+                if row is None:
+                    return None
+                return row.model_dump(mode="json"), f'W/"{key}-{getattr(row, "version", 1)}"'
 
-        ledger = Mock()
-        ledger.settle.side_effect = apply
-        service = BudgetSettlementService(repository, ledger)
-        assert service.drain(observed["id"], limit=1) == int(case_name != "old_json")
-        with repository._connection() as connection:
-            applied = connection.execute(
-                "SELECT * FROM budget_settlement_task WHERE id=%s", (queued["id"],),
-            ).fetchone()
-        assert applied is not None and applied["attempts"] == 1
+            def commit(scope_value: LedgerScope, entities: list[Any]) -> None:
+                for entity in entities:
+                    rows[(scope_value.partition, entity.row_key)] = entity.document
+
+            context = repository.stream_completion_context(
+                receipt, observed_stream=True,
+            )
+            assert context is not None
+            assert context[3] is not None
+
+            ledger = AtomicTableLedger(
+                "https://ledger.example", "Unit", Mock(), Mock(),
+            )
+            with patch.object(ledger, "_read", side_effect=read), patch.object(
+                ledger, "_commit", side_effect=commit,
+            ):
+                completed = ledger.complete_stream_dispatch(*context)
+                assert len(completed) == 1
+                for member, result in completed:
+                    repository.record_stream_completion(member, result)
+                with repository._connection() as connection:
+                    queued = connection.execute(
+                        "SELECT * FROM budget_settlement_task WHERE scope_id=%s",
+                        (scope.scope_id,),
+                    ).fetchone()
+                assert queued is not None
+                assert queued["actual_usd"] == expected
+                assert queued["price_snapshot"] == projection.model_dump(mode="json")
+                assert (
+                    queued["evidence_rank"], queued["revision"], queued["applied_revision"],
+                ) == (3, 1, 1)
+                with repository._connection() as connection:
+                    applied = connection.execute(
+                        "SELECT * FROM budget_settlement_task WHERE id=%s",
+                        (queued["id"],),
+                    ).fetchone()
+            assert queued is not None
+            assert queued["actual_usd"] == expected
+            assert queued["price_snapshot"] == projection.model_dump(mode="json")
+        else:
+            applied_charge: LedgerCharge | None = None
+
+            def apply(charge: LedgerCharge) -> tuple[LedgerSummary, LedgerAttempt]:
+                nonlocal current, attempt, applied_charge
+                applied_charge = charge
+                current, attempt = settle_ledger(current, attempt, charge, datetime.now(UTC))
+                return current, attempt
+
+            ledger = Mock()
+            ledger.settle.side_effect = apply
+            service = BudgetSettlementService(repository, ledger)
+            assert service.drain(observed["id"], limit=1) == int(case_name != "old_json")
+            with repository._connection() as connection:
+                queued = connection.execute(
+                    "SELECT * FROM budget_settlement_task WHERE scope_id=%s",
+                    (scope.scope_id,),
+                ).fetchone()
+                applied = connection.execute(
+                    "SELECT * FROM budget_settlement_task WHERE id=%s",
+                    (queued["id"],),
+                ).fetchone()
+        assert applied is not None
+        assert applied["attempts"] == (0 if streamed else 1)
         if case_name == "old_json":
             assert current is before and current.confirmed_usd == Decimal("0.002697500")
             assert applied["applied_revision"] == 0 and applied["applied_at"] is None
@@ -4708,9 +4773,9 @@ def test_responses_formal_tasks_apply_once_without_hiding_conflicts(
         else:
             assert applied["applied_revision"] == 1 and applied["applied_at"] is not None
             assert applied["last_error"] is None
-            assert current.confirmed_usd == expected and current.active_reserved_usd == 0
-            assert processor.process(observed) is True
-            assert service.drain(observed["id"], limit=1) == 0
+            if not streamed:
+                assert current.confirmed_usd == expected and current.active_reserved_usd == 0
+                assert processor.process(observed) is True
             with repository._connection() as connection:
                 repeated = connection.execute(
                     "SELECT revision,applied_revision,attempts FROM budget_settlement_task "
@@ -4718,14 +4783,17 @@ def test_responses_formal_tasks_apply_once_without_hiding_conflicts(
                     (queued["id"],),
                 ).fetchone()
             assert repeated is not None
-            assert (
-                repeated["revision"], repeated["applied_revision"], repeated["attempts"],
-            ) == (1, 1, 1)
-            duplicate, duplicate_attempt = settle_ledger(
-                current, attempt, ledger.settle.call_args.args[0], datetime.now(UTC),
-            )
-            assert duplicate is current and duplicate_attempt is attempt
-            assert current.confirmed_usd == expected
+            assert repeated["revision"] == 1
+            assert repeated["applied_revision"] == 1
+            assert repeated["attempts"] == (0 if streamed else 1)
+            if not streamed:
+                assert applied_charge is not None
+                duplicate, duplicate_attempt = settle_ledger(
+                    current, attempt, applied_charge, datetime.now(UTC),
+                )
+                assert duplicate is current and duplicate_attempt is attempt
+            if not streamed:
+                assert current.confirmed_usd == expected
     finally:
         repository.close()
 

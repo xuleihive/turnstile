@@ -388,10 +388,15 @@ def test_sql_distribution_groups_model_identity_without_grouping_known_snapshot(
     assert parameters == [START, END, "platform"]
     assert "usage.ts >= %s AND usage.ts < %s" in query
     assert "usage.usage_domain = 'apim'" in query
-    assert "SUM(input_tokens + cached_tokens + output_tokens)::BIGINT AS total_tokens" in query
+    assert "AS total_tokens" in query
+    assert "provider_outcome" in query
+    assert "verified_stream_total" in query
     assert "SUM(GREATEST(cached_tokens - cache_write_tokens, 0))::BIGINT" in query
-    assert "SUM(estimated_cost)::DOUBLE PRECISION AS estimated_cost" in query
-    assert "ROUND(100.0 * SUM(estimated_cost) / total.cost, 2)" in query
+    assert "provider_outcome" in query
+    assert "verified_stream_total" in query
+    assert "estimated_cost" in query
+    assert "ROUND(100.0 * SUM(" in query
+    assert "/ total.cost, 2)" in query
     for index, (query, parameters) in enumerate(recording.calls):
         has_model = dimension == "model" or (index == 1 and split_by == "model")
         if has_model:

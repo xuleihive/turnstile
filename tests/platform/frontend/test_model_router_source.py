@@ -538,11 +538,8 @@ def test_request_trace_rows_show_router_identity_before_selection() -> None:
     dashboard = read_apim_dashboard_source()
     styles = read_frontend_styles()
 
-    assert (
-        'className={`trace-row-status ${item.status_code == null ? "" : '
-        'requestTraceFailed(item) ? "failed" : "success"}`}'
-        in dashboard
-    )
+    assert "requestTraceFailed(item) ? \"failed\"" in dashboard
+    assert "requestTraceSucceeded(item) ? \"success\"" in dashboard
     assert (
         '`${item.router_name} · v${item.router_version} · '
         '${item.selected_model_name ?? item.model_name}`' in dashboard

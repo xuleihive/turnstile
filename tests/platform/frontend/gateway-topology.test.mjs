@@ -226,8 +226,19 @@ test("Trace rows distinguish unknown usage from measured zero and use stable pla
       usage_available: available, total_tokens: 0, estimated_cost: 0 }
     const row = componentHarness("TraceRow", { item, active: true, onClick() {}, costAvailable: available }, { code: traceCode })
     assert.ok(row.find(node => node.type === "small" && node.props.children === label))
-    assert.ok(row.find(node => node.type === "span" && node.props.children === (status ?? "未知")))
-    if (status == null) assert.ok(!row.find(node => node.props?.className === "trace-row-status success"))
+    const statusSpan = row.find(node => node.props?.className?.startsWith("trace-row-status"))
+    assert.ok(statusSpan)
+    assert.ok(statusSpan.props.children[0] === (status ?? "未知"))
+    if (status == null) assert.equal(statusSpan.props.className, "trace-row-status ")
+  }
+  for (const provider_outcome of ["unknown", "incomplete"]) {
+    const item = { request_id: "request", correlation_id: null, trace_id: "platform:request", timestamp: "2020-01-01T00:00:00Z",
+      model_name: "Unit model", status_code: 200, provider_outcome, platform_outcome: "dispatched",
+      usage_available: false, total_tokens: 0, estimated_cost: 0 }
+    const row = componentHarness("TraceRow", { item, active: true, onClick() {}, costAvailable: false }, { code: traceCode })
+    const statusSpan = row.find(node => node.props?.className?.startsWith("trace-row-status"))
+    assert.ok(statusSpan)
+    assert.equal(statusSpan.props.className, "trace-row-status ")
   }
 })
 
