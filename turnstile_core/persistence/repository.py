@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 import time as clock
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -17,6 +17,7 @@ from ..domain.anomaly_engine import evaluate_anomaly_rules
 from ..domain.application_access import UsageApplicationAttribution
 from ..domain.gateway_targets import UsageGatewayAttribution
 from ..domain.ledger import LedgerAdmissionReceipt
+from ..domain.model_router import ROUTER_BOUND_PREFIX
 from ..domain.models import (
     ApimCacheReadBucket,
     ModelIdentity,
@@ -48,6 +49,10 @@ from .repository_support import (
     cache_scope_for_filters,
     conversation_for_creator,
     enrich_router_attempts,
+    observed_component_sql,
+    observed_cost_sql,
+    observed_total_sql,
+    outcome_sql,
     project_trace_admission,
     report_for_viewer,
 )
@@ -160,7 +165,7 @@ class PostgreSqlOpsDbProxy(
     ) -> Sequence[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute(
-                                """WITH canonical_correlations AS (
+                                f"""WITH canonical_correlations AS (
                                          SELECT DISTINCT attribution.application_id,
                                                         usage.correlation_id
                                          FROM token_usage_application_attribution attribution
@@ -169,11 +174,15 @@ class PostgreSqlOpsDbProxy(
                                      ), combined AS (
                                               SELECT attribution.application_id,
                                                   usage.correlation_id,
-                                                        usage.ts, usage.et, usage.input_tokens,
-                                                        usage.cached_tokens,
-                                                        usage.cache_write_tokens,
-                                                        usage.output_tokens, usage.estimated_cost,
-                                                        usage.latency_ms, usage.status_code
+                                                        usage.ts, usage.et,
+                                                        {observed_component_sql("usage", "input_tokens")} AS input_tokens,
+                                                        {observed_component_sql("usage", "cached_tokens")} AS cached_tokens,
+                                                        {observed_component_sql("usage", "cache_write_tokens")} AS cache_write_tokens,
+                                                        {observed_component_sql("usage", "output_tokens")} AS output_tokens,
+                                                        {observed_total_sql("usage")} AS total_tokens,
+                                                        {observed_cost_sql("usage")} AS estimated_cost,
+                                                        usage.latency_ms, usage.status_code,
+                                                        usage.provider_outcome
                                          FROM token_usage_application_attribution attribution
                                          JOIN token_usage usage ON usage.id = attribution.usage_id
                                          WHERE attribution.application_id = %s
@@ -190,8 +199,8 @@ class PostgreSqlOpsDbProxy(
                                                                                                                 ),
                                                                                                                 0::BIGINT, 0::BIGINT,
                                                                                                                 COALESCE(recovery.output_tokens, 0),
-                                                                                                                0::DOUBLE PRECISION,
-                                                        0::BIGINT, recovery.status_code
+                                                        recovery.total_tokens, 0::DOUBLE PRECISION,
+                                                        0::BIGINT, recovery.status_code, NULL::TEXT
                                          FROM budget_reservation_finalization_effective recovery
                                          WHERE recovery.scope_type = 'application'
                                              AND recovery.finalization_kind
@@ -205,6 +214,17 @@ class PostgreSqlOpsDbProxy(
                                                    AND canonical.correlation_id =
                                                        recovery.correlation_id
                                              )
+                                         UNION ALL
+                                         SELECT scope_id::UUID, usage_id, reservation_created_at,
+                                                 0::DOUBLE PRECISION, 0::BIGINT, 0::BIGINT,
+                                                 0::BIGINT, 0::BIGINT, total_tokens,
+                                                 0::DOUBLE PRECISION, 0::BIGINT,
+                                                 NULL::INTEGER, NULL::TEXT
+                                         FROM budget_verified_stream_projection
+                                         WHERE scope_type = 'application' AND scope_id::UUID = %s
+                                           AND NOT has_usage
+                                           AND reservation_created_at >= %s
+                                           AND reservation_created_at < %s
                                      )
                                      SELECT
                                          date_trunc(
@@ -214,9 +234,7 @@ class PostgreSqlOpsDbProxy(
                                          'all' AS label,
                                          jsonb_build_object(
                                              'et', COALESCE(SUM(et), 0)::DOUBLE PRECISION,
-                                             'total_tokens', SUM(
-                                                 input_tokens + cached_tokens + output_tokens
-                                             )::BIGINT,
+                                             'total_tokens', SUM(total_tokens)::BIGINT,
                                              'input_tokens', SUM(input_tokens)::BIGINT,
                                              'cached_tokens', SUM(cached_tokens)::BIGINT,
                                              'cache_read_tokens', SUM(GREATEST(
@@ -235,7 +253,7 @@ class PostgreSqlOpsDbProxy(
                                                  ), 0
                                              )::DOUBLE PRECISION,
                                              'failed_calls', COUNT(*) FILTER (
-                                                 WHERE status_code = 0 OR status_code >= 400
+                                                 WHERE {outcome_sql("combined")} = 'failed'
                                              )::BIGINT
                                          ) AS totals
                              FROM combined
@@ -247,6 +265,9 @@ class PostgreSqlOpsDbProxy(
                     to,
                     application_id,
                     from_.date().replace(day=1),
+                    application_id,
+                    from_,
+                    to,
                     interval,
                     timezone,
                     timezone,
@@ -325,6 +346,10 @@ class PostgreSqlOpsDbProxy(
     ) -> None:
         if terminal_observation is not None and not execution_receipts:
             raise ValueError("Terminal evidence must retain immutable admission receipts")
+        if record.stream_started_at is not None and (
+            gateway is None or gateway.usage_id != record.id
+        ):
+            raise ValueError("Provider stream evidence requires verified Gateway attribution")
         values = record.model_dump()
         values.setdefault("usd_cost", record.usd_cost)
         values.setdefault("usd_price_sha256", record.usd_price_sha256)
@@ -349,16 +374,27 @@ class PostgreSqlOpsDbProxy(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"apim-attempt:{record.correlation_id}",),
                 )
-                if gateway is not None:
+                if record.stream_started_at is not None:
+                    candidates = connection.execute(
+                        """SELECT id, correlation_id, usage_domain, user_id,
+                                  price_context_snapshot, price_context_tier,
+                                  input_price_per_million, cached_price_per_million,
+                                  cache_write_price_per_million, output_price_per_million,
+                                  estimated_cost, stream_started_at FROM token_usage
+                           WHERE id = %s FOR UPDATE""", (record.id,),
+                    ).fetchall()
+                elif gateway is not None:
                     candidates = connection.execute(
                         """SELECT usage.id, usage.correlation_id, usage.usage_domain, usage.user_id,
                                   usage.price_context_snapshot, usage.price_context_tier,
                                   usage.input_price_per_million, usage.cached_price_per_million,
                                   usage.cache_write_price_per_million,
                                   usage.output_price_per_million,
-                                  usage.estimated_cost FROM token_usage usage
+                                  usage.estimated_cost, usage.stream_started_at
+                           FROM token_usage usage
                            WHERE usage.id = %s OR (
                              usage.usage_domain = 'apim' AND usage.correlation_id = %s
+                             AND usage.stream_started_at IS NULL
                              AND EXISTS (
                                SELECT 1 FROM token_usage_gateway_attribution attribution
                                WHERE attribution.usage_id = usage.id
@@ -375,7 +411,7 @@ class PostgreSqlOpsDbProxy(
                                   price_context_snapshot, price_context_tier,
                                   input_price_per_million, cached_price_per_million,
                                   cache_write_price_per_million, output_price_per_million,
-                                  estimated_cost FROM token_usage
+                                  estimated_cost, stream_started_at FROM token_usage
                            WHERE (usage_domain = 'apim' AND correlation_id = %s) OR id = %s
                            ORDER BY id LIMIT 2 FOR UPDATE""",
                         (record.correlation_id, record.id),
@@ -390,6 +426,8 @@ class PostgreSqlOpsDbProxy(
                         or existing["user_id"] != record.user_id
                     ):
                         raise ValueError("APIM correlation identity conflicts with stored usage")
+                    if existing.get("stream_started_at") is not None and gateway is None:
+                        raise ValueError("Stream usage requires its verified Gateway binding")
                     values["id"] = str(existing["id"])
                     snapshot = existing.get("price_context_snapshot")
                     if not record.estimated:
@@ -424,7 +462,7 @@ class PostgreSqlOpsDbProxy(
                     output_price_per_million,
                     price_context_tier, price_context_snapshot,
                     error_message, estimated, ingest_source, ingest_error,
-                    budget_admission, model_admission
+                    budget_admission, model_admission, stream_started_at
                 ) VALUES (
                     %(id)s, %(request_id)s, %(correlation_id)s, %(ts)s, %(team)s,
                     %(organization)s, %(organization_id)s, %(department)s,
@@ -442,7 +480,7 @@ class PostgreSqlOpsDbProxy(
                     %(output_price_per_million)s, %(price_context_tier)s,
                     %(price_context_snapshot)s, %(error_message)s,
                     %(estimated)s, %(ingest_source)s, %(ingest_error)s,
-                    %(budget_admission)s, %(model_admission)s
+                    %(budget_admission)s, %(model_admission)s, %(stream_started_at)s
                 ) ON CONFLICT (id) DO UPDATE SET
                     request_id = CASE WHEN existing.estimated
                         THEN EXCLUDED.request_id ELSE existing.request_id END,
@@ -531,6 +569,48 @@ class PostgreSqlOpsDbProxy(
                     raise ValueError("Gateway attribution must match the canonical usage ID")
                 self._write_usage_gateway_attribution(
                     connection, gateway.model_copy(update={"usage_id": str(values["id"])}),
+                )
+            if record.provider_outcome is not None:
+                if gateway is None:
+                    raise ValueError("Provider stream evidence requires verified Gateway attribution")
+                connection.execute(
+                    """UPDATE token_usage SET
+                          provider_outcome = CASE
+                              WHEN provider_outcome IS NULL OR provider_outcome = 'unknown'
+                                  OR (provider_outcome = 'interrupted' AND
+                                      %(provider_outcome)s IN ('completed', 'incomplete', 'failed'))
+                              THEN %(provider_outcome)s ELSE provider_outcome END,
+                          provider_error_code = CASE WHEN %(provider_outcome)s = 'failed'
+                              AND (provider_outcome IS NULL OR provider_outcome
+                                   IN ('unknown', 'interrupted', 'failed'))
+                              THEN COALESCE(provider_error_code, %(provider_error_code)s)
+                              ELSE provider_error_code END,
+                          stream_started_at = COALESCE(stream_started_at, %(stream_started_at)s),
+                          router_trace_pending = router_trace_pending OR %(router_trace_pending)s,
+                          verified_stream_total = CASE
+                              WHEN NOT %(estimated)s AND NOT token_usage.estimated
+                                AND %(verified_stream_total)s::bigint IS NOT NULL
+                                AND %(verified_stream_total)s::bigint =
+                                    input_tokens + cached_tokens + output_tokens
+                                THEN %(verified_stream_total)s
+                              ELSE COALESCE(verified_stream_total, %(verified_stream_total)s) END,
+                          stream_evidence_updated_at = clock_timestamp()
+                       WHERE id = %(id)s AND (
+                          provider_outcome IS NULL
+                          OR (%(router_trace_pending)s AND NOT router_trace_pending)
+                          OR (provider_outcome = 'unknown' AND %(provider_outcome)s <> 'unknown')
+                          OR (provider_outcome = 'interrupted' AND
+                              %(provider_outcome)s IN ('completed', 'incomplete', 'failed'))
+                          OR (provider_outcome = 'failed' AND %(provider_outcome)s = 'failed'
+                              AND provider_error_code IS NULL
+                              AND %(provider_error_code)s::text IS NOT NULL)
+                          OR (verified_stream_total IS NULL
+                              AND %(verified_stream_total)s::bigint IS NOT NULL)
+                          OR (NOT token_usage.estimated AND NOT %(estimated)s
+                              AND verified_stream_total IS DISTINCT FROM
+                                  (input_tokens + cached_tokens + output_tokens))
+                       )""",
+                    values,
                 )
             if execution_receipts:
                 self._write_execution_receipts(
@@ -657,10 +737,23 @@ class PostgreSqlOpsDbProxy(
         """
         with self._connection() as connection:
             row = connection.execute(
-                """SELECT MIN(ts) AS oldest FROM token_usage
-                                     WHERE estimated AND reconciled_at IS NULL
-                                         AND status_code BETWEEN 100 AND 399
-                                         AND ts >= %(since)s""",
+                """SELECT MIN(started) AS oldest FROM (
+                   SELECT COALESCE(stream_started_at, ts) AS started FROM token_usage
+                   WHERE usage_domain = 'apim' AND (
+                       stream_started_at >= %(since)s
+                       AND (provider_outcome IN ('unknown', 'interrupted') OR estimated)
+                       OR stream_started_at IS NULL AND estimated AND reconciled_at IS NULL
+                       AND status_code BETWEEN 100 AND 399 AND ts >= %(since)s
+                   )
+                   UNION ALL
+                   SELECT (recovery.stream_binding->>'started_at')::timestamptz
+                   FROM budget_reservation_finalization recovery
+                   LEFT JOIN token_usage usage ON usage.id = recovery.correlation_id
+                   WHERE recovery.stream_binding IS NOT NULL
+                     AND recovery.reservation_created_at >= %(since)s
+                     AND (recovery.stream_binding->>'started_at')::timestamptz >= %(since)s
+                     AND (usage.id IS NULL OR usage.estimated)
+                   ) candidates""",
                 {"since": since},
             ).fetchone()
         if row is None or row["oldest"] is None:
@@ -693,9 +786,40 @@ class PostgreSqlOpsDbProxy(
     def apply_reconciled_usage(self, items: Sequence[ReconciledUsage]) -> int:
         if not items:
             return 0
-        # Only fills rows that are still unmeasured. Measured rows and failed requests are never
-        # touched, so a repeated window is a no-op rather than a source of drift.
-        with self._connection() as connection:
+        matched = 0
+        with self._connection() as connection, connection.transaction():
+            for item in items:
+                if (item.provider_error_code != "rate_limit_exceeded"
+                        or item.gateway_resource_id is None or item.api_id is None
+                        or item.observed_at is None):
+                    continue
+                result = connection.execute(
+                    """UPDATE token_usage usage SET provider_outcome = 'failed',
+                           provider_error_code = 'rate_limit_exceeded',
+                           stream_started_at = COALESCE(usage.stream_started_at, %(observed)s),
+                           stream_evidence_updated_at = clock_timestamp()
+                       FROM token_usage_gateway_attribution gateway
+                       JOIN apim_target_metadata target
+                         ON target.gateway_profile_id = gateway.apim_target_id
+                       WHERE usage.id = gateway.usage_id AND usage.usage_domain = 'apim'
+                         AND usage.correlation_id = %(correlation)s AND gateway.is_managed
+                         AND lower(target.arm_resource_id) = lower(%(resource)s)
+                         AND lower(target.api_id) = lower(%(api)s)
+                         AND lower(gateway.apim_service_id) IN (
+                            lower(target.arm_resource_id), lower(target.service_name))
+                         AND usage.status_code BETWEEN 200 AND 299
+                         AND (usage.provider_outcome IS NULL
+                              OR usage.provider_outcome IN ('unknown', 'interrupted')
+                              OR (usage.provider_outcome = 'failed'
+                                  AND usage.provider_error_code IS NULL))""",
+                    {"observed": item.observed_at, "correlation": item.correlation_id,
+                     "resource": item.gateway_resource_id, "api": item.api_id},
+                )
+                matched += max(int(result.rowcount), 0)
+            corrections = [item for item in items if item.provider_error_code is None
+                           and item.input_tokens is not None and item.output_tokens is not None]
+            if not corrections:
+                return matched
             cursor = connection.execute(
                 """
                 WITH corrections AS (
@@ -737,6 +861,7 @@ class PostgreSqlOpsDbProxy(
                     ) matched ON TRUE
                     WHERE stored.estimated AND stored.reconciled_at IS NULL
                       AND stored.status_code BETWEEN 100 AND 399
+                      AND stored.usage_domain = 'apim' AND stored.provider_outcome IS NULL
                 )
                 UPDATE token_usage AS u
                 SET input_tokens = v.input_tokens,
@@ -813,13 +938,13 @@ class PostgreSqlOpsDbProxy(
                   AND u.status_code BETWEEN 100 AND 399
                 """,
                 {
-                    "correlation_ids": [item.correlation_id for item in items],
-                    "input_tokens": [item.input_tokens for item in items],
-                    "output_tokens": [item.output_tokens for item in items],
-                    "cached_tokens": [item.cached_tokens for item in items],
+                    "correlation_ids": [item.correlation_id for item in corrections],
+                    "input_tokens": [item.input_tokens for item in corrections],
+                    "output_tokens": [item.output_tokens for item in corrections],
+                    "cached_tokens": [item.cached_tokens for item in corrections],
                 },
             )
-        return max(int(cursor.rowcount), 0)
+        return matched + max(int(cursor.rowcount), 0)
 
     def upsert_apim_cache_read_buckets(
         self,
@@ -912,6 +1037,7 @@ class PostgreSqlOpsDbProxy(
                                INTERVAL '1 hour', usage.ts,
                                TIMESTAMPTZ '2000-01-01 00:00:00+00'
                            ) AS bucket_start,
+                           BOOL_OR(usage.provider_outcome IS NOT NULL) AS stream_evidence,
                            COALESCE(SUM(
                                GREATEST(usage.cached_tokens - usage.cache_write_tokens, 0)
                            ) FILTER (WHERE usage.ingest_source = 'eventhub'), 0)::BIGINT
@@ -941,6 +1067,7 @@ class PostgreSqlOpsDbProxy(
                 LEFT JOIN database_cache database
                   ON database.dimension_value = metric.dimension_value
                  AND database.bucket_start = metric.bucket_start
+                WHERE NOT COALESCE(database.stream_evidence, FALSE)
                 GROUP BY metric.dimension_value""",
             parameters,
         ).fetchall()
@@ -975,15 +1102,9 @@ class PostgreSqlOpsDbProxy(
         filter_sql, filter_parameters = self._filter_sql(filters)
         metric_filter = ""
         parameters: list[Any] = [
-            interval,
-            timezone,
-            timezone,
             from_,
             to,
             *filter_parameters,
-            interval,
-            timezone,
-            timezone,
             self._apim_api_id,
             dimension_type,
             from_,
@@ -992,12 +1113,14 @@ class PostgreSqlOpsDbProxy(
         if dimension_values is not None:
             metric_filter = " AND metric.dimension_value = ANY(%s)"
             parameters.append(list(dimension_values))
+        parameters.extend([interval, timezone, timezone])
         rows = connection.execute(
             f"""WITH database_cache AS (
                     SELECT
-                        date_trunc(%s, usage.ts AT TIME ZONE %s) AT TIME ZONE %s
-                            AS bucket_start,
+                        date_bin(INTERVAL '1 hour', usage.ts,
+                             TIMESTAMPTZ '2000-01-01 00:00:00+00') AS bucket_start,
                         {dimension_sql}::TEXT AS dimension_value,
+                        BOOL_OR(usage.provider_outcome IS NOT NULL) AS stream_evidence,
                         COALESCE(SUM(
                             GREATEST(usage.cached_tokens - usage.cache_write_tokens, 0)
                         ) FILTER (WHERE usage.ingest_source = 'eventhub'), 0)::BIGINT
@@ -1007,8 +1130,7 @@ class PostgreSqlOpsDbProxy(
                     GROUP BY 1, 2
                 ), metric_cache AS (
                     SELECT
-                        date_trunc(%s, metric.bucket_start AT TIME ZONE %s) AT TIME ZONE %s
-                            AS bucket_start,
+                        metric.bucket_start,
                         metric.dimension_value,
                         SUM(metric.cache_read_tokens)::BIGINT AS cache_read_tokens
                     FROM apim_cache_read_hourly metric
@@ -1018,15 +1140,18 @@ class PostgreSqlOpsDbProxy(
                       {metric_filter}
                     GROUP BY 1, 2
                 )
-                SELECT metric.bucket_start, metric.dimension_value,
-                       GREATEST(
+                SELECT date_trunc(%s, metric.bucket_start AT TIME ZONE %s) AT TIME ZONE %s
+                            AS bucket_start, metric.dimension_value,
+                       SUM(GREATEST(
                            metric.cache_read_tokens - COALESCE(database.cache_read_tokens, 0),
                            0
-                       ) AS delta
+                       ))::BIGINT AS delta
                 FROM metric_cache metric
                 LEFT JOIN database_cache database
                   ON database.bucket_start = metric.bucket_start
-                 AND database.dimension_value = metric.dimension_value""",
+                 AND database.dimension_value = metric.dimension_value
+                WHERE NOT COALESCE(database.stream_evidence, FALSE)
+                GROUP BY 1, 2""",
             parameters,
         ).fetchall()
         return {
@@ -1095,14 +1220,23 @@ class PostgreSqlOpsDbProxy(
     # Tail latency, the status split and the latency histogram, as one fragment so the
     # window totals and every ranking dimension are computed by identical SQL. They were
     # previously derived in the browser from a capped request page; see AGENTS.md item 23.
-    _QUALITY_METRICS_SQL = """
+    _QUALITY_METRICS_SQL = f"""
                     COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms), 0)
                         ::DOUBLE PRECISION AS p50_latency_ms,
                     COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms), 0)
                         ::DOUBLE PRECISION AS p95_latency_ms,
                     COALESCE(percentile_cont(0.99) WITHIN GROUP (ORDER BY latency_ms), 0)
                         ::DOUBLE PRECISION AS p99_latency_ms,
-                    COUNT(*) FILTER (WHERE status_code BETWEEN 100 AND 399)::BIGINT AS success_requests,
+                    COUNT(*) FILTER (WHERE {outcome_sql("usage")} = 'success')::BIGINT
+                        AS success_requests,
+                    COUNT(*) FILTER (WHERE {outcome_sql("usage")} = 'failed')::BIGINT
+                        AS failed_requests,
+                    COUNT(*) FILTER (WHERE usage.provider_outcome IS NOT NULL
+                        AND (usage.estimated OR usage.usd_cost IS NULL))::BIGINT
+                        AS cost_unavailable_requests,
+                    COUNT(*) FILTER (WHERE usage.provider_outcome IS NOT NULL
+                        AND usage.verified_stream_total IS NULL)::BIGINT
+                        AS usage_unavailable_requests,
                     COUNT(*) FILTER (
                         WHERE status_code >= 400 AND status_code < 500
                     )::BIGINT AS client_error_requests,
@@ -1124,16 +1258,17 @@ class PostgreSqlOpsDbProxy(
         filter_sql, filter_parameters = self._filter_sql(filters)
         row = connection.execute(
             f"""SELECT
-                    COALESCE(SUM(input_tokens + cached_tokens + output_tokens), 0)::BIGINT
+                    COALESCE(SUM({observed_total_sql("usage")}), 0)::BIGINT
                         AS total_tokens,
                     COALESCE(SUM(
                         GREATEST(cached_tokens - cache_write_tokens, 0)
                     ), 0)::BIGINT AS cache_read_tokens,
                     COUNT(*)::BIGINT AS total_requests,
-                    COALESCE(SUM(estimated_cost), 0)::DOUBLE PRECISION AS estimated_cost,
+                    COALESCE(SUM({observed_cost_sql("usage")}), 0)::DOUBLE PRECISION
+                        AS estimated_cost,
                     COALESCE(AVG(latency_ms), 0)::DOUBLE PRECISION AS average_latency_ms,
                     COALESCE(
-                        100.0 * COUNT(*) FILTER (WHERE status_code = 0 OR status_code >= 400)
+                        100.0 * COUNT(*) FILTER (WHERE {outcome_sql("usage")} = 'failed')
                         / NULLIF(COUNT(*), 0), 0
                     )::DOUBLE PRECISION AS error_rate,{self._QUALITY_METRICS_SQL}
                 FROM token_usage usage
@@ -1229,25 +1364,26 @@ class PostgreSqlOpsDbProxy(
                         SELECT * FROM token_usage usage
                         WHERE usage.ts >= %s AND usage.ts < %s{filter_sql}
                     ), total AS (
-                        SELECT COALESCE(SUM(estimated_cost), 0) AS cost FROM scoped
+                        SELECT COALESCE(SUM({observed_cost_sql("usage")}), 0) AS cost
+                        FROM scoped usage
                     )
                     SELECT
                         {id_field} AS id,
                         {name_field} AS name,
-                        SUM(input_tokens + cached_tokens + output_tokens)::BIGINT AS total_tokens,
+                        SUM({observed_total_sql("usage")})::BIGINT AS total_tokens,
                         SUM(GREATEST(cached_tokens - cache_write_tokens, 0))::BIGINT
                             AS cache_read_tokens,
                         COUNT(*)::BIGINT AS total_requests,
-                        SUM(estimated_cost)::DOUBLE PRECISION AS estimated_cost,
+                        SUM({observed_cost_sql("usage")})::DOUBLE PRECISION AS estimated_cost,
                         AVG(latency_ms)::DOUBLE PRECISION AS average_latency_ms,
                         COALESCE(
-                            100.0 * COUNT(*) FILTER (WHERE status_code = 0 OR status_code >= 400)
+                            100.0 * COUNT(*) FILTER (WHERE {outcome_sql("usage")} = 'failed')
                             / NULLIF(COUNT(*), 0), 0
                         )::DOUBLE PRECISION AS error_rate,{self._QUALITY_METRICS_SQL},
                         CASE WHEN total.cost = 0 THEN 0 ELSE
-                            ROUND(100.0 * SUM(estimated_cost) / total.cost, 2)
+                            ROUND(100.0 * SUM({observed_cost_sql("usage")}) / total.cost, 2)
                         END::DOUBLE PRECISION AS share_percent
-                    FROM scoped CROSS JOIN total
+                    FROM scoped usage CROSS JOIN total
                     GROUP BY {id_field}, {name_group}, total.cost
                     ORDER BY total_tokens DESC, name
                     LIMIT 100""",
@@ -1283,7 +1419,7 @@ class PostgreSqlOpsDbProxy(
                         {parent_group} AS parent_name,
                         {split_id} AS id,
                         {split_name} AS name,
-                        SUM(input_tokens + cached_tokens + output_tokens)::BIGINT AS total_tokens,
+                        SUM({observed_total_sql("usage")})::BIGINT AS total_tokens,
                         COUNT(*)::BIGINT AS total_requests
                     FROM token_usage usage
                     WHERE usage.ts >= %s AND usage.ts < %s{filter_sql}
@@ -1319,24 +1455,52 @@ class PostgreSqlOpsDbProxy(
         AND NOT EXISTS (
             SELECT 1
             FROM model_router_invocation logical_decision
+            JOIN platform_invocation_attempt parent
+                ON parent.request_id = logical_decision.request_id
             CROSS JOIN LATERAL jsonb_array_elements(
                 logical_decision.attempts
             ) logical_attempt
-            WHERE logical_decision.request_id <> usage.request_id
+            WHERE usage.platform_outcome IS NOT NULL
+              AND logical_decision.request_id <> usage.request_id
+              AND NOT (logical_decision.attempts->-1 ? 'attempt_number')
               AND logical_attempt->>'request_id' = usage.request_id
         )"""
 
+    _UNBOUND_ROUTER_SQL = "usage.ingest_source = 'router_trace'"
+
+    _TRACE_ROUTER_JOIN_SQL = f"""
+        LEFT JOIN LATERAL (
+            SELECT router.* FROM model_router_invocation router
+            WHERE (router.request_id IN (usage.id, '{ROUTER_BOUND_PREFIX}' || usage.id)
+                AND usage.apim_target_id IS NOT NULL AND starts_with(usage.id, 'turnstile-v2-')
+                AND router.attempts->-1->>'usage_id' = usage.id)
+              OR (
+                router.request_id = usage.request_id AND usage.platform_outcome IS NOT NULL
+                AND NOT (router.attempts->-1 ? 'attempt_number')
+            )
+            ORDER BY CASE router.request_id WHEN '{ROUTER_BOUND_PREFIX}' || usage.id THEN 0
+                WHEN usage.id THEN 1 ELSE 2 END
+            LIMIT 1
+        ) decision ON TRUE"""
+
     def usage_request_counts(
         self, from_: datetime, to: datetime, filters: UsageFilters,
+        *, connection: Any = None,
     ) -> dict[str, Any]:
         filter_sql, filter_parameters = self._filter_sql(filters, trace=True)
-        with self._connection() as connection:
-            row = connection.execute(
+        with (self._connection() if connection is None else nullcontext(connection)) as current:
+            row = current.execute(
                 f"""SELECT COUNT(*)::BIGINT AS total_requests,
                     COUNT(*) FILTER (
-                        WHERE usage.status_code BETWEEN 100 AND 399
-                          AND usage.platform_outcome IS DISTINCT FROM 'failed'
+                        WHERE {outcome_sql("usage", trace=True)} = 'success'
                     )::BIGINT AS success_requests,
+                    COUNT(*) FILTER (
+                        WHERE {outcome_sql("usage", trace=True)} = 'failed'
+                    )::BIGINT AS failed_requests,
+                    COUNT(*) FILTER (WHERE COALESCE(usage.gateway_status_code, usage.status_code)
+                        BETWEEN 400 AND 499)::BIGINT AS http_4xx_requests,
+                    COUNT(*) FILTER (WHERE COALESCE(usage.gateway_status_code, usage.status_code)
+                        BETWEEN 500 AND 599)::BIGINT AS http_5xx_requests,
                     COUNT(*) FILTER (
                         WHERE usage.status_code BETWEEN 400 AND 499
                     )::BIGINT AS client_error_requests,
@@ -1348,7 +1512,8 @@ class PostgreSqlOpsDbProxy(
                     )::BIGINT AS server_error_requests
                     FROM invocation_request_trace usage
                     WHERE usage.ts >= %s AND usage.ts < %s{filter_sql}
-                    {self._REQUEST_TRACE_ROW_FILTER_SQL}""",
+                    {self._REQUEST_TRACE_ROW_FILTER_SQL}
+                    AND NOT {self._UNBOUND_ROUTER_SQL}""",
                 [from_, to, *filter_parameters],
             ).fetchone()
         return cast(dict[str, Any], row)
@@ -1360,19 +1525,27 @@ class PostgreSqlOpsDbProxy(
         filters: UsageFilters,
         limit: int,
         after: tuple[datetime, str] | None = None,
+        *,
+        connection: Any = None,
     ) -> Sequence[dict[str, Any]]:
         filter_sql, filter_parameters = self._filter_sql(filters, trace=True)
         cursor_sql = ""
         if after is not None:
             cursor_sql = " AND (usage.ts, usage.trace_id) < (%s, %s)"
             filter_parameters.extend(after)
-        with self._connection() as connection:
-            rows = connection.execute(
+        with (self._connection() if connection is None else nullcontext(connection)) as current:
+            rows = current.execute(
                 f"""SELECT
                         usage.request_id, usage.correlation_id,
                         usage.trace_id,
-                        (usage.usage_available OR COALESCE(routed.usage_available, FALSE))
+                        (usage.usage_available OR (usage.provider_outcome IS NULL
+                            AND COALESCE(routed.usage_available, FALSE)))
                             AS usage_available,
+                        usage.provider_outcome, usage.provider_error_code,
+                        CASE WHEN usage.provider_outcome IS NOT NULL THEN NOT usage.estimated END
+                            AS usage_breakdown_available,
+                        usage.stream_evidence_updated_at AS evidence_updated_at,
+                        {self._UNBOUND_ROUTER_SQL} AS unbound_router_observation,
                         usage.platform_outcome,
                         NULLIF(usage.gateway_status_code, 0) AS gateway_status_code,
                         usage.upstream_request_id,
@@ -1394,34 +1567,37 @@ class PostgreSqlOpsDbProxy(
                         usage.is_managed AS gateway_is_managed,
                         usage.apim_region,
                         usage.api_revision,
-                        COALESCE(routed.input_tokens, usage.input_tokens)
+                        CASE WHEN usage.provider_outcome IS NOT NULL AND usage.estimated
+                            THEN 0 ELSE COALESCE(routed.input_tokens, usage.input_tokens) END
                             AS prompt_tokens,
-                        COALESCE(routed.output_tokens, usage.output_tokens)
+                        CASE WHEN usage.provider_outcome IS NOT NULL AND usage.estimated
+                            THEN 0 ELSE COALESCE(routed.output_tokens, usage.output_tokens) END
                             AS completion_tokens,
                         COALESCE(
-                            routed.total_tokens,
-                            usage.input_tokens + usage.cached_tokens + usage.output_tokens
+                            CASE WHEN usage.provider_outcome IS NULL THEN routed.total_tokens END,
+                            {observed_total_sql("usage")}
                         )::BIGINT AS total_tokens,
                         COALESCE(routed.latency_ms, usage.latency_ms)::BIGINT
                             AS latency_ms,
                         NULLIF(usage.status_code, 0) AS status_code,
-                        COALESCE(
+                        CASE WHEN usage.provider_outcome IS NOT NULL THEN {observed_cost_sql("usage")}
+                        ELSE COALESCE(
                             routed.estimated_cost,
                             usage.estimated_cost
-                        )::DOUBLE PRECISION AS estimated_cost,
-                        ((usage.usage_available AND (usage.estimated_cost > 0
+                        ) END::DOUBLE PRECISION AS estimated_cost,
+                        (NOT (usage.provider_outcome IS NOT NULL AND usage.estimated)
+                         AND ((usage.usage_available AND (usage.estimated_cost > 0
                           OR (usage.input_price_per_million IS NOT NULL
                               AND usage.output_price_per_million IS NOT NULL)))
-                         OR (COALESCE(routed.usage_available, FALSE)
-                             AND COALESCE(routed.cost_available, FALSE))) AS cost_available,
+                         OR (usage.provider_outcome IS NULL AND COALESCE(routed.usage_available, FALSE)
+                             AND COALESCE(routed.cost_available, FALSE)))) AS cost_available,
                         usage.error_message, {self._REQUEST_TRACE_ADMISSION_SQL},
                         decision.router_id,
                         decision.router_name, decision.router_version,
                         decision.selected_model_id,
                         decision.selected_model_name
                     FROM invocation_request_trace usage
-                    LEFT JOIN model_router_invocation decision
-                      ON decision.request_id = usage.request_id
+                    {self._TRACE_ROUTER_JOIN_SQL}
                     LEFT JOIN LATERAL (
                         SELECT
                         SUM(
@@ -1467,9 +1643,14 @@ class PostgreSqlOpsDbProxy(
                         ) AS cost_available
                         FROM jsonb_array_elements(decision.attempts) attempt
                         LEFT JOIN token_usage attempt_usage
-                          ON attempt_usage.request_id
-                             = attempt->>'request_id'
-                             AND attempt_usage.usage_domain = 'apim'
+                          ON attempt_usage.usage_domain = 'apim' AND (
+                              attempt_usage.id = attempt->>'usage_id' OR (
+                                  usage.platform_outcome IS NOT NULL
+                                  AND NOT (decision.attempts->-1 ? 'attempt_number')
+                                  AND EXISTS (SELECT 1 FROM platform_invocation_usage_match matched
+                                    WHERE matched.usage_id = attempt_usage.id
+                                      AND matched.request_id = attempt->>'request_id')
+                              ))
                         WHERE attempt->>'request_id' IS NOT NULL
                     ) routed ON decision.request_id IS NOT NULL
                     WHERE usage.ts >= %s AND usage.ts < %s{filter_sql}{cursor_sql}
@@ -1479,12 +1660,31 @@ class PostgreSqlOpsDbProxy(
             ).fetchall()
         return [project_trace_admission(dict(row), summary=True) for row in rows]
 
+    def usage_request_page(
+        self, from_: datetime, to: datetime, filters: UsageFilters, limit: int,
+        after: tuple[datetime, str] | None,
+    ) -> tuple[Sequence[dict[str, Any]], dict[str, Any]]:
+        with self._connection() as connection, connection.transaction():
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            return (
+                self.list_usage_requests(from_, to, filters, limit, after, connection=connection),
+                self.usage_request_counts(from_, to, filters, connection=connection),
+            )
+
     def get_usage_request(self, request_id: str) -> dict[str, Any] | None:
         with self._connection() as connection:
             row = connection.execute(
                 f"""SELECT
                         usage.request_id, usage.correlation_id,
                         usage.trace_id, usage.usage_available, usage.platform_outcome,
+                        usage.provider_outcome, usage.provider_error_code,
+                        CASE WHEN usage.provider_outcome IS NOT NULL THEN NOT usage.estimated END
+                            AS usage_breakdown_available,
+                        usage.stream_evidence_updated_at AS evidence_updated_at,
+                        {self._UNBOUND_ROUTER_SQL} AS unbound_router_observation,
+                        usage.router_trace_pending AND decision.request_id IS NULL AS router_pending,
+                        CASE WHEN usage.router_trace_pending THEN usage.id END AS bound_router_usage_id,
+                        usage.stream_started_at,
                         NULLIF(usage.gateway_status_code, 0) AS gateway_status_code,
                         usage.upstream_request_id,
                         usage.ts AS timestamp,
@@ -1506,15 +1706,15 @@ class PostgreSqlOpsDbProxy(
                             AS gateway_is_managed,
                         usage.apim_region,
                         usage.api_revision,
-                        usage.input_tokens AS prompt_tokens,
-                        usage.output_tokens AS completion_tokens,
-                        (
-                            usage.input_tokens + usage.cached_tokens
-                            + usage.output_tokens
-                        )::BIGINT AS total_tokens,
+                        CASE WHEN usage.provider_outcome IS NOT NULL AND usage.estimated
+                            THEN 0 ELSE usage.input_tokens END AS prompt_tokens,
+                        CASE WHEN usage.provider_outcome IS NOT NULL AND usage.estimated
+                            THEN 0 ELSE usage.output_tokens END AS completion_tokens,
+                        {observed_total_sql("usage")}::BIGINT AS total_tokens,
                         usage.latency_ms, NULLIF(usage.status_code, 0) AS status_code,
-                        usage.estimated_cost::DOUBLE PRECISION,
-                        (usage.usage_available AND (usage.estimated_cost > 0
+                        {observed_cost_sql("usage")}::DOUBLE PRECISION AS estimated_cost,
+                        (NOT (usage.provider_outcome IS NOT NULL AND usage.estimated)
+                         AND usage.usage_available AND (usage.estimated_cost > 0
                          OR (usage.input_price_per_million IS NOT NULL
                              AND usage.output_price_per_million IS NOT NULL)))
                             AS cost_available,
@@ -1536,43 +1736,66 @@ class PostgreSqlOpsDbProxy(
                             decision.attempts, '[]'::jsonb
                         ) AS router_attempts
                     FROM invocation_request_trace usage
-                    LEFT JOIN model_router_invocation decision
-                        ON decision.request_id = usage.request_id
-                    WHERE (usage.correlation_id = %s OR usage.request_id = %s
-                        OR usage.trace_id = %s OR usage.id = %s)
+                    {self._TRACE_ROUTER_JOIN_SQL}
+                    WHERE (usage.trace_id = %s OR usage.id = %s OR (
+                        NOT ({self._UNBOUND_ROUTER_SQL})
+                        AND (usage.correlation_id = %s OR usage.request_id = %s)))
                         AND usage.usage_domain = 'apim'
                     ORDER BY CASE WHEN usage.trace_id = %s THEN 0
+                        WHEN usage.id = %s THEN 0
                         WHEN usage.correlation_id = %s THEN 1 ELSE 2 END,
                         usage.ts DESC, usage.id DESC
                     LIMIT 1""",
-                (request_id, request_id, request_id, request_id, request_id, request_id),
+                (request_id,) * 7,
             ).fetchone()
             if row is None:
                 return None
             result = dict(row)
             attempts = [dict(item) for item in result.get("router_attempts") or []]
-            attempt_ids = [item["request_id"] for item in attempts if item.get("request_id")]
+            platform_bound = (
+                result["platform_outcome"] is not None and bool(attempts)
+                and "attempt_number" not in attempts[-1]
+            )
+            usage_ids = [item["usage_id"] for item in attempts if item.get("usage_id")]
+            platform_ids = [
+                item["request_id"] for item in attempts if platform_bound and item.get("request_id")
+            ]
             usage_by_request: dict[str, Mapping[str, Any]] = {}
-            if attempt_ids:
+            if usage_ids or platform_ids:
                 usage_rows = connection.execute(
-                    """SELECT request_id, input_tokens, cached_tokens,
-                              cache_write_tokens, output_tokens,
-                              (input_tokens + cached_tokens + output_tokens)::BIGINT
-                                  AS total_tokens,
-                              estimated_cost::DOUBLE PRECISION AS estimated_cost,
+                    f"""SELECT usage.id, matched.request_id AS matched_request_id, input_tokens,
+                              cached_tokens, provider_outcome, cache_write_tokens, output_tokens,
+                              {observed_total_sql("usage")}::BIGINT AS total_tokens,
+                              CASE WHEN provider_outcome IS NOT NULL AND estimated THEN NULL
+                                ELSE estimated_cost::DOUBLE PRECISION END AS estimated_cost,
+                              provider_outcome IS NOT NULL AND estimated AS breakdown_unknown,
+                              (NOT estimated OR verified_stream_total IS NOT NULL
+                               OR provider_outcome IS NULL) AS usage_available,
                               input_price_per_million,
                               cached_price_per_million,
                               cache_write_price_per_million,
                               output_price_per_million,
                               price_context_tier,
                               price_context_snapshot
-                       FROM token_usage
-                       WHERE request_id = ANY(%s) AND usage_domain = 'apim'""",
-                    (attempt_ids,),
+                       FROM token_usage usage
+                       LEFT JOIN platform_invocation_usage_match matched
+                         ON matched.usage_id = usage.id AND matched.request_id = ANY(%s)
+                       WHERE usage.usage_domain = 'apim'
+                         AND (usage.id = ANY(%s) OR matched.request_id IS NOT NULL)""",
+                    (platform_ids, usage_ids),
                 ).fetchall()
-                usage_by_request = {str(item["request_id"]): item for item in usage_rows}
-            attempts = enrich_router_attempts(attempts, usage_by_request)
-            apply_router_totals(result, attempts)
+                usage_by_request = {str(item["id"]): item for item in usage_rows}
+                usage_by_request.update({
+                    str(item["matched_request_id"]): item for item in usage_rows
+                    if item["matched_request_id"] is not None
+                })
+            attempts = enrich_router_attempts(
+                attempts, usage_by_request,
+                bound_stream=result["provider_outcome"] is not None,
+                platform_bound=platform_bound,
+            )
+            if result["provider_outcome"] is None:
+                apply_router_totals(result, attempts)
             result["router_attempts"] = attempts
         return project_trace_admission(result, summary=False)
 
@@ -1609,8 +1832,8 @@ class PostgreSqlOpsDbProxy(
             rows = connection.execute(
                 f"""SELECT request_id, ts, organization_id, department_id,
                            project_id, agent_id, agent, model_id, model,
-                           user_id, status_code, latency_ms,
-                           estimated_cost::DOUBLE PRECISION AS estimated_cost
+                           user_id, status_code, latency_ms, provider_outcome,
+                           {observed_cost_sql("usage")}::DOUBLE PRECISION AS estimated_cost
                     FROM token_usage usage
                     WHERE usage.ts >= %s AND usage.ts < %s{filter_sql}""",
                 [from_, to, *filter_parameters],

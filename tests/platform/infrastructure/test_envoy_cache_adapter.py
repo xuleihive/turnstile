@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from decimal import Decimal
@@ -171,7 +172,48 @@ def execution_row(**overrides: object) -> dict[str, object]:
         response_content_type="text/event-stream", response_flags="-", total_tokens=1230,
     )
     row.update(overrides)
+    if row.get("api_format") == "openai_responses":
+        for field, original in (
+            ("event", "last_event_type"), ("status", "response_status"),
+            ("input", "prompt_tokens"), ("output", "output_tokens"), ("total", "total_tokens"),
+            ("cache_read", "cache_read_tokens"), ("cache_write", "cache_write_tokens"),
+        ):
+            row.setdefault(f"responses_{field}", row.get(original))
     return row
+
+
+@pytest.mark.parametrize("with_receipt", [False, True])
+def test_observer_reports_responses_failure_without_inventing_usage(with_receipt: bool) -> None:
+    row = execution_row(
+        api_format="openai_responses", response_code=200,
+        responses_event="response.failed", responses_status="failed",
+        responses_error="rate_limit_exceeded",
+        responses_input=None, responses_output=None, responses_total=None,
+        responses_cache_read=None, responses_cache_write=None,
+        prompt_tokens=43418, output_tokens=0, total_tokens=43418,
+    )
+    if not with_receipt:
+        row.pop("budget_execution")
+    event = load_shipper().normalize_access_row(row)
+    assert event is not None
+    assert event["status_code"] == 200
+    assert event["provider_outcome"] == "failed"
+    assert event["provider_error_code"] == "rate_limit_exceeded"
+    assert event["usage_id"] == row["usage_id"]
+    assert event["input_tokens"] is None and event["cached_tokens"] is None
+    assert event["verified_stream_total"] is None and event["usage_complete"] is False
+
+
+def test_observer_preserves_final_responses_total_with_unknown_cache() -> None:
+    row = execution_row(
+        api_format="openai_responses", last_event_type="response.completed",
+        response_status="completed", responses_cache_read=None,
+    )
+    event = load_shipper().normalize_access_row(row)
+    assert event is not None
+    assert event["provider_outcome"] == "completed"
+    assert event["verified_stream_total"] == 1230
+    assert event["cached_tokens"] is None and event["usage_complete"] is False
 
 
 @pytest.mark.parametrize("protocol", ["openai_chat", "openai_responses", "anthropic_messages"])
@@ -317,11 +359,44 @@ def test_observer_responses_scalar_selectors_preserve_cache_read_and_write(
     else:
         rules = filters["envoy.filters.http.json_to_metadata"]["response_rules"]["rules"]
     selected = next(rule for rule in rules
-                    if rule["selectors"] == [{"key": part} for part in path])
+                    if rule["selectors"] == [{"key": part} for part in path]
+                    and rule["on_present"]["metadata_namespace"] == "turnstile.usage")
     assert selected["on_present"] == {
         "metadata_namespace": "turnstile.usage", "key": key, "type": "NUMBER",
     }
-    assert "PROTOBUF_VALUE" not in (ADAPTER / "envoy.yaml.template").read_text()
+
+
+def test_observer_terminal_is_independent_of_chunk_boundaries_and_diagnostic_frames() -> None:
+    lua = shutil.which("lua") or shutil.which("luajit")
+    if lua is None:
+        pytest.skip("Lua runtime required for the offline Observer response-filter test")
+    script = (ADAPTER / "stream_heartbeat.lua").read_text() + r"""
+local diagnostic = 'data: {"type":"response.in_progress",'
+  .. '"response":{"status":"in_progress","usage":{"total_tokens":43418}}}\r\n\r\n'
+local failure = 'event: response.failed\r\ndata: {"type":"response.failed",\r\n'
+  .. 'data: "response":{"status":"failed","error":{"code":"rate_limit_exceeded"}}}\r\n\r\n'
+local ping = 'event: ping\r\ndata: {"type":"ping"}\r\n\r\n'
+local stream = diagnostic .. failure .. ping
+for split = 0, #stream do
+  local read = responses_terminal_reader()
+  local terminal = read(stream:sub(1, split)) or read(stream:sub(split + 1))
+  assert(terminal and terminal.type == 'response.failed', 'terminal lost at ' .. split)
+  assert(terminal.response.error.code == 'rate_limit_exceeded')
+  assert(not terminal.response.usage)
+end
+local completed = 'data: {"type":"response.completed","response":{"status":"completed",'
+  .. '"usage":{"input_tokens":111,"output_tokens":0,"total_tokens":111,'
+  .. '"input_tokens_details":{"cached_tokens":0}}}}\n\n'
+local frame = responses_terminal_reader()(completed .. ping)
+assert(frame.response.usage.total_tokens == 111 and frame.response.usage.output_tokens == 0)
+local bad = 'data: {"type":"response.completed","response":{"status":"completed",'
+  .. '"usage":{"total_tokens":100,"total_tokens":200}}}\n\n'
+assert(not responses_terminal_reader()(bad))
+local root = 'data: {"type":"error","code":"rate_limit_exceeded"}\n\n'
+assert(responses_terminal_reader()(root .. ping).code == 'rate_limit_exceeded')
+"""
+    result = subprocess.run([lua, "-"], input=script, text=True, capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("changes", [

@@ -793,5 +793,7 @@ class InMemoryRouterRepositoryMixin:
             "selected_model_id": selected_model_id,
             "selected_model_name": selected_model_name,
             "router_attempts": [dict(item) for item in attempts],
+            "created_at": self.model_router_invocations.get(request_id, {}).get("created_at")
+            or datetime.now(UTC),
         }
 

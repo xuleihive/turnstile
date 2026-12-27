@@ -19,6 +19,7 @@ from ..domain.ledger import (
     BudgetReservationFinalization,
     LedgerAdmissionReceipt,
 )
+from ..domain.model_router import ROUTER_BOUND_PREFIX, ROUTER_OBSERVATION_PREFIX
 from ..domain.models import (
     ApimCacheReadBucket,
     AuditFindingUpdate,
@@ -29,6 +30,7 @@ from ..domain.models import (
     TokenUsageRecord,
     UsageRequestDetail,
     UsageRequestSummary,
+    request_outcome,
 )
 from ..domain.runtime_models import PlatformInvocationAttempt, PlatformInvocationCompletion
 from .in_memory_applications import InMemoryApplicationRepositoryMixin
@@ -53,6 +55,7 @@ from .repository_support import project_trace_admission
 
 def _repriced(record: TokenUsageRecord, item: ReconciledUsage) -> float:
     """Reprice from the unit prices stored at ingestion, never from today's registry."""
+    assert item.input_tokens is not None and item.output_tokens is not None
     if record.input_price_per_million is None or record.output_price_per_million is None:
         return record.estimated_cost
     cached_price = (
@@ -522,6 +525,8 @@ class InMemoryRepository(
                 if (
                     existing.usage_domain == "apim"
                     and existing.correlation_id == record.correlation_id
+                    and record.stream_started_at is None
+                    and existing.stream_started_at is None
                     and (
                         gateway is None
                         or (
@@ -548,7 +553,11 @@ class InMemoryRepository(
                     or existing.user_id != record.user_id
                 ):
                     raise ValueError("APIM correlation identity conflicts with stored usage")
+                if existing.stream_started_at is not None and gateway is None:
+                    raise ValueError("Stream usage requires its verified Gateway binding")
                 record = record.model_copy(update={"id": existing.id})
+        if record.provider_outcome is not None and gateway is None:
+            raise ValueError("Provider stream evidence requires verified Gateway attribution")
         attributed = self.usage_application_attributions.get(record.id)
         if (
             application is not None
@@ -634,10 +643,43 @@ class InMemoryRepository(
                     updates["runtime"] = record.runtime
                 if updates:
                     self.usage_records[index] = existing.model_copy(update=updates)
+            if record.provider_outcome is not None:
+                measured = self.usage_records[index]
+                outcome = existing.provider_outcome
+                if (outcome in {None, "unknown"} or outcome == "interrupted"
+                        and record.provider_outcome in {"completed", "incomplete", "failed"}):
+                    outcome = record.provider_outcome
+                error_code = existing.provider_error_code
+                if outcome == record.provider_outcome == "failed":
+                    error_code = error_code or record.provider_error_code
+                total = existing.verified_stream_total
+                if total is None or (not record.estimated and not measured.estimated
+                        and record.verified_stream_total is not None
+                        and record.verified_stream_total ==
+                        measured.input_tokens + measured.cached_tokens + measured.output_tokens):
+                    total = record.verified_stream_total
+                self.usage_records[index] = measured.model_copy(update={
+                    "provider_outcome": outcome, "provider_error_code": error_code,
+                    "verified_stream_total": total,
+                    "stream_started_at": existing.stream_started_at or record.stream_started_at,
+                    "router_trace_pending": (
+                        existing.router_trace_pending or record.router_trace_pending
+                    ),
+                    "stream_evidence_updated_at": (
+                        datetime.now(UTC)
+                        if measured is not existing or outcome != existing.provider_outcome
+                        or error_code != existing.provider_error_code
+                        or total != existing.verified_stream_total
+                        or (record.router_trace_pending and not existing.router_trace_pending)
+                        else existing.stream_evidence_updated_at
+                    ),
+                })
             if application is not None:
                 self._write_usage_application_attribution(record.id, application)
             return record.id
-        self.usage_records.append(record)
+        self.usage_records.append(record.model_copy(update={
+            "stream_evidence_updated_at": datetime.now(UTC),
+        }) if record.provider_outcome is not None else record)
         if application is not None:
             self._write_usage_application_attribution(record.id, application)
         return record.id
@@ -681,11 +723,23 @@ class InMemoryRepository(
 
     def oldest_unreconciled_usage(self, since: datetime) -> datetime | None:
         pending = [
-            record.ts
+            record.stream_started_at or record.ts
             for record in self.usage_records
-            if record.estimated and 100 <= record.status_code < 400
-            and record.id not in self.reconciled_usage_ids and record.ts >= since
+            if record.usage_domain == "apim" and (
+                record.stream_started_at is not None and record.stream_started_at >= since
+                and (record.provider_outcome in {"unknown", "interrupted"} or record.estimated)
+                or record.stream_started_at is None and record.estimated
+                and 100 <= record.status_code < 400
+                and record.id not in self.reconciled_usage_ids and record.ts >= since
+            )
         ]
+        measured = {record.id for record in self.usage_records if not record.estimated}
+        pending.extend(
+            item.stream_binding.started_at
+            for item in self.budget_reservation_finalizations.values()
+            if item.stream_binding is not None and item.stream_binding.started_at >= since
+            and item.correlation_id not in measured
+        )
         return min(pending) if pending else None
 
     def save_reconciliation_state(
@@ -694,12 +748,43 @@ class InMemoryRepository(
         self.reconciliation_state[source] = watermark
 
     def apply_reconciled_usage(self, items: Sequence[ReconciledUsage]) -> int:
-        by_correlation = {item.correlation_id: item for item in items}
+        by_correlation = {item.correlation_id: item for item in items
+                          if item.provider_error_code is None}
+        failures = {(item.correlation_id, (item.gateway_resource_id or "").casefold(),
+                     (item.api_id or "").casefold()): item for item in items
+                    if item.provider_error_code == "rate_limit_exceeded"}
         matched = 0
         for index, record in enumerate(self.usage_records):
+            if record.usage_domain != "apim":
+                continue
+            if failures and 200 <= record.status_code < 300:
+                gateway = self.usage_gateway_attributions.get(record.id) or {}
+                target_id = gateway.get("apim_target_id")
+                target = self.apim_targets.get(target_id, {}) if isinstance(target_id, UUID) else {}
+                target_resource = str(target.get("arm_resource_id", "")).casefold()
+                failure = failures.get((record.correlation_id, target_resource,
+                                        str(target.get("api_id", "")).casefold()))
+                if (
+                    failure is not None and failure.observed_at is not None and target_resource
+                    and gateway.get("is_managed")
+                    and str(gateway.get("apim_service_id", "")).casefold()
+                    in {target_resource, str(target.get("service_name", "")).casefold()}
+                    and (record.provider_outcome in {None, "unknown", "interrupted"}
+                         or record.provider_outcome == "failed"
+                         and record.provider_error_code is None)
+                ):
+                    self.usage_records[index] = record.model_copy(update={
+                        "provider_outcome": "failed", "provider_error_code": "rate_limit_exceeded",
+                        "stream_started_at": record.stream_started_at or failure.observed_at,
+                        "stream_evidence_updated_at": datetime.now(UTC),
+                    })
+                    matched += 1
+                    continue
             item = by_correlation.get(record.correlation_id)
             if (
                 item is None
+                or item.input_tokens is None or item.output_tokens is None
+                or record.provider_outcome is not None
                 or not record.estimated
                 or not 100 <= record.status_code < 400
                 or record.id in self.reconciled_usage_ids
@@ -805,29 +890,33 @@ class InMemoryRepository(
         dimension_type: str,
         dimension_values: Sequence[str],
     ) -> None:
-        metric = self.apim_cache_read_totals(
-            from_, to, dimension_type, dimension_values
-        )
-        if not metric:
-            return
+        by_hour: dict[datetime, list[TokenUsageRecord]] = {}
+        for record in records:
+            hour = record.ts.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+            by_hour.setdefault(hour, []).append(record)
         dimension_field = (
             dimension_type if dimension_type == "runtime" else f"{dimension_type}_id"
         )
         database_cache = int(totals.get("cache_read_tokens", 0))
-        metric_cache = 0
-        database_apim_cache = 0
-        for dimension_value, value in metric.items():
-            metric_cache += value
-            database_apim_cache += sum(
+        extra_cache = 0
+        for (api_id, kind, dimension_value, hour), value in self.apim_cache_read_buckets.items():
+            if (api_id != self.apim_api_id or kind != dimension_type
+                    or dimension_value not in dimension_values or not from_ <= hour < to):
+                continue
+            hourly = by_hour.get(hour, [])
+            if any(item.provider_outcome is not None for item in hourly):
+                continue
+            observed = sum(
                 max(record.cached_tokens - record.cache_write_tokens, 0)
-                for record in records
+                for record in hourly
                 if record.ingest_source == "eventhub"
                 and (
                     dimension_type == "global"
                     or str(getattr(record, dimension_field)) == dimension_value
                 )
             )
-        corrected = database_cache + max(metric_cache - database_apim_cache, 0)
+            extra_cache += max(value - observed, 0)
+        corrected = database_cache + extra_cache
         totals["cache_read_tokens"] = corrected
         totals["total_tokens"] = max(
             int(totals["total_tokens"]) + corrected - database_cache, 0
@@ -918,28 +1007,38 @@ class InMemoryRepository(
             )
 
         return {
-            "total_tokens": sum(
-                record.input_tokens + record.cached_tokens + record.output_tokens
-                for record in records
-            ),
+            "total_tokens": sum(record.observed_total_tokens for record in records),
             "cache_read_tokens": sum(
                 max(record.cached_tokens - record.cache_write_tokens, 0)
                 for record in records
             ),
             "total_requests": count,
-            "estimated_cost": round(sum(record.estimated_cost for record in records), 8),
+            "estimated_cost": round(sum(record.observed_estimated_cost for record in records), 8),
             "average_latency_ms": (
                 sum(record.latency_ms for record in records) / count if count else 0
             ),
             "error_rate": (
-                100 * sum(not 100 <= record.status_code < 400 for record in records) / count
+                100 * sum(request_outcome(record.status_code, record.provider_outcome)
+                          == "failed" for record in records) / count
                 if count
                 else 0
             ),
             "p50_latency_ms": InMemoryRepository._percentile_cont(latencies, 0.5),
             "p95_latency_ms": InMemoryRepository._percentile_cont(latencies, 0.95),
             "p99_latency_ms": InMemoryRepository._percentile_cont(latencies, 0.99),
-            "success_requests": sum(100 <= record.status_code < 400 for record in records),
+            "success_requests": sum(request_outcome(record.status_code, record.provider_outcome)
+                                    == "success" for record in records),
+            "failed_requests": sum(request_outcome(record.status_code, record.provider_outcome)
+                                   == "failed" for record in records),
+            "cost_unavailable_requests": sum(
+                record.provider_outcome is not None
+                and (record.estimated or record.usd_cost is None)
+                for record in records
+            ),
+            "usage_unavailable_requests": sum(
+                record.provider_outcome is not None and record.verified_stream_total is None
+                for record in records
+            ),
             "client_error_requests": sum(
                 400 <= record.status_code < 500 for record in records
             ),
@@ -1177,14 +1276,14 @@ class InMemoryRepository(
             ingest_source="platform",
             ingest_error="platform_usage_unavailable",
         ).model_dump()
-        decision = deepcopy(self.model_router_invocations.get(attempt.request_id, {}))
+        decision = self._platform_router_decision(attempt.request_id)
         if decision:
             attempts = enrich_router_attempts(decision.get("router_attempts", []), {})
             detail.update(
                 {
                     key: value
                     for key, value in decision.items()
-                    if key != "router_attempts"
+                    if key not in {"router_attempts", "created_at"}
                 }
             )
             detail["router_attempts"] = attempts
@@ -1212,12 +1311,20 @@ class InMemoryRepository(
             if matched is None or matched.id != record.id:
                 attempt = None
         completion = self.invocation_completions.get(record.request_id) if attempt else None
+        stream_unmeasured = record.provider_outcome is not None and record.estimated
         return {
             "request_id": record.request_id,
             "correlation_id": record.correlation_id,
             "trace_id": "platform:" + attempt.request_id if attempt else record.id,
             "usage_available": not record.estimated
-            or record.input_tokens + record.cached_tokens + record.output_tokens > 0,
+            or record.verified_stream_total is not None or record.observed_total_tokens > 0,
+            "usage_breakdown_available": (
+                not record.estimated if record.provider_outcome is not None else None
+            ),
+            "provider_outcome": record.provider_outcome,
+            "provider_error_code": record.provider_error_code,
+            "evidence_updated_at": record.stream_evidence_updated_at,
+            "unbound_router_observation": record.ingest_source == "router_trace",
             "platform_outcome": completion.outcome
             if completion
             else "dispatched"
@@ -1252,13 +1359,13 @@ class InMemoryRepository(
             "gateway_is_managed": gateway.get("is_managed"),
             "apim_region": gateway.get("apim_region"),
             "api_revision": gateway.get("api_revision"),
-            "prompt_tokens": record.input_tokens,
-            "completion_tokens": record.output_tokens,
-            "total_tokens": record.input_tokens + record.cached_tokens + record.output_tokens,
+            "prompt_tokens": 0 if stream_unmeasured else record.input_tokens,
+            "completion_tokens": 0 if stream_unmeasured else record.output_tokens,
+            "total_tokens": record.observed_total_tokens,
             "latency_ms": completion.latency_ms if completion else record.latency_ms,
             "status_code": completion.status_code if completion else record.status_code or None,
-            "estimated_cost": record.estimated_cost,
-            "cost_available": (
+            "estimated_cost": record.observed_estimated_cost,
+            "cost_available": not stream_unmeasured and (
                 not record.estimated
                 or record.input_tokens + record.cached_tokens + record.output_tokens > 0
             ) and (
@@ -1287,39 +1394,20 @@ class InMemoryRepository(
         )
         intermediate_request_ids = {
             str(attempt["request_id"])
-            for logical_request_id, decision in self.model_router_invocations.items()
-            for attempt in decision.get("router_attempts", [])
-            if attempt.get("request_id")
-            and str(attempt["request_id"]) != logical_request_id
+            for logical_request_id in self.invocation_attempts
+            for attempt in self._platform_router_decision(logical_request_id).get(
+                "router_attempts", [],
+            )
+            if (attempt.get("request_id") in self.invocation_attempts
+                and attempt["request_id"] != logical_request_id)
         }
-        usage_by_request = {item.request_id: item for item in records}
+        raw_usage = self._router_trace_usage()
         summaries: list[dict[str, Any]] = []
         for record in records:
-            if record.request_id in intermediate_request_ids:
+            summary = self._request_summary(record)
+            if summary.get("platform_outcome") and record.request_id in intermediate_request_ids:
                 continue
-            decision = self.model_router_invocations.get(record.request_id, {})
-            summary = {
-                **self._request_summary(record),
-                **{
-                    key: value
-                    for key, value in decision.items()
-                    if key != "router_attempts"
-                },
-            }
-            raw_usage = {
-                request_id: {
-                    "input_tokens": item.input_tokens,
-                    "cached_tokens": item.cached_tokens,
-                    "cache_write_tokens": item.cache_write_tokens,
-                    "output_tokens": item.output_tokens,
-                    "total_tokens": item.input_tokens + item.cached_tokens + item.output_tokens,
-                    "estimated_cost": item.estimated_cost,
-                }
-                for request_id, item in usage_by_request.items()
-            }
-            attempts = enrich_router_attempts(
-                decision.get("router_attempts", []), raw_usage
-            )
+            attempts = self._apply_router_trace(record, summary, raw_usage)
             apply_router_totals(summary, attempts)
             summaries.append(project_trace_admission(summary, summary=True))
         for attempt in self.invocation_attempts.values():
@@ -1335,6 +1423,13 @@ class InMemoryRepository(
                         if key in UsageRequestSummary.model_fields
                     }
                 )
+        for key, decision in self.model_router_invocations.items():
+            if from_ <= decision["created_at"] < to:
+                observation = self._legacy_router_observation(key, decision)
+                if observation is not None:
+                    summaries.append({
+                        key: observation[key] for key in UsageRequestSummary.model_fields
+                    })
         return sorted(
             (
                 row for row in summaries
@@ -1352,23 +1447,44 @@ class InMemoryRepository(
         self, from_: datetime, to: datetime, filters: UsageFilters,
     ) -> dict[str, Any]:
         rows = self.list_usage_requests(
-            from_, to, filters, len(self.usage_records) + len(self.invocation_attempts),
+            from_, to, filters,
+            len(self.usage_records) + len(self.invocation_attempts)
+            + len(self.model_router_invocations),
         )
         counts = {
-            "total_requests": len(rows), "success_requests": 0,
+            "total_requests": 0, "success_requests": 0,
             "client_error_requests": 0, "server_error_requests": 0,
+            "failed_requests": 0, "http_4xx_requests": 0, "http_5xx_requests": 0,
         }
         for row in rows:
+            if row.get("unbound_router_observation"):
+                continue
+            counts["total_requests"] += 1
             status = row["status_code"] or 0
             if 400 <= status < 500:
                 counts["client_error_requests"] += 1
             elif status >= 500 or row.get("platform_outcome") == "failed":
                 counts["server_error_requests"] += 1
-            elif status >= 100:
+            actual_status = row.get("gateway_status_code") or row["status_code"]
+            if actual_status is not None:
+                counts["http_4xx_requests"] += int(400 <= actual_status <= 499)
+                counts["http_5xx_requests"] += int(500 <= actual_status <= 599)
+            outcome = request_outcome(
+                actual_status, row.get("provider_outcome"), row.get("platform_outcome"),
+            )
+            if outcome == "success":
                 counts["success_requests"] += 1
+            elif outcome == "failed":
+                counts["failed_requests"] += 1
         return counts
 
     def get_usage_request(self, request_id: str) -> dict[str, Any] | None:
+        if request_id.startswith(ROUTER_OBSERVATION_PREFIX):
+            key = request_id.removeprefix(ROUTER_OBSERVATION_PREFIX)
+            if (decision := self.model_router_invocations.get(key)) is not None:
+                observation = self._legacy_router_observation(key, decision)
+                if observation is not None:
+                    return observation
         platform = self.invocation_attempts.get(request_id.removeprefix("platform:"))
         if platform is not None and self._platform_usage(platform) is None:
             return self._unmatched_invocation(platform)
@@ -1378,39 +1494,24 @@ class InMemoryRepository(
             if record.usage_domain == "apim"
             and (
                 record.id == request_id
-                or (platform is not None and record == self._platform_usage(platform))
-                or record.correlation_id == request_id
-                or record.request_id == request_id
+                or (
+                    record.ingest_source != "router_trace"
+                    and (
+                        (platform is not None and record == self._platform_usage(platform))
+                        or record.correlation_id == request_id
+                        or record.request_id == request_id
+                    )
+                )
             )
         ]
-        exact = [record for record in records if record.correlation_id == request_id]
+        exact = [record for record in records if record.id == request_id]
+        if not exact:
+            exact = [record for record in records if record.correlation_id == request_id]
         record = max(exact or records, key=lambda item: item.ts, default=None)
         if record is None:
             return None
-        decision = deepcopy(self.model_router_invocations.get(record.request_id, {}))
-        attempts = decision.get("router_attempts", [])
-        usage_by_request = {item.request_id: item for item in self.usage_records}
-        raw_usage = {
-            request_id: {
-                "input_tokens": usage.input_tokens,
-                "cached_tokens": usage.cached_tokens,
-                "cache_write_tokens": usage.cache_write_tokens,
-                "output_tokens": usage.output_tokens,
-                "total_tokens": usage.input_tokens + usage.cached_tokens + usage.output_tokens,
-                "estimated_cost": usage.estimated_cost,
-                "input_price_per_million": usage.input_price_per_million,
-                "cached_price_per_million": usage.cached_price_per_million,
-                "cache_write_price_per_million": usage.cache_write_price_per_million,
-                "output_price_per_million": usage.output_price_per_million,
-                "price_context_tier": usage.price_context_tier,
-                "price_context_snapshot": deepcopy(usage.price_context_snapshot),
-            }
-            for request_id, usage in usage_by_request.items()
-        }
-        attempts = enrich_router_attempts(attempts, raw_usage)
         result = {
             **self._request_summary(record),
-            **decision,
             "provider": record.provider,
             "workflow": record.workflow,
             "run_id": record.run_id,
@@ -1424,10 +1525,106 @@ class InMemoryRepository(
             "price_context_tier": record.price_context_tier,
             "price_context_snapshot": deepcopy(record.price_context_snapshot),
             "estimated": record.estimated,
-            "router_attempts": attempts,
         }
+        attempts = self._apply_router_trace(record, result, self._router_trace_usage())
+        result["router_attempts"] = attempts
         apply_router_totals(result, attempts)
         return project_trace_admission(result, summary=False)
+
+    def _router_trace_usage(self) -> dict[str, dict[str, Any]]:
+        usage_by_id = {
+            usage.id: {
+                "input_tokens": usage.input_tokens, "cached_tokens": usage.cached_tokens,
+                "cache_write_tokens": usage.cache_write_tokens,
+                "output_tokens": usage.output_tokens,
+                "total_tokens": usage.observed_total_tokens,
+                "provider_outcome": usage.provider_outcome,
+                "estimated_cost": usage.estimated_cost if not usage.estimated else None,
+                "breakdown_unknown": usage.provider_outcome is not None and usage.estimated,
+                "usage_available": not usage.estimated or usage.verified_stream_total is not None,
+                "input_price_per_million": usage.input_price_per_million,
+                "cached_price_per_million": usage.cached_price_per_million,
+                "cache_write_price_per_million": usage.cache_write_price_per_million,
+                "output_price_per_million": usage.output_price_per_million,
+                "price_context_tier": usage.price_context_tier,
+                "price_context_snapshot": usage.price_context_snapshot,
+            }
+            for usage in self.usage_records if usage.usage_domain == "apim"
+        }
+        for attempt in self.invocation_attempts.values():
+            usage = self._platform_usage(attempt)
+            if usage is not None:
+                usage_by_id[attempt.request_id] = usage_by_id[usage.id]
+        return usage_by_id
+
+    def _apply_router_trace(
+        self, record: TokenUsageRecord, row: dict[str, Any],
+        usage_by_id: Mapping[str, Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if row["unbound_router_observation"]:
+            return []
+        decision = self.model_router_invocations.get(ROUTER_BOUND_PREFIX + record.id)
+        if decision is None:
+            decision = self.model_router_invocations.get(record.id, {})
+        bound = row["apim_target_id"] is not None and self._bound_router_decision(
+            record.id, decision,
+        )
+        if not bound:
+            decision = (
+                self._platform_router_decision(record.request_id) if row["platform_outcome"] else {}
+            )
+        if not decision:
+            return []
+        row.update({
+            name: value for name, value in decision.items()
+            if name not in {"router_attempts", "created_at"}
+        })
+        if "router_pending" in row:
+            row["router_pending"] = False
+        return enrich_router_attempts(
+            decision.get("router_attempts", []), usage_by_id,
+            bound_stream=record.provider_outcome is not None,
+            platform_bound=not bound,
+        )
+
+    @staticmethod
+    def _bound_router_decision(key: str, decision: Mapping[str, Any]) -> bool:
+        usage_id = key.removeprefix(ROUTER_BOUND_PREFIX)
+        attempts = decision.get("router_attempts", [])
+        return bool(
+            usage_id.startswith("turnstile-v2-") and attempts
+            and attempts[-1].get("usage_id") == usage_id
+        )
+
+    def _platform_router_decision(self, key: str) -> dict[str, Any]:
+        decision = self.model_router_invocations.get(key, {})
+        attempts = decision.get("router_attempts", [])
+        return decision if attempts and "attempt_number" not in attempts[-1] else {}
+
+    @classmethod
+    def _legacy_router_observation(
+        cls, key: str, decision: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        attempts = decision["router_attempts"]
+        if not attempts or "attempt_number" not in attempts[-1] or cls._bound_router_decision(
+            key, decision,
+        ):
+            return None
+        status = str(attempts[-1].get("status_code"))
+        return UsageRequestDetail(
+            request_id=key.removeprefix(ROUTER_OBSERVATION_PREFIX),
+            correlation_id=None, trace_id=ROUTER_OBSERVATION_PREFIX + key,
+            timestamp=decision["created_at"], unbound_router_observation=True,
+            model_id=str(decision["selected_model_id"]), model_name=decision["selected_model_name"],
+            organization_id="", organization_name="", department_id="", department_name="",
+            project_id="", project_name="", agent_id="", agent_name="", user_id="", user_name="",
+            request_source="", runtime="", provider="", workflow="", run_id="", turn_index=1,
+            estimated=True, usage_available=False, cost_available=False, latency_ms=0,
+            prompt_tokens=0, completion_tokens=0, total_tokens=0, cached_tokens=0, estimated_cost=0,
+            status_code=int(status) if status.isascii() and status.isdigit() and len(status) == 3
+            and 100 <= int(status) <= 599 else None,
+            ingest_source="router_trace", error_message=None,
+        ).model_dump()
 
     def observed_users(self) -> list[dict[str, Any]]:
         latest: dict[str, dict[str, Any]] = {}
@@ -1695,10 +1892,7 @@ class InMemoryRepository(
                     "label": label,
                     "totals": {
                         "et": sum(record.et for record in records),
-                        "total_tokens": sum(
-                            record.input_tokens + record.cached_tokens + record.output_tokens
-                            for record in records
-                        ),
+                        "total_tokens": sum(record.observed_total_tokens for record in records),
                         "input_tokens": sum(record.input_tokens for record in records),
                         "cached_tokens": sum(record.cached_tokens for record in records),
                         "cache_read_tokens": sum(
@@ -1710,14 +1904,12 @@ class InMemoryRepository(
                         ),
                         "output_tokens": sum(record.output_tokens for record in records),
                         "calls": len(records),
-                        "estimated_cost": sum(
-                            record.estimated_cost or 0.0 for record in records
-                        ),
+                        "estimated_cost": sum(record.observed_estimated_cost for record in records),
                         "p95_latency_ms": InMemoryRepository._percentile_cont(
                             [float(record.latency_ms) for record in records], 0.95
                         ),
                         "failed_calls": sum(
-                            record.status_code == 0 or record.status_code >= 400
+                            request_outcome(record.status_code, record.provider_outcome) == "failed"
                             for record in records
                         ),
                     },

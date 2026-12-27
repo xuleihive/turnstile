@@ -27,6 +27,8 @@ from ..domain.ledger import (
     BudgetReservationAdmission,
     BudgetReservationFinalization,
     LedgerAdmissionReceipt,
+    ReservationFinalizationSource,
+    StreamReservationBinding,
 )
 from ..domain.models import (
     ApimCacheReadBucket,
@@ -42,6 +44,11 @@ from .repository_support import UsageFilters
 
 
 class OpsDbProxy(Protocol):
+    def record_verified_stream_reservation_usage(
+        self, record: TokenUsageRecord, gateway: UsageGatewayAttribution,
+        application: UsageApplicationAttribution | None,
+    ) -> None: ...
+
     def write_token_usage(
         self,
         record: TokenUsageRecord,
@@ -208,6 +215,15 @@ class QueryRepository(ABC):
     def usage_request_counts(
         self, from_: datetime, to: datetime, filters: UsageFilters,
     ) -> dict[str, Any]: ...
+
+    def usage_request_page(
+        self, from_: datetime, to: datetime, filters: UsageFilters, limit: int,
+        after: tuple[datetime, str] | None,
+    ) -> tuple[Sequence[dict[str, Any]], dict[str, Any]]:
+        return (
+            self.list_usage_requests(from_, to, filters, limit, after),
+            self.usage_request_counts(from_, to, filters),
+        )
 
     @abstractmethod
     def get_usage_request(self, request_id: str) -> dict[str, Any] | None: ...
@@ -659,6 +675,22 @@ class QueryRepository(ABC):
     def save_budget_reservation_finalizations(
         self, items: Sequence[BudgetReservationFinalization]
     ) -> int: ...
+
+    @abstractmethod
+    def record_verified_stream_reservation_usage(
+        self, record: TokenUsageRecord, gateway: UsageGatewayAttribution,
+        application: UsageApplicationAttribution | None,
+    ) -> None: ...
+
+    @abstractmethod
+    def verified_stream_reservation_total(
+        self, scope_type: str, scope_id: str, binding: StreamReservationBinding,
+    ) -> tuple[int, ReservationFinalizationSource] | None: ...
+
+    @abstractmethod
+    def verified_stream_reservation_projection(
+        self, scope_type: str, scope_id: str, start: date, end: date, partition: str,
+    ) -> tuple[int, set[str]]: ...
 
     @abstractmethod
     def reservation_finalization_kind(

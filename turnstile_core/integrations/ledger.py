@@ -43,10 +43,12 @@ import httpx
 
 from ..domain.application_access import GatewayApplicationLedgerState, application_organization
 from ..domain.enterprise import enterprise_catalog
+from ..domain.gateway_targets import canonical_usage_id_v2
 from ..domain.ledger import (
     BudgetReservationAdmission,
     BudgetReservationFinalization,
     LedgerScopeType,
+    StreamReservationBinding,
     strict_budget_evidence,
 )
 from ..domain.models import ReconciledUsage, ReservationTerminalEvidence
@@ -164,6 +166,7 @@ class LedgerReservation:
     reserved_tokens: int
     created_at: datetime
     finalization_kind: str | None = None
+    stream_binding: StreamReservationBinding | None = None
 
 
 @dataclass(frozen=True)
@@ -394,7 +397,10 @@ class TableStorageLedger:
                 f"PartitionKey eq '{escaped_partition}' "
                 f"and RowKey ge '{RESERVATION_PREFIX}' and RowKey lt 'S'"
             ),
-            "$select": "RowKey,Reserved,FinalizationKind",
+            "$select": (
+                "RowKey,Reserved,FinalizationKind,StreamUsageId,StreamTargetId,StreamServiceId,"
+                "StreamNativeGatewayId,StreamApiId,StreamOperationId,StreamStartedAt"
+            ),
         }
         reservations: list[LedgerReservation] = []
         while True:
@@ -415,6 +421,23 @@ class TableStorageLedger:
                 except ValueError:
                     logger.warning("Malformed reservation timestamp skipped: %s", row_key)
                     continue
+                binding = None
+                if any(key.startswith("Stream") and value is not None
+                       for key, value in row.items()):
+                    binding = StreamReservationBinding.model_validate({
+                        "gateway_profile_id": row.get("StreamTargetId"),
+                        "service_id": row.get("StreamServiceId"),
+                        "native_gateway_id": row.get("StreamNativeGatewayId"),
+                        "api_id": row.get("StreamApiId"), "usage_id": row.get("StreamUsageId"),
+                        "operation_id": row.get("StreamOperationId"),
+                        "started_at": row.get("StreamStartedAt"), "partition_key": partition,
+                        "row_key": row_key, "correlation_id": parts[2],
+                    })
+                    if binding.usage_id != canonical_usage_id_v2(
+                        binding.gateway_profile_id, binding.service_id,
+                        binding.native_gateway_id, binding.correlation_id,
+                    ):
+                        raise ValueError("Reservation does not match its trusted stream binding")
                 reservations.append(
                     LedgerReservation(
                         row_key=row_key,
@@ -426,6 +449,7 @@ class TableStorageLedger:
                             if row.get("FinalizationKind")
                             else None
                         ),
+                        stream_binding=binding,
                     )
                 )
             next_partition = response.headers.get("x-ms-continuation-nextpartitionkey")
@@ -771,6 +795,35 @@ class LedgerSyncService:
         }
         unresolved_after = len(unresolved) - len(finalized)
         return written, unresolved_after, len(upper_bound_correlations & finalized)
+
+    def _recover_verified_stream_reservations(
+        self, scope_type: LedgerScopeType, scope_id: str, period_start: date,
+        reservations: Sequence[LedgerReservation], moment: datetime,
+    ) -> int:
+        finalizations = []
+        key = application_partition_key if scope_type == "application" else partition_key
+        partition = key(scope_id, period_start.strftime("%Y-%m"))
+        for reservation in reservations:
+            binding = reservation.stream_binding
+            if binding is None or reservation.created_at > moment - self._recovery_lag:
+                continue
+            if (binding.partition_key, binding.row_key, binding.correlation_id) != (
+                partition, reservation.row_key, reservation.correlation_id,
+            ):
+                raise ValueError("Stream reservation binding belongs to another physical row")
+            verified = self._repository.verified_stream_reservation_total(
+                scope_type, scope_id, binding,
+            )
+            if verified is not None:
+                total, source = verified
+                finalizations.append(BudgetReservationFinalization(
+                    scope_type=scope_type, scope_id=scope_id, period_start=period_start,
+                    correlation_id=binding.usage_id, reservation_created_at=reservation.created_at,
+                    reservation_tokens=reservation.reserved_tokens, evidence_at=moment,
+                    total_tokens=total, finalization_kind="verified_stream_total",
+                    source=source, stream_binding=binding,
+                ))
+        return self._repository.save_budget_reservation_finalizations(finalizations)
 
     @staticmethod
     def _finalization_from_evidence(
@@ -1173,8 +1226,13 @@ class LedgerSyncService:
 
         self._repository.register_budget_reservations([
             BudgetReservationAdmission(
-                scope_type=scope_type, scope_id=scope_id, correlation_id=row.correlation_id,
+                scope_type=scope_type, scope_id=scope_id,
+                correlation_id=(
+                    row.stream_binding.admission_key(row.created_at)
+                    if row.stream_binding else row.correlation_id
+                ),
                 created_at=row.created_at, reserved_tokens=row.reserved_tokens,
+                stream_binding=row.stream_binding,
             )
             for (scope_type, scope_id, _period), (_partition, rows) in pending_partitions.items()
             for row in rows
@@ -1182,8 +1240,13 @@ class LedgerSyncService:
 
         for (scope_type, scope_id, period_start), (_, rows) in pending_partitions.items():
             written, stale, upper_bounds = self._recover_reservations(
-                scope_type, scope_id, period_start, rows, moment
+                scope_type, scope_id, period_start,
+                [row for row in rows if row.stream_binding is None], moment,
             )
+            if any(row.stream_binding is not None for row in rows):
+                written += self._recover_verified_stream_reservations(
+                    scope_type, scope_id, period_start, rows, moment,
+                )
             if scope_type == "person":
                 person_finalizations_written += written
             else:
@@ -1193,10 +1256,21 @@ class LedgerSyncService:
 
         settled_before_projection = {
             identity: self._repository.settled_reservation_correlations(
-                [reservation.correlation_id for reservation in rows],
+                [reservation.correlation_id for reservation in rows
+                 if reservation.stream_binding is None],
                 scope_type=identity[0], scope_id=identity[1],
             )
             for identity, (_partition, rows) in pending_partitions.items()
+        }
+        stream_projections = {
+            identity: self._repository.verified_stream_reservation_projection(
+                identity[0], identity[1], identity[2],
+                date(identity[2].year + 1, 1, 1) if identity[2].month == 12
+                else date(identity[2].year, identity[2].month + 1, 1),
+                partition,
+            )
+            for identity, (partition, rows) in pending_partitions.items()
+            if any(row.stream_binding is not None for row in rows)
         }
 
         # Process every discovered pending partition, not just active rows in two months.
@@ -1211,9 +1285,13 @@ class LedgerSyncService:
                 if period_start.month == 12
                 else date(period_start.year, period_start.month + 1, 1)
             )
-            confirmed = self._repository.budget_scope_confirmed_tokens(
-                scope_type, scope_id, period_start, period_end
-            )
+            verified_rows: set[str] = set()
+            if (scope_type, scope_id, period_start) in stream_projections:
+                confirmed, verified_rows = stream_projections[(scope_type, scope_id, period_start)]
+            else:
+                confirmed = self._repository.budget_scope_confirmed_tokens(
+                    scope_type, scope_id, period_start, period_end,
+                )
             next_period_end = (
                 date(period_end.year + 1, 1, 1)
                 if period_end.month == 12
@@ -1222,6 +1300,9 @@ class LedgerSyncService:
             next_confirmed = self._repository.budget_scope_confirmed_tokens(
                 scope_type, scope_id, period_end, next_period_end
             )
+            next_stream = stream_projections.get((scope_type, scope_id, period_end))
+            if next_stream is not None:
+                next_confirmed = next_stream[0]
             if next_confirmed:
                 next_partition = (
                     application_partition_key(scope_id, period_end.strftime("%Y-%m"))
@@ -1241,10 +1322,16 @@ class LedgerSyncService:
             upper_bound_rows = [
                 reservation
                 for reservation in rows
-                if reservation.finalization_kind is None
-                and finalization_kinds.get(reservation.correlation_id)
-                == "unverified_upper_bound"
+                if reservation.finalization_kind is None and (
+                    finalization_kinds.get(reservation.correlation_id) == "unverified_upper_bound"
+                    if reservation.stream_binding is None else
+                    reservation.row_key not in verified_rows
+                    and reservation.created_at <= moment - self._finalization_lag
+                )
             ]
+            reservations_finalized_upper_bound += sum(
+                row.stream_binding is not None for row in upper_bound_rows
+            )
             self._store.mark_upper_bounds(partition, upper_bound_rows)
             for reservation in upper_bound_rows:
                 object.__setattr__(
@@ -1255,7 +1342,8 @@ class LedgerSyncService:
             to_delete = [
                 reservation.row_key
                 for reservation in rows
-                if reservation.correlation_id in settled
+                if (reservation.stream_binding is None and reservation.correlation_id in settled)
+                or (reservation.stream_binding is not None and reservation.row_key in verified_rows)
             ]
             deleted = self._store.delete_reservations(partition, to_delete)
             pending_partitions[(scope_type, scope_id, period_start)] = (
@@ -1282,6 +1370,11 @@ class LedgerSyncService:
             people_count += len(people)
             for person in people:
                 partition = partition_key(person.user_id, period)
+                stream_projection = stream_projections.get(("person", person.user_id, period_start))
+                confirmed_tokens = (
+                    stream_projection[0] if stream_projection is not None
+                    else person.confirmed_tokens
+                )
                 self._store.upsert(
                     partition,
                     "Q",
@@ -1290,7 +1383,7 @@ class LedgerSyncService:
                 self._store.upsert(
                     partition,
                     "C",
-                    {"ConfirmedUsed": person.confirmed_tokens},
+                    {"ConfirmedUsed": confirmed_tokens},
                 )
             applications = self.application_snapshot(period_moment)
             application_count += len(applications)
@@ -1301,6 +1394,13 @@ class LedgerSyncService:
                     application.application_id, period
                 )
                 application_id = UUID(application.application_id)
+                stream_projection = stream_projections.get(
+                    ("application", application.application_id, period_start),
+                )
+                confirmed_tokens = (
+                    stream_projection[0] if stream_projection is not None
+                    else application.confirmed_tokens
+                )
                 if application.budget_mode == "tokens":
                     self._store.upsert(
                         partition,
@@ -1314,7 +1414,7 @@ class LedgerSyncService:
                     self._store.upsert(
                         partition,
                         "C",
-                        {"ConfirmedUsed": application.confirmed_tokens},
+                        {"ConfirmedUsed": confirmed_tokens},
                     )
                 else:
                     # USD reservations are authoritative in the budget2 S/A/D rows;
@@ -1361,7 +1461,7 @@ class LedgerSyncService:
                         period_start=period_start,
                         application_id=application_id,
                         token_limit=application.token_limit,
-                        confirmed_tokens=application.confirmed_tokens,
+                        confirmed_tokens=confirmed_tokens,
                         pending_reserved_tokens=pending_tokens,
                         pending_reservation_count=len(remaining_reservations),
                         stale_reservation_count=sum(
@@ -1377,7 +1477,7 @@ class LedgerSyncService:
                         ),
                         available_tokens=max(
                             application.token_limit
-                            - application.confirmed_tokens
+                            - confirmed_tokens
                             - pending_tokens,
                             0,
                         ),

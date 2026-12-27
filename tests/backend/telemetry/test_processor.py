@@ -68,10 +68,19 @@ class RecordingRepository:
         self.records: list[TokenUsageRecord] = []
         self.execution_writes: list[dict[str, Any]] = []
         self.gateway_attributions: list[UsageGatewayAttribution] = []
+        self.stream_reservation_writes: list[
+            tuple[TokenUsageRecord, UsageGatewayAttribution, UsageApplicationAttribution | None]
+        ] = []
         self.prices = prices or {}
         self.identities = identities or {}
         self.price_reads = 0
         self.identity_reads = 0
+
+    def record_verified_stream_reservation_usage(
+        self, record: TokenUsageRecord, gateway: UsageGatewayAttribution,
+        application: UsageApplicationAttribution | None,
+    ) -> None:
+        self.stream_reservation_writes.append((record, gateway, application))
 
     def write_token_usage(
         self, record: TokenUsageRecord, application: object | None = None, *,

@@ -488,11 +488,13 @@ export const dataSource = {
   requests: (filters: UsageFilters, limit = 50) => request<{ items: UsageRequestSummary[] }>(
     `/api/v1/observability/requests?${params(filters, { limit })}`,
   ).then((value) => value.items),
-  requestPage: (filters: UsageFilters, cursor?: string) => request<UsageRequestPage>(
-    `/api/v1/observability/requests?${params(filters, { limit: 200, ...(cursor ? { cursor } : {}) })}`,
+  requestPage: (filters: UsageFilters, cursor?: string, readOnly = false) => request<UsageRequestPage>(
+    `/api/v1/observability/requests?${params(filters, {
+      limit: 200, ...(cursor ? { cursor } : {}), ...(readOnly ? { read_only: "true" } : {}),
+    })}`,
   ),
-  requestDetail: (requestId: string) => request<UsageRequestDetail>(
-    `/api/v1/observability/requests/${encodeURIComponent(requestId)}`,
+  requestDetail: (requestId: string, readOnly = false) => request<UsageRequestDetail>(
+    `/api/v1/observability/requests/${encodeURIComponent(requestId)}${readOnly ? "?read_only=true" : ""}`,
   ),
   anomalies: (filters: UsageFilters, limit = 50) => request<{ items: UsageAnomaly[] }>(
     `/api/v1/observability/anomalies?${params(filters, { limit })}`,

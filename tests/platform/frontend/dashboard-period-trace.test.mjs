@@ -74,6 +74,13 @@ function harness(initial = {}) {
     ...initial,
   }
   let location = new URL(`https://unit.test/?source=apim&page=${initial.page ?? "finops-requests"}${initial.requestId ? `&request=${encodeURIComponent(initial.requestId)}` : ""}`)
+  let clock = now
+  let nextTimer = 0
+  const timers = new Map()
+  class HarnessDate extends FixedDate {
+    constructor(...values) { super(...(values.length ? values : [clock])) }
+    static now() { return clock }
+  }
   const listeners = new Map()
   const storage = new Map()
   const window = {
@@ -89,8 +96,14 @@ function harness(initial = {}) {
   const locale = { getIntlLocale: () => state.intlLocale ?? "en-US", useLocale: () => ({ locale: "en" }) }
   const load = (name, imports = {}) => {
     const exports = {}
-    runInNewContext(compiled[name], { exports, Error, Date: FixedDate, URL, URLSearchParams, Event,
-      window, document, localStorage, require: identity => identity === "react/jsx-runtime"
+    runInNewContext(compiled[name], { exports, Error, Date: HarnessDate, URL, URLSearchParams, Event,
+      window, document, localStorage, navigator: { onLine: true },
+      setTimeout: (callback, delay) => {
+        timers.set(++nextTimer, { expires: clock + delay, callback })
+        return nextTimer
+      },
+      clearTimeout: timer => timers.delete(timer),
+      require: identity => identity === "react/jsx-runtime"
         ? frontendRequire(identity) : imports[identity] ?? primitives })
     return exports
   }
@@ -119,10 +132,10 @@ function harness(initial = {}) {
       const days = filters.range ?? Math.round((Date.parse(filters.to) - Date.parse(filters.from)) / dayMs)
       return call("anomalies", [filters, limit], Array.from({ length: ({ month: 1, 7: 2, 30: 3, 90: 4 })[days] + (filters.organization_id ? 1 : 0) }, (_, index) => ({ id: String(index), actual_value: index })))
     },
-    requestPage: (filters, cursor) => {
-      call("requestPage", [filters, cursor])
+    requestPage: (filters, cursor, readOnly) => {
+      call(readOnly ? "requestPageReadback" : "requestPage", [filters, cursor])
       if (state.listError) throw state.listError
-      return page()
+      return readOnly && state.readbackPage ? state.readbackPage : page()
     },
     executiveOverview: filters => {
       call("executiveOverview", [filters])
@@ -134,9 +147,10 @@ function harness(initial = {}) {
       if (state.trendError) throw state.trendError
       return { points: [{ bucket_start: "2026-11-05T00:00:00Z", totals: { calls: 20 } }] }
     },
-    requestDetail: identity => {
-      call("requestDetail", [identity])
+    requestDetail: (identity, readOnly) => {
+      call(readOnly ? "requestDetailReadback" : "requestDetail", [identity])
       if (state.detailError) throw state.detailError
+      if (readOnly && state.readbackDetail) return state.readbackDetail
       return state.details.get(identity)
         ?? state.rows.find(item => [item.trace_id, item.correlation_id, item.request_id].includes(identity))
         ?? request(identity)
@@ -178,7 +192,18 @@ function harness(initial = {}) {
       }
     },
   }
-  const queryClient = { refetchQueries: options => { state.refetches.push(options); return Promise.resolve() } }
+  const cache = new Map()
+  const queryClient = {
+    refetchQueries: options => { state.refetches.push(options); return Promise.resolve() },
+    fetchQuery: async options => options.queryFn(),
+    cancelQueries: async () => {},
+    setQueryData(queryKey, update) {
+      const key = JSON.stringify(queryKey)
+      const data = typeof update === "function" ? update(cache.get(key)) : update
+      cache.set(key, data)
+      dirty = true
+    },
+  }
   const queryHooks = {
     queryOptions: options => options, infiniteQueryOptions: options => options,
     useQueryClient: () => queryClient, useMutation: () => ({ isPending: false }),
@@ -186,13 +211,20 @@ function harness(initial = {}) {
       observed.push(options)
       if (options.enabled === false) return { isLoading: false }
       if (options.queryKey[1] === "request-detail" && state.detailLoading) return { isLoading: true }
-      try { return { data: options.queryFn(), isLoading: false } }
+      try {
+        const key = JSON.stringify(options.queryKey)
+        const data = cache.get(key) ?? options.queryFn()
+        cache.set(key, data)
+        if (options.queryKey[1] !== "request-detail" || !state.readbackDetail) cache.delete(key)
+        return { data, isLoading: false }
+      }
       catch (error) { return { error, isLoading: false } }
     },
     useInfiniteQuery(options) {
       observed.push(options)
       try {
-        const currentPage = options.queryFn({ pageParam: null })
+        const currentPage = cache.get(JSON.stringify(options.queryKey))?.pages[0]
+          ?? options.queryFn({ pageParam: null })
         const cursor = options.getNextPageParam(currentPage)
         return { data: { pages: [currentPage] }, isLoading: state.listLoading,
           hasNextPage: Boolean(cursor), isFetchingNextPage: state.fetchingNextPage,
@@ -257,6 +289,21 @@ function harness(initial = {}) {
   render()
   return {
     state, render, find, control, filter, search,
+    async advance(ms) {
+      const until = clock + ms
+      while (true) {
+        const next = [...timers].sort((a, b) => a[1].expires - b[1].expires)[0]
+        if (!next || next[1].expires > until) break
+        clock = next[1].expires
+        timers.delete(next[0])
+        await next[1].callback()
+        render()
+        await Promise.resolve()
+        await Promise.resolve()
+        render()
+      }
+      clock = until
+    },
     period: value => filter(labels.period, String(value)),
     selected: () => observed.find(options => options.queryKey[1] === "request-detail")?.queryKey[2],
     badgeQuery: () => observed.find(options => options.queryKey[1] === "anomalies"),
@@ -566,6 +613,83 @@ test("Attempt selection keeps trace/correlation/caller identity, ordering and se
   assert.deepEqual(view.rows().map(node => node.key), ["platform-trace"])
   view.search("upstream-platform")
   assert.deepEqual(view.rows().map(node => node.key), ["platform-trace"])
+})
+
+test("Unbound Router observations are separate from logical totals and caller attempts", () => {
+  const view = harness({
+    rows: [
+      request("observation", { request_id: "shared-caller", status_code: 500, unbound_router_observation: true }),
+      request("independent", { request_id: "shared-caller" }),
+    ],
+    requestCounts: { total_requests: 1, success_requests: 1, failed_requests: 0 },
+  })
+  const count = () => view.control(node => node.props?.title === "请求记录").props.meta
+  assert.equal(count(), "1 / 1 条")
+  assert.equal(view.selected(), "independent")
+  const observations = view.control(node => node.props?.role === "group" && node.props?.["aria-label"] === "未绑定的 Router 观测")
+  assert.ok(text(observations).includes("未绑定的 Router 观测"))
+  assert.ok(nodes(observations).includes(view.rows().find(node => node.key === "observation")))
+  assert.deepEqual(view.rows().map(node => [node.key, node.props.attempt?.total]), [
+    ["independent", 1], ["observation", undefined],
+  ])
+  view.clickRow("observation")
+  assert.equal(view.lastCall("requestDetail").args[0], "observation")
+  view.status("error")
+  assert.equal(count(), "0 / 0 条")
+  assert.deepEqual(view.rows(), [])
+})
+
+test("A stream can fail at HTTP 200 without presenting tokens or cost as measured zero", () => {
+  const failed = request("stream", {
+    status_code: 200, gateway_status_code: 200, provider_outcome: "failed",
+    provider_error_code: "rate_limit_exceeded", usage_available: false,
+    usage_breakdown_available: false, cost_available: false,
+  })
+  const completed = request("success", { provider_outcome: "completed", status_code: 200 })
+  const view = harness({
+    rows: [failed, completed], details: new Map([["stream", failed]]),
+    requestCounts: { total_requests: 2, success_requests: 1, failed_requests: 1,
+      client_error_requests: 0, server_error_requests: 0, http_4xx_requests: 0, http_5xx_requests: 0 },
+  })
+  assert.match(text(view.detail()), /rate_limit_exceeded/)
+  assert.match(text(view.detail()), /200/)
+  assert.match(text(view.detail()), /未计价/)
+  assert.doesNotMatch(text(view.detail()), /\$0\.00/)
+  view.control(node => node.type === "button" && text(node) === "错误").props.onClick()
+  view.render()
+  assert.deepEqual(view.rows().map(row => row.key), ["stream"])
+})
+
+test("Refreshing the first page does not replace a selected later-page request", () => {
+  const view = harness({ rows: ["A", "B", "C", "D"].map(id => request(id)) })
+  view.clickRow("D")
+  assert.equal(view.selected(), "D")
+  view.state.rows = ["E", "A"].map(id => request(id))
+  view.render()
+  assert.equal(view.selected(), "D")
+  assert.ok(view.detail())
+})
+
+test("A stationary Pending trace reads only the selected request and stops at its deadline", async () => {
+  const pending = request("selected", {
+    provider_outcome: "unknown", usage_available: false, usage_breakdown_available: false,
+    reconciliation_deadline: new Date(now + 25_000).toISOString(),
+    evidence_updated_at: new Date(now - 1000).toISOString(),
+  })
+  const failed = { ...pending, provider_outcome: "failed", provider_error_code: "rate_limit_exceeded",
+    evidence_updated_at: new Date(now + 5000).toISOString() }
+  const view = harness({ rows: [pending, request("other")], readbackDetail: failed })
+  view.state.readbackPage = { items: [failed, request("other")], page: { next_cursor: null },
+    counts: { total_requests: 2, success_requests: 1, failed_requests: 1,
+      http_4xx_requests: 0, http_5xx_requests: 0 } }
+  const readbacks = () => view.state.calls.filter(call => call.name === "requestDetailReadback")
+  await view.advance(9999)
+  assert.equal(readbacks().length, 0)
+  await view.advance(1)
+  assert.ok(text(view.detail()).includes("rate_limit_exceeded"))
+  assert.equal(view.state.calls.filter(call => call.name === "requestPageReadback").length, 1)
+  await view.advance(60_000)
+  assert.deepEqual(readbacks().map(call => call.args[0]), ["selected", "selected"])
 })
 
 test("Paging retains the real cursor, unfiltered scrolling and the in-flight dispatch guard", async () => {

@@ -10,12 +10,18 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 
 from ..domain.application_access import UsageApplicationAttribution
-from ..domain.budget_completion import utc_time, validate_completion, validate_terminal_observation
+from ..domain.budget_completion import (
+    usd_completion_charge,
+    utc_time,
+    validate_completion,
+    validate_terminal_observation,
+)
 from ..domain.gateway_targets import UsageGatewayAttribution, UsageGatewayAttributionSource
 from ..domain.ledger import (
     BudgetReservationResolution,
     BudgetReservationResolutionWrite,
     LedgerAdmissionReceipt,
+    LedgerAttempt,
     LedgerAttemptIdentity,
     LedgerDispatch,
     LedgerPolicyUpdate,
@@ -26,6 +32,7 @@ from ..domain.ledger import (
     LedgerSettlementTask,
 )
 from ..domain.models import TokenUsageRecord
+from .repository_support import budget_usage_cost_sql
 
 _ADMISSION_UPSERT = """
 INSERT INTO budget_execution_attempt (
@@ -320,6 +327,12 @@ class PostgreSqlBudgetExecutionMixin:
             ).fetchone()
             if inserted is None:
                 raise ValueError("Concurrent admission conflicts with immutable execution receipt")
+            if record.provider_outcome is not None:
+                connection.execute(
+                    """UPDATE budget_execution_attempt SET stream_coordinated = TRUE
+                       WHERE scope_type = %s AND scope_id = %s AND period_start = %s
+                         AND attempt_key = %s AND NOT stream_coordinated""", values,
+                )
             if observed is not None:
                 if utc_time(observed["observed_at"]) < identity.admitted_at:
                     raise ValueError("Terminal observation cannot precede admission")
@@ -331,7 +344,8 @@ class PostgreSqlBudgetExecutionMixin:
                     (*values, observed["source"], observed["rejection"]["observation_sha256"],
                      observed["observed_at"], Jsonb(observed)),
                 )
-            if usage_complete and not record.estimated and record.ingest_error is None:
+            if (usage_complete and not record.estimated and record.ingest_error is None
+                    and record.provider_outcome is None):
                 connection.execute(
                     """SELECT queue_budget_execution_evidence(
                          execution, %s, 3::smallint, %s, %s
@@ -475,6 +489,13 @@ class PostgreSqlBudgetExecutionMixin:
                     )
                 ):
                     raise ValueError("Recovered dispatch conflicts with immutable admission")
+                if dispatch.counting_basis.get("responses_stream") is True:
+                    connection.execute(
+                        """UPDATE budget_execution_attempt SET stream_coordinated = TRUE
+                           WHERE scope_type = %s AND scope_id = %s AND period_start = %s
+                             AND attempt_key = %s AND NOT stream_coordinated""",
+                        (*key, identity.attempt_key),
+                    )
             if dispatch.state == "dispatching":
                 members = Jsonb([receipt.model_dump(mode="json") for receipt in dispatch.receipts])
                 connection.execute(
@@ -525,11 +546,123 @@ class PostgreSqlBudgetExecutionMixin:
                    FROM budget_execution_attempt execution LEFT JOIN budget_settlement_task task
                    USING (scope_type, scope_id, period_start, attempt_key)
                          WHERE (task.id IS NULL OR task.evidence_rank < 3)
+                            AND execution.deferred_stream_accounting_at IS NULL
                             AND (%s::text IS NULL OR execution.usage_id = %s)
                    ORDER BY execution.completion_checked_at, execution.created_at LIMIT %s""",
                      (usage_id, usage_id, max(1, min(limit, 32))),
             ).fetchall()
         return [LedgerAdmissionReceipt.model_validate(row) for row in rows]
+
+    def stream_completion_context(
+        self, receipt: LedgerAdmissionReceipt, *, observed_stream: bool = False,
+    ) -> tuple[UUID, str, list[LedgerAdmissionReceipt], dict[str, Any] | None] | None:
+        identity, scope = receipt.identity, receipt.identity.scope
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT dispatch.id, dispatch.caller_request_id, dispatch.receipts,
+                       CASE WHEN execution.usage_complete AND NOT usage.estimated
+                            AND usage.verified_stream_total IS NOT NULL
+                       THEN jsonb_build_object('source', 'observer',
+                            'observed_at', usage.stream_evidence_updated_at,
+                            'input_tokens', usage.input_tokens,
+                            'cached_tokens', usage.cached_tokens,
+                            'cache_write_tokens', usage.cache_write_tokens,
+                            'output_tokens', usage.output_tokens,
+                            'total_tokens', usage.verified_stream_total) END AS candidate
+                   FROM budget_execution_attempt execution
+                   JOIN budget_execution_dispatch dispatch ON dispatch.id = execution.dispatch_id
+                   LEFT JOIN token_usage usage ON usage.id = execution.usage_id
+                   WHERE (execution.stream_coordinated OR %s)
+                     AND execution.scope_type = %s AND execution.scope_id = %s
+                     AND execution.period_start = %s AND execution.attempt_key = %s
+                     AND execution.epoch = %s""",
+                (observed_stream, scope.scope_type, scope.scope_id, scope.period_start,
+                 identity.attempt_key, receipt.epoch),
+            ).fetchone()
+        if row is None:
+            return None
+        return (
+            row["id"], row["caller_request_id"],
+            [LedgerAdmissionReceipt.model_validate(value) for value in row["receipts"]],
+            row["candidate"],
+        )
+
+    def record_stream_completion(
+        self, receipt: LedgerAdmissionReceipt, attempt: LedgerAttempt,
+    ) -> None:
+        identity, scope = receipt.identity, receipt.identity.scope
+        key = (scope.scope_type, scope.scope_id, scope.period_start, identity.attempt_key)
+        with self._connection() as connection, connection.transaction():
+            registered = connection.execute(
+                """SELECT price_snapshot, reserved_usd, budget_mode, reserved_tokens,
+                          identity, epoch
+                   FROM budget_execution_attempt
+                   WHERE scope_type = %s AND scope_id = %s
+                     AND period_start = %s AND attempt_key = %s
+                   FOR UPDATE""", key,
+            ).fetchone()
+            if registered is None or LedgerAdmissionReceipt.model_validate(registered) != receipt:
+                raise LedgerProtocolConflict("Stream completion has a different registered receipt")
+            if (attempt.identity != identity or attempt.epoch != receipt.epoch
+                    or attempt.reserved_tokens != receipt.reserved_tokens
+                    or attempt.budget_mode != receipt.budget_mode
+                    or attempt.reserved_usd != receipt.reserved_usd
+                    or attempt.price_snapshot != receipt.price_snapshot):
+                raise LedgerProtocolConflict("Table stream accounting differs from its admission")
+            connection.execute(
+                """UPDATE budget_execution_attempt SET stream_coordinated = TRUE
+                   WHERE scope_type = %s AND scope_id = %s AND period_start = %s
+                     AND attempt_key = %s AND NOT stream_coordinated""", key,
+            )
+            if attempt.deferred_stream_completion is not None:
+                connection.execute(
+                    """UPDATE budget_execution_attempt SET deferred_stream_accounting_at = now()
+                       WHERE scope_type = %s AND scope_id = %s AND period_start = %s
+                         AND attempt_key = %s AND deferred_stream_accounting_at IS NULL""", key,
+                )
+                return
+            if not attempt.stream_completion_applied or attempt.completion_evidence is None:
+                raise LedgerProtocolConflict("Stream completion has not been applied by Table")
+            evidence = validate_completion(attempt.completion_evidence)
+            price = (receipt.price_snapshot.model_dump(mode="json")
+                     if receipt.price_snapshot else None)
+            amount = usd_completion_charge(price, evidence) if price is not None else None
+            if attempt.actual_tokens != evidence["total_tokens"] or attempt.actual_usd != amount:
+                raise LedgerProtocolConflict("Table stream charge differs from the retained usage")
+            evidence_key = "stream-" + str(attempt.evidence_key)
+            record = connection.execute(
+                """INSERT INTO budget_execution_evidence (
+                       scope_type, scope_id, period_start, attempt_key, evidence_key,
+                       evidence_rank, total_tokens, observed_at, actual_usd, price_snapshot,
+                       stream_completion
+                   ) VALUES (%s,%s,%s,%s,%s,3,%s,%s,%s,%s,%s)
+                   ON CONFLICT DO NOTHING RETURNING id""",
+                (*key, evidence_key, attempt.actual_tokens, evidence["observed_at"], amount,
+                 Jsonb(price) if price is not None else None, Jsonb(evidence)),
+            ).fetchone()
+            if record is None:
+                return
+            task = connection.execute(
+                """INSERT INTO budget_settlement_task AS stored (
+                       scope_type, scope_id, period_start, attempt_key, selected_evidence_id,
+                       evidence_rank, evidence_key, total_tokens, actual_usd, price_snapshot,
+                       revision, applied_revision, applied_at
+                   ) VALUES (%s,%s,%s,%s,%s,3,%s,%s,%s,%s,1,1,clock_timestamp())
+                   ON CONFLICT (scope_type, scope_id, period_start, attempt_key) DO UPDATE SET
+                       selected_evidence_id = EXCLUDED.selected_evidence_id,
+                       evidence_rank = 3, evidence_key = EXCLUDED.evidence_key,
+                       total_tokens = EXCLUDED.total_tokens, actual_usd = EXCLUDED.actual_usd,
+                       price_snapshot = EXCLUDED.price_snapshot,
+                       revision = stored.revision + 1, applied_revision = stored.revision + 1,
+                       applied_at = clock_timestamp(), updated_at = clock_timestamp(),
+                       lease_token = NULL, lease_until = NULL, last_error = NULL
+                   WHERE stored.evidence_rank < 3
+                   RETURNING id""",
+                (*key, record["id"], evidence_key, attempt.actual_tokens, amount,
+                 Jsonb(price) if price is not None else None),
+            ).fetchone()
+            if task is None:
+                raise LedgerProtocolConflict("Stream receipt conflicts with an earlier exact task")
 
     def budget_terminal_observations(
         self, receipt: LedgerAdmissionReceipt,
@@ -730,55 +863,130 @@ class PostgreSqlBudgetExecutionMixin:
             for row in rows
         ]
 
+    def budget_switch_released_receipts(
+        self, update: LedgerPolicyUpdate,
+    ) -> list[LedgerAdmissionReceipt]:
+        scope = update.scope
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT resolution.document->'receipt' AS receipt
+                   FROM budget_execution_resolution resolution
+                   LEFT JOIN budget_settlement_task task
+                   USING (scope_type, scope_id, period_start, attempt_key)
+                   WHERE scope_type = %s AND scope_id = %s AND period_start = %s
+                     AND resolution.document #>> '{receipt,epoch}' = %s
+                     AND (task.id IS NULL OR task.evidence_rank <> 3
+                          OR task.applied_revision < task.revision)
+                   LIMIT 65""",
+                (scope.scope_type, scope.scope_id, scope.period_start, str(update.epoch)),
+            ).fetchall()
+        if len(rows) == 65:
+            raise LedgerProtocolConflict("Too many released attempts to verify this budget switch")
+        return [LedgerAdmissionReceipt.model_validate(row["receipt"]) for row in rows]
+
     def budget_switch_usage(self, update: LedgerPolicyUpdate) -> dict[str, Any] | None:
         scope = update.scope
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT budget_scope_confirmed_tokens("
-                "scope_type, scope_id, period_start, "
-                "(period_start + interval '1 month')::date) AS tokens, "
-                "(SELECT CASE WHEN count(*) FILTER (WHERE cost IS NULL) > 0 THEN NULL "
-                "ELSE COALESCE(sum(cost), 0)::NUMERIC(30,14) END FROM ("
-                "SELECT budget_usage_usd_cost("
-                "usage.usd_cost, usage.estimated, usage.input_tokens, "
-                "usage.cached_tokens, usage.cache_write_tokens, usage.output_tokens, "
-                "usage.input_price_per_million, usage.cached_price_per_million, "
-                "usage.cache_write_price_per_million, usage.output_price_per_million) AS cost "
-                "FROM token_usage usage WHERE usage.usage_domain = 'apim' "
-                "AND usage.ts >= scope.period_start::timestamp AT TIME ZONE 'UTC' "
-                "AND usage.ts < (scope.period_start + interval '1 month')::timestamp "
-                "AT TIME ZONE 'UTC' "
-                "AND (scope.scope_type = 'person' AND usage.user_id = scope.scope_id "
-                "OR scope.scope_type = 'application' AND EXISTS ("
-                "SELECT 1 FROM token_usage_application_attribution attribution "
-                "WHERE attribution.usage_id = usage.id "
-                "AND attribution.application_id::text = scope.scope_id)) "
-                "AND NOT (usage.ingest_source = 'eventhub' "
-                "AND usage.ingest_error IS NOT DISTINCT FROM 'budget_pre_dispatch_denial' "
-                "AND usage.budget_admission IS NOT NULL AND usage.budget_admission <> 'ok' "
-                "AND usage.status_code BETWEEN 400 AND 599 "
-                "AND usage.input_tokens = 0 AND usage.cached_tokens = 0 "
-                "AND usage.cache_write_tokens = 0 AND usage.output_tokens = 0 "
-                "AND NOT EXISTS (SELECT 1 FROM budget_execution_attempt dispatched "
-                "WHERE dispatched.scope_type = scope.scope_type "
-                "AND dispatched.scope_id = scope.scope_id "
-                "AND dispatched.period_start = scope.period_start "
-                "AND dispatched.correlation_id = usage.correlation_id "
-                "AND dispatched.dispatch_id IS NOT NULL)) "
-                ") priced_usage) AS usd FROM budget_execution_scope scope "
-                "WHERE scope_type = %s AND scope_id = %s "
-                "AND period_start = %s AND epoch = %s AND policy_revision = %s "
-                "AND budget_mode = %s AND NOT EXISTS ("
-                "SELECT 1 FROM budget_execution_attempt attempt "
-                "LEFT JOIN budget_settlement_task task "
-                "USING (scope_type, scope_id, period_start, attempt_key) "
-                "WHERE attempt.scope_type = scope.scope_type "
-                "AND attempt.scope_id = scope.scope_id "
-                "AND attempt.period_start = scope.period_start "
-                "AND (attempt.dispatch_id IS NOT NULL OR attempt.usage_id IS NOT NULL) "
-                "AND (task.id IS NULL OR task.applied_revision < task.revision "
-                "OR (task.evidence_rank <> 3 AND task.evidence_key NOT LIKE 'rejection:%%' "
-                "AND task.evidence_key NOT LIKE 'resolution:%%'))) ",
+                """WITH scope AS (
+                     SELECT scope_type, scope_id, period_start, epoch,
+                            (period_start + interval '1 month')::date AS period_end
+                     FROM budget_execution_scope
+                     WHERE scope_type = %s AND scope_id = %s AND period_start = %s
+                       AND epoch = %s AND policy_revision = %s AND budget_mode = %s
+                   ), booked AS (
+                     SELECT accounting.* FROM budget_stream_accounting accounting
+                     JOIN scope USING (scope_type, scope_id, period_start, epoch)
+                   ), token_adjustment AS (
+                     SELECT SUM(
+                         CASE WHEN booked.deferred THEN 0 ELSE booked.total_tokens END
+                         - COALESCE(selected.total_tokens, ordinary.total_tokens, 0)
+                     ) AS delta
+                     FROM booked
+                     LEFT JOIN budget_usage_evidence bound ON bound.usage_id = booked.usage_id
+                       AND (bound.scope_type, bound.scope_id) = (booked.scope_type, booked.scope_id)
+                     LEFT JOIN budget_evidence_selected selected ON
+                       (selected.scope_type, selected.scope_id, selected.period_start,
+                        selected.request_key)
+                       = (booked.scope_type, booked.scope_id, booked.period_start,
+                          bound.request_key)
+                     LEFT JOIN budget_legacy_usage ordinary ON
+                       (ordinary.scope_type, ordinary.scope_id, ordinary.correlation_id,
+                        ordinary.occurred_at)
+                       = (booked.scope_type, booked.scope_id, bound.correlation_id, bound.ts)
+                       AND ordinary.occurred_at >= booked.period_start::timestamp AT TIME ZONE 'UTC'
+                       AND ordinary.occurred_at <
+                           (booked.period_start + interval '1 month')::timestamp AT TIME ZONE 'UTC'
+                   ), scoped_usage AS (
+                     SELECT usage.*, """ + budget_usage_cost_sql(
+                         "usage", "scope.scope_type", "scope.scope_id",
+                     ) + """ AS cost
+                     FROM scope JOIN token_usage usage ON usage.usage_domain = 'apim'
+                       AND usage.ts >= scope.period_start::timestamp AT TIME ZONE 'UTC'
+                       AND usage.ts < scope.period_end::timestamp AT TIME ZONE 'UTC'
+                       AND (scope.scope_type = 'person' AND usage.user_id = scope.scope_id
+                         OR scope.scope_type = 'application' AND EXISTS (
+                           SELECT 1 FROM token_usage_application_attribution attribution
+                           WHERE attribution.usage_id = usage.id
+                             AND attribution.application_id::text = scope.scope_id))
+                   ), priced_usage AS (
+                     SELECT cost FROM scoped_usage
+                     WHERE NOT EXISTS (SELECT 1 FROM booked WHERE booked.usage_id = scoped_usage.id)
+                     UNION ALL
+                     SELECT COALESCE(booked.actual_usd, usage.cost)
+                     FROM booked LEFT JOIN scoped_usage usage ON usage.id = booked.usage_id
+                       AND NOT usage.estimated
+                       AND (usage.input_tokens, usage.cached_tokens,
+                            usage.cache_write_tokens, usage.output_tokens)
+                         = ((booked.stream_completion->>'input_tokens')::bigint,
+                            (booked.stream_completion->>'cached_tokens')::bigint,
+                            (booked.stream_completion->>'cache_write_tokens')::bigint,
+                            (booked.stream_completion->>'output_tokens')::bigint)
+                     WHERE NOT booked.deferred
+                     UNION ALL
+                     SELECT NULL::NUMERIC FROM budget_verified_stream_projection proof
+                     JOIN scope USING (scope_type, scope_id, period_start)
+                     WHERE NOT proof.has_usage
+                   )
+                   SELECT budget_scope_confirmed_tokens(
+                            scope.scope_type, scope.scope_id, scope.period_start, scope.period_end
+                          ) + COALESCE(token_adjustment.delta, 0)::BIGINT AS tokens,
+                          (SELECT CASE WHEN count(*) FILTER (WHERE cost IS NULL) > 0 THEN NULL
+                            ELSE COALESCE(sum(cost), 0)::NUMERIC(30,14) END
+                            FROM priced_usage) AS usd
+                   FROM scope CROSS JOIN token_adjustment
+                   WHERE NOT EXISTS (
+                     SELECT 1 FROM budget_execution_attempt attempt
+                     LEFT JOIN budget_settlement_task task
+                       USING (scope_type, scope_id, period_start, attempt_key)
+                     LEFT JOIN budget_execution_evidence winner
+                       ON winner.id = task.selected_evidence_id
+                     WHERE (attempt.scope_type, attempt.scope_id, attempt.period_start)
+                       = (scope.scope_type, scope.scope_id, scope.period_start)
+                       AND (attempt.dispatch_id IS NOT NULL OR attempt.usage_id IS NOT NULL)
+                       AND (task.id IS NULL OR task.applied_revision < task.revision
+                         OR (task.evidence_rank <> 3 AND task.evidence_key NOT LIKE 'rejection:%%'
+                           AND task.evidence_key NOT LIKE 'resolution:%%')
+                         OR (attempt.stream_coordinated AND attempt.usage_complete
+                           AND attempt.deferred_stream_accounting_at IS NULL
+                           AND (task.evidence_rank IS DISTINCT FROM 3
+                             OR (winner.stream_completion IS NULL AND NOT EXISTS (
+                               SELECT 1 FROM token_usage actual
+                               JOIN token_usage_gateway_attribution gateway
+                                 ON gateway.usage_id = actual.id
+                               WHERE actual.id = attempt.usage_id
+                                 AND actual.provider_outcome IS NULL
+                                 AND actual.stream_started_at IS NULL
+                                 AND NOT actual.estimated AND actual.ingest_error IS NULL
+                                 AND gateway.apim_target_id = attempt.gateway_profile_id
+                                 AND gateway.native_gateway_id = attempt.native_gateway_id
+                                 AND gateway.attribution_source IN ('eventhub', 'observer')
+                                 AND winner.evidence_key =
+                                     gateway.attribution_source || ':' || actual.id
+                                 AND winner.total_tokens = actual.input_tokens
+                                     + actual.cached_tokens + actual.output_tokens
+                             )))))
+                   )""",
                 (scope.scope_type, scope.scope_id, scope.period_start,
                  update.epoch, update.revision, update.budget_mode),
             ).fetchone()

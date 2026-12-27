@@ -2679,6 +2679,21 @@ def test_routed_model_header_uses_the_selected_ascii_gateway_alias(completed_var
         and completed_variable in node.findtext("value", "")
     )
 
+    if completed_variable == "routerOutboundCompleted":
+        assert "if (isSuccess" in completed
+        assert 'traceDoc["parent_usage_id"] = parentUsageId' in completed
+        assert 'traceDoc["attempts"].Last["usage_id"] = parentUsageId' in completed
+        assert 'GetValueOrDefault<string>("telemetryGatewayProfileId", "")' in completed
+        assert "__GATEWAY_PROFILE_ID__" not in completed
+        write = outbound.find(
+            ".//send-request[@response-variable-name='routerOutboundTraceWrite']/set-body",
+        )
+        assert write is not None
+        assert 'trace["parent_usage_id"]' in (write.text or "")
+        assert '? 3 : 2' in (write.text or "")
+    else:
+        assert 'traceDoc["parent_usage_id"]' not in completed
+
     # Display names such as "gpt-5.4-mini · Microsoft Foundry" are not valid ASCII header values.
     assert 'new JProperty("model_alias", (string)sel["apim_alias"])' in completed
     assert routed == (
@@ -3551,9 +3566,9 @@ def test_router_table_projection_and_apim_global_policy_are_decoupled_and_parame
         httpx.Client = orig_client  # type: ignore[misc]
 
     assert synced == 1
-    assert "req-stream-101" in repository.model_router_invocations
+    assert "router-observation#req-stream-101" in repository.model_router_invocations
     assert "corr-stream-202" not in repository.model_router_invocations
-    synced_trace = repository.model_router_invocations["req-stream-101"]
+    synced_trace = repository.model_router_invocations["router-observation#req-stream-101"]
     assert synced_trace["router_attempts"][0]["sequence"] == 1
     assert synced_trace["router_attempts"][0]["outcome"] == "cost_limit_exceeded"
     assert synced_trace["router_attempts"][0]["attempt_role"] == "candidate"
@@ -4196,6 +4211,7 @@ def test_model_router_context_price_tiers_and_attempt_price_enrichment(
                 "output_price_per_million": 0.0,
             },
         },
+        platform_bound=True,
     )
     assert enriched[1]["estimated_cost"] == 0.0000608
     assert enriched[1]["input_price_per_million"] == 0.2
@@ -4595,8 +4611,8 @@ def test_audit_fixes_start_node_partial_candidates_sub_key_bounds_and_trace_pagi
     assert synced_count == 2
     assert len(get_calls) == 2
     assert len(deleted_row_keys) == 2
-    assert "req-page-1" in repository.model_router_invocations
-    assert "req-page-2" in repository.model_router_invocations
+    assert "router-observation#req-page-1" in repository.model_router_invocations
+    assert "router-observation#req-page-2" in repository.model_router_invocations
     dec_usage = repository.get_usage_request("dec-page-2")
     assert dec_usage is not None
     assert dec_usage["price_context_tier"] == "short"

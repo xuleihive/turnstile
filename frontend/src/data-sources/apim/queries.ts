@@ -34,6 +34,8 @@ type UsageScope = {
   userId: string | null
   runtime: string[] | null
   statusCode: number | null
+  apimTargetId?: string
+  gatewayDeploymentId?: string
 }
 
 function scopeFromFilters(filters: UsageFilters, windowMode: "rolling" | "fixed" = "rolling"): UsageScope {
@@ -51,12 +53,16 @@ function scopeFromFilters(filters: UsageFilters, windowMode: "rolling" | "fixed"
     // order the registry happened to return its runtimes in.
     runtime: filters.runtime?.length ? [...filters.runtime].sort() : null,
     statusCode: filters.status_code ?? null,
+    ...(filters.apim_target_id ? { apimTargetId: filters.apim_target_id } : {}),
+    ...(filters.gateway_deployment_id ? { gatewayDeploymentId: filters.gateway_deployment_id } : {}),
   }
 }
 
 function filtersFromScope(scope: UsageScope): UsageFilters {
   return {
-    ...(scope.window ?? usageWindow(scope.days)),
+    ...(scope.window
+      ? { ...scope.window, ...(scope.days === "month" ? { range: "month" as const } : {}) }
+      : usageWindow(scope.days)),
     organization_id: scope.organizationId ?? undefined,
     department_id: scope.departmentId ?? undefined,
     project_id: scope.projectId ?? undefined,
@@ -65,6 +71,8 @@ function filtersFromScope(scope: UsageScope): UsageFilters {
     user_id: scope.userId ?? undefined,
     runtime: scope.runtime ?? undefined,
     status_code: scope.statusCode ?? undefined,
+    ...(scope.apimTargetId ? { apim_target_id: scope.apimTargetId } : {}),
+    ...(scope.gatewayDeploymentId ? { gateway_deployment_id: scope.gatewayDeploymentId } : {}),
   }
 }
 
@@ -525,6 +533,18 @@ export const finopsQueries = {
     queryFn: () => dataSource.requestDetail(requestId),
     enabled: requestId.length > 0,
     ...cachePolicies.requestDetail,
+  }),
+  requestDetailReadback: (requestId: string) => queryOptions({
+    queryKey: [...finopsKeys.requestDetail(requestId), "read-only"] as const,
+    queryFn: () => dataSource.requestDetail(requestId, true),
+    staleTime: 0,
+    retry: false,
+  }),
+  requestPageReadback: (filters: UsageFilters) => queryOptions({
+    queryKey: [...finopsKeys.requestPages(scopeFromFilters(filters, "fixed")), "read-only"] as const,
+    queryFn: () => dataSource.requestPage(filters, undefined, true),
+    staleTime: 0,
+    retry: false,
   }),
   budgets: (period: string) => queryOptions({
     queryKey: finopsKeys.budgets(period),

@@ -859,6 +859,44 @@ class BudgetConstraintViolation(ValueError):
     pass
 
 
+def observed_total_sql(alias: str) -> str:
+    return (
+        f"(CASE WHEN {alias}.provider_outcome IS NOT NULL "
+        f"THEN COALESCE({alias}.verified_stream_total, 0) "
+        f"ELSE {alias}.input_tokens + {alias}.cached_tokens + {alias}.output_tokens END)"
+    )
+
+
+def observed_component_sql(alias: str, column: str) -> str:
+    return (
+        f"(CASE WHEN {alias}.provider_outcome IS NOT NULL AND "
+        f"({alias}.estimated OR {alias}.verified_stream_total IS NULL) "
+        f"THEN 0 ELSE {alias}.{column} END)"
+    )
+
+
+def observed_cost_sql(alias: str) -> str:
+    return (
+        f"(CASE WHEN {alias}.provider_outcome IS NOT NULL AND "
+        f"({alias}.estimated OR {alias}.verified_stream_total IS NULL) "
+        f"THEN 0 ELSE {alias}.estimated_cost END)"
+    )
+
+
+def outcome_sql(alias: str, *, trace: bool = False) -> str:
+    status = f"COALESCE({alias}.gateway_status_code, {alias}.status_code)" if trace else (
+        f"{alias}.status_code"
+    )
+    platform = f" OR {alias}.platform_outcome = 'failed'" if trace else ""
+    return (
+        f"(CASE WHEN {status} = 0 OR {status} >= 400 OR "
+        f"{alias}.provider_outcome IN ('failed', 'interrupted'){platform} THEN 'failed' "
+        f"WHEN {alias}.provider_outcome = 'completed' OR "
+        f"({alias}.provider_outcome IS NULL AND {status} BETWEEN 100 AND 399) "
+        "THEN 'success' ELSE 'unknown' END)"
+    )
+
+
 def zero_cost_budget_denial(record: Any) -> bool:
     return bool(
         record.ingest_source == "eventhub"
@@ -1052,6 +1090,9 @@ ROUTER_ATTEMPT_USAGE_FIELDS = (
 def enrich_router_attempts(
     attempts: Sequence[Mapping[str, Any]],
     usage_by_request: Mapping[str, Mapping[str, Any]],
+    *,
+    bound_stream: bool = False,
+    platform_bound: bool = False,
 ) -> list[dict[str, Any]]:
     enriched = [dict(item) for item in attempts]
     for index, attempt in enumerate(enriched):
@@ -1090,8 +1131,26 @@ def enrich_router_attempts(
                     "fallback_success" if index > 0 else "highest_priority_success"
                 ),
             }.get(outcome)
-        usage = usage_by_request.get(str(attempt.get("request_id") or ""))
+        usage_key = attempt.get("usage_id")
+        if not usage_key and platform_bound:
+            usage_key = attempt.get("request_id")
+        usage = usage_by_request.get(str(usage_key)) if usage_key else None
+        if bound_stream:
+            for field in ROUTER_ATTEMPT_USAGE_FIELDS:
+                attempt[field] = None
+            attempt["price_context_tier"] = attempt["price_context_snapshot"] = None
+            if usage is None or not attempt.get("usage_id"):
+                continue
+            if usage.get("provider_outcome") in {"failed", "interrupted"}:
+                attempt["outcome"] = "failed"
         if usage is None:
+            continue
+        if usage.get("breakdown_unknown"):
+            for field in ROUTER_ATTEMPT_USAGE_FIELDS:
+                attempt[field] = None
+            attempt["total_tokens"] = (
+                usage.get("total_tokens") if usage.get("usage_available") else None
+            )
             continue
         has_price_keys = (
             "input_price_per_million" in usage and "output_price_per_million" in usage
@@ -1178,6 +1237,8 @@ def project_trace_admission(row: dict[str, Any], *, summary: bool) -> dict[str, 
 
 
 def apply_router_totals(row: dict[str, Any], attempts: Sequence[Mapping[str, Any]]) -> None:
+    if row.get("provider_outcome") is not None or row.get("unbound_router_observation"):
+        return
     measured = [attempt for attempt in attempts if attempt.get("request_id")]
     if not measured:
         return

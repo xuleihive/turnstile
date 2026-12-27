@@ -5,6 +5,8 @@ from datetime import UTC, datetime
 from math import ceil, floor
 from typing import Any
 
+from .models import request_outcome
+
 SCOPE_COLUMNS = {
     "organization": "organization_id",
     "department": "department_id",
@@ -18,7 +20,7 @@ SCOPE_COLUMNS = {
 def _value(record: Any, name: str) -> Any:
     if isinstance(record, Mapping):
         return record.get(name)
-    return getattr(record, name)
+    return getattr(record, name, None)
 
 
 def _timestamp(record: Any) -> datetime:
@@ -95,7 +97,9 @@ def evaluate_anomaly_rules(
         if metric == "error_rate_percent":
             if len(scoped) < minimum:
                 continue
-            failed = sum(not 100 <= int(_value(record, "status_code")) < 400 for record in scoped)
+            failed = sum(request_outcome(
+                _value(record, "status_code"), _value(record, "provider_outcome"),
+            ) == "failed" for record in scoped)
             actual = 100 * failed / len(scoped)
             if actual >= configured_threshold:
                 anomalies.append(
@@ -114,12 +118,16 @@ def evaluate_anomaly_rules(
             continue
 
         if metric in {"request_latency_ms", "request_cost_usd"}:
-            value_field = "latency_ms" if metric == "request_latency_ms" else "estimated_cost"
-            candidates = [
-                (record, float(_value(record, value_field)))
-                for record in scoped
-                if metric != "request_cost_usd" or float(_value(record, value_field)) > 0
-            ]
+            if metric == "request_latency_ms":
+                candidates = [(record, float(_value(record, "latency_ms"))) for record in scoped]
+            else:
+                candidates = [
+                    (record, cost)
+                    for record in scoped
+                    if (cost := float(_value(record, "estimated_cost") or 0)) > 0
+                    and not (_value(record, "provider_outcome") is not None
+                             and _value(record, "estimated"))
+                ]
             if len(candidates) < minimum:
                 continue
             threshold = configured_threshold

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.parse import quote
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -9,16 +12,116 @@ from backend.api import (
     app,
 )
 from backend.http.dependencies import get_repository
+from backend.http.observability import get_usage_request
 from tests.platform.api.api_support import (
     _usage_record,
     client,
 )
+from turnstile_core.config import Settings
+from turnstile_core.domain.model_router import ROUTER_OBSERVATION_PREFIX
 from turnstile_core.domain.models import (
     TokenUsageRecord,
 )
 from turnstile_core.persistence.in_memory import InMemoryRepository
+from turnstile_core.persistence.repository import UsageFilters
 
 pytest_plugins = ("tests.platform.api.api_fixtures",)
+
+
+def test_automatic_router_readback_does_not_sync_and_rereads_pg_after_table_404() -> None:
+    memory = InMemoryRepository()
+    usage = _usage_record("unit-readback", "unit-readback", 100)
+    memory.write_token_usage(usage)
+    pending = memory.get_usage_request(usage.id)
+    assert pending is not None
+    pending.update({
+        "bound_router_usage_id": usage.id, "router_pending": True,
+        "apim_target_id": UUID(int=5), "stream_started_at": datetime.now(UTC),
+    })
+    final = {**pending, "router_pending": False, "router_name": "Observed Router"}
+    repo = Mock(spec=InMemoryRepository)
+    repo.get_usage_request.side_effect = [pending, final]
+    settings = Settings(ledger_table_endpoint="https://ledger.example.invalid",
+                        ledger_table_name="SyntheticLedger")
+    with patch("backend.http.observability.sync_apim_router_traces_if_configured") as sync, \
+         patch("backend.http.observability.RouterTableProjector") as projector:
+        projector.return_value.read_bound_trace.return_value = None
+        observed = get_usage_request(usage.id, repo, settings, read_only=True)
+        assert observed.router_name == "Observed Router" and not observed.router_pending
+        assert projector.return_value.read_bound_trace.call_count == 1
+        assert repo.get_usage_request.call_count == 2
+        sync.assert_not_called()
+
+
+def test_optional_router_point_read_keeps_pg_detail_if_managed_identity_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("IDENTITY_ENDPOINT", raising=False)
+    monkeypatch.delenv("IDENTITY_HEADER", raising=False)
+    repo = InMemoryRepository()
+    usage = _usage_record("unit-readback", "unit-readback", 100)
+    repo.write_token_usage(usage)
+    pending = repo.get_usage_request(usage.id)
+    assert pending is not None
+    pending.update({
+        "bound_router_usage_id": usage.id, "router_pending": True,
+        "apim_target_id": UUID(int=5), "stream_started_at": datetime.now(UTC),
+    })
+    settings = Settings(ledger_table_endpoint="https://ledger.example.invalid",
+                        ledger_table_name="SyntheticLedger")
+    with (
+        patch.object(repo, "get_usage_request", return_value=pending) as read,
+        patch("backend.http.observability.sync_apim_router_traces_if_configured") as sync,
+    ):
+        observed = get_usage_request(usage.id, repo, settings, read_only=True)
+    assert observed.trace_id == pending["trace_id"] and observed.router_pending is True
+    assert observed.router_preview is not True
+    read.assert_called_once_with(usage.id)
+    sync.assert_not_called()
+
+
+def test_unbound_legacy_router_observation_does_not_hide_unrelated_caller() -> None:
+    repo = InMemoryRepository()
+    normal = _usage_record("shared-caller", "real-correlation", 17)
+    legacy = _usage_record("old-candidate-id", "legacy-correlation", 10).model_copy(update={
+        "request_id": normal.request_id, "ingest_source": "router_trace", "status_code": 500,
+    })
+    repo.write_token_usage(legacy)
+    repo.write_token_usage(normal)
+    repo.save_model_router_invocation(
+        "unbound-router-parent", uuid4(), "Legacy", 1, uuid4(), "Legacy model",
+        [{"request_id": normal.request_id, "outcome": "failed"}],
+    )
+    start, end = normal.ts - timedelta(seconds=1), normal.ts + timedelta(seconds=1)
+    summaries = repo.list_usage_requests(start, end, UsageFilters(), 10)
+    assert {row["trace_id"] for row in summaries} == {normal.id, legacy.id}
+    assert [row["trace_id"] for row in summaries if row["unbound_router_observation"]] == [
+        legacy.id,
+    ]
+    counts = repo.usage_request_counts(start, end, UsageFilters())
+    assert (counts["total_requests"], counts["success_requests"], counts["failed_requests"]) == (
+        1, 1, 0,
+    )
+
+
+def test_unbound_router_observation_detail_does_not_sync_table() -> None:
+    repo = InMemoryRepository()
+    repo.save_model_router_invocation(
+        "legacy-caller", uuid4(), "Legacy", 1, uuid4(), "Legacy model",
+        [{"attempt_number": 1, "request_id": "legacy-caller", "status_code": 500}],
+    )
+    identity = ROUTER_OBSERVATION_PREFIX + "legacy-caller"
+    with (
+        patch.dict(app.dependency_overrides, {get_repository: lambda: repo}),
+        patch("backend.http.observability.sync_apim_router_traces_if_configured") as sync,
+    ):
+        response = client.get(f"/api/v1/observability/requests/{quote(identity, safe='')}")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["trace_id"] == identity and payload["request_id"] == "legacy-caller"
+    assert payload["unbound_router_observation"] and payload["status_code"] == 500
+    assert payload["correlation_id"] is None and not payload["usage_available"]
+    sync.assert_not_called()
 
 
 def test_real_usage_record_drives_enterprise_analytics() -> None:
@@ -88,6 +191,9 @@ def test_real_usage_record_drives_enterprise_analytics() -> None:
             "success_requests": 1,
             "client_error_requests": 0,
             "server_error_requests": 0,
+            "failed_requests": 0,
+            "cost_unavailable_requests": 0,
+            "usage_unavailable_requests": 0,
             "latency_under_1s": 1,
             "latency_1_to_2s": 0,
             "latency_2_to_5s": 0,
@@ -240,13 +346,13 @@ def test_postgres_request_detail_prefers_trace_then_attempt_correlation() -> Non
     ).read_text(encoding="utf-8")
 
     assert "FROM invocation_request_trace usage" in source
-    assert "WHERE (usage.correlation_id = %s OR usage.request_id = %s" in source
-    assert "OR usage.trace_id = %s OR usage.id = %s)" in source
+    assert "AND (usage.correlation_id = %s OR usage.request_id = %s)" in source
+    assert "WHERE (usage.trace_id = %s OR usage.id = %s OR (" in source
     assert "AND usage.usage_domain = 'apim'" in source
     assert "ORDER BY CASE WHEN usage.trace_id = %s THEN 0" in source
+    assert "WHEN usage.id = %s THEN 0" in source
     assert "WHEN usage.correlation_id = %s THEN 1 ELSE 2 END" in source
     assert "usage.ts DESC, usage.id DESC" in source
-    assert "(request_id, request_id, request_id, request_id, request_id, request_id)" in source
 
 
 def test_apim_observability_excludes_copilot_cli_usage() -> None:

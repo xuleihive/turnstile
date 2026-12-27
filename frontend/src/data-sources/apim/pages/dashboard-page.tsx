@@ -122,6 +122,16 @@ const pageHeaders: Record<AnalyticsTab, { title: string; icon: typeof Activity }
   invoke: { title: "调用测试", icon: Zap },
 }
 
+function providerOutcomeLabel(outcome: UsageRequestSummary["provider_outcome"]): string {
+  switch (outcome) {
+    case "completed": return "成功"
+    case "failed": return "失败"
+    case "interrupted": return "流式传输中断"
+    case "incomplete": return "流式响应未完成"
+    default: return "未知"
+  }
+}
+
 // Mirrors the backend RECONCILIATION_LOOKBACK_HOURS setting: past this age the gateway telemetry is
 // no longer scanned, so an unmeasured request will never receive its real token counts.
 const RECONCILIATION_LOOKBACK_HOURS = 24
@@ -250,7 +260,9 @@ function ExecutiveOverview({ filters, costAvailable: configuredCostAvailable }: 
   // Missing half the rows is a far larger error than the unpriced rows the client-side
   // registry fallback used to patch, and the pricing warning card already surfaces those.
   const estimatedCost = totals.estimated_cost
-  const costAvailable = configuredCostAvailable || estimatedCost > 0
+  const unknownCost = (totals.cost_unavailable_requests ?? 0) > 0
+  const unknownUsage = totals.usage_unavailable_requests ?? 0
+  const costAvailable = (configuredCostAvailable && !unknownCost) || estimatedCost > 0
   const signals = (anomalies.data ?? []).slice(0, 5)
   const comparison = filters.range === "month" ? "较上月同期" : "较上期"
   const kpiPrecision = { minimumFractionDigits: 2, maximumFractionDigits: 2 }
@@ -272,9 +284,12 @@ function ExecutiveOverview({ filters, costAvailable: configuredCostAvailable }: 
     ? totals.average_latency_ms / 1_000 : totals.average_latency_ms)
   return <div className="finops-grid">
     <section className="finops-kpis span-3">
-      <Kpi label="总 Token" value={formatKpiCount(totals.total_tokens)} change={overview.data.changes_percent.total_tokens} comparison={comparison} icon={Zap} />
+      <Kpi label="总 Token" value={unknownUsage > 0 && unknownUsage === totals.total_requests
+        ? "等待用量回填" : formatKpiCount(totals.total_tokens)}
+        change={unknownUsage > 0 ? null : overview.data.changes_percent.total_tokens}
+        note={unknownUsage > 0 ? "仅包含已确认用量" : undefined} comparison={comparison} icon={Zap} />
       <Kpi label="总调用次数" value={formatKpiCount(totals.total_requests)} change={overview.data.changes_percent.total_requests} comparison={comparison} icon={Activity} />
-      <Kpi label="估算成本" value={!costAvailable ? "未计价" : kpiCurrency.format(estimatedCost)} change={null} note={costAvailable ? "按入库时单价结算" : undefined} icon={CircleDollarSign} />
+      <Kpi label="估算成本" value={!costAvailable ? "未计价" : kpiCurrency.format(estimatedCost)} change={null} note={unknownCost ? "仅包含已计价请求" : costAvailable ? "按入库时单价结算" : undefined} icon={CircleDollarSign} />
       <Kpi label="平均延迟" value={`${latencyValue} ${latencyInSeconds ? "s" : "ms"}`} change={overview.data.changes_percent.average_latency_ms} comparison={comparison} icon={Clock3} />
       <Kpi label="错误率" value={`${kpiDecimal.format(totals.error_rate)}%`} change={overview.data.changes_percent.error_rate} comparison={comparison} icon={ShieldAlert} />
     </section>
@@ -323,10 +338,14 @@ function rankingDisplayCountLabel(locale: LocalePreference) {
 /* Both charts read the server's window aggregate. They used to count a capped 200-row page,
    which silently drew a histogram of the most recent 200 requests under a full-window label. */
 function RequestHealthChart({ totals }: { totals: ExecutiveTotals | undefined }) {
+  const clientErrors = totals?.client_error_requests ?? 0
+  const gatewayErrors = totals?.server_error_requests ?? 0
+  const streamErrors = Math.max((totals?.failed_requests ?? 0) - clientErrors - gatewayErrors, 0)
   const data = [
     { name: "成功", value: totals?.success_requests ?? 0, color: "var(--chart-1)" },
-    { name: "客户端错误", value: totals?.client_error_requests ?? 0, color: "var(--warning)" },
-    { name: "网关错误", value: totals?.server_error_requests ?? 0, color: "var(--destructive)" },
+    { name: "客户端错误", value: clientErrors, color: "var(--warning)" },
+    { name: "网关错误", value: gatewayErrors, color: "var(--destructive)" },
+    { name: "流式调用失败", value: streamErrors, color: "var(--destructive)" },
   ].filter((item) => item.value > 0)
   if (data.length === 0) return <EmptyState title="暂无请求" detail="当前范围暂无调用数据。" />
   return <div className="request-health-chart finops-chart-surface">
@@ -1005,7 +1024,8 @@ function Governance({ filters, entities, models, onOpenRequest }: { filters: Usa
   const totals = overview.data?.totals
   const signals = anomalies.data ?? []
   const modelRows = modelUsage.data?.items ?? []
-  const failedRequests = (totals?.client_error_requests ?? 0) + (totals?.server_error_requests ?? 0)
+  const failedRequests = totals?.failed_requests
+    ?? ((totals?.client_error_requests ?? 0) + (totals?.server_error_requests ?? 0))
   const slowRequests = (totals?.latency_2_to_5s ?? 0) + (totals?.latency_over_5s ?? 0)
   const criticalSignals = signals.filter((item) => item.severity === "critical").length
   const warningSignals = signals.filter((item) => item.severity === "warning").length
@@ -1013,7 +1033,7 @@ function Governance({ filters, entities, models, onOpenRequest }: { filters: Usa
   const p95Latency = totals?.p95_latency_ms ?? 0
   const modelFailures = modelRows.map((item) => ({
     name: item.name,
-    value: item.client_error_requests + item.server_error_requests,
+    value: item.failed_requests ?? (item.client_error_requests + item.server_error_requests),
   }))
   const affectedModels = modelFailures.filter((item) => item.value > 0).length
   const modelStats = modelRows.map((item) => ({
@@ -1175,7 +1195,13 @@ export function requestTraceId(request: UsageRequestSummary): string {
 
 export function requestTraceFailed(request: UsageRequestSummary): boolean {
   return request.platform_outcome === "failed"
-    || (request.status_code != null && request.status_code >= 400);
+    || request.provider_outcome === "failed" || request.provider_outcome === "interrupted"
+    || (request.gateway_status_code ?? request.status_code ?? 0) >= 400;
+}
+
+function requestTraceSucceeded(request: UsageRequestSummary): boolean {
+  return !requestTraceFailed(request) && (request.provider_outcome === "completed"
+    || (request.provider_outcome == null && request.status_code != null));
 }
 
 function requestTraceMatches(
@@ -1184,7 +1210,8 @@ function requestTraceMatches(
   status: "all" | "success" | "error",
 ): boolean {
   const matchesStatus = status === "all"
-    || (item.status_code !== null && (status === "success" ? !requestTraceFailed(item) : requestTraceFailed(item)));
+    || (!item.unbound_router_observation
+      && (status === "success" ? requestTraceSucceeded(item) : requestTraceFailed(item)));
   return matchesStatus && (!search || [
     item.request_id,
     item.correlation_id,
@@ -1208,25 +1235,117 @@ function RequestTrace({
 }) {
   const initialRequestId = new URLSearchParams(window.location.search).get("request")
   const [selected, setSelected] = useState<string | null>(initialRequestId);
+  const pinnedSelection = useRef<string | null>(initialRequestId)
   const [searchText, setSearchText] = useState(initialRequestId ?? "");
   const [statusFilter, setStatusFilter] = useState<"all" | "success" | "error">("all");
-  const query = useInfiniteQuery(finopsQueries.requestPages(filters))
-  const requestRows = query.data?.pages.flatMap((page) => page.items) ?? []
+  const pagesOptions = finopsQueries.requestPages(filters, "fixed")
+  const queryClient = useQueryClient()
+  const query = useInfiniteQuery(pagesOptions)
+  const fetchedRows = query.data?.pages.flatMap((page) => page.items) ?? []
   const loadingNextPageRef = useRef(false)
   // The header describes the whole window, so it reads the server aggregate. The list below
   // is a page of recent requests and legitimately uses the rows.
   const overview = useQuery(finopsQueries.executiveOverview(filters))
   const volumeTrend = useQuery(finopsQueries.trends(filters, "none", "day"))
-  const detail = useQuery(finopsQueries.requestDetail(selected ?? ""))
+  const detailOptions = finopsQueries.requestDetail(selected ?? "")
+  const detail = useQuery(detailOptions)
+  const deadline = detail.data?.reconciliation_deadline
+  const needsReadback = Boolean(
+    detail.data?.router_pending || detail.data?.provider_outcome === "unknown"
+    || detail.data?.usage_breakdown_available === false,
+  )
+  useEffect(() => {
+    if (!selected || !deadline || !needsReadback) return
+    const started = Date.now()
+    const cutoff = Math.min(Date.parse(deadline), started + 20 * 60_000)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let stopped = false
+    let busy = false
+    const schedule = (immediate = false) => {
+      clearTimeout(timer)
+      if (stopped || busy || document.hidden || !navigator.onLine || Date.now() >= cutoff) return
+      const delay = immediate ? 0 : Date.now() - started < 60_000 ? 10_000 : 60_000
+      if (Date.now() + delay >= cutoff) return
+      timer = setTimeout(async () => {
+        if (stopped || document.hidden || !navigator.onLine || Date.now() >= cutoff) return
+        busy = true
+        try {
+          const readback = await queryClient.fetchQuery(finopsQueries.requestDetailReadback(selected))
+          if (stopped) return
+          queryClient.setQueryData<UsageRequestDetail>(detailOptions.queryKey, (current) => {
+            if (!current || requestTraceId(current) !== requestTraceId(readback)) return current
+            if ((readback.evidence_updated_at ?? "") < (current.evidence_updated_at ?? "")) {
+              return current
+            }
+            if (!current.router_pending && readback.router_pending && current.router_id) {
+              return { ...readback, router_id: current.router_id, router_name: current.router_name,
+                router_version: current.router_version, router_attempts: current.router_attempts,
+                router_pending: false, router_preview: current.router_preview }
+            }
+            return readback
+          })
+        } catch (error) {
+          const status = error instanceof Error && "status" in error ? Number(error.status) : 0
+          if (status >= 400 && status < 500) stopped = true
+        } finally {
+          busy = false
+          schedule()
+        }
+      }, delay)
+    }
+    const onResume = () => schedule(true)
+    document.addEventListener("visibilitychange", onResume)
+    window.addEventListener("online", onResume)
+    window.addEventListener("offline", onResume)
+    schedule()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+      document.removeEventListener("visibilitychange", onResume)
+      window.removeEventListener("online", onResume)
+      window.removeEventListener("offline", onResume)
+    }
+  }, [selected, deadline, needsReadback, queryClient])
+  const selectedSummary = detail.data && fetchedRows.find(
+    item => requestTraceId(item) === requestTraceId(detail.data!),
+  )
+  const newerDetail = selectedSummary && detail.data?.evidence_updated_at
+    && detail.data.evidence_updated_at > (selectedSummary.evidence_updated_at ?? "")
+    ? detail.data : undefined
+  const [countsUpdating, setCountsUpdating] = useState(false)
+  const refreshedEvidence = useRef<string>("")
+  const advanceKey = newerDetail ? `${JSON.stringify(filters)}:${requestTraceId(newerDetail)}:${newerDetail.evidence_updated_at}` : ""
+  useEffect(() => {
+    if (!advanceKey || refreshedEvidence.current === advanceKey) return
+    let cancelled = false
+    refreshedEvidence.current = advanceKey
+    setCountsUpdating(true)
+    void queryClient.fetchQuery(finopsQueries.requestPageReadback(filters)).then(async (page) => {
+      if (cancelled) return
+      await queryClient.cancelQueries({ queryKey: pagesOptions.queryKey, exact: true })
+      if (cancelled) return
+      queryClient.setQueryData(pagesOptions.queryKey, { pages: [page], pageParams: [null] })
+      setCountsUpdating(false)
+    }, () => {
+      if (!cancelled) setCountsUpdating(true)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [advanceKey, queryClient])
+  const requestRows = newerDetail
+    ? fetchedRows.map(item => requestTraceId(item) === requestTraceId(newerDetail) ? newerDetail : item)
+    : fetchedRows
   const normalizedSearch = searchText.trim().toLocaleLowerCase();
   const matchingRows = requestRows.filter((item) => requestTraceMatches(item, normalizedSearch, statusFilter))
-  const firstMatchingId = matchingRows[0] ? requestTraceId(matchingRows[0]) : null
+  const firstMatching = matchingRows.find(item => !item.unbound_router_observation) ?? matchingRows[0]
+  const firstMatchingId = firstMatching ? requestTraceId(firstMatching) : null
   const selectedMatches = matchingRows.some((item) => requestTraceId(item) === selected)
   const keepDeepLink = initialRequestId !== null && statusFilter === "all"
     && (normalizedSearch === initialRequestId.toLocaleLowerCase()
       || (requestRows.length === 0 && normalizedSearch === ""))
   useEffect(() => {
-    if (!selectedMatches) {
+    if (!selectedMatches && !(selected !== null && pinnedSelection.current === selected)) {
       const nextSelection = keepDeepLink ? initialRequestId : firstMatchingId
       if (selected !== nextSelection) setSelected(nextSelection)
     }
@@ -1248,6 +1367,7 @@ function RequestTrace({
   const pricedRows = priceRequests(requestRows, models);
   const attemptsByRequest = new Map<string, UsageRequestSummary[]>();
   for (const item of pricedRows) {
+    if (item.unbound_router_observation) continue;
     const attempts = attemptsByRequest.get(item.request_id) ?? [];
     attempts.push(item);
     attemptsByRequest.set(item.request_id, attempts);
@@ -1260,30 +1380,50 @@ function RequestTrace({
     });
   }
   const visibleRows = pricedRows.filter((item) => requestTraceMatches(item, normalizedSearch, statusFilter));
+  const logicalRows = visibleRows.filter(item => !item.unbound_router_observation);
+  const unboundRows = visibleRows.filter(item => item.unbound_router_observation);
+  const renderTraceRow = (item: UsageRequestSummary) => (
+    <TraceRow
+      key={requestTraceId(item)}
+      item={item}
+      active={selected === requestTraceId(item)}
+      onClick={() => {
+        pinnedSelection.current = requestTraceId(item)
+        setSelected(pinnedSelection.current)
+      }}
+      costAvailable={estimateRequestCost(item, models) !== null}
+      attempt={attemptPositions.get(requestTraceId(item))}
+    />
+  )
   const totals = overview.data?.totals;
   const counts = query.data?.pages[0]?.counts;
   const windowRequests = counts?.total_requests ?? 0;
-  const clientErrors = counts?.client_error_requests ?? 0;
-  const serverErrors = counts?.server_error_requests ?? 0;
-  const failedRequests = clientErrors + serverErrors;
+  const clientErrors = counts?.http_4xx_requests ?? counts?.client_error_requests ?? 0;
+  const serverErrors = counts?.http_5xx_requests ?? counts?.server_error_requests ?? 0;
+  const failedRequests = counts?.failed_requests ?? (clientErrors + serverErrors);
   const statusTotal = statusFilter === "all"
     ? windowRequests
     : statusFilter === "success" ? counts?.success_requests ?? 0 : failedRequests;
   const slowRequests = totals?.latency_over_5s ?? 0;
-  const slowRequestPercent = windowRequests ? (slowRequests / windowRequests) * 100 : 0;
+  const latencySample = totals?.total_requests ?? windowRequests
+  const slowRequestPercent = latencySample ? (slowRequests / latencySample) * 100 : 0;
   const volumeRows = (volumeTrend.data?.points ?? []).map((point) => ({
     day: formatTrendBucket(point.bucket_start, "day"),
     calls: point.totals.calls,
   }));
-  const pricedDetail = detail.data
-    ? priceRequests([detail.data], models)[0]
+  const displayedDetail = detail.data && selectedSummary?.evidence_updated_at
+    && selectedSummary.evidence_updated_at > (detail.data.evidence_updated_at ?? "")
+    ? { ...detail.data, ...selectedSummary }
+    : detail.data
+  const pricedDetail = displayedDetail
+    ? priceRequests([displayedDetail], models)[0]
     : null;
   return (
     <div className="finops-grid">
       <section className="finops-kpis span-3 trace-kpis" aria-label="请求摘要">
         <Kpi label="P50 时延" value={formatLatency(totals?.p50_latency_ms ?? 0)} change={null} note="典型响应时间" icon={Clock3} />
         <Kpi label="P95 时延" value={formatLatency(totals?.p95_latency_ms ?? 0)} change={null} note="长尾响应时间" icon={Timer} />
-        <Kpi label="失败请求" value={failedRequests.toLocaleString(getIntlLocale())} change={null} note={`4xx ${clientErrors.toLocaleString(getIntlLocale())} · 5xx ${serverErrors.toLocaleString(getIntlLocale())}`} icon={ShieldAlert} />
+        <Kpi label="失败请求" value={countsUpdating ? "更新中" : failedRequests.toLocaleString(getIntlLocale())} change={null} note={countsUpdating ? "更新中" : `4xx ${clientErrors.toLocaleString(getIntlLocale())} · 5xx ${serverErrors.toLocaleString(getIntlLocale())}`} icon={ShieldAlert} />
         <Kpi label="≥5 秒请求" value={slowRequests.toLocaleString(getIntlLocale())} change={null} note={`${decimal.format(slowRequestPercent)}%`} icon={AlertTriangle} />
       </section>
       <section className="finops-panel trace-insight-panel span-2">
@@ -1300,14 +1440,17 @@ function RequestTrace({
           const list = event.currentTarget
           if (list.scrollHeight - list.scrollTop - list.clientHeight <= 160) loadNextPage()
         }}>
-          <PanelTitle title="请求记录" meta={`${visibleRows.length} / ${statusTotal} 条`} />
+          <PanelTitle title="请求记录" meta={countsUpdating ? "更新中" : `${logicalRows.length} / ${statusTotal} 条`} />
           <div className="trace-list-tools">
             <label>
               <Search size={14} />
               <input
                 type="search"
                 value={searchText}
-                onChange={(event) => setSearchText(event.target.value)}
+                onChange={(event) => {
+                  pinnedSelection.current = null
+                  setSearchText(event.target.value)
+                }}
                 placeholder="搜索 ID、智能体、模型或人员"
                 aria-label="搜索请求"
               />
@@ -1318,23 +1461,23 @@ function RequestTrace({
                   key={value}
                   type="button"
                   className={statusFilter === value ? "active" : ""}
-                  onClick={() => setStatusFilter(value)}
+                  onClick={() => {
+                    pinnedSelection.current = null
+                    setStatusFilter(value)
+                  }}
                 >
                   {value === "all" ? "全部" : value === "success" ? "成功" : "错误"}
                 </button>
               ))}
             </div>
           </div>
-          {visibleRows.map((item) => (
-            <TraceRow
-              key={requestTraceId(item)}
-              item={item}
-              active={selected === requestTraceId(item)}
-              onClick={() => setSelected(requestTraceId(item))}
-              costAvailable={estimateRequestCost(item, models) !== null}
-              attempt={attemptPositions.get(requestTraceId(item))}
-            />
-          ))}
+          {logicalRows.map(renderTraceRow)}
+          {unboundRows.length > 0 && (
+            <div role="group" aria-label="未绑定的 Router 观测">
+              <small><span>未绑定的 Router 观测</span> · {unboundRows.length}</small>
+              {unboundRows.map(renderTraceRow)}
+            </div>
+          )}
           {!visibleRows.length && <div className="trace-no-results">没有符合条件的请求</div>}
           {query.hasNextPage && (searchText.trim() || statusFilter !== "all")
             ? <button type="button" className="trace-load-more" disabled={query.isFetchingNextPage} onClick={loadNextPage}>{query.isFetchingNextPage ? <><RefreshCw className="spin" size={12} />正在加载更多请求</> : "加载更多请求"}</button>
@@ -1530,13 +1673,17 @@ function RequestTraceDetail({
   const blockedBeforeModel = admissionWarning?.tone === "blocked" || modelWarning?.tone === "blocked";
   // Gateway-log reconciliation measures input/output but cannot measure streamed cache usage.
   // Keep those known buckets visible without presenting the legacy numeric cache zero as fact.
-  const inputOutputMeasured = blockedBeforeModel || (request.usage_available
+  const totalMeasured = blockedBeforeModel || (request.usage_available
     ?? (!request.estimated || Boolean(request.reconciled_at)));
-  const cacheUsageUnmeasured = request.ingest_error === "stream_cache_usage_unavailable";
-  const state = usageState(!inputOutputMeasured, request.timestamp);
+  const breakdownUnknown = request.usage_breakdown_available === false && !blockedBeforeModel
+  const inputOutputMeasured = totalMeasured && !breakdownUnknown
+  const cacheUsageUnmeasured = !breakdownUnknown
+    && request.ingest_error === "stream_cache_usage_unavailable";
+  const state = usageState(!totalMeasured, request.timestamp);
   const usagePlaceholder = state === "pending" ? "待对账" : "不可用";
   const tokenValue = (item: (typeof tokenSegments)[number]) => {
     const cacheBucket = item.className === "cached" || item.className === "cache-write";
+    if (breakdownUnknown) return "未实测";
     if (!inputOutputMeasured) return usagePlaceholder;
     if (cacheBucket && cacheUsageUnmeasured) return "未实测";
     return item.value.toLocaleString(getIntlLocale());
@@ -1674,12 +1821,23 @@ function RequestTraceDetail({
   })();
   return <div className="trace-detail-content">
     <div className={`trace-detail-hero ${request.router_name ? "has-router" : ""}`}>
-      <span className={request.status_code == null ? "" : requestTraceFailed(request) ? "failed" : "success"}>{request.status_code ?? "未知"}</span>
+      <span className={requestTraceFailed(request) ? "failed" : requestTraceSucceeded(request) ? "success" : ""}>
+        {request.gateway_status_code ?? request.status_code ?? "未知"}
+      </span>
       {request.router_name && <div className="trace-detail-router"><small>Router</small><b data-no-localize>{request.router_name} · v{request.router_version}</b></div>}
       <div><b data-no-localize>{request.selected_model_name ?? request.model_name}</b><small>{new Date(request.timestamp).toLocaleString(getIntlLocale())}</small></div>
       <strong>{formatLatency(request.latency_ms)}</strong>
     </div>
     {errorMessage && !admissionWarning?.code && !modelWarning?.code && <div className="trace-error"><CircleAlert size={15} /><div><b>{request.ingest_source === "policy" ? "策略拒绝" : "请求失败"}</b><span>{errorMessage}</span></div></div>}
+    {request.provider_outcome && <section className="trace-detail-section">
+      <h3>调用结果</h3>
+      <dl className="trace-facts">
+        <div><dt>模型</dt><dd>{providerOutcomeLabel(request.provider_outcome)}</dd></div>
+        {request.provider_error_code && <div><dt>错误代码</dt>
+          <dd><code>{request.provider_error_code}</code></dd>
+        </div>}
+      </dl>
+    </section>}
     {admissionWarning && <TraceAdmissionWarning warning={admissionWarning} />}
     {modelWarning && <TraceAdmissionWarning warning={modelWarning} />}
     {request.platform_outcome && <TraceFacts title="调用结果" facts={[
@@ -1688,6 +1846,7 @@ function RequestTraceDetail({
     ]} />}
     {request.router_name && <section className="trace-detail-section trace-router-decision">
       <div className="trace-section-heading"><h3>Router 决策链路</h3><strong data-no-localize>{request.router_name} · v{request.router_version}</strong></div>
+      {request.router_preview && <small>Router 结果待同步</small>}
       <dl className="trace-router-summary">
         <div><dt>最终命中模型</dt><dd data-no-localize>{request.selected_model_name ?? request.model_name}</dd></div>
         <div><dt>决策路径</dt><dd title={effectivePathLabel}>{effectivePathLabel}</dd></div>
@@ -1833,15 +1992,15 @@ function RequestTraceDetail({
       </div>
     </section>
     <section className="trace-detail-section">
-      <div className="trace-section-heading"><h3>Token 构成</h3><strong>{inputOutputMeasured ? `${cacheUsageUnmeasured ? "≥ " : ""}${request.total_tokens.toLocaleString(getIntlLocale())} tokens` : state === "pending" ? "等待对账回填" : "用量未实测"}</strong></div>
+      <div className="trace-section-heading"><h3>Token 构成</h3><strong>{totalMeasured ? `${cacheUsageUnmeasured ? "≥ " : ""}${request.total_tokens.toLocaleString(getIntlLocale())} tokens` : state === "pending" ? "等待对账回填" : "用量未实测"}</strong></div>
       <div className="trace-token-bar" aria-label="Token 构成">
-        {tokenSegments.filter((item) => item.value > 0).map((item) => <i key={item.label} className={item.className} style={{ width: `${(item.value / tokenTotal) * 100}%` }} />)}
+        {!breakdownUnknown && tokenSegments.filter((item) => item.value > 0).map((item) => <i key={item.label} className={item.className} style={{ width: `${(item.value / tokenTotal) * 100}%` }} />)}
       </div>
       <dl className={`trace-token-facts columns-${tokenSegments.length}`}>
         {tokenSegments.map((item) => <div className={`trace-token-fact ${item.className}`} key={item.label}><dt>{item.label}</dt><dd>{tokenValue(item)}</dd></div>)}
         <div className="trace-token-cost">
           <dt>估算费用</dt>
-          <dd>{!inputOutputMeasured ? usagePlaceholder : costAvailable || blockedBeforeModel ? `${cacheUsageUnmeasured ? "≥ " : ""}${requestCost.format(request.estimated_cost)}` : "未计价"}</dd>
+          <dd>{breakdownUnknown ? "未计价" : !inputOutputMeasured ? usagePlaceholder : costAvailable || blockedBeforeModel ? `${cacheUsageUnmeasured ? "≥ " : ""}${requestCost.format(request.estimated_cost)}` : "未计价"}</dd>
           {inputOutputMeasured && costAvailable && !blockedBeforeModel && <dd className="trace-cost-calculation"><RequestCostCalculation request={request} /></dd>}
         </div>
       </dl>
@@ -1924,8 +2083,9 @@ export function TraceRow({
   const placeholder = state === "pending" ? "待对账" : "不可用";
   return (
     <button className={`trace-row ${active ? "active" : ""}`} onClick={onClick}>
-      <span className={`trace-row-status ${item.status_code == null ? "" : requestTraceFailed(item) ? "failed" : "success"}`}>
-        {item.status_code ?? "未知"}
+      <span className={`trace-row-status ${requestTraceFailed(item) ? "failed" : requestTraceSucceeded(item) ? "success" : ""}`}>
+        {item.gateway_status_code ?? item.status_code ?? "未知"}
+        {item.provider_outcome && <small>{providerOutcomeLabel(item.provider_outcome)}</small>}
       </span>
       <div>
         <b data-no-localize>{item.router_name ? `${item.router_name} · v${item.router_version} · ${item.selected_model_name ?? item.model_name}` : item.model_name}</b>
@@ -1933,7 +2093,7 @@ export function TraceRow({
       </div>
       <small>{state === "measured" ? `${compact.format(item.total_tokens)} tokens` : placeholder}</small>
       <strong>
-        {state !== "measured" ? placeholder : costAvailable ? requestCost.format(item.estimated_cost) : "未计价"}
+        {item.usage_breakdown_available === false ? "未计价" : state !== "measured" ? placeholder : costAvailable ? requestCost.format(item.estimated_cost) : "未计价"}
       </strong>
     </button>
   );

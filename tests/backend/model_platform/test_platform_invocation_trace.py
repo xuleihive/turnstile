@@ -197,6 +197,7 @@ def test_usage_request_counts_include_platform_failures_without_rewriting_usage(
     assert counts == {
         "total_requests": 5, "success_requests": 0,
         "client_error_requests": 4, "server_error_requests": 1,
+        "failed_requests": 5, "http_4xx_requests": 4, "http_5xx_requests": 0,
     }
     assert len(repository.usage_records) == 5
     assert repository.usage_records[0].status_code == 200
@@ -229,6 +230,7 @@ def test_usage_request_counts_include_platform_failures_without_rewriting_usage(
         assert denied.json()["counts"] == {
             "total_requests": 4, "success_requests": 0,
             "client_error_requests": 4, "server_error_requests": 0,
+            "failed_requests": 4, "http_4xx_requests": 4, "http_5xx_requests": 0,
         }
 
 
@@ -447,7 +449,7 @@ def test_postgresql_trace_queries_preserve_unique_trace_identity_and_filters() -
     assert listing.args[1][-2:] == [504, 20]
     assert "usage.usage_available AND" in listing.args[0]
     assert "usage.trace_id = %s" in detail.args[0]
-    assert detail.args[1] == ("platform:unit-request",) * 6
+    assert detail.args[1] == ("platform:unit-request",) * 7
 
 
 @pytest.mark.parametrize("api_format", ["openai_chat", "anthropic_messages"])

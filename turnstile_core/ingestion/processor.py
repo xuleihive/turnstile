@@ -372,7 +372,8 @@ class UsageProcessor:
             elif price is not None:
                 price = price.for_input_tokens(input_tokens + cached_tokens)
         estimated_cost = (
-            price.cost(input_tokens, cached_tokens, output_tokens, cache_write_tokens)
+            0.0 if event.provider_outcome is not None and estimated
+            else price.cost(input_tokens, cached_tokens, output_tokens, cache_write_tokens)
             if price and context_snapshot is not None
             else 0.0 if context_snapshot is not None
             else event.estimated_cost
@@ -438,6 +439,11 @@ class UsageProcessor:
             latency_ms=event.latency_ms,
             status=event.status,
             status_code=status_code,
+            provider_outcome=event.provider_outcome,
+            provider_error_code=event.provider_error_code,
+            verified_stream_total=event.verified_stream_total if not invalid_usage else None,
+            stream_started_at=event.stream_started_at,
+            router_trace_pending=event.router_trace_pending,
             estimated_cost=estimated_cost,
             usd_cost=usd_cost,
             usd_price_sha256=(
@@ -527,6 +533,10 @@ class UsageProcessor:
         except ValueError as error:
             logger.warning("Malformed Gateway usage identity skipped: %s", error)
             return False
+        application = self._application_attribution(event)
+        if (gateway is not None and event.usage_event_source == "observer"
+                and record.verified_stream_total is not None):
+            self._repository.record_verified_stream_reservation_usage(record, gateway, application)
         if event.budget_execution:
             if not self._execution_enabled or event.event_schema_version != 2:
                 raise RuntimeError("Budget execution receipts require the enabled schema-2 reader")
@@ -538,7 +548,7 @@ class UsageProcessor:
                 LedgerAdmissionReceipt.model_validate(value) for value in event.budget_execution
             ]
             self._repository.write_token_usage(
-                record, self._application_attribution(event), gateway=gateway,
+                record, application, gateway=gateway,
                 execution_receipts=receipts,
                 gateway_profile_id=event.gateway_profile_id,
                 native_gateway_id=event.native_gateway_id,
@@ -565,7 +575,7 @@ class UsageProcessor:
                     )
         else:
             self._repository.write_token_usage(
-                record, self._application_attribution(event), gateway=gateway,
+                record, application, gateway=gateway,
             )
         return True
 

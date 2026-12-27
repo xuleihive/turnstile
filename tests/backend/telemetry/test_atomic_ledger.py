@@ -49,6 +49,7 @@ from turnstile_core.domain.models import ModelPrice
 from turnstile_core.integrations.atomic_ledger import (
     AtomicTableLedger,
     ConditionalEntity,
+    LedgerCompareFailed,
     LedgerUnavailable,
 )
 from turnstile_core.integrations.budget_completion import BudgetCompletionClient
@@ -295,6 +296,62 @@ def test_approved_resolution_preserves_unknown_usage_and_late_exact_charge(
         assert completed.actual_usd == settled.confirmed_usd == Decimal("0.0001")
     else:
         assert settled.confirmed_tokens == 100
+
+
+@pytest.mark.parametrize("released_first", [False, True])
+def test_prepared_stream_evidence_fences_weak_release_without_reholding(
+    released_first: bool,
+) -> None:
+    request = identity("unit-stream-completion")
+    state, attempt = reserve_ledger(summary(limit=100), request, 100, NOW)
+    state, attempt = transition_ledger_attempt(state, attempt, "upper_bound", NOW)
+    receipt = LedgerAdmissionReceipt(identity=request, epoch=EPOCH, reserved_tokens=100)
+    approval = BudgetReservationResolution(
+        id=UUID(int=30), receipt=receipt, actor="test-owner",
+        reason="provider_result_unavailable", evidence_sha256="a" * 64, approved_at=NOW,
+    ).model_dump(mode="json")
+    if released_first:
+        state, attempt = resolve_ledger(state, attempt, approval, NOW)
+    state, attempt = complete_ledger(
+        state, attempt, receipt, completion(), NOW, stream_phase="prepare",
+    )
+    assert state.confirmed_tokens == 0
+    assert state.upper_bound_tokens == (0 if released_first else 100)
+    if not released_first:
+        with pytest.raises(LedgerProtocolConflict, match="awaits application"):
+            resolve_ledger(state, attempt, approval, NOW)
+        with pytest.raises(LedgerAdmissionDenied):
+            reserve_ledger(state, identity("unit-second-stream"), 80, NOW)
+    state, attempt = complete_ledger(
+        state, attempt, receipt, completion(), NOW, stream_phase="apply",
+    )
+    assert state.confirmed_tokens == 100 and state.upper_bound_tokens == 0
+    assert attempt.pending_stream_completion is None and attempt.stream_completion_applied
+    assert complete_ledger(
+        state, attempt, receipt, completion(), NOW, stream_phase="apply",
+    ) == (state, attempt)
+
+
+def test_first_exact_stream_after_round_trip_to_same_unit_retains_unapplied_evidence() -> None:
+    request = identity("unit-cross-generation")
+    state, attempt = reserve_ledger(summary(), request, 100, NOW)
+    receipt = LedgerAdmissionReceipt(identity=request, epoch=EPOCH, reserved_tokens=100)
+    approval = BudgetReservationResolution(
+        id=UUID(int=31), receipt=receipt, actor="test-owner",
+        reason="provider_result_unavailable", evidence_sha256="a" * 64, approved_at=NOW,
+    )
+    state, attempt = resolve_ledger(state, attempt, approval.model_dump(mode="json"), NOW)
+    current = state.model_copy(update={"unit_revision": 3, "policy_revision": 3})
+    retained, pending = complete_ledger(
+        current, attempt, receipt, completion(), NOW, stream_phase="prepare",
+    )
+    assert (retained.available_tokens, pending.actual_tokens, pending.state) == (
+        current.available_tokens, None, "released",
+    )
+    assert pending.deferred_stream_completion == validate_completion(completion())
+    assert pending.completion_evidence is None and not pending.stream_completion_applied
+    with pytest.raises(LedgerProtocolConflict, match="mode differs from its admission"):
+        complete_ledger(retained, pending, receipt, completion(), NOW, stream_phase="apply")
 
 
 def test_native_rejection_requires_exact_declared_rule_before_zero_charge() -> None:
@@ -1350,6 +1407,7 @@ def test_policy_unit_switch_requires_drained_actual_usage_not_converted_consumpt
     ledger.quiesce_budget_scope.return_value = current.model_copy(update={
         "enabled": False, "active_reserved_tokens": 1 if condition == "held" else 0,
     })
+    ledger.read_summary_with_etag.return_value = (ledger.quiesce_budget_scope.return_value, '"S"')
     ledger.pending_dispatch_page.return_value = (
         ([Mock()], None, None) if "pending_dispatch" in condition else ([], None, None)
     )
@@ -1371,6 +1429,194 @@ def test_policy_unit_switch_requires_drained_actual_usage_not_converted_consumpt
         ledger.quiesce_budget_scope.assert_called_once_with(
             SCOPE, EPOCH, 2, enabled=True,
         )
+
+
+def test_zero_dollar_application_admission_blocks_unit_switch_until_drained() -> None:
+    scope = LedgerScope(
+        scope_type="application", scope_id=str(UUID(int=6)), period_start=SCOPE.period_start,
+    )
+    model_id = UUID(int=5)
+    price = BudgetPriceProjection.create(model_id, ModelPrice.model_validate({
+        rate: 0 for rate in usd_projection()["price"]
+    }), NOW)
+    current, attempt = reserve_ledger(
+        summary(0, scope=scope, budget_mode="usd", usd_limit=Decimal("1"), policy_revision=1),
+        identity("unit-zero-price", scope=scope, model_id=str(model_id)), 100, NOW,
+        reserved_usd=Decimal(0), price_snapshot=price,
+    )
+    assert current.active_reserved_tokens == current.active_reserved_usd == 0
+    update = LedgerPolicyUpdate(
+        scope=scope, epoch=EPOCH, revision=2, token_limit=1000, enforce=True, enabled=True,
+    )
+    repository = Mock()
+    repository.pending_budget_policies.return_value = [update]
+    repository.budget_switch_usage.return_value = {"tokens": 0, "usd": Decimal(0)}
+    ledger = AtomicTableLedger("https://ledger.example.invalid", "Unit", Mock(), Mock())
+    inventory = httpx.Response(200, json={"value": [{
+        "RowKey": attempt.identity.row_key, "Document": attempt.model_dump_json(),
+    }]}, request=httpx.Request("GET", "https://ledger.example.invalid"))
+    with (
+        patch.object(ledger, "read_summary", return_value=current),
+        patch.object(ledger, "quiesce_budget_scope"),
+        patch.object(ledger, "read_summary_with_etag", return_value=(
+            current.model_copy(update={"enabled": False}), '"quiesced"',
+        )),
+        patch.object(ledger, "_request", return_value=inventory) as read_inventory,
+        patch.object(ledger, "write_policy") as write_policy,
+    ):
+        assert BudgetRecoveryService(repository, ledger).policies() == 0
+    read_inventory.assert_called_once()
+    assert read_inventory.call_args.args[0] == "GET"
+    write_policy.assert_not_called()
+    repository.complete_budget_policy.assert_not_called()
+
+
+@pytest.mark.parametrize("inventory", ["unsettled", "bounded", "transport", "invalid"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_usd_switch_restores_authorized_admission_when_inventory_cannot_be_cleared(
+    inventory: str, enabled: bool,
+) -> None:
+    scope = LedgerScope(
+        scope_type="application", scope_id=str(UUID(int=6)), period_start=SCOPE.period_start,
+    )
+    current = summary(0, scope=scope, budget_mode="usd", usd_limit=Decimal("1"),
+                      policy_revision=1)
+    update = LedgerPolicyUpdate(scope=scope, epoch=EPOCH, revision=2, token_limit=1000,
+                                enforce=True, enabled=enabled)
+    repository, ledger = Mock(), Mock(spec=AtomicTableLedger)
+    repository.pending_budget_policies.return_value = [update]
+    repository.budget_switch_usage.return_value = {"tokens": 0, "usd": Decimal(0)}
+    ledger.read_summary.return_value = current
+    ledger.read_summary_with_etag.return_value = (
+        current.model_copy(update={"enabled": False}), '"quiesced"',
+    )
+    if inventory == "bounded":
+        ledger.has_unsettled_attempts.side_effect = LedgerUnavailable("inventory exceeds bound")
+    elif inventory == "transport":
+        ledger.has_unsettled_attempts.side_effect = httpx.ConnectError("unavailable")
+    elif inventory == "invalid":
+        ledger.has_unsettled_attempts.side_effect = ValueError("invalid inventory")
+    else:
+        ledger.has_unsettled_attempts.return_value = True
+    assert BudgetRecoveryService(repository, ledger).policies() == 0
+    ledger.write_policy.assert_not_called()
+    repository.complete_budget_policy.assert_not_called()
+    calls = ledger.quiesce_budget_scope.call_args_list
+    assert len(calls) == (2 if enabled else 1)
+    if enabled:
+        assert calls[-1].kwargs == {"enabled": True}
+
+
+@pytest.mark.parametrize("scope", [SCOPE, LedgerScope(
+    scope_type="application", scope_id=str(UUID(int=6)), period_start=SCOPE.period_start,
+)])
+@pytest.mark.parametrize("mode", ["tokens", "usd"])
+@pytest.mark.parametrize("timing", ["after_balance_read", "during_commit", "lost_response"])
+def test_unit_switch_rechecks_opening_balance_after_late_completion(
+    scope: LedgerScope, mode: Literal["tokens", "usd"], timing: str,
+) -> None:
+    model_id = UUID(int=5)
+    projection = BudgetPriceProjection.create(model_id, ModelPrice.model_validate(
+        usd_projection()["price"],
+    ), NOW)
+    request = identity("late-completion", scope=scope, model_id=str(model_id))
+    reserve: dict[str, Any] = {"reserved_usd": Decimal("0.5"), "price_snapshot": projection} \
+        if mode == "usd" else {}
+    state, attempt = reserve_ledger(
+        summary(
+            limit=0 if mode == "usd" else 1000, scope=scope, policy_revision=1, budget_mode=mode,
+            usd_limit=Decimal("1") if mode == "usd" else None,
+        ),
+        request, 500, NOW, **reserve,
+    )
+    receipt = LedgerAdmissionReceipt(
+        identity=request, epoch=EPOCH, budget_mode=mode, reserved_tokens=500, **reserve,
+    )
+    state, attempt = transition_ledger_attempt(state, attempt, "upper_bound", NOW)
+    resolution = BudgetReservationResolution(
+        id=UUID(int=7), receipt=receipt, actor="unit-approver",
+        reason="provider_result_unavailable", evidence_sha256="a" * 64, approved_at=NOW,
+    )
+    state, attempt = resolve_ledger(state, attempt, resolution.model_dump(mode="json"), NOW)
+    released_attempt = attempt
+    target_mode: Literal["usd", "tokens"] = "usd" if mode == "tokens" else "tokens"
+    update = LedgerPolicyUpdate(
+        scope=scope, epoch=EPOCH, revision=2, token_limit=0 if target_mode == "usd" else 1000,
+        enforce=True, enabled=True,
+        budget_mode=target_mode, usd_limit=Decimal("1") if target_mode == "usd" else None,
+    )
+    observed = completion()
+    amount = usd_completion_charge(projection.model_dump(mode="json"), observed)
+    checks = 0
+
+    def finish_attempt() -> None:
+        nonlocal state, attempt
+        state, attempt = complete_ledger(state, attempt, receipt, observed, datetime.now(UTC))
+
+    def switch_usage(_update: LedgerPolicyUpdate) -> dict[str, int | Decimal]:
+        nonlocal checks
+        checks += 1
+        was_settled = attempt.state == "settled"
+        if timing == "after_balance_read" and checks == 2:
+            finish_attempt()
+        return {"tokens": 100, "usd": amount} if was_settled else {"tokens": 0, "usd": Decimal(0)}
+
+    def read(_scope: LedgerScope, key: str) -> tuple[dict[str, Any], str]:
+        assert key == "S"
+        return state.model_dump(mode="json"), f'"{state.version}"'
+
+    def commit(_scope: LedgerScope, entities: list[ConditionalEntity]) -> None:
+        nonlocal state
+        entity, = entities
+        updated = entity.document
+        assert isinstance(updated, LedgerSummary)
+        if timing == "during_commit" and updated.budget_mode != mode and attempt.state != "settled":
+            finish_attempt()
+        if entity.etag != f'"{state.version}"':
+            raise LedgerCompareFailed("The summary changed")
+        state = updated
+        if timing == "lost_response" and state.budget_mode == target_mode:
+            raise httpx.ReadTimeout("The committed policy response was lost")
+
+    repository = Mock()
+    repository.pending_budget_policies.return_value = [update]
+    repository.budget_switch_usage.side_effect = switch_usage
+    repository.registry.return_value = {"models": []}
+    ledger = AtomicTableLedger("https://ledger.example", "Unit", Mock(), Mock())
+    if timing == "lost_response":
+        finish_attempt()
+    with patch.object(ledger, "_read", side_effect=read), patch.object(
+        ledger, "_commit", side_effect=commit,
+    ), patch.object(ledger, "pending_dispatch_page", return_value=([], None, None)), patch.object(
+        ledger, "has_unsettled_attempts", return_value=False,
+    ):
+        service = BudgetRecoveryService(repository, ledger)
+        assert service.policies() == 0
+        assert checks == 2
+        assert state.budget_mode == (target_mode if timing == "lost_response" else mode)
+        assert attempt.actual_tokens == 100
+        repository.complete_budget_policy.assert_not_called()
+
+        assert service.policies() == 1
+        assert checks == (2 if timing == "lost_response" else 4)
+        assert state.budget_mode == target_mode
+        if target_mode == "usd":
+            assert state.confirmed_usd == amount
+        else:
+            assert state.confirmed_tokens == 100
+        repository.complete_budget_policy.assert_called_once_with(update)
+
+    replayed_state, replayed_attempt = complete_ledger(
+        state, attempt, receipt, observed, datetime.now(UTC),
+    )
+    assert replayed_state is state and replayed_attempt is attempt
+    with pytest.raises(LedgerProtocolConflict, match="Conflicting complete producer evidence"):
+        complete_ledger(
+            state, attempt, receipt, completion(input_tokens=50, output_tokens=50),
+            datetime.now(UTC),
+        )
+    with pytest.raises(LedgerProtocolConflict, match="mode differs from its admission"):
+        complete_ledger(state, released_attempt, receipt, observed, datetime.now(UTC))
 
 
 def test_switch_balance_sql_binds_actual_usage_and_applied_request_evidence() -> None:

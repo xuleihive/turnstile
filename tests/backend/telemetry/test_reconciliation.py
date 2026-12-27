@@ -132,6 +132,23 @@ def test_terminal_evidence_preserves_exact_and_partial_usage() -> None:
     assert _parse_terminal_rows(_terminal_payload([])) == []
 
 
+def test_responses_diagnostic_totals_are_not_terminal_charge_or_refund() -> None:
+    payload = _terminal_payload([
+        ["rate-limited", NOW.isoformat(), 200, "rate_limit_exceeded", 43418, 0, 43418, True],
+        ["no-error", NOW.isoformat(), 200, None, 43418, 0, 43418, True],
+        ["http-denial", NOW.isoformat(), 429, "rate_limit_exceeded", None, None, None, True],
+    ])
+    payload["tables"][0]["columns"].append({"name": "DiagnosticOnly"})
+    items = _parse_terminal_rows(payload)
+    assert items[0].total_tokens == 43418
+    assert all(not item.has_exact_usage and not item.is_terminal_zero for item in items)
+    payload["tables"][0]["columns"] = [{"name": name} for name in ("CorrelationId", "TotalTokens")]
+    payload["tables"][0]["rows"] = [["partial", 400]]
+    diagnostic, = _parse_rows(payload)
+    assert diagnostic.diagnostic_total_tokens == 400
+    assert diagnostic.input_tokens is None and diagnostic.output_tokens is None
+
+
 @pytest.mark.parametrize(
     "payload",
     [

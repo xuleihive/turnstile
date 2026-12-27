@@ -172,7 +172,7 @@ sealed class Context {
         Response = new Response(new JObject(
             new JProperty("status", (int?)source["response_status"] ?? 200),
             new JProperty("reason", (string)source["response_reason"]),
-            new JProperty("headers", new JObject()),
+            new JProperty("headers", source["response_headers"] ?? new JObject()),
             new JProperty("body", (string)source["response"] ?? "{}")));
     Operation = new Operation { Id = (string)source["operation"] ?? "responses" };
     Subscription = (bool?)source["subscription"] == true
@@ -1012,6 +1012,56 @@ def test_native_router_model_decision_rewrites_only_to_an_eligible_gateway_alias
     assert candidate_attempt["status_code"] == status_code
     assert candidate_attempt["outcome"] == outcome
     assert candidate_attempt["sequence"] == 2
+
+
+@pytest.mark.parametrize(("operation", "content_type"), [
+    ("responses", "text/event-stream"),
+    ("chat-completions", "text/event-stream"),
+    ("chat-completions", "application/json"),
+])
+def test_native_router_stream_trace_persists_parent_usage_on_final_attempt(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, operation: str, content_type: str,
+) -> None:
+    expressions = native_router_expressions()
+    state = {
+        "selected_candidate": {"model_id": str(UUID(int=901)), "display_name": "candidate"},
+        "attempts": [], "condition_evaluations": [], "decision_ms": 1,
+        "router_id": str(UUID(int=904)), "router_name": "router", "router_version": 1,
+    }
+    gateway_id = str(UUID(int=906))
+    from turnstile_core.domain.gateway_targets import canonical_usage_id_v2
+    from turnstile_core.integrations.router_table_projection import RouterTableProjector
+
+    usage_id = canonical_usage_id_v2(
+        UUID(gateway_id), "service", "managed", "11111111-2222-3333-4444-555555555555",
+    )
+    case = {
+        "body": "{}", "operation": operation,
+        "response_headers": {"Content-Type": content_type},
+        "variables": {
+            "routerPlanState": json.dumps(state),
+            "routerCallerRequestId": "caller",
+            "routerRequestedModel": "router",
+            "telemetryUsageId": usage_id,
+            "telemetryGatewayProfileId": gateway_id,
+            "telemetryApimServiceId": "service",
+            "telemetryNativeGatewayId": "managed",
+        },
+        "steps": [{
+            "variable": "routerOutboundCompleted",
+            "expression": expression_id(expressions["routerOutboundCompleted"]),
+        }],
+        "expression": expression_id(expressions["routerTraceBody"]),
+    }
+    entity = json.loads(run_cases(compiled_expressions, tmp_path, [case])[0])
+    trace = json.loads(entity["Document"])
+    assert entity["RowKey"] == usage_id and entity["SchemaVersion"] == 3
+    assert trace["parent_usage_id"] == usage_id
+    assert trace["gateway_profile_id"] == gateway_id
+    assert trace["attempts"][-1]["sequence"] == trace["final_attempt_sequence"]
+    assert trace["attempts"][-1]["usage_id"] == usage_id
+    assert RouterTableProjector._bound_trace_key(trace) == usage_id
+    assert RouterTableProjector._bound_trace_attempts(trace, usage_id) == trace["attempts"]
 
 
 @pytest.mark.parametrize("operation,details_field,prompt_field,output_field", [

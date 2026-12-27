@@ -3,10 +3,12 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-from datetime import datetime
+import logging
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from turnstile_core.domain.enterprise import (
@@ -15,6 +17,7 @@ from turnstile_core.domain.enterprise import (
     merge_application_owners,
     merge_observed_users,
 )
+from turnstile_core.domain.model_router import ROUTER_OBSERVATION_PREFIX
 from turnstile_core.domain.models import (
     AuditFinding,
     AuditFindingListResponse,
@@ -38,7 +41,9 @@ from turnstile_core.domain.models import (
     UsageRequestListResponse,
     UsageRequestSummary,
 )
+from turnstile_core.integrations.reconciliation import ManagedIdentityUnavailable
 from turnstile_core.integrations.router_table_projection import (
+    RouterTableProjector,
     sync_apim_router_traces_if_configured,
 )
 from turnstile_core.persistence.repository import UsageFilters
@@ -57,6 +62,7 @@ router = APIRouter(
         Depends(require_allowed_write_origin),
     ]
 )
+logger = logging.getLogger(__name__)
 
 
 def usage_filters(
@@ -166,8 +172,10 @@ def list_usage_requests(
     to: datetime,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     cursor: str | None = None,
+    read_only: bool = False,
 ) -> UsageRequestListResponse:
-    sync_apim_router_traces_if_configured(repository)
+    if not read_only:
+        sync_apim_router_traces_if_configured(repository)
     after: tuple[datetime, str] | None = None
     if cursor:
         try:
@@ -175,7 +183,7 @@ def list_usage_requests(
             after = (datetime.fromisoformat(payload["timestamp"]), str(payload["trace_id"]))
         except (binascii.Error, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
             raise HTTPException(status_code=400, detail="Invalid request cursor") from error
-    rows = repository.list_usage_requests(from_, to, filters, limit + 1, after)
+    rows, counts = repository.usage_request_page(from_, to, filters, limit + 1, after)
     has_more = len(rows) > limit
     items = rows[:limit]
     next_cursor = None
@@ -197,28 +205,53 @@ def list_usage_requests(
             for row in items
         ],
         page=PageInfo(next_cursor=next_cursor),
-        counts=UsageRequestCounts.model_validate(
-            repository.usage_request_counts(from_, to, filters),
-        ),
+        counts=UsageRequestCounts.model_validate(counts),
     )
 
 
 @router.get("/api/v1/observability/requests/{request_id}", response_model=UsageRequestDetail)
-def get_usage_request(request_id: str, repository: Repository) -> UsageRequestDetail:
-    sync_apim_router_traces_if_configured(repository, request_id=request_id)
+def get_usage_request(
+    request_id: str, repository: Repository, settings: Config, read_only: bool = False,
+) -> UsageRequestDetail:
+    sync_allowed = not read_only and not request_id.startswith(ROUTER_OBSERVATION_PREFIX)
+    if sync_allowed:
+        sync_apim_router_traces_if_configured(repository, request_id=request_id)
     row = repository.get_usage_request(request_id)
-    if row is not None and row.get("router_id") is None and row.get("request_id"):
+    if sync_allowed and row is not None and row.get("router_id") is None and row.get("request_id"):
         sync_apim_router_traces_if_configured(
             repository, request_id=str(row["request_id"])
         )
         row = repository.get_usage_request(request_id)
-    if row is None:
+    if sync_allowed and row is None:
         sync_apim_router_traces_if_configured(
             repository, force=True, request_id=request_id
         )
         row = repository.get_usage_request(request_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Usage request not found")
+    if row.get("stream_started_at") is not None:
+        row["reconciliation_deadline"] = row["stream_started_at"] + timedelta(
+            hours=settings.reconciliation_lookback_hours,
+        )
+    if (read_only and row.get("router_pending") and row.get("bound_router_usage_id")
+            and row.get("apim_target_id") and settings.ledger_table_endpoint
+            and settings.ledger_table_name
+            and row.get("reconciliation_deadline", datetime.min.replace(tzinfo=UTC))
+            > datetime.now(UTC)):
+        try:
+            preview = RouterTableProjector(
+                settings.ledger_table_endpoint, settings.ledger_table_name,
+            ).read_bound_trace(row)
+            if preview is None:
+                latest = repository.get_usage_request(str(row["bound_router_usage_id"]))
+                if latest is not None and latest.get("trace_id") == row.get("trace_id"):
+                    row.update(latest)
+            else:
+                row.update(preview)
+        except (
+            ManagedIdentityUnavailable, httpx.HTTPError, ValueError, KeyError, TypeError,
+        ) as error:
+            logger.warning("Bound Router trace readback unavailable (%s)", type(error).__name__)
     return UsageRequestDetail.model_validate(row)
 
 

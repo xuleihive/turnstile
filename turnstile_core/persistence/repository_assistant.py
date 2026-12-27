@@ -17,6 +17,9 @@ from .repository_support import (
     cache_distribution_supported,
     cache_scope_for_filters,
     conversation_for_creator,
+    observed_cost_sql,
+    observed_total_sql,
+    outcome_sql,
     report_for_viewer,
 )
 
@@ -570,9 +573,7 @@ class PostgreSqlAssistantRepositoryMixin:
                         {name_field} AS label,
                         jsonb_build_object(
                             'et', SUM(usage.et)::DOUBLE PRECISION,
-                            'total_tokens', SUM(
-                                usage.input_tokens + usage.cached_tokens + usage.output_tokens
-                            )::BIGINT,
+                            'total_tokens', SUM({observed_total_sql("usage")})::BIGINT,
                             'input_tokens', SUM(usage.input_tokens)::BIGINT,
                             'cached_tokens', SUM(usage.cached_tokens)::BIGINT,
                             'cache_read_tokens', SUM(
@@ -582,14 +583,14 @@ class PostgreSqlAssistantRepositoryMixin:
                             'output_tokens', SUM(usage.output_tokens)::BIGINT,
                             'calls', COUNT(*)::BIGINT,
                             'estimated_cost',
-                                COALESCE(SUM(usage.estimated_cost), 0)::DOUBLE PRECISION,
+                                COALESCE(SUM({observed_cost_sql("usage")}), 0)::DOUBLE PRECISION,
                             'p95_latency_ms', COALESCE(
                                 percentile_cont(0.95) WITHIN GROUP (ORDER BY usage.latency_ms),
                                 0
                             )::DOUBLE PRECISION,
                             'failed_calls',
                                 COUNT(*) FILTER (
-                                    WHERE usage.status_code = 0 OR usage.status_code >= 400
+                                    WHERE {outcome_sql("usage")} = 'failed'
                                 )::BIGINT
                         ) AS totals
                     FROM token_usage usage

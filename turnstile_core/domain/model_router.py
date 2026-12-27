@@ -10,6 +10,10 @@ from pydantic import Field, model_validator
 from .models import StrictModel
 from .runtime_models import ModelFamilyKey
 
+# "#" is not valid in an Azure Table RowKey, so historical caller keys cannot use these namespaces.
+ROUTER_BOUND_PREFIX = "router-bound#"
+ROUTER_OBSERVATION_PREFIX = "router-observation#"
+
 ModelRouterStatus = Literal["draft", "published", "disabled"]
 ModelRouterNodeType = Literal[
     "start",

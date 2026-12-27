@@ -15,7 +15,8 @@ import httpx
 
 from ..config import get_settings
 from ..domain.enterprise import enterprise_catalog
-from ..domain.model_router import ModelRouter
+from ..domain.gateway_targets import canonical_usage_id_v2
+from ..domain.model_router import ROUTER_BOUND_PREFIX, ROUTER_OBSERVATION_PREFIX, ModelRouter
 from ..domain.models import ModelPrice, TokenUsageRecord
 from .reconciliation import ManagedIdentityTokenProvider
 from .table_batch import TableBatchConflict, conditional_batch, validate_batch_response
@@ -422,6 +423,77 @@ class RouterTableProjector:
         return f"{self._endpoint}/{self._table}(PartitionKey='{pk}',RowKey='{rk}')"
 
     @staticmethod
+    def _bound_trace_key(document: Mapping[str, Any]) -> str:
+        return canonical_usage_id_v2(
+            UUID(document["gateway_profile_id"]), document["apim_service_id"],
+            document["native_gateway_id"], document["correlation_id"],
+        )
+
+    @staticmethod
+    def _bound_trace_attempts(document: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
+        attempts = document["attempts"]
+        if not isinstance(attempts, list) or not 1 <= len(attempts) <= 64:
+            raise ValueError("Router trace attempt count is invalid")
+        final = document.get("final_attempt_sequence")
+        if not all(isinstance(attempt, dict) for attempt in attempts):
+            raise ValueError("Router trace attempt is invalid")
+        sequences = [attempt.get("sequence") for attempt in attempts]
+        if (
+            type(final) is not int
+            or not all(type(sequence) is int and sequence > 0 for sequence in sequences)
+            or sequences != sorted(set(sequences)) or sequences[-1] != final
+            or attempts[-1].get("usage_id") != key
+            or any(attempt.get("usage_id") is not None for attempt in attempts[:-1])
+        ):
+            raise ValueError("Router trace has no unique final attempt")
+        return attempts
+
+    def read_bound_trace(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
+        key = row["bound_router_usage_id"]
+        with httpx.Client(timeout=min(self._timeout, 2)) as client, client.stream(
+            "GET", self._entity_url(ROUTER_TRACE_PARTITION, key), headers=self._headers(),
+        ) as response:
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            payload = bytearray()
+            for chunk in response.iter_bytes():
+                if len(payload) + len(chunk) > 128 * 1024:
+                    raise ValueError("Router trace readback exceeds its maximum size")
+                payload.extend(chunk)
+        entity = json.loads(payload)
+        document = json.loads(entity["Document"])
+        if (
+            entity.get("SchemaVersion") != 3 or entity.get("RowKey") != key
+            or entity.get("PartitionKey") != ROUTER_TRACE_PARTITION
+            or document.get("parent_usage_id") != key
+            or self._bound_trace_key(document) != key
+            or UUID(document["gateway_profile_id"]) != row["apim_target_id"]
+            or document["native_gateway_id"] != row["native_gateway_id"]
+            or document["correlation_id"] != row["correlation_id"]
+        ):
+            raise ValueError("Router trace readback does not match its authorized request")
+        attempts = self._bound_trace_attempts(document, key)
+        observable = {
+            "sequence", "attempt_number", "attempt_role", "outcome", "status_code", "model_id",
+            "model_name", "latency_ms", "strategy_type", "decision_basis", "fallback_trigger",
+            "usage_id",
+        }
+        projected = [
+            {field: value for field, value in attempt.items() if field in observable}
+            for attempt in attempts
+        ]
+        if row.get("provider_outcome") in {"failed", "interrupted"}:
+            projected[-1]["outcome"] = "failed"
+        return {
+            "router_id": UUID(document["router_id"]), "router_name": document["router_name"],
+            "router_version": document["router_version"], "router_preview": True,
+            "selected_model_id": UUID(document["selected_model_id"]),
+            "selected_model_name": document["selected_model_name"], "router_pending": False,
+            "router_attempts": projected,
+        }
+
+    @staticmethod
     def _extract_etag(
         response: httpx.Response, entity: Mapping[str, Any] | None = None
     ) -> str:
@@ -735,6 +807,9 @@ class RouterTableProjector:
         try:
             doc = json.loads(raw_doc)
             req_id = str(doc["request_id"])
+            binding = doc.get("parent_usage_id")
+            if binding is not None and (binding != rk or binding != self._bound_trace_key(doc)):
+                raise ValueError("Router trace entity conflicts with its canonical identity")
             router_id = UUID(str(doc["router_id"]))
             router_name = str(doc["router_name"])
             router_version = int(doc["router_version"])
@@ -748,7 +823,8 @@ class RouterTableProjector:
                 if doc.get("selected_model_name")
                 else None
             )
-            raw_attempts = list(doc.get("attempts") or [])
+            raw_attempts = (self._bound_trace_attempts(doc, binding) if binding is not None
+                            else list(doc.get("attempts") or []))
             attempts: list[dict[str, Any]] = []
             for idx, raw_att in enumerate(raw_attempts, start=1):
                 if not isinstance(raw_att, Mapping):
@@ -777,7 +853,8 @@ class RouterTableProjector:
                     }
                 attempts.append(att)
             repository.save_model_router_invocation(
-                req_id,
+                ROUTER_BOUND_PREFIX + binding if binding is not None
+                else ROUTER_OBSERVATION_PREFIX + req_id,
                 router_id=router_id,
                 router_name=router_name,
                 router_version=router_version,
@@ -785,7 +862,7 @@ class RouterTableProjector:
                 selected_model_name=selected_model_name,
                 attempts=attempts,
             )
-            for usage_item in (() if doc.get("native_usage_recorded") is True
+            for usage_item in (() if binding is not None or doc.get("native_usage_recorded") is True
                                else doc.get("usage_records") or []):
                 if str(usage_item.get("request_id") or "") == req_id:
                     continue
@@ -879,7 +956,7 @@ class RouterTableProjector:
                             else None
                         ),
                         estimated=False,
-                        ingest_source="gateway",
+                        ingest_source="router_trace",
                     )
                 )
             _SYNCED_TRACE_IDS.add(rk)

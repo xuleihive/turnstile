@@ -26,12 +26,31 @@ ReservationFinalizationKind = Literal[
     "exact_usage",
     "terminal_zero",
     "unverified_upper_bound",
+    "verified_stream_total",
 ]
 ReservationFinalizationSource = Literal[
     "apim_gateway_llm_log",
     "apim_gateway_log",
     "reservation_timeout",
+    "observer_stream",
+    "verified_json_response",
 ]
+
+
+class StreamReservationBinding(StrictModel):
+    gateway_profile_id: UUID
+    service_id: str = Field(min_length=1, max_length=2048)
+    api_id: str = Field(min_length=1, max_length=255)
+    operation_id: Literal["responses"] = "responses"
+    native_gateway_id: str = Field(min_length=1, max_length=80)
+    usage_id: str = Field(pattern=r"^turnstile-v2-[0-9a-f]{64}$")
+    correlation_id: str = Field(min_length=1, max_length=255)
+    started_at: AwareDatetime
+    partition_key: str = Field(min_length=1, max_length=1024)
+    row_key: str = Field(min_length=1, max_length=1024)
+
+    def admission_key(self, created_at: datetime) -> str:
+        return f"{self.usage_id}:{created_at.astimezone(UTC):%Y-%m}"
 
 
 class BudgetReservationFinalization(StrictModel):
@@ -55,6 +74,7 @@ class BudgetReservationFinalization(StrictModel):
     total_tokens: int = Field(ge=0, strict=True)
     finalization_kind: ReservationFinalizationKind
     source: ReservationFinalizationSource
+    stream_binding: StreamReservationBinding | None = None
 
     @model_validator(mode="after")
     def validate_finalization(self) -> BudgetReservationFinalization:
@@ -64,7 +84,15 @@ class BudgetReservationFinalization(StrictModel):
             raise ValueError("finalization period must start on the first day of the month")
         if self.evidence_at < self.reservation_created_at:
             raise ValueError("finalization evidence cannot predate the reservation")
-        if self.finalization_kind == "exact_usage":
+        if self.finalization_kind == "verified_stream_total":
+            if (self.stream_binding is None or self.correlation_id != self.stream_binding.usage_id
+                    or self.source not in {"observer_stream", "verified_json_response"}
+                    or self.input_tokens is not None
+                    or self.output_tokens is not None):
+                raise ValueError("Verified stream total requires scoped, unclassified usage")
+        elif self.stream_binding is not None:
+            raise ValueError("Only verified stream totals can retain a scoped reservation binding")
+        elif self.finalization_kind == "exact_usage":
             if self.input_tokens is None or self.output_tokens is None:
                 raise ValueError("exact usage requires input and output tokens")
             if self.input_tokens + self.output_tokens != self.total_tokens:
@@ -98,11 +126,15 @@ class BudgetReservationAdmission(StrictModel):
     correlation_id: str = Field(min_length=1, max_length=255)
     created_at: AwareDatetime
     reserved_tokens: int = Field(ge=0, strict=True)
+    stream_binding: StreamReservationBinding | None = None
 
     @model_validator(mode="after")
     def validate_identity(self) -> BudgetReservationAdmission:
         if not self.scope_id.strip() or not self.correlation_id.strip():
             raise ValueError("Reservation admission requires nonblank identity")
+        if (self.stream_binding is not None
+                and self.correlation_id != self.stream_binding.admission_key(self.created_at)):
+            raise ValueError("Stream reservation admission requires its canonical usage identity")
         return self
 
 
@@ -120,6 +152,7 @@ def canonical_budget_tokens(record: TokenUsageRecord, *, reconciled: bool = Fals
     )
     if (
         record.usage_domain != "apim"
+        or record.stream_breakdown_unavailable
         or not record.correlation_id.strip()
         or record.ts.utcoffset() is None
         or any(type(value) is not int or value < 0 for value in buckets)
@@ -297,6 +330,7 @@ class LedgerSummary(StrictModel):
     scope: LedgerScope
     version: int = Field(default=0, ge=0, strict=True)
     policy_revision: int = Field(default=0, ge=0, strict=True)
+    unit_revision: int = Field(default=0, ge=0, strict=True, exclude_if=lambda value: value == 0)
     token_limit: int = Field(ge=0, le=2**63 - 1, strict=True)
     budget_mode: Literal["tokens", "usd"] = Field(
         default="tokens", exclude_if=lambda value: value == "tokens",
@@ -356,6 +390,7 @@ class LedgerSummary(StrictModel):
 class LedgerAttempt(StrictModel):
     identity: LedgerAttemptIdentity
     epoch: UUID
+    unit_revision: int = Field(default=0, ge=0, strict=True, exclude_if=lambda value: value == 0)
     state: Literal[
         "reserved", "dispatching", "uncertain", "settled", "upper_bound", "cancelled", "released",
     ]
@@ -382,6 +417,15 @@ class LedgerAttempt(StrictModel):
     evidence_key: str | None = Field(default=None, min_length=1, max_length=512)
     evidence_rank: Literal[0, 2, 3] = 0
     completion_evidence: dict[str, Any] | None = None
+    pending_stream_completion: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    deferred_stream_completion: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    stream_completion_applied: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value,
+    )
     rejection_policy: dict[str, Any] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
@@ -395,6 +439,11 @@ class LedgerAttempt(StrictModel):
 
     @model_validator(mode="after")
     def validate_charge(self) -> LedgerAttempt:
+        if self.stream_completion_applied and self.completion_evidence is None:
+            raise ValueError("Applied stream completion requires retained evidence")
+        for candidate in (self.pending_stream_completion, self.deferred_stream_completion):
+            if candidate is not None and "rejection" in validate_completion(candidate):
+                raise ValueError("Only actual stream usage can be staged for completion")
         if self.resolution_evidence is not None:
             resolution = validate_resolution(self.resolution_evidence)
             expected = LedgerAdmissionReceipt(
@@ -725,7 +774,8 @@ def reserve_ledger(
                 else "budget_request_bound_exceeds_balance"
             )
         attempt = LedgerAttempt(
-            identity=identity, epoch=summary.epoch, state="reserved",
+            identity=identity, epoch=summary.epoch, unit_revision=summary.unit_revision,
+            state="reserved",
             reserved_tokens=reserved_tokens, budget_mode="usd", reserved_usd=amount,
             price_snapshot=price_snapshot, updated_at=now,
         )
@@ -735,8 +785,8 @@ def reserve_ledger(
     if reserved_usd is not None or price_snapshot is not None:
         raise LedgerProtocolConflict("Token admission cannot carry USD evidence")
     attempt = LedgerAttempt(
-        identity=identity, epoch=summary.epoch, state="reserved",
-        reserved_tokens=reserved_tokens, updated_at=now,
+        identity=identity, epoch=summary.epoch, unit_revision=summary.unit_revision,
+        state="reserved", reserved_tokens=reserved_tokens, updated_at=now,
     )
     if summary.enforce and reserved_tokens > summary.available_tokens:
         unreserved_tokens = (
@@ -777,6 +827,10 @@ def resolve_ledger(
         return summary, attempt
     if attempt.state in {"settled", "cancelled"}:
         return summary, attempt
+    if attempt.pending_stream_completion is not None:
+        raise LedgerProtocolConflict("Verified stream completion awaits application")
+    if attempt.unit_revision != summary.unit_revision:
+        raise LedgerProtocolConflict("Resolution belongs to an earlier budget unit generation")
     if attempt.state not in {"reserved", "dispatching", "uncertain", "upper_bound"}:
         raise LedgerProtocolConflict("Reservation state cannot be resolved")
     active = attempt.state != "upper_bound"
@@ -830,6 +884,10 @@ def settle_ledger(
         return summary, attempt
     if attempt.budget_mode != summary.budget_mode or charge.budget_mode != summary.budget_mode:
         raise LedgerProtocolConflict("Settlement budget mode changed after admission")
+    if attempt.pending_stream_completion is not None:
+        raise LedgerProtocolConflict("Verified stream completion awaits application")
+    if attempt.unit_revision != summary.unit_revision and attempt.state != "settled":
+        raise LedgerProtocolConflict("Settlement belongs to an earlier budget unit generation")
     if summary.budget_mode == "usd" and (
         charge.actual_usd is None or charge.price_snapshot != attempt.price_snapshot
         or attempt.reserved_usd is None
@@ -901,11 +959,13 @@ def settle_ledger(
 def complete_ledger(
     summary: LedgerSummary, attempt: LedgerAttempt, receipt: LedgerAdmissionReceipt,
     completion: dict[str, Any], now: datetime,
+    *, stream_phase: Literal["prepare", "apply"] | None = None,
 ) -> tuple[LedgerSummary, LedgerAttempt]:
     summary_json, attempt_json = summary.model_dump(mode="json"), attempt.model_dump(mode="json")
     try:
         updated, settled = completion_transaction(
             summary_json, attempt_json, receipt.model_dump(mode="json"), completion, now,
+            stream_phase=stream_phase,
         )
     except ValueError as error:
         raise LedgerProtocolConflict(str(error)) from error

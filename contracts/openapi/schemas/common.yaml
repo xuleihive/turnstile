@@ -896,6 +896,20 @@ schemas:
         minimum: 0.0
         title: Success Requests
         default: 0
+      failed_requests:
+        type: [integer, 'null']
+        minimum: 0
+        description: Model call failures, including provider failures within HTTP 2xx.
+      cost_unavailable_requests:
+        type: integer
+        minimum: 0
+        default: 0
+        description: Requests outside the known estimated-cost subtotal.
+      usage_unavailable_requests:
+        type: integer
+        minimum: 0
+        default: 0
+        description: Requests outside the known token subtotal.
       client_error_requests:
         type: integer
         minimum: 0.0
@@ -1101,6 +1115,12 @@ schemas:
         - type: number
         - type: 'null'
         title: Success Requests
+      failed_requests:
+        type: [number, 'null']
+      cost_unavailable_requests:
+        type: [number, 'null']
+      usage_unavailable_requests:
+        type: [number, 'null']
       client_error_requests:
         anyOf:
         - type: number
@@ -1220,6 +1240,20 @@ schemas:
         minimum: 0.0
         title: Success Requests
         default: 0
+      failed_requests:
+        type: [integer, 'null']
+        minimum: 0
+        description: Model call failures, including provider failures within HTTP 2xx.
+      cost_unavailable_requests:
+        type: integer
+        minimum: 0
+        default: 0
+        description: Requests outside the known estimated-cost subtotal.
+      usage_unavailable_requests:
+        type: integer
+        minimum: 0
+        default: 0
+        description: Requests outside the known token subtotal.
       client_error_requests:
         type: integer
         minimum: 0.0

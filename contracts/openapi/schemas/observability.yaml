@@ -16,6 +16,23 @@ schemas:
         default: true
         description: False means numeric usage fields are unavailable, not measured
           zero.
+      usage_breakdown_available:
+        type: [boolean, 'null']
+        description: False means the numeric input, output and cache buckets are not measured.
+      provider_outcome:
+        type: [string, 'null']
+        enum: [unknown, completed, incomplete, failed, interrupted, null]
+        description: Terminal model-stream evidence, independent of the original HTTP status.
+      provider_error_code:
+        type: [string, 'null']
+      evidence_updated_at:
+        type: [string, 'null']
+        format: date-time
+      unbound_router_observation:
+        type: boolean
+        default: false
+        description: Legacy Router evidence without a trusted parent trace. Listed separately
+          by trace_id and excluded from logical request counts.
       platform_outcome:
         type:
         - string
@@ -206,6 +223,28 @@ schemas:
         type: boolean
         title: Usage Available
         default: true
+      usage_breakdown_available:
+        type: [boolean, 'null']
+      provider_outcome:
+        type: [string, 'null']
+        enum: [unknown, completed, incomplete, failed, interrupted, null]
+      provider_error_code:
+        type: [string, 'null']
+      evidence_updated_at:
+        type: [string, 'null']
+        format: date-time
+      reconciliation_deadline:
+        type: [string, 'null']
+        format: date-time
+      router_pending:
+        type: boolean
+        default: false
+      router_preview:
+        type: boolean
+        default: false
+      unbound_router_observation:
+        type: boolean
+        default: false
       platform_outcome:
         anyOf:
         - type: string
@@ -588,6 +627,16 @@ schemas:
           - 'null'
   UsageRequestCounts:
     properties:
+      failed_requests:
+        type: [integer, 'null']
+        minimum: 0
+        description: Confirmed failed invocations including failures observed inside HTTP 200.
+      http_4xx_requests:
+        type: [integer, 'null']
+        minimum: 0
+      http_5xx_requests:
+        type: [integer, 'null']
+        minimum: 0
       total_requests:
         type: integer
         minimum: 0.0

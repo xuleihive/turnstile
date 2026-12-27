@@ -9,6 +9,7 @@ from ..domain.billable_requests import BillableRequestAttempt
 from ..domain.ledger import (
     BudgetReservationAdmission,
     BudgetReservationFinalization,
+    StreamReservationBinding,
     canonical_budget_tokens,
     strict_budget_evidence,
 )
@@ -85,16 +86,37 @@ class InMemoryBudgetEvidenceRepositoryMixin:
     def _budget_record_identity(
         self, record: TokenUsageRecord, scope_type: str, scope_id: str,
     ) -> tuple[str, datetime]:
+        bound = self._bound_stream_admission(record, scope_type, scope_id)
         for attempt in self.billable_requests.values():
             if (
                 record.request_id == str(attempt.id) and record.model_id == attempt.model_id
                 and record.correlation_id == attempt.correlation_id
                 and attempt.scope_type == scope_type and attempt.scope_id == scope_id
             ):
-                return str(attempt.id), attempt.created_at
+                admitted_at = bound.created_at if bound is not None else attempt.created_at
+                return str(attempt.id), admitted_at
+        if bound is not None:
+            return record.id, bound.created_at
         return record.correlation_id, self._budget_admitted_at(
             scope_type, scope_id, record.correlation_id, record.ts,
         )
+
+    def _usage_for_stream_reservation(
+        self, scope_type: str, scope_id: str, binding: StreamReservationBinding,
+    ) -> TokenUsageRecord | None:
+        raise NotImplementedError
+
+    def _bound_stream_admission(
+        self, record: TokenUsageRecord, scope_type: str, scope_id: str,
+    ) -> BudgetReservationAdmission | None:
+        matches = [
+            admission for admission in self.budget_reservation_admissions.values()
+            if (admission.scope_type, admission.scope_id) == (scope_type, scope_id)
+            and (binding := admission.stream_binding) is not None
+            and binding.usage_id == record.id
+            and self._usage_for_stream_reservation(scope_type, scope_id, binding) is record
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     def _strict_budget_record(
         self, record: TokenUsageRecord, scope_type: str, scope_id: str,
@@ -139,6 +161,7 @@ class InMemoryBudgetEvidenceRepositoryMixin:
             if (
                 item.scope_type == scope_type and item.scope_id == scope_id
                 and item.finalization_kind != "unverified_upper_bound"
+                and item.stream_binding is None
             ):
                 bound_attempt = self._budget_bound_attempt(
                     scope_type, scope_id, item.correlation_id,

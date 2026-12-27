@@ -854,17 +854,20 @@ class PostgreSqlRouterRepositoryMixin:
         attempts: Sequence[Mapping[str, Any]],
     ) -> None:
         with self._connection() as connection:
-            connection.execute(
-                """DELETE FROM model_router_invocation
-                   WHERE router_id = %s
-                     AND request_id <> %s
-                     AND EXISTS (
-                       SELECT 1
-                       FROM jsonb_array_elements(attempts) elem
-                       WHERE elem->>'request_id' = %s
-                     )""",
-                (router_id, request_id, request_id),
-            )
+            # Table projections carry attempt_number; only platform traces replace a prior try.
+            if attempts and "attempt_number" not in attempts[-1]:
+                connection.execute(
+                    """DELETE FROM model_router_invocation
+                       WHERE router_id = %s
+                         AND request_id <> %s
+                         AND NOT (attempts->-1 ? 'attempt_number')
+                         AND EXISTS (
+                           SELECT 1
+                           FROM jsonb_array_elements(attempts) elem
+                           WHERE elem->>'request_id' = %s
+                         )""",
+                    (router_id, request_id, request_id),
+                )
             connection.execute(
                 """INSERT INTO model_router_invocation (
                      request_id, router_id, router_name, router_version,

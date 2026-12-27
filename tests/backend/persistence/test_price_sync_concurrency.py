@@ -64,8 +64,8 @@ def _apply_migrations(info: str) -> None:
             connection.execute(migration.read_text())
 
 
-@pytest.fixture(scope="module")
-def pricing_postgres() -> Iterator[tuple[str, Event]]:
+@contextmanager
+def pricing_postgres_cluster() -> Iterator[tuple[str, Event]]:
     initdb = shutil.which("initdb")
     postgres = shutil.which("postgres")
     if initdb is None or postgres is None:
@@ -125,6 +125,12 @@ def pricing_postgres() -> Iterator[tuple[str, Event]]:
             reader.join(timeout=5)
             assert server.stdout is not None
             server.stdout.close()
+
+
+@pytest.fixture(scope="module")
+def pricing_postgres() -> Iterator[tuple[str, Event]]:
+    with pricing_postgres_cluster() as database:
+        yield database
 
 
 @pytest.mark.parametrize(

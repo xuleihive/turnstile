@@ -433,6 +433,11 @@ schemas:
         type: integer
         minimum: 0.0
         default: 0
+      unit_revision:
+        type: integer
+        minimum: 0
+        default: 0
+        description: Policy revision at the last budget unit switch.
       token_limit:
         type: integer
         maximum: 9.223372036854776e+18
@@ -543,6 +548,7 @@ schemas:
         - settled
         - upper_bound
         - cancelled
+        - released
       reserved_tokens:
         type: integer
         maximum: 9.223372036854776e+18
@@ -553,6 +559,11 @@ schemas:
         - tokens
         - usd
         default: tokens
+      unit_revision:
+        type: integer
+        minimum: 0
+        default: 0
+        description: Budget unit revision captured at admission.
       reserved_usd:
         anyOf:
         - type: string
@@ -601,6 +612,17 @@ schemas:
         - object
         - 'null'
         additionalProperties: true
+      pending_stream_completion:
+        type: [object, 'null']
+        additionalProperties: true
+        description: Verified evidence prepared for this scope but not yet applied.
+      deferred_stream_completion:
+        type: [object, 'null']
+        additionalProperties: true
+        description: Verified evidence retained after a unit switch without a charge.
+      stream_completion_applied:
+        type: boolean
+        default: false
       rejection_policy:
         anyOf:
         - additionalProperties: true

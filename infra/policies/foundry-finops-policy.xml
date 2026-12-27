@@ -7,6 +7,13 @@
     <set-variable name="isResponsesCreateOperation" value="@(context.Operation.Id == &quot;responses&quot;)" />
     <set-variable name="isResponsesCompactOperation" value="@(context.Operation.Id == &quot;responses-compact&quot;)" />
     <set-variable name="isResponsesOperation" value="@((bool)context.Variables[&quot;isResponsesCreateOperation&quot;] || (bool)context.Variables[&quot;isResponsesCompactOperation&quot;])" />
+    <set-variable name="legacyResponsesStream" value="@{
+      if (!(bool)context.Variables[&quot;isResponsesCreateOperation&quot;]) { return false; }
+      try {
+        var stream = context.Request.Body.As&lt;JObject&gt;(preserveContent: true)?[&quot;stream&quot;];
+        return stream != null &amp;&amp; stream.Type == JTokenType.Boolean &amp;&amp; (bool)stream;
+      } catch (Exception) { return false; }
+    }" />
     <set-variable name="isImagesOperation" value="@(context.Operation.Id == &quot;images-generations&quot;)" />
     <set-variable name="isInferenceOperation" value="@((bool)context.Variables[&quot;isImagesOperation&quot;] || context.Operation.Id == &quot;anthropic-messages&quot; || context.Operation.Id == &quot;chat-completions&quot; || (bool)context.Variables[&quot;isResponsesOperation&quot;])" />
     <set-variable name="providerName" value="@(context.Variables.GetValueOrDefault&lt;string&gt;(&quot;selectedProviderName&quot;, &quot;unattributed&quot;))" />
@@ -619,6 +626,15 @@
                     entity[&quot;PartitionKey&quot;] = (string)context.Variables[&quot;ledgerPartition&quot;];
                     entity[&quot;RowKey&quot;] = &quot;R|&quot; + stamp + &quot;|&quot; + context.RequestId.ToString();
                     entity[&quot;Reserved&quot;] = (long)context.Variables[&quot;reservedTokens&quot;];
+                    if ((bool)context.Variables[&quot;legacyResponsesStream&quot;]) {
+                      entity[&quot;StreamUsageId&quot;] = (string)context.Variables[&quot;telemetryUsageId&quot;];
+                      entity[&quot;StreamTargetId&quot;] = &quot;__GATEWAY_PROFILE_ID__&quot;;
+                      entity[&quot;StreamServiceId&quot;] = (string)context.Variables[&quot;telemetryApimServiceId&quot;];
+                      entity[&quot;StreamNativeGatewayId&quot;] = (string)context.Variables[&quot;telemetryNativeGatewayId&quot;];
+                      entity[&quot;StreamApiId&quot;] = context.Api.Id.Split(';')[0];
+                      entity[&quot;StreamOperationId&quot;] = context.Operation.Id;
+                      entity[&quot;StreamStartedAt&quot;] = ((DateTime)context.Variables[&quot;requestStarted&quot;]).ToString(&quot;o&quot;);
+                    }
                     return entity.ToString(Newtonsoft.Json.Formatting.None);
                   }</set-body>
                   <authentication-managed-identity resource="https://storage.azure.com/" />
@@ -1181,6 +1197,15 @@
                     entity[&quot;PartitionKey&quot;] = (string)context.Variables[&quot;applicationLedgerPartition&quot;];
                     entity[&quot;RowKey&quot;] = &quot;R|&quot; + stamp + &quot;|&quot; + context.RequestId.ToString();
                     entity[&quot;Reserved&quot;] = (long)context.Variables[&quot;applicationReservedTokens&quot;];
+                    if ((bool)context.Variables[&quot;legacyResponsesStream&quot;]) {
+                      entity[&quot;StreamUsageId&quot;] = (string)context.Variables[&quot;telemetryUsageId&quot;];
+                      entity[&quot;StreamTargetId&quot;] = &quot;__GATEWAY_PROFILE_ID__&quot;;
+                      entity[&quot;StreamServiceId&quot;] = (string)context.Variables[&quot;telemetryApimServiceId&quot;];
+                      entity[&quot;StreamNativeGatewayId&quot;] = (string)context.Variables[&quot;telemetryNativeGatewayId&quot;];
+                      entity[&quot;StreamApiId&quot;] = context.Api.Id.Split(';')[0];
+                      entity[&quot;StreamOperationId&quot;] = context.Operation.Id;
+                      entity[&quot;StreamStartedAt&quot;] = ((DateTime)context.Variables[&quot;requestStarted&quot;]).ToString(&quot;o&quot;);
+                    }
                     return entity.ToString(Newtonsoft.Json.Formatting.None);
                   }</set-body>
                   <authentication-managed-identity resource="https://storage.azure.com/" />
@@ -1558,6 +1583,8 @@ __USAGE_OBSERVER_HEADERS__
       <when condition="@((bool)context.Variables[&quot;isInferenceOperation&quot;])">
     <log-to-eventhub logger-id="__LOGGER_ID__" partition-key="@((string)context.Variables[&quot;telemetryUsageId&quot;])">@{
       var usage = (JObject)context.Variables[&quot;usagePayload&quot;];
+      bool responsesStream = context.Operation.Id == &quot;responses&quot; &amp;&amp; context.Response.StatusCode &lt; 400
+        &amp;&amp; (bool)context.Variables[&quot;isStreamedResponse&quot;];
       return new JObject(
         new JProperty(&quot;event_schema_version&quot;, 2),
         new JProperty(&quot;usage_event_source&quot;, &quot;apim&quot;),
@@ -1603,6 +1630,11 @@ __USAGE_OBSERVER_HEADERS__
         new JProperty(&quot;cache_write_tokens&quot;, usage[&quot;cache_write_tokens&quot;]),
         new JProperty(&quot;output_tokens&quot;, usage[&quot;output_tokens&quot;]),
         new JProperty(&quot;tokens_consumed&quot;, usage[&quot;tokens_consumed&quot;]),
+        new JProperty(&quot;provider_outcome&quot;, responsesStream ? &quot;unknown&quot; : null),
+        new JProperty(&quot;stream_started_at&quot;, responsesStream
+          ? ((DateTime)context.Variables[&quot;requestStarted&quot;]).ToString(&quot;o&quot;) : null),
+        new JProperty(&quot;router_trace_pending&quot;, responsesStream
+          &amp;&amp; context.Variables.ContainsKey(&quot;routerPlanState&quot;)),
         new JProperty(&quot;latency_ms&quot;, (long)(DateTime.UtcNow - (DateTime)context.Variables[&quot;requestStarted&quot;]).TotalMilliseconds),
         new JProperty(&quot;status&quot;, context.Response.StatusCode.ToString()),
         new JProperty(&quot;status_code&quot;, context.Response.StatusCode),

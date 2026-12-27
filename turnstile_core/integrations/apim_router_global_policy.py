@@ -432,6 +432,13 @@ def fixed_router_operation_stages(
   )
   decision.insert(2, header)
   outbound = ET.fromstring(outbound_xml)
+  completion = next(node for node in outbound.iter("set-variable")
+           if node.get("name") == "routerOutboundCompleted")
+  expression = completion.attrib["value"]
+  previous = 'if (context.Operation.Id == "responses" && isStream && isSuccess'
+  if expression.count(previous) != 1:
+    raise ValueError("Fixed Router trace identity condition changed")
+  completion.set("value", expression.replace(previous, "if (isSuccess", 1))
   failed = next(node for node in outbound.iter("when")
           if node.get("condition") == "@(context.Response.StatusCode >= 400)")
   attempt = failed.find("set-variable[@name='routerPlanState']")
@@ -447,8 +454,8 @@ def fixed_router_operation_stages(
     trace["native_usage_recorded"] = true;
     return new JObject(
       new JProperty("PartitionKey", "model-router-trace|v1"),
-      new JProperty("RowKey", (string)context.Variables["routerCallerRequestId"]),
-      new JProperty("SchemaVersion", 2),
+      new JProperty("RowKey", (string)trace["parent_usage_id"] ?? (string)context.Variables["routerCallerRequestId"]),
+      new JProperty("SchemaVersion", trace["parent_usage_id"] != null ? 3 : 2),
       new JProperty("Document", trace.ToString(Newtonsoft.Json.Formatting.None))
     ).ToString(Newtonsoft.Json.Formatting.None);
   }'''
@@ -2584,7 +2591,6 @@ _INBOUND_ROUTER_ENGINE_XML = r"""<inbound>
                           new JProperty(&quot;attempts&quot;, attempts),
                           new JProperty(&quot;usage_records&quot;, usageRecs)
                         );
-
                         var chatResp = new JObject(
                           new JProperty(&quot;id&quot;, reqId),
                           new JProperty(&quot;object&quot;, &quot;chat.completion&quot;),
@@ -3479,6 +3485,18 @@ _OUTBOUND_ROUTER_ENGINE_XML = r"""<outbound>
                 new JProperty(&quot;attempts&quot;, attempts),
                 new JProperty(&quot;usage_records&quot;, usageRecs)
               );
+              string parentUsageId = context.Variables.GetValueOrDefault&lt;string&gt;(&quot;telemetryUsageId&quot;, &quot;&quot;);
+              string parentGatewayProfileId = context.Variables.GetValueOrDefault&lt;string&gt;(&quot;telemetryGatewayProfileId&quot;, &quot;&quot;);
+              if (context.Operation.Id == &quot;responses&quot; &amp;&amp; isStream &amp;&amp; isSuccess
+                  &amp;&amp; !string.IsNullOrWhiteSpace(parentUsageId)
+                  &amp;&amp; !string.IsNullOrWhiteSpace(parentGatewayProfileId) &amp;&amp; attempts.Count &gt; 0) {
+                traceDoc[&quot;parent_usage_id&quot;] = parentUsageId;
+                traceDoc[&quot;gateway_profile_id&quot;] = parentGatewayProfileId;
+                traceDoc[&quot;apim_service_id&quot;] = (string)context.Variables[&quot;telemetryApimServiceId&quot;];
+                traceDoc[&quot;native_gateway_id&quot;] = (string)context.Variables[&quot;telemetryNativeGatewayId&quot;];
+                traceDoc[&quot;final_attempt_sequence&quot;] = attempts.Last[&quot;sequence&quot;].DeepClone();
+                traceDoc[&quot;attempts&quot;].Last[&quot;usage_id&quot;] = parentUsageId;
+              }
 
               return new JObject(
                 new JProperty(&quot;succeeded&quot;, isSuccess),
@@ -3536,7 +3554,9 @@ _OUTBOUND_ROUTER_ENGINE_XML = r"""<outbound>
               </choose>
               <send-request mode="new" response-variable-name="routerOutboundTraceWrite" timeout="2" ignore-error="true">
                 <set-url>@{
-                  return "__LEDGER_TABLE_ENDPOINT__/__LEDGER_TABLE_NAME__(PartitionKey='model-router-trace%7Cv1',RowKey='" + Uri.EscapeDataString((string)context.Variables["routerCallerRequestId"]) + "')";
+                  var comp = JObject.Parse((string)context.Variables["routerOutboundCompleted"]);
+                  string traceKey = (string)comp["trace"]["parent_usage_id"] ?? (string)context.Variables["routerCallerRequestId"];
+                  return "__LEDGER_TABLE_ENDPOINT__/__LEDGER_TABLE_NAME__(PartitionKey='model-router-trace%7Cv1',RowKey='" + Uri.EscapeDataString(traceKey) + "')";
                 }</set-url>
                 <set-method>PUT</set-method>
                 <set-header name="Content-Type" exists-action="override">
@@ -3552,8 +3572,8 @@ _OUTBOUND_ROUTER_ENGINE_XML = r"""<outbound>
                   var comp = JObject.Parse((string)context.Variables[&quot;routerOutboundCompleted&quot;]);
                   var entity = new JObject(
                     new JProperty(&quot;PartitionKey&quot;, &quot;model-router-trace|v1&quot;),
-                    new JProperty(&quot;RowKey&quot;, (string)context.Variables[&quot;routerCallerRequestId&quot;]),
-                    new JProperty(&quot;SchemaVersion&quot;, 2),
+                    new JProperty(&quot;RowKey&quot;, (string)comp[&quot;trace&quot;][&quot;parent_usage_id&quot;] ?? (string)context.Variables[&quot;routerCallerRequestId&quot;]),
+                    new JProperty(&quot;SchemaVersion&quot;, comp[&quot;trace&quot;][&quot;parent_usage_id&quot;] != null ? 3 : 2),
                     new JProperty(&quot;Document&quot;, comp[&quot;trace&quot;].ToString(Newtonsoft.Json.Formatting.None))
                   );
                   return entity.ToString(Newtonsoft.Json.Formatting.None);

@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -126,6 +126,76 @@ class BudgetCompletionClient:
             raise TableBatchUnavailable("Completion storage returned a malformed document")
         return document, etag
 
+    @staticmethod
+    def _location(identity: dict[str, Any]) -> tuple[str, str]:
+        scope = identity["scope"]
+        scope_hash = hashlib.sha256(scope["scope_id"].encode()).hexdigest()
+        parts = [identity[field] for field in (
+            "gateway_profile_id", "native_gateway_id", "correlation_id",
+        )]
+        key = hashlib.sha256(
+            json.dumps(parts, separators=(",", ":"), ensure_ascii=False).encode()
+        ).hexdigest()
+        return f"budget2|{scope['scope_type']}|{scope_hash}|{scope['period_start'][:7]}", key
+
+    def _complete_receipt(
+        self, receipt: dict[str, Any], evidence: dict[str, Any],
+        *, phase: Literal["prepare", "apply"] | None = None,
+    ) -> dict[str, Any]:
+        partition, key = self._location(normalized_identity(receipt["identity"]))
+        for retry in range(3):
+            summary, summary_etag = self._read(partition, "S")
+            attempt, attempt_etag = self._read(partition, "A|" + key)
+            updated, settled = completion_transaction(
+                summary, attempt, receipt, evidence, datetime.now(UTC), stream_phase=phase,
+            )
+            if updated is summary:
+                return attempt
+            content_type, body = conditional_batch(self._endpoint, self._table, partition, [
+                ("S", {"Document": json.dumps(updated, separators=(",", ":"))}, summary_etag),
+                ("A|" + key, {"Document": json.dumps(settled, separators=(",", ":"))},
+                 attempt_etag),
+            ])
+            try:
+                status, headers, content = self._request(
+                    "POST", self._endpoint + "/$batch", content_type=content_type, body=body
+                )
+                validate_batch_response(status, headers.get("content-type", ""), content, 2)
+            except (TableBatchConflict, OSError):
+                if retry == 2:
+                    raise TableBatchUnavailable(
+                        "Completion exhausted its bounded retries"
+                    ) from None
+                continue
+            return settled
+        raise TableBatchUnavailable("Completion exhausted its bounded retries")
+
+    def complete_stream(
+        self, receipts: list[dict[str, Any]], evidence: dict[str, Any],
+        caller_request_id: str,
+    ) -> int:
+        if not 1 <= len(receipts) <= 2:
+            raise ValueError("Stream completion requires bounded admission receipts")
+        coordinator = normalized_identity(receipts[0]["identity"])
+        if len(receipts) == 2 and coordinator["scope"]["scope_type"] != "person":
+            raise ValueError("Stream completion requires its dispatch coordinator")
+        partition, key = self._location(coordinator)
+        dispatch, _etag = self._read(partition, "D|" + key)
+        if (dispatch.get("state") != "dispatching"
+                or dispatch.get("caller_request_id") != caller_request_id
+                or dispatch.get("receipts") != receipts):
+            raise ValueError("Stream completion differs from its durable dispatch")
+        prepared = [
+            self._complete_receipt(receipt, evidence, phase="prepare") for receipt in receipts
+        ]
+        completed = 0
+        for receipt, attempt in zip(receipts, prepared, strict=True):
+            if attempt.get("deferred_stream_completion") is not None:
+                continue
+            self._complete_receipt(receipt, evidence, phase="apply")
+            completed += 1
+        return completed
+
     def complete_event(self, event: dict[str, Any]) -> int:
         evidence = completion_evidence(event)
         if event.get("event_schema_version") != 2:
@@ -143,7 +213,7 @@ class BudgetCompletionClient:
         expected_id = "turnstile-v2-" + hashlib.sha256(canonical.encode()).hexdigest()
         if event.get("id") != expected_id or event.get("usage_id") != expected_id:
             raise ValueError("Completion event does not match its canonical Gateway identity")
-        completed, seen = 0, set()
+        seen = set()
         for receipt in receipts:
             identity = normalized_identity(receipt["identity"])
             scope = identity["scope"]
@@ -163,46 +233,11 @@ class BudgetCompletionClient:
             if scope["scope_type"] == "person" and scope["scope_id"] != event["user_id"]:
                 raise ValueError("Completion person does not match verified attribution")
             seen.add(scope["scope_type"])
-            scope_hash = hashlib.sha256(scope["scope_id"].encode()).hexdigest()
-            partition = f"budget2|{scope['scope_type']}|{scope_hash}|{scope['period_start'][:7]}"
-            parts = [
-                identity[field]
-                for field in ("gateway_profile_id", "native_gateway_id", "correlation_id")
-            ]
-            key = hashlib.sha256(
-                json.dumps(parts, separators=(",", ":"), ensure_ascii=False).encode()
-            ).hexdigest()
-            for retry in range(3):
-                summary, summary_etag = self._read(partition, "S")
-                attempt, attempt_etag = self._read(partition, "A|" + key)
-                updated, settled = completion_transaction(
-                    summary, attempt, receipt, evidence, datetime.now(UTC)
-                )
-                if updated is summary:
-                    completed += 1
-                    break
-                entities = [
-                    ("S", {"Document": json.dumps(updated, separators=(",", ":"))}, summary_etag),
-                    (
-                        "A|" + key,
-                        {"Document": json.dumps(settled, separators=(",", ":"))},
-                        attempt_etag,
-                    ),
-                ]
-                content_type, body = conditional_batch(
-                    self._endpoint, self._table, partition, entities
-                )
-                try:
-                    status, headers, content = self._request(
-                        "POST", self._endpoint + "/$batch", content_type=content_type, body=body
-                    )
-                    validate_batch_response(status, headers.get("content-type", ""), content, 2)
-                except (TableBatchConflict, OSError):
-                    if retry == 2:
-                        raise TableBatchUnavailable(
-                            "Completion exhausted its bounded retries"
-                        ) from None
-                    continue
-                completed += 1
-                break
-        return completed
+        if event.get("provider_outcome") is not None:
+            if (event["provider_outcome"] not in {"completed", "incomplete", "failed"}
+                or event.get("verified_stream_total") != evidence["total_tokens"]):
+                raise ValueError("Stream completion requires final measured usage")
+            return self.complete_stream(receipts, evidence, event["request_id"])
+        for receipt in receipts:
+            self._complete_receipt(receipt, evidence)
+        return len(receipts)

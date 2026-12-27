@@ -1043,6 +1043,7 @@ RESERVATION = """@{
         new JProperty("reserved_tokens", requested), new JProperty("actual_tokens", null),
         new JProperty("evidence_revision", 0), new JProperty("evidence_key", null),
         new JProperty("updated_at", state["updated_at"]));
+      if ((long?)state["unit_revision"] > 0) { attempt["unit_revision"] = state["unit_revision"]; }
       if (mode == "usd") {
         attempt["budget_mode"] = "usd";
         attempt["reserved_usd"] = JsonConvert.SerializeObject(requestedUsd);
@@ -1356,6 +1357,8 @@ COMPLETION = """@{
         || (usage["ingest_error"] != null && usage["ingest_error"].Type != JTokenType.Null)) { return result; }
       var mode = (string)state["budget_mode"] ?? "tokens";
       if (mode != "tokens" && mode != "usd" || ((string)attempt["budget_mode"] ?? "tokens") != mode) { return result; }
+      if (((long?)attempt["unit_revision"] ?? 0) != ((long?)state["unit_revision"] ?? 0)
+          || attempt["pending_stream_completion"] is JObject) { return result; }
       decimal cost = 0m, priorUsd = 0m;
       if (mode == "usd") {
         var price = attempt["price_snapshot"] as JObject;
@@ -2020,6 +2023,10 @@ def _admission() -> ET.Element:
       var counting = new JObject();
       foreach (var field in new[] { "algorithm", "count_assurance", "body_bytes_estimate", "non_media_body_bytes_estimate", "inline_media_count", "inline_media_bytes", "remote_media_count", "remote_media_bytes", "media_sources", "media_reserve_tokens", "input_reserve_tokens", "output_reserve_tokens", "contract_sha256", "required_features", "input_ceiling", "output_limit", "output_samples", "input_estimate", "count_status", "count_fingerprint" }) {
         if (plan[field] != null) { counting[field] = plan[field].DeepClone(); }
+      }
+      if (context.Operation.Id == "responses"
+          && (bool?)context.Request.Body.As<JObject>(preserveContent: true)?["stream"] == true) {
+        counting["responses_stream"] = true;
       }
       return new JObject(new JProperty("owner", Guid.NewGuid().ToString()),
         new JProperty("caller_request_id", (string)context.Variables["callerRequestId"]),

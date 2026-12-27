@@ -2526,6 +2526,39 @@ def upgrade_fixed_program_parent(
         ) if root.find("inbound/set-variable[@name='imageGenerationPolicyVersion']") is not None
         else canonical_parent
     )
+    stream_marker = inbound.findall("set-variable[@name='legacyResponsesStream']")
+    expected_marker = outcome_template.findall("./inbound/set-variable[@name='legacyResponsesStream']")
+    if len(stream_marker) > 1 or len(expected_marker) != 1:
+        raise PolicyCompilationError("Fixed program upgrade stream marker is ambiguous")
+    for response_name in ("ledgerWrite", "applicationLedgerWrite"):
+        actual = root.findall(f".//send-request[@response-variable-name='{response_name}']/set-body")
+        expected = outcome_template.findall(
+            f".//send-request[@response-variable-name='{response_name}']/set-body"
+        )
+        if len(actual) != 1 or len(expected) != 1:
+            raise PolicyCompilationError("Fixed program upgrade reservation body is ambiguous")
+        current = (expected[0].text or "").replace(
+            "__GATEWAY_PROFILE_ID__", binding.scope.target_id,
+        )
+        previous, substitutions = re.subn(
+            r'\s*if\s*\(\(bool\)context\.Variables\["legacyResponsesStream"\]\)\s*\{[^{}]*\}',
+            "", current,
+        )
+        observed = expression_tokens(actual[0].text or "")
+        required = current if stream_marker else previous
+        if substitutions != 1 or observed != expression_tokens(required):
+            raise PolicyCompilationError("Fixed program upgrade reservation body changed")
+        actual[0].text = expected[0].text
+    if stream_marker:
+        if expression_tokens(stream_marker[0].get("value", "")) != expression_tokens(
+            expected_marker[0].get("value", ""),
+        ):
+            raise PolicyCompilationError("Fixed program upgrade stream marker changed")
+    else:
+        stream_marker_anchor = inbound.find("set-variable[@name='isResponsesOperation']")
+        if stream_marker_anchor is None:
+            raise PolicyCompilationError("Fixed program upgrade stream marker anchor is missing")
+        inbound.insert(list(inbound).index(stream_marker_anchor) + 1, deepcopy(expected_marker[0]))
     usage_nodes = root.findall("./outbound//set-variable[@name='usagePayload']")
     expected_usage = outcome_template.findall("./outbound//set-variable[@name='usagePayload']")
     if len(usage_nodes) != len(expected_usage):
