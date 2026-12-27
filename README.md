@@ -50,8 +50,9 @@ Turnstile is a self-hosted control plane for governed AI model access. It combin
 - **Monthly budgets** use the UTC admission month for both the ledger and the receipt, including requests that span a month boundary.
 - **Responses estimates** ignore JSON formatting outside text. Verified multimodal requests retain the approved input ceiling unless a trusted counter provides a tighter bound. This can increase reservations for images.
 - **USD reservations** exclude pricing tiers that a verified input or total token limit cannot reach.
+- **Streamed responses** distinguish provider failures within HTTP 200 streams from successful completions and interrupted streams. Missing usage and cost remain unknown until supported by reconciliation evidence.
 
-For an existing v1.5.7 installation, update Telemetry and the Control Plane and verify that the gateway policy refresh completes. This patch adds no database migration.
+For an existing v1.5.7 installation, apply migrations 035 and 036, update the API and console, Telemetry, Control Plane and Observer, and verify that gateway policy refresh completes. Preserve the existing database, ledger and history.
 
 ## Core capabilities
 

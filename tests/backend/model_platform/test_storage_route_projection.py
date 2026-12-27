@@ -5857,6 +5857,113 @@ def test_program_promotion_records_before_send_and_never_replays(fault: str | No
     assert writes == (0 if fault in {"before", "persist", "foreign-intent"} else 1)
 
 
+@pytest.mark.parametrize("fault", [None, "expired", "unsupported"])
+def test_model_preparation_does_not_fail_permanently_when_program_proof_expires(
+    fault: str | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+
+    from pydantic import HttpUrl
+
+    from tests.backend.model_platform.test_control_plane_contracts import (
+        budget_publication_contract_fixture,
+    )
+    from turnstile_core.domain.budget_counting import BudgetPublicationContracts
+    from turnstile_core.domain.control_plane import ApiFormat, AuthStrategy, PublicationKind
+    from turnstile_core.domain.storage_routes import FixedProgramInstallation
+    from turnstile_core.integrations.apim_control_plane_contract import RetryablePublicationError
+    from turnstile_core.services.storage_route_publisher import FixedRoutePublisherFactory
+
+    publication, fence = budget_publication_contract_fixture()
+    binding = publication.desired_spec.bindings[0].model_copy(update={
+        "api_format": ApiFormat.MICROSOFT_DECISION,
+        "backend_url": HttpUrl("https://unit.services.ai.azure.com"),
+        "backend_path": "/providers/microsoft/v1/systemone",
+        "auth_strategy": AuthStrategy.NONE,
+    })
+    publication = publication.model_copy(update={
+        "desired_spec": publication.desired_spec.model_copy(update={"bindings": [binding]}),
+        "resource_manifest": {"model_route_addition": {
+            "version": 1, "program_release_id": str(UUID(int=930)),
+            "alias": binding.model.model_key,
+        }},
+        "base_release_id": UUID(int=930),
+        "publication_kind": PublicationKind.MODEL_ADD,
+    })
+    before = publication.model_dump(mode="json")
+    snapshot, program, original = snapshot_fixture()
+    program = program.model_copy(update={"scope": program.scope.model_copy(update={
+        "target_id": str(publication.gateway_profile_id),
+    })})
+    proof = original.model_copy(update={
+        "identity": program, "issued_epoch": 1090, "expires_epoch": 1102,
+        "supported_profiles": ("openai-v1",) if fault == "unsupported"
+        else ("microsoft-decision",),
+    })
+    installed = FixedProgramInstallation(
+        program=program, target_identity_sha256="b" * 64,
+        storage_endpoint="https://unitstore.table.core.windows.net", storage_table="Routes",
+        gateway_endpoint="https://unit.azure-api.net/llm",
+        publisher_subscription_id="unit-publisher", parent_policy_sha256="a" * 64,
+        operation_policies_sha256={"microsoft-decision": "c" * 64},
+        operation_contracts={"microsoft-decision": ("POST", "/providers/microsoft/v1/systemone")},
+        supported_profiles=("microsoft-decision",), decision_enabled=True,
+        model_additions_enabled=True,
+    )
+    revision = snapshot.routes[0].connection.model_copy(update={
+        "scope": program.scope, "path": "/providers/microsoft/v1/systemone",
+        "origin": str(binding.backend_url).rstrip("/"),
+    })
+    approval = snapshot.members[0].connection_approval.model_copy(update={
+        "connection": revision,
+    })
+    now = [1100]
+
+    def approved_connections(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        now[0] = 1103 if fault == "expired" else 1101
+        return {binding.model.model_key: approval}
+
+    port = Mock()
+    port.projection.read_model_active.return_value = None
+    port.projection.read_program_proof.return_value = (proof, 'W/"proof"')
+    repository = Mock()
+    factory = FixedRoutePublisherFactory(
+        repository, Mock(), active_fence=lambda _: fence, availability_projector=Mock(),
+        clock=lambda: now[0],
+    )
+    monkeypatch.setattr(factory, "_open", lambda *args: nullcontext((port, Mock())))
+    monkeypatch.setattr(factory, "_preflight_dependencies", Mock())
+    monkeypatch.setattr(factory, "_connection_source", Mock(return_value=(publication, None)))
+    monkeypatch.setattr(factory, "approved_connections", approved_connections)
+    budgets = BudgetPublicationContracts.capture(publication, {"models": []}, fence)
+    monkeypatch.setattr(factory, "_budget_contracts", lambda *args: budgets)
+
+    def prepare() -> Any:
+        return factory._prepare_model_scope(
+            publication, publication, (installed,), Mock(), {}, "unit-worker", lambda: None,
+            credentials={}, scope_only=False,
+        )
+
+    if fault == "unsupported":
+        with pytest.raises(ValueError, match="ROUTE_PROGRAM_CONFIGURATION_BINDING_INVALID"):
+            prepare()
+    else:
+        if fault == "expired":
+            with pytest.raises(RetryablePublicationError, match="proof is not current"):
+                prepare()
+            proof = proof.model_copy(update={"issued_epoch": 1103, "expires_epoch": 1223})
+            port.projection.read_program_proof.return_value = (proof, 'W/"renewed"')
+        prepared, task, _, _ = prepare()
+        assert prepared == publication
+        assert task.plan.snapshot.routes[0].profile == "microsoft-decision"
+        assert task.plan.snapshot.routes[0].budget == (
+            budgets.model_contracts[binding.model.model_key]
+        )
+    assert publication.model_dump(mode="json") == before
+    port._verifier.verify.assert_not_called()
+    port.projection.publish_program_proof.assert_not_called()
+
+
 @pytest.mark.parametrize("fault", [None, "fresh", "verification", "writer-busy", "concurrent"])
 def test_program_renewal_factory_only_checks_the_scope_of_the_model_publication(
     fault: str | None, monkeypatch: pytest.MonkeyPatch,

@@ -3893,11 +3893,17 @@ class FixedRoutePublisherFactory:
                 "connections": {key: value.model_dump(mode="json")
                                 for key, value in connections.items()},
             }
+            budgets = self._budget_contracts(publication, previous, registry)
+            instant = self._clock()
+            if not proof.issued_epoch <= instant < proof.expires_epoch:
+                raise RetryablePublicationError(
+                    "Installed program proof is not current; wait for independent renewal",
+                )
             task = build_route_publication_task(
                 publication, installed.program, proof, None, (),
-                self._budget_contracts(publication, previous, registry), connections,
+                budgets, connections,
                 installed.storage_endpoint, installed.storage_table,
-                installed.target_identity_sha256, self._clock(), credential_bindings=credentials,
+                installed.target_identity_sha256, instant, credential_bindings=credentials,
                 configuration_only=True, scope_only=scope_only,
             )
             if installed.native_gateway_scope:
