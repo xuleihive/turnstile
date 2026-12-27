@@ -819,6 +819,7 @@ export function ModelRouterPage({
   }, [])
 
   useEffect(() => {
+    if (!routers.isSuccess) return
     if (!routerItems.length) {
       if (selectedId) {
         setSelectedId(null)
@@ -829,7 +830,7 @@ export function ModelRouterPage({
     if (selectedId && routerItems.some((router) => router.id === selectedId)) return
     setSelectedId(routerItems[0].id)
     writeRouterUrl(routerItems[0].id)
-  }, [routerItems, selectedId])
+  }, [routerItems, selectedId, routers.isSuccess])
 
   useEffect(() => {
     if (!selectedRouter) {

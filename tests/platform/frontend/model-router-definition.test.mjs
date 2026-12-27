@@ -1,7 +1,7 @@
 // Isolated Router definition normalization tests. No browser, API or database.
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
-import { createRequire } from "node:module"
+import { createRequire, stripTypeScriptTypes } from "node:module"
 import { resolve } from "node:path"
 import test from "node:test"
 import { runInNewContext } from "node:vm"
@@ -21,6 +21,115 @@ import {
   routerConditionIssue,
   validateRouterConditions,
 } from "../../../frontend/src/components/model-router/router-condition.ts"
+
+async function routerSelectionHarness(url) {
+  const frontendRequire = createRequire(resolve("frontend/package.json"))
+  const { parse } = await import(frontendRequire.resolve("rolldown/utils"))
+  const source = readFileSync("frontend/src/pages/model-router-page.tsx", "utf8")
+  const { program } = await parse("model-router-page.tsx", source)
+  const page = program.body.find(node => node.declaration?.id?.name === "ModelRouterPage").declaration
+  const effect = page.body.body.find(node => node.expression?.callee?.name === "useEffect"
+    && node.expression.arguments[1]?.elements.some(dependency => dependency.name === "routerItems")).expression
+  const helpers = ["routerIdFromUrl", "writeRouterUrl"].map(name => {
+    const node = program.body.find(node => node.type === "FunctionDeclaration" && node.id.name === name)
+    assert.ok(node, name)
+    return source.slice(node.start, node.end)
+  }).join("\n")
+  const location = { href: url }
+  const writes = []
+  const replace = (_state, _title, path) => {
+    location.href = new URL(path, location.href).href
+    writes.push(location.href)
+  }
+  const harness = runInNewContext(stripTypeScriptTypes(`
+    ${helpers}
+    let selectedId = routerIdFromUrl()
+    let previousDependencies
+    function setSelectedId(id) { selectedId = id }
+    function render(routers) {
+      const routerItems = routers.data?.items ?? []
+      const dependencies = ${source.slice(effect.arguments[1].start, effect.arguments[1].end)}
+      if (!previousDependencies || dependencies.some((value, index) => !Object.is(value, previousDependencies[index]))) {
+        previousDependencies = dependencies;
+        (${source.slice(effect.arguments[0].start, effect.arguments[0].end)})()
+      }
+      return selectedId
+    }
+    ({ render, selected: () => selectedId })
+  `), { URL, window: { location, history: { replaceState: replace, pushState: replace } } })
+  const start = source.indexOf("  const persistDraft = ")
+  const end = source.indexOf("\n  const runValidation = ", start)
+  assert.ok(start >= 0 && end > start)
+  return {
+    ...harness, location, writes,
+    async save(items) {
+      const saved = []
+      const persist = runInNewContext(`${source.slice(start, end)}\npersistDraft`, {
+        selectedRouter: items.find(item => item.id === harness.selected()),
+        draft: { name: "Edited intended router" }, dirty: true,
+        save: { mutateAsync: async value => { saved.push(value.id); return value } },
+      })
+      await persist()
+      return saved
+    },
+  }
+}
+
+const selectionUrl = id => `http://localhost/?page=model-router&source=apim${id === null ? "" : `&router=${id}`}#canvas`
+const selectionItems = [{ id: "first-router" }, { id: "intended-router" }]
+const loadedRouters = items => ({ data: { items }, isSuccess: true })
+
+test("Router selection preserves a cold non-first deep link, its save target and reload", async () => {
+  const harness = await routerSelectionHarness(selectionUrl("intended-router"))
+  const states = [harness.selected(), harness.render({ isSuccess: false }),
+    harness.render(loadedRouters(selectionItems))]
+  assert.deepEqual(states, ["intended-router", "intended-router", "intended-router"])
+  assert.equal(harness.location.href, selectionUrl("intended-router"))
+  assert.deepEqual(harness.writes, [])
+  assert.deepEqual(await harness.save(selectionItems), ["intended-router"])
+
+  const reload = await routerSelectionHarness(harness.location.href)
+  assert.equal(reload.render({ isSuccess: false }), "intended-router")
+  assert.equal(reload.render(loadedRouters(selectionItems)), "intended-router")
+  assert.deepEqual(reload.writes, [])
+})
+
+for (const [label, items, expected] of [
+  ["empty", [], null],
+  ["missing", selectionItems, "first-router"],
+]) {
+  test(`Router selection resolves an ${label} list only after successful loading`, async () => {
+    const harness = await routerSelectionHarness(selectionUrl("missing-router"))
+    assert.equal(harness.render({ isSuccess: false }), "missing-router")
+    assert.equal(harness.location.href, selectionUrl("missing-router"))
+    assert.equal(harness.render(loadedRouters(items)), expected)
+    assert.equal(new URL(harness.location.href).searchParams.get("router"), expected)
+    assert.equal(harness.writes.length, 1)
+  })
+}
+
+test("Router selection does not treat an error or the same pending empty list as successful emptiness", async () => {
+  const harness = await routerSelectionHarness(selectionUrl("intended-router"))
+  const items = []
+  assert.equal(harness.render({ data: { items }, isSuccess: false }), "intended-router")
+  assert.equal(harness.render({ data: { items }, isSuccess: false, error: new Error("list failed") }), "intended-router")
+  assert.deepEqual(harness.writes, [])
+  assert.equal(harness.render(loadedRouters(items)), null)
+  assert.equal(new URL(harness.location.href).searchParams.get("router"), null)
+  assert.equal(harness.writes.length, 1)
+})
+
+test("Router selection preserves normal default and already-loaded non-first choices", async () => {
+  for (const id of [null, ""]) {
+    const harness = await routerSelectionHarness(selectionUrl(id))
+    assert.equal(harness.render({ isSuccess: false }), id)
+    assert.equal(harness.render(loadedRouters(selectionItems)), "first-router")
+    assert.equal(new URL(harness.location.href).searchParams.get("router"), "first-router")
+  }
+  const cached = await routerSelectionHarness(selectionUrl("intended-router"))
+  assert.equal(cached.render(loadedRouters(selectionItems)), "intended-router")
+  assert.deepEqual(cached.writes, [])
+})
 
 const singleBranchCondition = (label) => {
   const start = createRouterNode("start", { x: 0, y: 0 })
