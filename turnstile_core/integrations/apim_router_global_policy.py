@@ -307,7 +307,8 @@ def fixed_router_operation_stages(
           if node.find("set-variable[@name='routerRequestedModel']") is not None)
   inbound = ET.Element("choose")
   branch = deepcopy(branch)
-  branch.set("condition", '@(context.Operation.Id == "chat-completions" && '
+  branch.set("condition", '@((context.Operation.Id == "chat-completions" || '
+         'context.Operation.Id == "responses") && '
          'context.Request.Method == "POST" && '
          '!context.Request.Headers.ContainsKey("x-turnstile-router-subrequest"))')
   inbound.append(branch)
@@ -315,6 +316,37 @@ def fixed_router_operation_stages(
     for node in list(owner):
       if node.tag in {"cache-lookup-value", "cache-store-value"}:
         owner.remove(node)
+  matching = branch.find("set-variable[@name='routerMatched']")
+  assert matching is not None
+  matching.set("value", r'''@{
+    var cached = context.Variables.GetValueOrDefault<string>("routerCachedEntityJson", "");
+    if (string.IsNullOrEmpty(cached) || cached == "turnstile-router-miss") { return false; }
+    try {
+      var entity = JObject.Parse(cached);
+      var document = (string)entity["Document"];
+      if ((int?)entity["SchemaVersion"] != 2 || (string)entity["Status"] != "published"
+        || (string)entity["PartitionKey"] != "model-router|v1"
+        || (string)entity["RowKey"] != (string)context.Variables["routerLookupRowKey"]
+        || string.IsNullOrEmpty(document) || Encoding.UTF8.GetByteCount(document) > 65536) { return true; }
+      using (var sha = System.Security.Cryptography.SHA256.Create()) {
+        var digest = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(document)))
+          .Replace("-", "").ToLowerInvariant();
+        if (digest != (string)entity["Sha256"]) { return true; }
+      }
+      var documents = new List<JObject> { JObject.Parse(document) };
+      var alternates = (string)entity["AlternateDocuments"];
+      if (!string.IsNullOrEmpty(alternates)) {
+        foreach (var value in JArray.Parse(alternates)) {
+          documents.Add(value is JObject ? (JObject)value : JObject.Parse((string)value));
+        }
+      }
+      return documents.Any(item => {
+        Guid target;
+        return !Guid.TryParse((string)item["gateway_profile_id"], out target)
+          || target == Guid.Parse("__GATEWAY_PROFILE_ID__");
+      });
+    } catch { return true; }
+  }'''.replace("__GATEWAY_PROFILE_ID__", gateway_profile_id))
   matched = next(node for node in branch.iter("when") if node.get("condition") ==
            '@((bool)context.Variables["routerMatched"])')
   for node in list(matched):
@@ -3400,7 +3432,7 @@ _OUTBOUND_ROUTER_ENGINE_XML = r"""<outbound>
                 var uObj = rBody[&quot;usage&quot;] as JObject ?? new JObject();
                 uObj[&quot;cached_tokens&quot;] = cachedTok ?? 0L;
                 uObj[&quot;cache_write_tokens&quot;] = cwTok ?? 0L;
-                rBody[&quot;id&quot;] = reqId;
+                if (context.Operation.Id != &quot;responses&quot;) { rBody[&quot;id&quot;] = reqId; }
                 rBody[&quot;model&quot;] = (string)sel[&quot;display_name&quot;];
                 rBody[&quot;turnstile_routing&quot;] = new JObject(
                   new JProperty(&quot;request_id&quot;, reqId),

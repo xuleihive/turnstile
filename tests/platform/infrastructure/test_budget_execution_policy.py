@@ -385,7 +385,7 @@ def native_router_expressions() -> dict[str, str]:
     )
     result = {}
     for node in inbound.iter("set-variable"):
-        if node.get("name") in {"routerNativeDocumentReady", "routerPlanState"}:
+        if node.get("name") in {"routerMatched", "routerNativeDocumentReady", "routerPlanState"}:
             name = node.attrib["name"]
             result[name if name not in result else "routerDecisionResult"] = node.attrib["value"]
     decision = inbound.find(
@@ -659,6 +659,129 @@ def test_native_router_definition_proof_executes_before_paid_routing(
         },
     }])[0]
     assert result is (fault in {None, "system-one"})
+
+
+@pytest.mark.parametrize("scope,matched,ready", [
+    ("foreign", False, False), ("local", True, True), ("alternate", True, True),
+    ("digest", True, False), ("malformed", True, False),
+])
+def test_native_router_match_is_target_scoped_and_invalid_documents_stay_closed(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+    scope: str, matched: bool, ready: bool,
+) -> None:
+    from turnstile_core.integrations.router_table_projection import router_row_key
+
+    document = {
+        "status": "published", "router_version": 1,
+        "gateway_profile_id": (
+            "90000000-0000-4000-8000-000000000002" if scope == "local"
+            else "90000000-0000-4000-8000-000000000003"
+        ),
+        "definition": {"nodes": []}, "candidates_by_id": {}, "routing_models_by_id": {},
+    }
+    serialized = json.dumps(document, separators=(",", ":"), sort_keys=True)
+    entity = {
+        "PartitionKey": "model-router|v1", "RowKey": router_row_key("same-name"),
+        "SchemaVersion": 2, "Status": "published", "Document": serialized,
+        "Sha256": hashlib.sha256(serialized.encode()).hexdigest(),
+    }
+    if scope == "alternate":
+        entity["AlternateDocuments"] = json.dumps([{
+            **document, "gateway_profile_id": "90000000-0000-4000-8000-000000000002",
+        }])
+    if scope == "digest":
+        entity["Sha256"] = "0" * 64
+    expressions = native_router_expressions()
+    case = {"body": "{}", "subscription": True, "variables": {
+        "routerCachedEntityJson": "invalid" if scope == "malformed" else json.dumps(entity),
+        "routerLookupRowKey": router_row_key("same-name"),
+    }}
+    results = run_cases(compiled_expressions, tmp_path, [
+        {**case, "expression": expression_id(expressions[name])}
+        for name in ("routerMatched", "routerNativeDocumentReady")
+    ])
+    assert results == [matched, ready]
+
+
+def test_native_router_unbound_projection_does_not_fall_through(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, router_repository: Any,
+) -> None:
+    from tests.platform.api.test_model_router_api import enabled_model_ids, fallback_definition
+    from turnstile_core.domain.model_router import ModelRouter
+    from turnstile_core.integrations.router_table_projection import (
+        build_router_table_document,
+        router_row_key,
+    )
+
+    repository, _ = router_repository
+    first, second = enabled_model_ids(repository)[:2]
+    now = datetime.now(UTC)
+    router = ModelRouter.model_validate({
+        "id": UUID(int=904), "name": "unbound-router", "description": "",
+        "status": "published", "version": 1, "definition": fallback_definition(first, second),
+        "has_unpublished_changes": False, "created_at": now, "updated_at": now,
+        "published_at": now, "created_by": "owner@example.test", "updated_by": "owner@example.test",
+    })
+    registry = repository.registry()
+    registry["runtimes"] = [{**row, "gateway_profile_id": None} for row in registry["runtimes"]]
+    document = build_router_table_document(router, registry)
+    assert document is not None and document["gateway_profile_id"] == "None"
+    serialized = json.dumps(document, separators=(",", ":"), sort_keys=True)
+    row_key = router_row_key(router.name)
+    entity = {
+        "PartitionKey": "model-router|v1", "RowKey": row_key, "SchemaVersion": 2,
+        "Status": "published", "Document": serialized,
+        "Sha256": hashlib.sha256(serialized.encode()).hexdigest(),
+    }
+    expressions = native_router_expressions()
+    results = run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions[name]), "body": "{}", "variables": {
+            "routerCachedEntityJson": json.dumps(entity), "routerLookupRowKey": row_key,
+        },
+    } for name in ("routerMatched", "routerNativeDocumentReady")])
+    assert results == [True, False]
+
+
+@pytest.mark.parametrize("operation", ["responses", "chat-completions"])
+def test_native_router_response_id_survives_stateful_responses_continuation(
+    compiled_expressions: tuple[Path, str], tmp_path: Path, operation: str,
+) -> None:
+    expressions = native_router_expressions()
+    state = {
+        "selected_candidate": {
+            "model_id": str(UUID(int=901)), "display_name": "candidate",
+            "apim_alias": "candidate-alias",
+        },
+        "attempts": [], "condition_evaluations": [], "decision_ms": 1,
+        "router_id": str(UUID(int=904)), "router_name": "router", "router_version": 1,
+    }
+    completed = json.loads(run_cases(compiled_expressions, tmp_path, [{
+        "expression": expression_id(expressions["routerOutboundCompleted"]),
+        "operation": operation, "body": "{}", "response": json.dumps({
+            "id": "resp_provider_first", "model": "deployment",
+            "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+        }),
+        "variables": {"routerPlanState": json.dumps(state),
+                      "routerCallerRequestId": "gateway-first", "routerRequestedModel": "router"},
+    }])[0])
+    response = completed["body"]
+    assert response["turnstile_routing"]["request_id"] == "gateway-first"
+    assert response["id"] == (
+        "resp_provider_first" if operation == "responses" else "gateway-first"
+    )
+    if operation == "responses":
+        following = json.dumps({
+            "model": "router", "previous_response_id": response["id"], "input": "Continue",
+        })
+        forwarded = json.loads(run_cases(compiled_expressions, tmp_path, [{
+            "expression": expression_id(expressions["routerCandidateBody"]),
+            "operation": operation, "body": following,
+            "variables": {"routerPlanState": json.dumps(state),
+                          "routerOriginalRequestBody": following},
+        }])[0])
+        assert forwarded["model"] == "candidate-alias"
+        assert forwarded["previous_response_id"] == "resp_provider_first"
+        assert forwarded["input"] == "Continue"
 
 
 _CODE_MODEL, _GENERAL_MODEL = str(UUID(int=911)), str(UUID(int=912))
@@ -1357,6 +1480,41 @@ def test_native_router_keeps_other_owner_name_access_after_stale_backfill(
         assert not planned.get("access_denied", False)
         assert planned["router_id"] == str(second_id)
         assert planned["selected_candidate"]["model_id"]
+
+
+@pytest.mark.parametrize("operation", ["chat-completions", "responses"])
+def test_fixed_router_inference_is_bound_before_physical_route_dispatch(operation: str) -> None:
+    from tests.backend.model_platform.test_apim_onboarding import (
+        onboarding_configuration,
+        onboarding_plan,
+    )
+    from turnstile_core.domain.gateway_targets import CapabilitySupport
+    from turnstile_core.integrations.apim_onboarding_policy import render_onboarding_fixed_program
+
+    program = render_onboarding_fixed_program(
+        onboarding_plan(service_tier="StandardV2").request, onboarding_configuration(),
+        (ROOT / "infra/policies/foundry-finops-policy.xml").read_text(),
+        self_hosted_gateway=CapabilitySupport.UNSUPPORTED,
+    )
+    policy = ET.fromstring(dict(program.operation_policies)[operation])
+    inbound = policy.find("inbound")
+    assert inbound is not None
+    router = next((node for node in inbound
+                   if node.find(".//set-variable[@name='routerRequestedModel']") is not None), None)
+    assert router is not None, f"{operation} omits Router dispatch"
+    branch = router.find("when")
+    assert branch is not None
+    assert f'context.Operation.Id=="{operation}"' in branch.attrib["condition"].replace(" ", "")
+    assert ('!context.Request.Headers.ContainsKey("x-turnstile-router-subrequest")'
+            in branch.attrib["condition"])
+    inherited = inbound.find("base")
+    assert inherited is not None
+    assert list(inbound).index(router) < list(inbound).index(inherited)
+    assert router.find(".//set-variable[@name='routerNativeDocumentReady']") is not None
+    assert router.find(".//set-status[@code='403']") is not None
+    assert policy.find(".//set-variable[@name='routerOutboundCompleted']") is not None
+    assert policy.find(".//forward-request[@buffer-response='false']") is not None
+    assert len(ET.tostring(policy)) < storage_routes.MAX_POLICY_BYTES
 
 
 def native_router_catalog_policy(models_path: str = "/v1/models") -> ET.Element:

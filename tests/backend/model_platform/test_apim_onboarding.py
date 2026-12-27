@@ -414,6 +414,57 @@ def test_program_refresh_adopts_the_current_application_denial(tier: str) -> Non
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+def test_program_refresh_adds_missing_responses_router_dispatch(
+    tier: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from turnstile_core.integrations import apim_storage_routes as routes
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+
+    plan = onboarding_plan(service_tier=tier)
+    capability = self_hosted_gateway_capability_for_tier(plan.service_tier)
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    fixed_operation = routes.fixed_operation
+
+    def without_responses_router(
+        operation: str, binding: routes.FixedRouteBinding, **kwargs: Any,
+    ) -> str:
+        if operation == "responses":
+            binding = binding.model_copy(update={"router_enabled": False})
+        return fixed_operation(operation, binding, **kwargs)
+
+    with monkeypatch.context() as previous:
+        previous.setattr(routes, "fixed_operation", without_responses_router)
+        installed = render_onboarding_fixed_program(
+            plan.request, onboarding_configuration(), template, self_hosted_gateway=capability,
+        )
+    current = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template, self_hosted_gateway=capability,
+    )
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+
+    def refresh(program: FixedRouteProgram) -> FixedRouteProgram:
+        return routes.upgrade_fixed_pool_program(
+            routes.refresh_fixed_budget_execution_policy(
+                program.parent_policy, program.binding, canonical,
+            ),
+            program.binding,
+        )
+
+    assert parse_policy(dict(installed.operation_policies)["responses"]).find(
+        ".//set-variable[@name='routerRequestedModel']",
+    ) is None
+    refreshed = refresh(installed)
+    again = refresh(refreshed)
+    assert refreshed.binding.program_sha256 != installed.binding.program_sha256
+    assert refreshed.parent_policy == current.parent_policy
+    assert refreshed.operation_policies == current.operation_policies
+    assert again.parent_policy == refreshed.parent_policy
+    assert again.operation_policies == refreshed.operation_policies
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
 def test_program_refresh_adopts_router_header_encoding_from_9f6d772(
     tier: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

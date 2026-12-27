@@ -1890,7 +1890,7 @@ def fixed_operation(
     root = ET.Element("policies")
     inbound = ET.SubElement(root, "inbound")
     router_outbound = None
-    if binding.router_enabled and operation == "chat-completions":
+    if binding.router_enabled and operation in {"chat-completions", "responses"}:
         from .apim_router_global_policy import fixed_router_operation_stages
 
         router_inbound, router_outbound = fixed_router_operation_stages(
