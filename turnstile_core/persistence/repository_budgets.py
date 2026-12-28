@@ -10,7 +10,15 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from ..domain.ledger import BudgetReservationAdmission, BudgetReservationFinalization
+from ..domain.application_access import UsageApplicationAttribution
+from ..domain.gateway_targets import UsageGatewayAttribution
+from ..domain.ledger import (
+    BudgetReservationAdmission,
+    BudgetReservationFinalization,
+    ReservationFinalizationSource,
+    StreamReservationBinding,
+)
+from ..domain.models import TokenUsageRecord
 from .repository_support import (
     BudgetConstraintViolation,
     budget_usage_cost_sql,
@@ -38,19 +46,20 @@ class PostgreSqlBudgetRepositoryMixin:
         with self._connection() as connection, connection.transaction():
             connection.execute(
                 """INSERT INTO budget_reservation_admission
-                     (scope_type, scope_id, correlation_id, created_at, reserved_tokens)
+                     (scope_type, scope_id, correlation_id, created_at, reserved_tokens, stream_binding)
                    SELECT * FROM jsonb_to_recordset(%s::jsonb) AS incoming(
                      scope_type TEXT, scope_id TEXT, correlation_id TEXT,
-                     created_at TIMESTAMPTZ, reserved_tokens BIGINT)
+                     created_at TIMESTAMPTZ, reserved_tokens BIGINT, stream_binding JSONB)
                    ON CONFLICT DO NOTHING""", (values,),
             )
             mismatched = connection.execute(
                 """SELECT 1 FROM jsonb_to_recordset(%s::jsonb) AS incoming(
                      scope_type TEXT, scope_id TEXT, correlation_id TEXT,
-                     created_at TIMESTAMPTZ, reserved_tokens BIGINT)
+                     created_at TIMESTAMPTZ, reserved_tokens BIGINT, stream_binding JSONB)
                    JOIN budget_reservation_admission stored USING (scope_type, scope_id, correlation_id)
-                   WHERE (stored.created_at, stored.reserved_tokens)
-                         IS DISTINCT FROM (incoming.created_at, incoming.reserved_tokens)
+                   WHERE (stored.created_at, stored.reserved_tokens, stored.stream_binding)
+                         IS DISTINCT FROM
+                         (incoming.created_at, incoming.reserved_tokens, incoming.stream_binding)
                    LIMIT 1""", (values,),
             ).fetchone()
             if mismatched is not None:
@@ -100,6 +109,9 @@ class PostgreSqlBudgetRepositoryMixin:
                                                 FROM token_usage usage
                                              WHERE ts >= %s AND ts < %s
                                                  AND usage_domain = 'apim'
+                                                 AND (usage.provider_outcome IS NULL
+                                                   OR NOT usage.estimated
+                                                      AND usage.verified_stream_total IS NOT NULL)
                                                     AND NOT EXISTS (
                                                         SELECT 1 FROM budget_usage_evidence evidence
                                                         WHERE evidence.usage_id = usage.id AND evidence.scope_type = 'person'
@@ -112,6 +124,12 @@ class PostgreSqlBudgetRepositoryMixin:
                                                 SELECT organization_id, department_id, scope_id, total_tokens
                                                 FROM budget_evidence_selected
                                                 WHERE scope_type = 'person' AND admitted_at >= %s AND admitted_at < %s
+                       UNION ALL
+                       SELECT COALESCE(organization_id, 'unattributed'),
+                              COALESCE(department_id, 'unattributed'), scope_id, additional_tokens
+                       FROM budget_verified_stream_projection
+                       WHERE scope_type = 'person'
+                         AND reservation_created_at >= %s AND reservation_created_at < %s
                    ), scoped_usage AS (
                        SELECT 'organization'::TEXT AS scope_type,
                               organization_id AS scope_id,
@@ -128,7 +146,7 @@ class PostgreSqlBudgetRepositoryMixin:
                    SELECT scope_type, scope_id, used_tokens
                    FROM scoped_usage
                    WHERE scope_id <> 'unattributed'""",
-                (from_, to, from_, to, from_, to),
+                (from_, to, from_, to, from_, to, from_, to),
             ).fetchall()
             usd_cost = budget_usage_cost_sql("token_usage", "'person'", "token_usage.user_id")
             usd_rows = connection.execute(
@@ -150,12 +168,17 @@ class PostgreSqlBudgetRepositoryMixin:
                        FROM token_usage
                        WHERE ts >= %s AND ts < %s AND usage_domain = 'apim'
                          AND user_id <> 'unattributed'
+                       UNION ALL
+                       SELECT scope_id, 'user'::TEXT, NULL::NUMERIC
+                       FROM budget_verified_stream_projection
+                       WHERE scope_type = 'person' AND NOT has_usage
+                         AND reservation_created_at >= %s AND reservation_created_at < %s
                    )
                    SELECT scope_type, scope_id,
                           COALESCE(SUM(usd_cost), 0)::NUMERIC(30,14) AS used_usd,
                           COUNT(*) FILTER (WHERE usd_cost IS NULL)::BIGINT AS unpriced_usage_count
                    FROM usage_scopes GROUP BY scope_type, scope_id""",
-                (from_, to, from_, to, from_, to),
+                (from_, to, from_, to, from_, to, from_, to),
             ).fetchall()
         usd_by_scope = {
             (row["scope_type"], row["scope_id"]): row for row in usd_rows
@@ -855,14 +878,14 @@ class PostgreSqlBudgetRepositoryMixin:
                        reservation_tokens BIGINT, evidence_at TIMESTAMPTZ,
                        status_code INTEGER, input_tokens BIGINT,
                        output_tokens BIGINT, total_tokens BIGINT,
-                       finalization_kind TEXT, source TEXT
+                       finalization_kind TEXT, source TEXT, stream_binding JSONB
                      )
                    )
                    INSERT INTO budget_reservation_finalization (
                      scope_type, scope_id, period_start, correlation_id,
                      reservation_created_at, reservation_tokens, evidence_at,
                      status_code, input_tokens, output_tokens, total_tokens,
-                     finalization_kind, source
+                     finalization_kind, source, stream_binding
                    )
                    SELECT incoming.scope_type, incoming.scope_id,
                           incoming.period_start, incoming.correlation_id,
@@ -870,9 +893,10 @@ class PostgreSqlBudgetRepositoryMixin:
                           incoming.reservation_tokens, incoming.evidence_at,
                           incoming.status_code, incoming.input_tokens,
                           incoming.output_tokens, incoming.total_tokens,
-                          incoming.finalization_kind, incoming.source
+                          incoming.finalization_kind, incoming.source, incoming.stream_binding
                    FROM incoming
-                   WHERE incoming.finalization_kind = 'unverified_upper_bound'
+                   WHERE incoming.stream_binding IS NOT NULL
+                             OR incoming.finalization_kind = 'unverified_upper_bound'
                              OR strict_budget_evidence(incoming.reservation_created_at)
                       OR NOT EXISTS (
                         SELECT 1 FROM token_usage usage
@@ -888,14 +912,87 @@ class PostgreSqlBudgetRepositoryMixin:
                                     incoming.scope_id)
                           )
                       )
-                   ON CONFLICT (
-                     scope_type, scope_id, correlation_id,
-                     finalization_kind, source, evidence_at
-                   ) DO NOTHING
+                   ON CONFLICT DO NOTHING
                    RETURNING id""",
                 (Jsonb(values),),
             ).fetchall()
         return len(rows)
+
+    def record_verified_stream_reservation_usage(
+        self, record: TokenUsageRecord, gateway: UsageGatewayAttribution,
+        application: UsageApplicationAttribution | None,
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO budget_reservation_finalization (
+                       scope_type, scope_id, period_start, correlation_id, reservation_created_at,
+                       reservation_tokens, evidence_at, status_code, total_tokens,
+                       finalization_kind, source, stream_binding
+                   )
+                   SELECT admission.scope_type, admission.scope_id,
+                          date_trunc('month', admission.created_at AT TIME ZONE 'UTC')::date,
+                          %(usage_id)s, admission.created_at, admission.reserved_tokens,
+                          GREATEST(admission.created_at, %(started_at)s), %(status_code)s, %(total)s,
+                          'verified_stream_total', 'observer_stream', admission.stream_binding
+                   FROM budget_reservation_admission admission
+                   JOIN apim_target_metadata target ON target.gateway_profile_id = %(gateway)s
+                   WHERE admission.stream_binding->>'usage_id' = %(usage_id)s
+                     AND admission.stream_binding->>'correlation_id' = %(correlation)s
+                     AND admission.stream_binding->>'gateway_profile_id' = %(gateway)s::text
+                     AND admission.stream_binding->>'native_gateway_id' = %(native)s
+                     AND lower(admission.stream_binding->>'api_id') = lower(target.api_id)
+                     AND lower(admission.stream_binding->>'service_id') = lower(%(service)s)
+                     AND lower(%(service)s) IN (lower(target.arm_resource_id), lower(target.service_name))
+                     AND %(started_at)s >= (admission.stream_binding->>'started_at')::timestamptz
+                         - interval '1 minute'
+                     AND %(started_at)s <= (admission.stream_binding->>'started_at')::timestamptz
+                         + interval '20 minutes'
+                     AND ((admission.scope_type = 'person' AND admission.scope_id = %(person)s)
+                       OR (admission.scope_type = 'application' AND admission.scope_id = %(app)s))
+                   ON CONFLICT DO NOTHING""",
+                {
+                    "usage_id": record.id, "correlation": record.correlation_id,
+                    "gateway": gateway.apim_target_id, "native": gateway.native_gateway_id,
+                    "service": gateway.apim_service_id, "started_at": record.stream_started_at,
+                    "person": record.user_id, "app": str(application.application_id) if application else None,
+                    "status_code": record.status_code, "total": record.verified_stream_total,
+                },
+            )
+
+    def verified_stream_reservation_total(
+        self, scope_type: str, scope_id: str, binding: StreamReservationBinding,
+    ) -> tuple[int, ReservationFinalizationSource] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT CASE WHEN usage.provider_outcome IS NULL
+                               THEN usage.input_tokens + usage.cached_tokens + usage.output_tokens
+                               ELSE usage.verified_stream_total END AS measured_total,
+                          CASE WHEN usage.provider_outcome IS NULL THEN 'verified_json_response'
+                               ELSE 'observer_stream' END AS source
+                   FROM budget_bound_stream_admission bound
+                   JOIN token_usage usage ON usage.id = bound.usage_id
+                   WHERE bound.scope_type = %s AND bound.scope_id = %s
+                     AND bound.stream_binding = %s AND bound.usage_id = %s
+                     AND ((usage.provider_outcome IN ('completed', 'failed', 'incomplete')
+                           AND usage.verified_stream_total IS NOT NULL)
+                         OR (usage.provider_outcome IS NULL AND NOT usage.estimated
+                             AND usage.ingest_source = 'eventhub' AND usage.ingest_error IS NULL))""",
+                (scope_type, scope_id, Jsonb(binding.model_dump(mode="json")), binding.usage_id),
+            ).fetchone()
+        return None if row is None else (row["measured_total"], row["source"])
+
+    def verified_stream_reservation_projection(
+        self, scope_type: str, scope_id: str, start: date, end: date, partition: str,
+    ) -> tuple[int, set[str]]:
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT budget_scope_confirmed_tokens(%s, %s, %s, %s) AS confirmed,
+                       ARRAY(SELECT row_key FROM budget_verified_stream_projection
+                             WHERE scope_type = %s AND scope_id = %s
+                               AND period_start = %s AND partition_key = %s) AS winners""",
+                (scope_type, scope_id, start, end, scope_type, scope_id, start, partition),
+            ).fetchone()
+        return int(row["confirmed"]), set(row["winners"])
 
     def reservation_finalization_kind(
         self, scope_type: str, scope_id: str, correlation_id: str

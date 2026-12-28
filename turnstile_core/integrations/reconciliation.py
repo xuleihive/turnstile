@@ -1,13 +1,4 @@
-"""Scheduled reconciliation of streamed request usage.
-
-APIM cannot expose a provider token breakdown to policy expressions while a response is still
-streaming, so those requests land in PostgreSQL with zeroed counts and an explicit ingest_error.
-The gateway LLM diagnostic log does record the real per-request prompt and completion counts and
-is joinable on the APIM correlation ID, so a scheduled job fills the gap after the fact.
-
-This mirrors the two-path ingestion design used by the official AI Hub Gateway accelerator:
-Event Hub for non-streamed requests, an Azure Monitor query on a schedule for streamed ones.
-"""
+"""Supplement gateway telemetry; Responses diagnostics never replace provider usage evidence."""
 
 from __future__ import annotations
 
@@ -46,10 +37,22 @@ _LOG_ANALYTICS_RESOURCE = "https://api.loganalytics.io"
 _QUERY = """
 ApiManagementGatewayLlmLog
 | where isnotempty(CorrelationId)
-| where isnotnull(PromptTokens) and isnotnull(CompletionTokens)
+| extend OperationName = tostring(column_ifexists("OperationName", ""))
+| where OperationName !in~ ("responses", "responses-compact")
 | summarize PromptTokens = max(PromptTokens), CompletionTokens = max(CompletionTokens)
+    , TotalTokens = max(TotalTokens)
     by CorrelationId
-| project CorrelationId, PromptTokens, CompletionTokens
+| project CorrelationId, PromptTokens, CompletionTokens, TotalTokens
+"""
+
+_STREAM_FAILURE_QUERY = """
+ApiManagementGatewayLogs
+| where tolower(_ResourceId) in (dynamic(__RESOURCE_IDS__))
+| where OperationId =~ "responses" and ResponseCode between (200 .. 299)
+| where LastErrorSection =~ "outbound" and LastErrorSource =~ "response-body"
+| where LastErrorReason =~ "rate_limit_exceeded" and isnotempty(CorrelationId)
+| extend ResourceId = tolower(_ResourceId), ApiId = tostring(split(ApiId, ";")[0])
+| summarize ObservedAt = min(TimeGenerated) by ResourceId, ApiId, CorrelationId
 """
 
 _RESERVATION_TERMINAL_QUERY = """
@@ -57,27 +60,29 @@ let wanted = dynamic(__CORRELATION_IDS__);
 let gateway = ApiManagementGatewayLogs
 | where ApiId == "__API_ID__"
 | where CorrelationId in (wanted)
-| summarize arg_max(TimeGenerated, ResponseCode, LastErrorReason) by CorrelationId
+| summarize arg_max(TimeGenerated, ResponseCode, LastErrorReason, OperationId) by CorrelationId
 | project CorrelationId,
           GatewayObservedAt = TimeGenerated,
           StatusCode = toint(ResponseCode),
-          LastErrorReason = tostring(LastErrorReason);
+          LastErrorReason = tostring(LastErrorReason),
+          OperationId = tostring(OperationId);
 let llm = ApiManagementGatewayLlmLog
 | where CorrelationId in (wanted)
-| where isnotnull(PromptTokens)
-    and isnotnull(CompletionTokens)
-    and isnotnull(TotalTokens)
-| summarize LlmObservedAt = max(TimeGenerated),
-            PromptTokens = max(tolong(PromptTokens)),
-            CompletionTokens = max(tolong(CompletionTokens)),
-            TotalTokens = max(tolong(TotalTokens))
-    by CorrelationId;
+| where isnotnull(TotalTokens)
+| extend OperationName = tostring(column_ifexists("OperationName", ""))
+| summarize arg_max(TimeGenerated, PromptTokens, CompletionTokens, TotalTokens, OperationName)
+    by CorrelationId
+| project CorrelationId, LlmObservedAt = TimeGenerated,
+          PromptTokens, CompletionTokens, TotalTokens, OperationName;
 gateway
 | join kind=fullouter llm on CorrelationId
 | project CorrelationId = coalesce(CorrelationId, CorrelationId1),
           ObservedAt = coalesce(LlmObservedAt, GatewayObservedAt),
           StatusCode, LastErrorReason,
-          PromptTokens, CompletionTokens, TotalTokens
+          PromptTokens, CompletionTokens, TotalTokens,
+          DiagnosticOnly = OperationId in~ ("responses", "responses-compact")
+            or OperationName in~ ("responses", "responses-compact")
+            or isempty(OperationId)
 """
 
 def _cache_read_query() -> str:
@@ -121,6 +126,10 @@ class ReservationTerminalLog(Protocol):
     ) -> Sequence[ReservationTerminalEvidence]: ...
 
 
+class ManagedIdentityUnavailable(RuntimeError):
+    pass
+
+
 class ManagedIdentityTokenProvider:
     """Reads a token from the App Service / Functions managed identity endpoint.
 
@@ -139,7 +148,9 @@ class ManagedIdentityTokenProvider:
             header = os.environ.get("IDENTITY_HEADER")
             if not endpoint or not header:
                 self._tokens.clear()
-                raise RuntimeError("Managed identity endpoint is not available in this environment")
+                raise ManagedIdentityUnavailable(
+                    "Managed identity endpoint is not available in this environment"
+                )
             identity = (endpoint, header)
             if identity != self._identity:
                 self._tokens.clear()
@@ -161,7 +172,9 @@ class ManagedIdentityTokenProvider:
                     client.close()
             access_token = payload.get("access_token")
             if not isinstance(access_token, str) or not access_token:
-                raise RuntimeError("Managed identity response did not contain an access token")
+                raise ManagedIdentityUnavailable(
+                    "Managed identity response did not contain an access token"
+                )
             expiry = payload.get("expires_on")
             if isinstance(expiry, str) and expiry.isascii() and expiry.isdecimal():
                 expiry = int(expiry) if len(expiry) <= 12 else None
@@ -181,11 +194,13 @@ class LogAnalyticsGatewayUsageLog:
         token_provider: ManagedIdentityTokenProvider | None = None,
         client: httpx.Client | None = None,
         timeout: float = 30.0,
+        stream_resources: Sequence[str] = (),
     ) -> None:
         self._workspace_id = workspace_id
         self._token_provider = token_provider or ManagedIdentityTokenProvider()
         self._client = client
         self._timeout = timeout
+        self._stream_resources = sorted({item.casefold().rstrip("/") for item in stream_resources})
 
     def fetch(self, window_start: datetime, window_end: datetime) -> Sequence[ReconciledUsage]:
         token = self._token_provider.token(_LOG_ANALYTICS_RESOURCE)
@@ -195,6 +210,19 @@ class LogAnalyticsGatewayUsageLog:
         }
         client = self._client or httpx.Client(timeout=self._timeout)
         try:
+            failures: list[ReconciledUsage] = []
+            if self._stream_resources:
+                response = client.post(
+                    f"{_LOG_ANALYTICS_RESOURCE}/v1/workspaces/{self._workspace_id}/query",
+                    json={
+                        **body, "query": _STREAM_FAILURE_QUERY.replace(
+                            "__RESOURCE_IDS__", json.dumps(self._stream_resources),
+                        ),
+                    },
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                response.raise_for_status()
+                failures = _parse_stream_failures(response.json(), self._stream_resources)
             response = client.post(
                 f"{_LOG_ANALYTICS_RESOURCE}/v1/workspaces/{self._workspace_id}/query",
                 json=body,
@@ -205,7 +233,7 @@ class LogAnalyticsGatewayUsageLog:
         finally:
             if self._client is None:
                 client.close()
-        return _parse_rows(payload)
+        return [*failures, *_parse_rows(payload)]
 
 
 class LogAnalyticsReservationTerminalLog:
@@ -387,28 +415,40 @@ class CacheReadSyncService:
 
 
 def _parse_rows(payload: dict[str, Any]) -> list[ReconciledUsage]:
+    if "error" in payload or "partialError" in payload:
+        raise RuntimeError("Gateway LLM reconciliation result is incomplete")
     tables = payload.get("tables") or []
     if not tables:
         return []
     table = tables[0]
     columns = [column.get("name") for column in table.get("columns") or []]
-    try:
-        correlation_index = columns.index("CorrelationId")
-        prompt_index = columns.index("PromptTokens")
-        completion_index = columns.index("CompletionTokens")
-    except ValueError:
+    if "CorrelationId" not in columns or (
+        "TotalTokens" not in columns
+        and not {"PromptTokens", "CompletionTokens"}.issubset(columns)
+    ):
         logger.warning("Gateway LLM log response is missing expected columns: %s", columns)
         return []
+    correlation_index = columns.index("CorrelationId")
+    prompt_index = columns.index("PromptTokens") if "PromptTokens" in columns else None
+    completion_index = columns.index("CompletionTokens") if "CompletionTokens" in columns else None
     # Some historical fixtures and old query responses carry a measured cached column. New
     # gateway-log-only reconciliation deliberately leaves it absent, which means unknown.
     cached_index = columns.index("CachedTokens") if "CachedTokens" in columns else None
+    total_index = columns.index("TotalTokens") if "TotalTokens" in columns else None
 
     items: list[ReconciledUsage] = []
     for row in table.get("rows") or []:
         correlation_id = row[correlation_index]
-        prompt_tokens = row[prompt_index]
-        completion_tokens = row[completion_index]
-        if not correlation_id or prompt_tokens is None or completion_tokens is None:
+        prompt_tokens = row[prompt_index] if prompt_index is not None else None
+        completion_tokens = row[completion_index] if completion_index is not None else None
+        if not correlation_id:
+            continue
+        if prompt_tokens is None or completion_tokens is None:
+            total = row[total_index] if total_index is not None else None
+            if total is not None:
+                items.append(ReconciledUsage(
+                    correlation_id=str(correlation_id), diagnostic_total_tokens=total,
+                ))
             continue
         raw_cached_tokens = None if cached_index is None else row[cached_index]
         cached_tokens = raw_cached_tokens
@@ -420,6 +460,26 @@ def _parse_rows(payload: dict[str, Any]) -> list[ReconciledUsage]:
                 cached_tokens=cached_tokens,
             )
         )
+    return items
+
+
+def _parse_stream_failures(
+    payload: dict[str, Any], resources: Sequence[str],
+) -> list[ReconciledUsage]:
+    if "error" in payload or "partialError" in payload or len(payload.get("tables", [])) != 1:
+        raise RuntimeError("Gateway terminal reconciliation result is incomplete")
+    table, = payload["tables"]
+    fields = [column["name"] for column in table["columns"]]
+    items = []
+    for row in table["rows"]:
+        item = dict(zip(fields, row, strict=True))
+        if item["ResourceId"] not in resources:
+            raise RuntimeError("Gateway terminal evidence returned an unrequested resource")
+        items.append(ReconciledUsage(
+            correlation_id=item["CorrelationId"], gateway_resource_id=item["ResourceId"],
+            api_id=item["ApiId"], observed_at=item["ObservedAt"],
+            provider_error_code="rate_limit_exceeded",
+        ))
     return items
 
 
@@ -479,6 +539,7 @@ def _parse_terminal_rows(
                     "prompt_tokens": value(row, "PromptTokens"),
                     "completion_tokens": value(row, "CompletionTokens"),
                     "total_tokens": value(row, "TotalTokens"),
+                    "diagnostic_only": value(row, "DiagnosticOnly") is True,
                 }
             )
         )

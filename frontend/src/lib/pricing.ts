@@ -51,10 +51,10 @@ export function estimateRequestCost(
   request: UsageRequestSummary,
   models: PricedModel[],
 ): number | null {
-  if (request.usage_available === false) return null
+  if (request.usage_available === false || request.cost_available === false
+    || request.usage_breakdown_available === false) return null
   if (request.estimated_cost > 0) return request.estimated_cost
   if (request.cost_available === true) return request.estimated_cost
-  if (request.cost_available === false) return null
   const model = models.find((item) => item.id === request.model_id)
     ?? models.find((item) => item.model_key === request.model_name)
   if (model?.context_price_tiers?.length) return null
@@ -82,6 +82,7 @@ export function priceRequests<T extends UsageRequestSummary>(
 
 export function requestCostCalculation(request: UsageRequestDetail) {
   if (request.usage_available === false || request.cost_available === false
+    || request.usage_breakdown_available === false
     || (request.estimated && !request.reconciled_at)) return null
   if (request.router_attempts?.length) {
     const measured = request.router_attempts.filter(

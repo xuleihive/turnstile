@@ -291,6 +291,18 @@ class BudgetRecoveryRepository(BudgetPriceRepository, Protocol):
         completion: dict[str, Any] | None,
     ) -> None: ...
 
+    def stream_completion_context(
+        self, receipt: LedgerAdmissionReceipt, *, observed_stream: bool = False,
+    ) -> tuple[UUID, str, list[LedgerAdmissionReceipt], dict[str, Any] | None] | None: ...
+
+    def record_stream_completion(
+        self, receipt: LedgerAdmissionReceipt, attempt: LedgerAttempt,
+    ) -> None: ...
+
+    def budget_switch_released_receipts(
+        self, update: LedgerPolicyUpdate,
+    ) -> list[LedgerAdmissionReceipt]: ...
+
     def pending_budget_policies(self, limit: int = 16) -> list[LedgerPolicyUpdate]: ...
 
     def budget_switch_usage(self, update: LedgerPolicyUpdate) -> dict[str, Any] | None: ...
@@ -312,7 +324,9 @@ class BudgetRecoveryService:
             if time.monotonic() - started >= seconds:
                 break
             try:
-                plans, next_partition, next_row = self._ledger.pending_dispatch_page(cursor)
+                plans, next_partition, next_row = self._ledger.pending_dispatch_page(
+                    cursor, defer_invalid=True,
+                )
                 for plan in plans:
                     if time.monotonic() - started >= seconds:
                         self._repository.advance_budget_recovery(
@@ -321,26 +335,20 @@ class BudgetRecoveryService:
                         return recovered
                     if plan.state == "preparing" and plan.expires_at > datetime.now(UTC):
                         continue
-                    if plan.state in {"preparing", "cancelled"}:
-                        if not self._ledger.cancel_dispatch(plan, recovery=True):
-                            continue
-                        self._ledger.compensate_dispatch(plan)
-                        receipts = []
-                        for receipt in plan.receipts:
-                            retained = self._ledger.read_attempt(receipt)
-                            receipts.append(LedgerAdmissionReceipt(
-                                identity=receipt.identity, epoch=receipt.epoch,
-                                reserved_tokens=receipt.reserved_tokens,
-                                budget_mode=retained.budget_mode,
-                                reserved_usd=retained.reserved_usd,
-                                price_snapshot=retained.price_snapshot,
-                            ))
-                        registered = plan.model_copy(update={"receipts": receipts})
-                    else:
+                    try:
                         registered = plan
-                    self._repository.register_budget_dispatch(registered)
-                    self._ledger.finish_dispatch_recovery(plan)
-                    recovered += 1
+                        if plan.state in {"preparing", "cancelled"}:
+                            if not self._ledger.cancel_dispatch(plan, recovery=True):
+                                continue
+                            registered = self._ledger.compensate_dispatch(plan)
+                        self._repository.register_budget_dispatch(registered)
+                        self._ledger.finish_dispatch_recovery(plan)
+                        recovered += 1
+                    except Exception as error:
+                        # Failed rows remain pending for the next scan. Keep processing this page.
+                        logger.warning(
+                            "Budget dispatch recovery deferred error_type=%s", type(error).__name__
+                        )
                 self._repository.advance_budget_recovery(cursor, next_partition, next_row)
             except Exception as error:
                 logger.warning(
@@ -360,6 +368,21 @@ class BudgetRecoveryService:
                 break
             try:
                 attempt = self._ledger.read_attempt(receipt)
+                stream = (attempt.stream_completion_applied or attempt.pending_stream_completion
+                          or attempt.deferred_stream_completion)
+                if stream or attempt.completion_evidence is None:
+                    context = self._repository.stream_completion_context(
+                        receipt, observed_stream=bool(stream),
+                    )
+                    if isinstance(context, tuple):
+                        completed = self._ledger.complete_stream_dispatch(*context)
+                        if completed:
+                            for member, result in completed:
+                                self._repository.record_stream_completion(member, result)
+                            recovered += 1
+                            continue
+                    if stream:
+                        raise LedgerUnavailable("Stream dispatch recovery awaits its members")
                 evidence = attempt.completion_evidence or attempt.rejection_evidence
                 if evidence is None and attempt.rejection_policy is not None:
                     observations = [
@@ -397,6 +420,7 @@ class BudgetRecoveryService:
                 if current.epoch != update.epoch or current.policy_revision > update.revision:
                     continue
                 opening_balance: int | Decimal | None = None
+                switch_snapshot: tuple[LedgerSummary, str] | None = None
                 if current.budget_mode != update.budget_mode:
                     pending_dispatch = False
                     if update.scope.scope_type == "person":
@@ -436,10 +460,13 @@ class BudgetRecoveryService:
                                 update.scope, update.epoch, update.revision, enabled=True,
                             )
                         continue
-                    current = self._ledger.quiesce_budget_scope(
+                    self._ledger.quiesce_budget_scope(
                         update.scope, update.epoch, update.revision,
                     )
-                    if current.policy_revision >= update.revision:
+                    switch_snapshot = self._ledger.read_summary_with_etag(update.scope)
+                    current = switch_snapshot[0]
+                    if (current.epoch != update.epoch or current.policy_revision >= update.revision
+                        or current.enabled or current.budget_mode == update.budget_mode):
                         continue
                     if (current.active_reserved_tokens or current.upper_bound_tokens
                         or current.active_reserved_usd or current.upper_bound_usd):
@@ -453,6 +480,20 @@ class BudgetRecoveryService:
                                 update.scope, update.epoch, update.revision, enabled=True,
                             )
                         continue
+                    # USD holds can contain zero dollars and still have an active admission.
+                    if current.budget_mode == "usd":
+                        drained = False
+                        try:
+                            drained = not self._ledger.has_unsettled_attempts(
+                                update.scope, update.epoch,
+                            )
+                        finally:
+                            if not drained and update.enabled:
+                                self._ledger.quiesce_budget_scope(
+                                    update.scope, update.epoch, update.revision, enabled=True,
+                                )
+                        if not drained:
+                            continue
                     if update.scope.scope_type == "person":
                         plans, next_partition, next_row = self._ledger.pending_dispatch_page(
                             LedgerRecoveryCursor(scope=update.scope, epoch=update.epoch, version=0),
@@ -468,6 +509,12 @@ class BudgetRecoveryService:
                                     update.scope, update.epoch, update.revision, enabled=True,
                                 )
                             continue
+                    released = self._repository.budget_switch_released_receipts(update)
+                    if isinstance(released, list) and any(
+                        attempt.pending_stream_completion or attempt.stream_completion_applied
+                        for attempt in (self._ledger.read_attempt(item) for item in released)
+                    ):
+                        continue
                     usage = self._repository.budget_switch_usage(update)
                     source_balance = (current.confirmed_usd if current.budget_mode == "usd"
                                       else current.confirmed_tokens)
@@ -496,7 +543,8 @@ class BudgetRecoveryService:
                     enabled=update.enabled,
                     budget_mode=update.budget_mode,
                     usd_limit=update.usd_limit,
-                    **({"opening_balance": opening_balance} if opening_balance is not None else {}),
+                    opening_balance=opening_balance,
+                    switch_snapshot=switch_snapshot,
                 )
                 if applied_policy.policy_revision != update.revision:
                     continue

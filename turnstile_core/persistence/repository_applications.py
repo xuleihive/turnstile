@@ -16,7 +16,12 @@ from ..domain.application_access import (
     application_organization,
 )
 from ..domain.ledger import validate_application_snapshot
-from .repository_support import budget_usage_cost_sql
+from .repository_support import (
+    budget_usage_cost_sql,
+    observed_component_sql,
+    observed_cost_sql,
+    observed_total_sql,
+)
 
 
 def _json_value(value: object) -> object:
@@ -897,7 +902,7 @@ class PostgreSqlApplicationRepositoryMixin:
         usd_cost = budget_usage_cost_sql("usage", "'application'", "attribution.application_id::text")
         with self._connection() as connection:
                  rows = connection.execute(
-                  """WITH canonical_correlations AS (
+                  f"""WITH canonical_correlations AS (
                     SELECT DISTINCT attribution.application_id,
                         usage.correlation_id
                     FROM token_usage_application_attribution attribution
@@ -907,9 +912,12 @@ class PostgreSqlApplicationRepositoryMixin:
                                               SELECT attribution.application_id,
                                                   usage.correlation_id,
                                                   usage.ts, usage.status_code,
-                                                  usage.input_tokens, usage.cached_tokens,
-                                                  usage.cache_write_tokens,
-                                                                                                    usage.output_tokens, usage.estimated_cost, """
+                                                  {observed_component_sql("usage", "input_tokens")} AS input_tokens,
+                                                  {observed_component_sql("usage", "cached_tokens")} AS cached_tokens,
+                                                  {observed_component_sql("usage", "cache_write_tokens")} AS cache_write_tokens,
+                                                  {observed_component_sql("usage", "output_tokens")} AS output_tokens,
+                                                  {observed_total_sql("usage")} AS total_tokens,
+                                                  {observed_cost_sql("usage")} AS estimated_cost, """
                   + usd_cost + """ AS usd_cost
                                          FROM token_usage_application_attribution attribution
                                          JOIN token_usage usage ON usage.id = attribution.usage_id
@@ -920,12 +928,10 @@ class PostgreSqlApplicationRepositoryMixin:
                                                                                  SELECT recovery.scope_id::UUID, recovery.correlation_id,
                                                                                                                 recovery.reservation_created_at,
                                                                                                                 recovery.status_code,
-                                                                                                                COALESCE(
-                                                                                                                    recovery.input_tokens,
-                                                                                                                    recovery.total_tokens
-                                                                                                                ),
+                                                                                                                COALESCE(recovery.input_tokens, 0),
                                                                                                                 0::BIGINT, 0::BIGINT,
                                                                                                                 COALESCE(recovery.output_tokens, 0),
+                                                                                                                recovery.total_tokens,
                                                                                                                 0::DOUBLE PRECISION,
                                                                                                                 NULL::NUMERIC(30,14)
                                                                                  FROM budget_reservation_finalization_effective recovery
@@ -941,6 +947,14 @@ class PostgreSqlApplicationRepositoryMixin:
                                                    AND canonical.correlation_id =
                                                        recovery.correlation_id
                                              )
+                                         UNION ALL
+                                         SELECT scope_id::UUID, usage_id, reservation_created_at,
+                                                NULL::INTEGER, 0::BIGINT, 0::BIGINT, 0::BIGINT,
+                                                0::BIGINT, total_tokens, 0::DOUBLE PRECISION,
+                                                NULL::NUMERIC(30,14)
+                                         FROM budget_verified_stream_projection
+                                         WHERE scope_type = 'application' AND scope_id::UUID = ANY(%s)
+                                           AND period_start = %s AND NOT has_usage
                                      )
                                      SELECT application_id,
                                                     COUNT(*)::BIGINT AS request_count,
@@ -956,9 +970,7 @@ class PostgreSqlApplicationRepositoryMixin:
                             AS cache_write_tokens,
                                                     COALESCE(SUM(output_tokens), 0)::BIGINT
                             AS output_tokens,
-                          COALESCE(SUM(
-                                                        input_tokens + cached_tokens + output_tokens
-                          ), 0)::BIGINT AS total_tokens,
+                          COALESCE(SUM(total_tokens), 0)::BIGINT AS total_tokens,
                                                     COALESCE(
                                                         SUM(estimated_cost), 0
                                                     )::DOUBLE PRECISION
@@ -976,6 +988,8 @@ class PostgreSqlApplicationRepositoryMixin:
                                         period_end,
                                         list(application_ids),
                                         period_start,
+                                        list(application_ids),
+                                        period_start,
                                 ),
             ).fetchall()
         return cast(Sequence[dict[str, Any]], rows)
@@ -989,7 +1003,7 @@ class PostgreSqlApplicationRepositoryMixin:
     ) -> Sequence[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute(
-                """WITH canonical_correlations AS (
+                f"""WITH canonical_correlations AS (
                      SELECT DISTINCT attribution.application_id,
                             usage.correlation_id
                      FROM token_usage_application_attribution attribution
@@ -1001,10 +1015,8 @@ class PostgreSqlApplicationRepositoryMixin:
                                                 attribution.person_id,
                                                 usage.user_ref,
                                                 usage.ts, usage.status_code,
-                                                usage.input_tokens,
-                                                usage.cached_tokens,
-                                                usage.output_tokens,
-                                                usage.estimated_cost
+                                                {observed_total_sql("usage")} AS total_tokens,
+                                                {observed_cost_sql("usage")} AS estimated_cost
                                          FROM token_usage_application_attribution attribution
                                          JOIN token_usage usage ON usage.id = attribution.usage_id
                                          WHERE attribution.application_id = %s
@@ -1017,12 +1029,7 @@ class PostgreSqlApplicationRepositoryMixin:
                                                 'Recovered APIM telemetry'::TEXT,
                                                                                                 recovery.reservation_created_at,
                                                 recovery.status_code,
-                                                                                                COALESCE(
-                                                                                                    recovery.input_tokens,
-                                                                                                    recovery.total_tokens
-                                                                                                ),
-                                                0::BIGINT,
-                                                                                                COALESCE(recovery.output_tokens, 0),
+                                                recovery.total_tokens,
                                                 0::DOUBLE PRECISION
                                                                                  FROM budget_reservation_finalization_effective recovery
                                                                                  WHERE recovery.scope_type = 'application'
@@ -1038,6 +1045,13 @@ class PostgreSqlApplicationRepositoryMixin:
                                                AND canonical.correlation_id =
                                                    recovery.correlation_id
                                            )
+                                         UNION ALL
+                                         SELECT 'system', 'system:recovered', NULL::TEXT,
+                                                  'Recovered APIM telemetry', reservation_created_at,
+                                                  NULL::INTEGER, total_tokens, 0::DOUBLE PRECISION
+                                         FROM budget_verified_stream_projection
+                                         WHERE scope_type = 'application' AND scope_id::UUID = %s
+                                           AND period_start = %s AND NOT has_usage
                                      ), user_usage AS (
                                          SELECT COALESCE(
                                                             person_id,
@@ -1063,11 +1077,7 @@ class PostgreSqlApplicationRepositoryMixin:
                                                         COUNT(*) FILTER (
                                                             WHERE status_code >= 400
                                                         )::BIGINT AS denied_request_count,
-                                                        COALESCE(SUM(
-                                                            input_tokens
-                                                            + cached_tokens
-                                                            + output_tokens
-                                                        ), 0)::BIGINT AS total_tokens,
+                                                        SUM(total_tokens)::BIGINT AS total_tokens,
                                                         COALESCE(
                                                             SUM(estimated_cost), 0
                                                         )::DOUBLE PRECISION AS estimated_cost,
@@ -1084,6 +1094,8 @@ class PostgreSqlApplicationRepositoryMixin:
                     application_id,
                     period_start,
                     period_end,
+                    application_id,
+                    period_start,
                     application_id,
                     period_start,
                     limit,
@@ -1131,7 +1143,7 @@ class PostgreSqlApplicationRepositoryMixin:
     ) -> Sequence[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute(
-                """WITH canonical_correlations AS (
+                f"""WITH canonical_correlations AS (
                      SELECT DISTINCT attribution.application_id,
                             usage.correlation_id
                      FROM token_usage_application_attribution attribution
@@ -1140,7 +1152,7 @@ class PostgreSqlApplicationRepositoryMixin:
                    ), confirmed AS (
                      SELECT attribution.application_id,
                             COALESCE(SUM(
-                              usage.input_tokens + usage.cached_tokens + usage.output_tokens
+                              {observed_total_sql("usage")}
                                                         ), 0)::BIGINT AS confirmed_tokens,
                                                         CASE WHEN count(*) FILTER (WHERE budget_usage_usd_cost(
                                                             usage.usd_cost, usage.estimated, usage.input_tokens,
@@ -1184,6 +1196,9 @@ class PostgreSqlApplicationRepositoryMixin:
                                                        recovery.correlation_id
                                              )
                                          GROUP BY recovery.scope_id
+                   ), missing_stream_price AS (
+                     SELECT DISTINCT scope_id FROM budget_verified_stream_projection
+                     WHERE scope_type = 'application' AND period_start = %s AND NOT has_usage
                    )
                    SELECT application.id AS application_id,
                           application.status,
@@ -1194,6 +1209,11 @@ class PostgreSqlApplicationRepositoryMixin:
                             SELECT 1 FROM budget_evidence_policy
                             WHERE version = 2 AND effective_at <= CURRENT_TIMESTAMP
                               AND effective_at < %s::timestamp AT TIME ZONE 'UTC'
+                          ) OR EXISTS (
+                            SELECT 1 FROM budget_verified_stream_projection proof
+                            WHERE proof.scope_type = 'application'
+                              AND proof.scope_id = application.id::text
+                              AND proof.period_start = budget.period_start
                           ) THEN budget_scope_confirmed_tokens('application', application.id::text,
                                                    %s, %s)
                           ELSE (COALESCE(confirmed.confirmed_tokens, 0)
@@ -1205,7 +1225,8 @@ class PostgreSqlApplicationRepositoryMixin:
                                                                          AND effective_at < %s::timestamp AT TIME ZONE 'UTC')
                                                              THEN budget_scope_confirmed_usd('application', application.id::text,
                                                                          %s)
-                                                             WHEN COALESCE(confirmed.unpriced_usage_count, 0) > 0
+                                                             WHEN missing_stream_price.scope_id IS NOT NULL
+                                                                 OR COALESCE(confirmed.unpriced_usage_count, 0) > 0
                                                                  OR COALESCE(recovered.recovered_count, 0) > 0 THEN NULL
                                                              ELSE COALESCE(confirmed.confirmed_usd, 0)::NUMERIC(30,14)
                                                     END AS confirmed_usd,
@@ -1215,7 +1236,8 @@ class PostgreSqlApplicationRepositoryMixin:
                                                                         AND effective_at < %s::timestamp AT TIME ZONE 'UTC')
                                                             THEN budget_scope_confirmed_usd('application', application.id::text,
                                                                         %s) IS NOT NULL
-                                                            ELSE COALESCE(confirmed.unpriced_usage_count, 0) = 0
+                                                            ELSE missing_stream_price.scope_id IS NULL
+                                                                AND COALESCE(confirmed.unpriced_usage_count, 0) = 0
                                                                 AND COALESCE(recovered.recovered_count, 0) = 0
                                                             END
                                                     )) AS usd_cost_available
@@ -1224,11 +1246,13 @@ class PostgreSqlApplicationRepositoryMixin:
                      ON application.id = budget.application_id
                    LEFT JOIN confirmed ON confirmed.application_id = application.id
                    LEFT JOIN recovered ON recovered.application_id = application.id
+                   LEFT JOIN missing_stream_price ON missing_stream_price.scope_id = application.id::text
                    WHERE budget.period_start = %s
                    ORDER BY application.id""",
                 (
                     period_start,
                     period_end,
+                    period_start,
                     period_start,
                     period_end,
                     period_start,

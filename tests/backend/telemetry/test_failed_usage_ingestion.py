@@ -4,11 +4,13 @@ import base64
 import hashlib
 import json
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import Event
+from types import SimpleNamespace
 from typing import Any, Literal, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID, uuid4
 
 import azure.functions as func
@@ -20,18 +22,31 @@ from functions.telemetry.function_app import process_usage_events
 from tests.backend.persistence.test_price_sync_concurrency import (
     pricing_postgres as pricing_postgres,
 )
+from tests.backend.persistence.test_price_sync_concurrency import pricing_postgres_cluster
 from tests.backend.telemetry.test_atomic_ledger import identity, summary
-from tests.backend.telemetry.test_processor import GATEWAY_ID, RecordingRepository, execution_event
+from tests.backend.telemetry.test_processor import (
+    GATEWAY_ID,
+    RecordingRepository,
+    execution_event,
+    schema_two_event,
+)
 from tests.platform.infrastructure.test_envoy_cache_adapter import execution_row, load_shipper
 from turnstile_core.domain.gateway_targets import canonical_usage_id_v2, gateway_deployment_id_for
 from turnstile_core.domain.ledger import (
     BudgetPriceProjection,
+    BudgetReservationAdmission,
+    BudgetReservationResolutionWrite,
     LedgerAdmissionReceipt,
+    LedgerDispatch,
+    LedgerPolicyUpdate,
     LedgerScope,
+    StreamReservationBinding,
+    complete_ledger,
     reserve_ledger,
     settle_ledger,
     transition_ledger_attempt,
 )
+from turnstile_core.domain.model_router import ROUTER_OBSERVATION_PREFIX
 from turnstile_core.domain.models import (
     ModelPrice,
     ReconciledUsage,
@@ -40,6 +55,14 @@ from turnstile_core.domain.models import (
     UsageRequestSummary,
 )
 from turnstile_core.ingestion.processor import CoefficientResolver, UsageProcessor
+from turnstile_core.integrations.ledger import (
+    LedgerReservation,
+    LedgerSyncService,
+    application_partition_key,
+    partition_key,
+    reservation_row_key,
+)
+from turnstile_core.integrations.router_table_projection import RouterTableProjector
 from turnstile_core.persistence.in_memory import InMemoryRepository
 from turnstile_core.persistence.repository import PostgreSqlOpsDbProxy, UsageFilters
 
@@ -82,13 +105,11 @@ def test_failed_event_retains_exact_bytes_once_with_safe_error_text(
         processor.close()
 
 
-@pytest.fixture(params=["tokens", "usd"])
-def ingestion_case(
-    pricing_postgres: tuple[str, Event], request: pytest.FixtureRequest,
+@contextmanager
+def _ingestion_case(
+    info: str, mode: Literal["tokens", "usd"],
 ) -> Iterator[tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]]]:
-    info, _waiting = pricing_postgres
     repository = PostgreSqlOpsDbProxy(info)
-    mode = cast(Literal["tokens", "usd"], request.param)
     admitted_at = datetime.now(UTC) - timedelta(hours=25)
     period = admitted_at.date().replace(day=1)
     epoch, application_id, subscription_id, model_id = uuid4(), uuid4(), uuid4(), uuid4()
@@ -168,6 +189,14 @@ def ingestion_case(
         yield repository, row, receipts
     finally:
         repository.close()
+
+
+@pytest.fixture(params=["tokens", "usd"])
+def ingestion_case(
+    pricing_postgres: tuple[str, Event], request: pytest.FixtureRequest,
+) -> Iterator[tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]]]:
+    with _ingestion_case(pricing_postgres[0], request.param) as case:
+        yield case
 
 
 def observer_event(row: dict[str, Any], **changes: Any) -> dict[str, Any]:
@@ -621,6 +650,659 @@ def test_postgres_transport_and_http_outcomes_share_query_failure_contract(
             "SELECT status, status_code FROM token_usage WHERE id = %s", (row["usage_id"],),
         ).fetchone()
         assert stored == {"status": str(status_code), "status_code": status_code}
+
+
+def test_stream_failure_does_not_promote_diagnostic_usage(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+) -> None:
+    repository, row, _receipts = ingestion_case
+    raw = observer_event(
+        row, api_format="openai_responses", response_code=200, responses_event="response.failed",
+        responses_status="failed", responses_error="rate_limit_exceeded",
+        prompt_tokens=43418, output_tokens=0, total_tokens=43418,
+    )
+    processor = UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True)
+    placeholder = {**raw, "provider_outcome": "unknown", "provider_error_code": None}
+    assert processor.process(placeholder) and processor.process(raw)
+    assert processor.process(placeholder) and processor.process(raw)
+    assert repository.apply_reconciled_usage([ReconciledUsage(
+        correlation_id=row["correlation_id"], input_tokens=43418, output_tokens=0,
+    )]) == 0
+    observed = UsageEvent.model_validate(raw).ts
+    until = observed + timedelta(seconds=1)
+    filters = UsageFilters(user_id=row["user_id"])
+    counts = repository.usage_request_counts(observed, until, filters)
+    assert (counts["total_requests"], counts["success_requests"], counts["failed_requests"]) == (
+        1, 0, 1,
+    )
+    assert counts["http_4xx_requests"] == counts["http_5xx_requests"] == 0
+    listed, = repository.list_usage_requests(observed, until, filters, 10)
+    detail = repository.get_usage_request(listed["trace_id"])
+    assert detail is not None
+    for trace in (listed, detail):
+        assert trace["status_code"] == trace["gateway_status_code"] == 200
+        assert trace["provider_outcome"] == "failed"
+        assert trace["provider_error_code"] == "rate_limit_exceeded"
+        assert trace["usage_available"] is False and trace["cost_available"] is False
+    totals = repository.executive_overview(observed, until, filters)["totals"]
+    assert totals["failed_requests"] == 1 and totals["error_rate"] == 100
+    assert totals["total_tokens"] == totals["estimated_cost"] == 0
+    assert totals["cost_unavailable_requests"] == totals["usage_unavailable_requests"] == 1
+    with repository._connection() as connection:
+        assert connection.execute(
+            "SELECT usd_cost FROM token_usage WHERE id = %s", (row["usage_id"],),
+        ).fetchone()["usd_cost"] is None
+        assert connection.execute(
+            """SELECT count(*) AS tasks FROM budget_settlement_task JOIN budget_execution_attempt
+               USING(scope_type, scope_id, period_start, attempt_key) WHERE usage_id = %s""",
+            (row["usage_id"],),
+        ).fetchone()["tasks"] == 0
+
+
+def test_late_failure_excludes_preexisting_reconciled_diagnostics_from_budgets(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+) -> None:
+    repository, row, receipts = ingestion_case
+    processor = UsageProcessor(repository, CoefficientResolver({}))
+    failed = observer_event(
+        row, budget_execution=None, api_format="openai_responses", response_code=200,
+        responses_event="response.failed", responses_status="failed",
+        responses_error="rate_limit_exceeded",
+    )
+    assert processor.process({
+        **failed, "provider_outcome": None, "provider_error_code": None, "stream_started_at": None,
+    })
+    assert repository.apply_reconciled_usage([ReconciledUsage(
+        correlation_id=row["correlation_id"], input_tokens=43418, output_tokens=0,
+    )]) == 1
+    assert processor.process(failed)
+    for receipt in receipts:
+        scope = receipt.identity.scope
+        start = scope.period_start
+        end = (start + timedelta(days=32)).replace(day=1)
+        assert repository.budget_scope_confirmed_tokens(
+            scope.scope_type, scope.scope_id, start, end,
+        ) == 0
+        assert repository.settled_reservation_correlations(
+            [row["correlation_id"]], scope_type=scope.scope_type, scope_id=scope.scope_id,
+        ) == set()
+    with repository._connection() as connection:
+        stored = connection.execute(
+            "SELECT input_tokens FROM token_usage WHERE id = %s", (row["usage_id"],),
+        ).fetchone()
+        assert stored["input_tokens"] == 43418
+    application_id = UUID(receipts[1].identity.scope.scope_id)
+    observed = UsageEvent.model_validate(failed).ts
+    memory = InMemoryRepository()
+    normalized = processor.normalize(failed)
+    attribution = processor._application_attribution(UsageEvent.model_validate(failed))
+    assert normalized is not None and attribution is not None
+    memory.usage_records.append(normalized.model_copy(update={"input_tokens": 43418}))
+    memory.usage_application_attributions[normalized.id] = attribution
+    for storage in (repository, memory):
+        usage, = storage.gateway_application_usage(start, end, [application_id])
+        activity, = storage.gateway_application_usage_activity(
+            application_id, observed - timedelta(seconds=1), observed + timedelta(seconds=1),
+            "day", "UTC",
+        )
+        for totals in (usage, activity["totals"]):
+            assert totals["input_tokens"] == totals["total_tokens"] == 0
+
+
+@pytest.mark.parametrize("strict,json_response", [(False, True), (True, False), (True, True)])
+def test_bound_response_projects_physical_scope_and_correct_month_before_releasing(
+    strict: bool, json_response: bool,
+) -> None:
+    with pricing_postgres_cluster() as (info, _waiting):
+        if strict:
+            with psycopg.connect(info, autocommit=True) as connection:
+                connection.execute(
+                    "UPDATE budget_evidence_policy SET effective_at = clock_timestamp() "
+                    "+ interval '10 milliseconds' WHERE version = 2"
+                )
+                connection.execute("SELECT pg_sleep(0.02)")
+        with _ingestion_case(info, "tokens") as (repository, row, receipts):
+            created = datetime(datetime.now(UTC).year + 1, 7, 31, 23, 59, 58, tzinfo=UTC)
+            observed = created + timedelta(seconds=4)
+            common = dict(
+                timestamp=observed.isoformat(), budget_execution=None,
+                api_format="openai_responses", response_code=200,
+            )
+            fields = (
+                dict(response_content_type="application/json", response_status="completed",
+                     prompt_tokens=70, output_tokens=30, total_tokens=100,
+                     cache_read_tokens=0, cache_write_tokens=0)
+                if json_response else
+                dict(responses_event="response.completed", responses_status="completed",
+                     responses_input=70, responses_output=30, responses_total=100,
+                     responses_cache_read=0, responses_cache_write=0)
+            )
+            raw = observer_event(row, **common, **fields)
+            assert raw["estimated"] is False
+            assert UsageProcessor(repository, CoefficientResolver({})).process(raw)
+            store = Mock()
+            physical = {}
+            for receipt in receipts:
+                scope = receipt.identity.scope
+                key = partition_key if scope.scope_type == "person" else application_partition_key
+                pk = key(scope.scope_id, created.strftime("%Y-%m"))
+                rk = reservation_row_key(created, row["correlation_id"])
+                binding = StreamReservationBinding(
+                    gateway_profile_id=GATEWAY_ID, service_id=row["apim_service_id"], api_id="unit",
+                    native_gateway_id="managed", usage_id=row["usage_id"], started_at=created,
+                    correlation_id=row["correlation_id"], partition_key=pk, row_key=rk,
+                )
+                physical[pk] = [LedgerReservation(
+                    rk, row["correlation_id"], 500, created, stream_binding=binding,
+                )]
+            store.list_pending_partitions.return_value = list(physical)
+            store.list_reservations.side_effect = physical.__getitem__
+            store.delete_reservations.side_effect = lambda _partition, rows: len(rows)
+            LedgerSyncService(repository, store)._project_budgets(observed + timedelta(hours=1))
+            for pk, rows in physical.items():
+                store.upsert.assert_any_call(pk, "C", {"ConfirmedUsed": 100 if strict else 0})
+                store.delete_reservations.assert_any_call(pk, [rows[0].row_key])
+            for receipt in receipts:
+                scope = receipt.identity.scope
+                assert [
+                    repository.budget_scope_confirmed_tokens(
+                        scope.scope_type, scope.scope_id, created.date().replace(day=1),
+                        observed.date(),
+                    ),
+                    repository.budget_scope_confirmed_tokens(
+                        scope.scope_type, scope.scope_id, observed.date(),
+                        observed.date().replace(month=9),
+                    ),
+                ] == ([100, 0] if strict else [0, 100])
+
+
+def test_stream_total_only_recovery_binds_exact_scope_and_physical_row(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+) -> None:
+    repository, row, receipts = ingestion_case
+    raw = observer_event(
+        row, api_format="openai_responses", response_code=200, responses_event="response.completed",
+        responses_status="completed", responses_total=400,
+    )
+    assert raw["verified_stream_total"] == 400 and not raw["usage_complete"]
+    assert UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True).process(raw)
+    service = LedgerSyncService(repository, Mock())
+    for receipt in receipts:
+        scope = receipt.identity.scope
+        created = receipt.identity.admitted_at
+        correlation = receipt.identity.correlation_id
+        month = created.strftime("%Y-%m")
+        key = partition_key if scope.scope_type == "person" else application_partition_key
+        partition = key(scope.scope_id, month)
+        exact_row = reservation_row_key(created, correlation)
+        binding = StreamReservationBinding(
+            gateway_profile_id=GATEWAY_ID, service_id=row["apim_service_id"],
+            api_id="unit", native_gateway_id="managed", usage_id=row["usage_id"],
+            correlation_id=correlation, started_at=created, partition_key=partition,
+            row_key=exact_row,
+        )
+        second_time = created + timedelta(seconds=1)
+        other_row = reservation_row_key(second_time, correlation)
+        other_target = uuid4()
+        other_binding = binding.model_copy(update={
+            "gateway_profile_id": other_target, "row_key": other_row,
+            "usage_id": canonical_usage_id_v2(
+                other_target, binding.service_id, "managed", correlation,
+            ),
+        })
+        physical = [
+            LedgerReservation(
+                other_row, correlation, 1200, second_time, stream_binding=other_binding,
+            ),
+            LedgerReservation(exact_row, correlation, 1200, created, stream_binding=binding),
+        ]
+        repository.register_budget_reservations([
+            BudgetReservationAdmission(
+                scope_type=scope.scope_type, scope_id=scope.scope_id,
+                correlation_id=proof.admission_key(stamp),
+                created_at=stamp, reserved_tokens=1200, stream_binding=proof,
+            )
+            for proof, stamp in ((binding, created), (other_binding, second_time))
+        ])
+        now = created + timedelta(hours=1)
+        assert service._recover_verified_stream_reservations(
+            scope.scope_type, scope.scope_id, scope.period_start, physical, now,
+        ) == 1
+        assert service._recover_verified_stream_reservations(
+            scope.scope_type, scope.scope_id, scope.period_start, physical[::-1], now,
+        ) == 0
+        next_month = (scope.period_start + timedelta(days=32)).replace(day=1)
+        assert repository.verified_stream_reservation_projection(
+            scope.scope_type, scope.scope_id, scope.period_start, next_month, partition,
+        ) == (400, {exact_row})
+
+
+def test_same_caller_does_not_bind_another_streams_measurements_or_router_cost(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+) -> None:
+    repository, row, _receipts = ingestion_case
+    memory = InMemoryRepository()
+    target = repository.get_apim_target(GATEWAY_ID)
+    deployment_id = gateway_deployment_id_for(GATEWAY_ID, "managed")
+    deployment = repository.get_gateway_deployment(deployment_id)
+    assert target is not None and deployment is not None
+    memory.apim_targets[GATEWAY_ID] = target
+    memory.gateway_deployments[deployment_id] = deployment
+    failed = observer_event(
+        row, budget_execution=None, api_format="openai_responses", response_code=200,
+        responses_event="response.failed", responses_status="failed",
+        responses_error="rate_limit_exceeded",
+    )
+    other = uuid4().hex
+    completed = observer_event(
+        row, budget_execution=None, api_format="openai_responses", response_code=200,
+        correlation_id=other,
+        usage_id=canonical_usage_id_v2(GATEWAY_ID, row["apim_service_id"], "managed", other),
+        responses_event="response.completed", responses_status="completed",
+        responses_input=12, responses_output=5, responses_total=17, responses_cache_read=0,
+    )
+    for store in (repository, memory):
+        processor = UsageProcessor(store, CoefficientResolver({}))
+        assert processor.process(completed) and processor.process(failed)
+    memory.save_model_router_invocation(
+        failed["id"], uuid4(), "Unit router", 1, UUID(row["model_id"]), "Unit",
+        [{"request_id": row["request_id"], "usage_id": failed["id"], "total_tokens": 17,
+          "estimated_cost": 0.5, "model_id": row["model_id"], "outcome": "succeeded"}],
+    )
+    moment = UsageEvent.model_validate(failed).ts
+    filters = UsageFilters(user_id=row["user_id"])
+    for store in (repository, memory):
+        counts = store.usage_request_counts(moment, moment + timedelta(seconds=1), filters)
+        assert tuple(counts[key] for key in (
+            "total_requests", "failed_requests", "success_requests",
+        )) == (2, 1, 1)
+        detail = store.get_usage_request(failed["id"])
+        assert detail is not None
+        assert detail["provider_outcome"] == "failed"
+        assert detail["usage_available"] is False and detail["cost_available"] is False
+        other_detail = store.get_usage_request(completed["id"])
+        assert other_detail is not None and other_detail["total_tokens"] == 17
+    for order in (memory.usage_records, list(reversed(memory.usage_records))):
+        memory.usage_records = order
+        detail = memory.get_usage_request(failed["id"])
+        assert detail is not None
+        attempt, = detail["router_attempts"]
+        assert attempt["outcome"] == "failed"
+        assert attempt["total_tokens"] is None and attempt["estimated_cost"] is None
+
+
+def test_bound_chat_and_unbound_legacy_router_remain_distinct(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+) -> None:
+    repository, row, _receipts = ingestion_case
+    router_id, owner_id = uuid4(), uuid4()
+    with repository._connection() as connection:
+        connection.execute("INSERT INTO app_user (id, email) VALUES (%s, %s)",
+                           (owner_id, row["user_id"]))
+        connection.execute(
+            """INSERT INTO model_router (id, owner_id, name, draft_config, created_by, updated_by)
+               VALUES (%s, %s, 'Bound Chat', '{}', 'unit', 'unit')""",
+            (router_id, owner_id),
+        )
+    projector = RouterTableProjector("https://unit.table.core.windows.net", "Ledger")
+    memory = InMemoryRepository()
+    target = repository.get_apim_target(GATEWAY_ID)
+    deployment_id = gateway_deployment_id_for(GATEWAY_ID, "managed")
+    deployment = repository.get_gateway_deployment(deployment_id)
+    assert target is not None and deployment is not None
+    memory.apim_targets[GATEWAY_ID] = target
+    memory.gateway_deployments[deployment_id] = deployment
+    caller, usage_id, model_id = row["request_id"], row["usage_id"], row["model_id"]
+    correlation = uuid4().hex
+    other_id = canonical_usage_id_v2(GATEWAY_ID, row["apim_service_id"], "managed", correlation)
+    chat = schema_two_event(
+        id=usage_id, usage_id=usage_id, request_id=caller, correlation_id=row["correlation_id"],
+        ts=row["timestamp"], user_id=row["user_id"], model_id=model_id, status_code=200,
+    )
+    other = {**chat, "id": other_id, "usage_id": other_id, "correlation_id": correlation}
+    decision = {
+        "request_id": caller, "router_id": str(router_id), "router_name": "Bound Chat",
+        "router_version": 1, "selected_model_id": model_id, "selected_model_name": "Unit",
+        "native_usage_recorded": True,
+    }
+    attempt = {
+        "sequence": 1, "request_id": caller, "model_id": model_id, "outcome": "succeeded",
+    }
+    legacy_attempt = {**attempt, "status_code": 500, "outcome": "failed"}
+    bound = {
+        **decision, "parent_usage_id": usage_id, "gateway_profile_id": str(GATEWAY_ID),
+        "apim_service_id": row["apim_service_id"], "native_gateway_id": "managed",
+        "correlation_id": row["correlation_id"], "final_attempt_sequence": 2,
+        "attempts": [
+            {**attempt, "request_id": other_id, "attempt_role": "routing_decision"},
+            {**attempt, "sequence": 2, "usage_id": usage_id},
+        ],
+    }
+    metadata = SimpleNamespace(id="unit", name="Unit")
+    for store in (repository, memory):
+        processor = UsageProcessor(store, CoefficientResolver({}))
+        assert processor.process(chat) and processor.process(other)
+        normal = processor.normalize(chat)
+        assert normal is not None
+        # A persisted legacy sidecar may use a caller ID that looks exactly like a canonical ID.
+        store.save_model_router_invocation(
+            other_id, router_id, "Legacy", 1, UUID(model_id), "Unit",
+            [{**legacy_attempt, "attempt_number": 1, "request_id": other_id}],
+        )
+        store.save_model_router_invocation(
+            usage_id, router_id, "Legacy", 1, UUID(model_id), "Unit",
+            [{**legacy_attempt, "attempt_number": 1, "request_id": usage_id, "status_code": 429}],
+        )
+        for key, document in (
+            (usage_id, bound),
+            (caller, {**decision, "router_name": "Legacy", "attempts": [legacy_attempt]}),
+            (usage_id, {**decision, "request_id": usage_id, "router_name": "Legacy",
+                        "attempts": [{**legacy_attempt, "request_id": usage_id}]}),
+        ):
+            assert projector._sync_entity_doc(
+                key, json.dumps(document), store, default_org=metadata, default_dept=metadata,
+                default_proj=metadata, default_agent=metadata, default_provider="Unit",
+                default_runtime="Unit",
+            )
+        start, end = normal.ts, datetime.now(UTC) + timedelta(seconds=1)
+        rows, counts = store.usage_request_page(
+            start, end, UsageFilters(model_id=model_id), 10, None,
+        )
+        observations = [item for item in rows if item["unbound_router_observation"]]
+        assert {item["trace_id"] for item in rows if not item["unbound_router_observation"]} == {
+            usage_id, other_id,
+        }
+        assert {item["request_id"] for item in observations} == {caller, other_id, usage_id}
+        assert sorted(item["status_code"] for item in observations) == [429, 500, 500, 500]
+        assert tuple(counts[key] for key in (
+            "total_requests", "success_requests", "failed_requests",
+        )) == (2, 2, 0)
+        for selector in (usage_id, normal.correlation_id):
+            detail = store.get_usage_request(selector)
+            assert detail is not None and detail["router_name"] == "Bound Chat"
+            routing, candidate = detail["router_attempts"]
+            assert routing.get("total_tokens") is None
+            assert candidate["usage_id"] == usage_id
+            assert detail["total_tokens"] == normal.observed_total_tokens
+        independent = store.get_usage_request(other_id)
+        assert independent is not None and independent["router_attempts"] == []
+        shared = store.get_usage_request(caller)
+        assert shared is not None and shared["trace_id"] in {usage_id, other_id}
+        for item in observations:
+            observation = store.get_usage_request(item["trace_id"])
+            assert observation is not None and observation["unbound_router_observation"]
+            assert observation["correlation_id"] is None and observation["router_attempts"] == []
+        historical = store.get_usage_request(ROUTER_OBSERVATION_PREFIX + usage_id)
+        assert historical is not None and historical["status_code"] == 429
+
+
+def test_table_only_stream_completion_projects_a_verified_switch_balance(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+) -> None:
+    repository, row, receipts = ingestion_case
+    first = receipts[0]
+    admitted = first.identity.admitted_at
+    repository.register_budget_dispatch(LedgerDispatch(
+        owner=uuid4(), receipts=receipts, caller_request_id=row["request_id"],
+        state="dispatching", counting_basis={"responses_stream": True},
+        expires_at=admitted + timedelta(seconds=45), updated_at=admitted,
+    ))
+    scope = first.identity.scope
+    state, attempt = reserve_ledger(
+        summary(limit=10000, scope=scope, epoch=first.epoch, budget_mode=first.budget_mode,
+                usd_limit=Decimal("1") if first.budget_mode == "usd" else None),
+        first.identity, first.reserved_tokens, datetime.now(UTC),
+        reserved_usd=first.reserved_usd, price_snapshot=first.price_snapshot,
+    )
+    evidence = {
+        "source": "observer", "observed_at": datetime.now(UTC).isoformat(),
+        "input_tokens": 100, "cached_tokens": 0, "cache_write_tokens": 0,
+        "output_tokens": 0, "total_tokens": 100,
+    }
+    state, attempt = complete_ledger(
+        state, attempt, first, evidence, datetime.now(UTC), stream_phase="prepare",
+    )
+    _state, applied = complete_ledger(
+        state, attempt, first, evidence, datetime.now(UTC), stream_phase="apply",
+    )
+    repository.record_stream_completion(first, applied)
+    repository.record_stream_completion(first, applied)
+    with repository._connection() as connection:
+        connection.execute("""UPDATE budget_execution_scope
+            SET budget_mode = 'tokens', desired_usd_limit = NULL, policy_revision = 9
+            WHERE scope_type = %s AND scope_id = %s AND period_start = %s""",
+            (scope.scope_type, scope.scope_id, scope.period_start),
+        )
+    update = LedgerPolicyUpdate(
+        scope=scope, epoch=first.epoch, revision=9, token_limit=10000, enforce=True, enabled=True,
+    )
+    expected = {
+        "tokens": 100, "usd": Decimal("0.001") if first.budget_mode == "usd" else None,
+    }
+    assert repository.budget_switch_usage(update) == expected
+    processor = UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True)
+    assert processor.process(observer_event(
+        row, api_format="openai_responses", response_code=200,
+        responses_event="response.completed", responses_status="completed",
+    ))
+    assert repository.budget_switch_usage(update) == expected
+    assert processor.process(observer_event(
+        row, api_format="openai_responses", response_code=200,
+        responses_event="response.completed", responses_status="completed",
+        responses_input=100, responses_output=0, responses_total=100,
+        responses_cache_read=0, responses_cache_write=0,
+    ))
+    assert repository.budget_switch_usage(update) == expected
+
+
+def test_stream_requested_but_json_settled_allows_unit_switch(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+) -> None:
+    repository, row, receipts = ingestion_case
+    admitted = receipts[0].identity.admitted_at
+    repository.register_budget_dispatch(LedgerDispatch(
+        owner=uuid4(), receipts=receipts, caller_request_id=row["request_id"],
+        state="dispatching", counting_basis={"responses_stream": True},
+        expires_at=admitted + timedelta(seconds=45), updated_at=admitted,
+    ))
+    raw = observer_event(
+        row, api_format="openai_responses", response_code=200,
+        response_content_type="application/json", response_status="completed",
+        prompt_tokens=70, output_tokens=30, total_tokens=100,
+        cache_read_tokens=0, cache_write_tokens=0,
+    )
+    assert raw.get("provider_outcome") is None and raw["usage_complete"]
+    assert UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True).process(raw)
+    for _ in receipts:
+        task = repository.claim_budget_settlement(usage_id=row["usage_id"])
+        assert task is not None
+        assert repository.complete_budget_settlement(task)
+    for receipt in receipts:
+        scope = receipt.identity.scope
+        with repository._connection() as connection:
+            connection.execute("""UPDATE budget_execution_scope
+                SET budget_mode = 'tokens', desired_usd_limit = NULL, policy_revision = 9
+                WHERE scope_type = %s AND scope_id = %s AND period_start = %s""",
+                (scope.scope_type, scope.scope_id, scope.period_start),
+            )
+        update = LedgerPolicyUpdate(
+            scope=scope, epoch=receipt.epoch, revision=9,
+            token_limit=10000, enforce=True, enabled=True,
+        )
+        assert repository.budget_switch_usage(update) is not None
+
+
+def test_zero_cost_pg_candidate_cannot_enter_opening_before_table_applies(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+) -> None:
+    repository, row, receipts = ingestion_case
+    first = receipts[0]
+    admitted = first.identity.admitted_at
+    model_id = UUID(first.identity.model_id)
+    price = BudgetPriceProjection.create(model_id, ModelPrice(
+        input_price_per_million=0, cached_price_per_million=0,
+        cache_write_price_per_million=0, output_price_per_million=0,
+    ), admitted)
+    first = first.model_copy(update={
+        "budget_mode": "usd", "reserved_usd": Decimal(0), "price_snapshot": price,
+    })
+    second = receipts[1]
+    if second.budget_mode == "usd":
+        second = second.model_copy(update={"price_snapshot": price})
+    receipts = [first, second]
+    repository.register_budget_dispatch(LedgerDispatch(
+        owner=uuid4(), receipts=receipts, caller_request_id=row["request_id"],
+        state="dispatching", counting_basis={"responses_stream": True},
+        expires_at=admitted + timedelta(seconds=45), updated_at=admitted,
+    ))
+    scope = first.identity.scope
+    repository.approve_budget_resolution(BudgetReservationResolutionWrite(
+        id=uuid4(), receipt=first, reason="provider_result_unavailable", evidence_sha256="a" * 64,
+        accepts_late_usage=True,
+    ), "unit-owner")
+    with repository._connection() as connection:
+        connection.execute("""UPDATE budget_settlement_task
+            SET applied_revision = revision, applied_at = now()
+            WHERE scope_type = %s AND scope_id = %s AND period_start = %s""",
+            (scope.scope_type, scope.scope_id, scope.period_start),
+        )
+        connection.execute("""UPDATE budget_execution_scope
+            SET budget_mode = 'tokens', desired_usd_limit = NULL, policy_revision = 9
+            WHERE scope_type = %s AND scope_id = %s AND period_start = %s""",
+            (scope.scope_type, scope.scope_id, scope.period_start),
+        )
+    update = LedgerPolicyUpdate(
+        scope=scope, epoch=first.epoch, revision=9, token_limit=10000, enforce=True, enabled=True,
+    )
+    assert repository.budget_switch_usage(update) == {"tokens": 0, "usd": Decimal(0)}
+    processor = UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True)
+    assert processor.process(observer_event(
+        row, budget_execution=encoded_receipts(receipts), api_format="openai_responses",
+        response_code=200, responses_event="response.completed", responses_status="completed",
+        responses_input=100, responses_output=0, responses_total=100,
+        responses_cache_read=0, responses_cache_write=0,
+    ))
+    with repository._connection() as connection:
+        stored = connection.execute(
+            "SELECT usd_cost, estimated FROM token_usage WHERE id = %s", (row["usage_id"],),
+        ).fetchone()
+        assert stored == {"usd_cost": Decimal(0), "estimated": False}
+    assert repository.budget_switch_usage(update) is None
+
+
+def test_registered_stream_evidence_survives_missing_usage_and_releases_only_its_row(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+) -> None:
+    repository, row, receipts = ingestion_case
+    created = receipts[0].identity.admitted_at
+    correlation = row["correlation_id"]
+    raw = observer_event(
+        row, budget_execution=None, api_format="openai_responses", response_code=200,
+        responses_event="response.completed", responses_status="completed", responses_total=400,
+    )
+    store = Mock()
+    rows: dict[str, list[LedgerReservation]] = {}
+    admissions = []
+    for receipt in receipts:
+        scope = receipt.identity.scope
+        key = partition_key if scope.scope_type == "person" else application_partition_key
+        partition = key(scope.scope_id, created.strftime("%Y-%m"))
+        rows[partition] = []
+        for offset, target in enumerate((uuid4(), GATEWAY_ID)):
+            stamp = created + timedelta(seconds=offset)
+            binding = StreamReservationBinding(
+                gateway_profile_id=target, service_id=row["apim_service_id"], api_id="unit",
+                usage_id=canonical_usage_id_v2(
+                    target, row["apim_service_id"], "managed", correlation,
+                ),
+                native_gateway_id="managed", correlation_id=correlation, started_at=created,
+                partition_key=partition, row_key=reservation_row_key(stamp, correlation),
+            )
+            rows[partition].append(LedgerReservation(
+                binding.row_key, correlation, 1200, stamp, stream_binding=binding,
+            ))
+            admissions.append(BudgetReservationAdmission(
+                scope_type=scope.scope_type, scope_id=scope.scope_id,
+                correlation_id=binding.admission_key(stamp),
+                created_at=stamp, reserved_tokens=1200, stream_binding=binding,
+            ))
+    repository.register_budget_reservations(admissions)
+    processor = UsageProcessor(repository, CoefficientResolver({}))
+    with (
+        patch.object(repository, "write_token_usage", side_effect=RuntimeError("test row failure")),
+        pytest.raises(RuntimeError, match="test row failure"),
+    ):
+        processor.process(raw)
+    assert repository.get_usage_request(row["usage_id"]) is None
+    store.list_pending_partitions.return_value = list(rows)
+    store.list_reservations.side_effect = rows.__getitem__
+    store.delete_reservations.side_effect = lambda _partition, keys: len(keys)
+    moment = created + timedelta(hours=1)
+    service = LedgerSyncService(repository, store)
+    store.upsert.side_effect = RuntimeError("test C projection failure")
+    with pytest.raises(RuntimeError, match="test C projection failure"):
+        service._project_budgets(moment)
+    store.delete_reservations.assert_not_called()
+    store.upsert.side_effect = None
+    service._project_budgets(moment)
+    for partition, physical in rows.items():
+        store.upsert.assert_any_call(partition, "C", {"ConfirmedUsed": 400})
+        store.delete_reservations.assert_any_call(partition, [physical[1].row_key])
+    app = UUID(receipts[1].identity.scope.scope_id)
+    month = created.date().replace(day=1)
+    end = (month + timedelta(days=32)).replace(day=1)
+    usage = repository.gateway_application_usage(month, end, [app])[0]
+    assert (usage["input_tokens"], usage["total_tokens"], usage["usd_cost"]) == (0, 400, None)
+    assert usage["unpriced_usage_count"] == 1
+    full = observer_event(
+        row, budget_execution=None, api_format="openai_responses", response_code=200,
+        responses_event="response.completed", responses_status="completed",
+        responses_input=350, responses_output=50, responses_total=400,
+        responses_cache_read=0, responses_cache_write=0,
+    )
+    assert processor.process(full) and processor.process(full)
+    for receipt in receipts:
+        scope = receipt.identity.scope
+        assert repository.budget_scope_confirmed_tokens(
+            scope.scope_type, scope.scope_id, month, end,
+        ) == 400
+
+
+def test_application_snapshot_does_not_override_unmatched_stream_reservation(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+) -> None:
+    repository, row, receipts = ingestion_case
+    raw = observer_event(
+        row, budget_execution=None, api_format="openai_responses", response_code=200,
+        responses_event="response.completed", responses_status="completed", responses_total=400,
+    )
+    assert UsageProcessor(repository, CoefficientResolver({})).process(raw)
+    scope = receipts[1].identity.scope
+    created = receipts[1].identity.admitted_at
+    partition = application_partition_key(scope.scope_id, created.strftime("%Y-%m"))
+    other_target = uuid4()
+    binding = StreamReservationBinding(
+        gateway_profile_id=other_target, service_id=row["apim_service_id"], api_id="unit",
+        native_gateway_id="managed",
+        usage_id=canonical_usage_id_v2(other_target, row["apim_service_id"], "managed",
+                                       row["correlation_id"]),
+        correlation_id=row["correlation_id"], started_at=created, partition_key=partition,
+        row_key=reservation_row_key(created, row["correlation_id"]),
+    )
+    physical = LedgerReservation(
+        binding.row_key, row["correlation_id"], 500, created, stream_binding=binding,
+    )
+    store = Mock()
+    store.list_pending_partitions.return_value = [partition]
+    store.list_reservations.return_value = [physical]
+    store.delete_reservations.side_effect = lambda _partition, keys: len(keys)
+    LedgerSyncService(repository, store)._project_budgets(created + timedelta(minutes=10))
+    writes = [
+        call.args[2]["ConfirmedUsed"] for call in store.upsert.call_args_list
+        if call.args[:2] == (partition, "C")
+    ]
+    assert writes and writes == [0] * len(writes)
+    store.delete_reservations.assert_any_call(partition, [])
 
 
 @pytest.mark.parametrize("changes", [

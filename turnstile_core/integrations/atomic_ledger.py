@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+import logging
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -35,6 +36,8 @@ from .table_batch import (
     conditional_batch,
     validate_batch_response,
 )
+
+logger = logging.getLogger(__name__)
 
 SUMMARY_ROW = "S"
 PRICE_ROW = "P"
@@ -90,16 +93,31 @@ class AtomicTableLedger(TableStorageLedger):
         return document, etag
 
     def read_summary(self, scope: LedgerScope) -> LedgerSummary:
+        return self.read_summary_with_etag(scope)[0]
+
+    def read_summary_with_etag(self, scope: LedgerScope) -> tuple[LedgerSummary, str]:
         value = self._read(scope, SUMMARY_ROW)
         if value is None:
             raise LedgerUnavailable("Budget execution scope is not initialized")
         summary = LedgerSummary.model_validate(value[0])
         if summary.scope != scope:
             raise LedgerProtocolConflict("Ledger summary belongs to a different scope")
-        return summary
+        return summary, value[1]
 
     def read_reservation_counts(self, scope: LedgerScope, epoch: UUID) -> tuple[int, int]:
         pending = upper_bound = 0
+        for attempt in self._reservation_attempts(scope, epoch):
+            pending += attempt.state in {"reserved", "dispatching", "uncertain"}
+            upper_bound += attempt.state == "upper_bound"
+        return pending, upper_bound
+
+    def has_unsettled_attempts(self, scope: LedgerScope, epoch: UUID) -> bool:
+        return any(attempt.state in {"reserved", "dispatching", "uncertain", "upper_bound"}
+                   for attempt in self._reservation_attempts(scope, epoch, max_pages=8))
+
+    def _reservation_attempts(
+        self, scope: LedgerScope, epoch: UUID, *, max_pages: int | None = None,
+    ) -> Iterator[LedgerAttempt]:
         partition = scope.partition.replace("'", "''")
         params = {
             "$filter": f"PartitionKey eq '{partition}' and RowKey ge 'A|' and RowKey lt 'B'",
@@ -134,17 +152,18 @@ class AtomicTableLedger(TableStorageLedger):
                 ):
                     raise LedgerProtocolConflict("Reservation inventory belongs to another scope")
                 previous_row = row["RowKey"]
-                pending += attempt.state in {"reserved", "dispatching", "uncertain"}
-                upper_bound += attempt.state == "upper_bound"
+                yield attempt
             continuation = (
                 response.headers.get("x-ms-continuation-NextPartitionKey", ""),
                 response.headers.get("x-ms-continuation-NextRowKey", ""),
             )
             if not any(continuation):
-                return pending, upper_bound
+                return
             if continuation in continuations:
                 raise LedgerUnavailable("Reservation inventory continuation did not advance")
             continuations.add(continuation)
+            if max_pages is not None and len(continuations) >= max_pages:
+                raise LedgerUnavailable("Budget switch could not prove all attempts drained")
             params["NextPartitionKey"] = continuation[0]
             if continuation[1]:
                 params["NextRowKey"] = continuation[1]
@@ -338,10 +357,14 @@ class AtomicTableLedger(TableStorageLedger):
         self,
         receipt: LedgerAdmissionReceipt,
         completion: dict[str, Any],
+        *,
+        stream_phase: Literal["prepare", "apply"] | None = None,
     ) -> tuple[LedgerSummary, LedgerAttempt]:
         return self._update_attempt(
             receipt.identity,
-            lambda state, attempt, now: complete_ledger(state, attempt, receipt, completion, now),
+            lambda state, attempt, now: complete_ledger(
+                state, attempt, receipt, completion, now, stream_phase=stream_phase,
+            ),
         )
 
     def read_attempt(self, receipt: LedgerAdmissionReceipt) -> LedgerAttempt:
@@ -359,6 +382,35 @@ class AtomicTableLedger(TableStorageLedger):
         ):
             raise LedgerProtocolConflict("Stored attempt does not match its immutable admission")
         return attempt
+
+    def complete_stream_dispatch(
+        self, owner: UUID, caller_request_id: str, receipts: Sequence[LedgerAdmissionReceipt],
+        candidate: dict[str, Any] | None,
+    ) -> list[tuple[LedgerAdmissionReceipt, LedgerAttempt]]:
+        if not receipts:
+            raise LedgerProtocolConflict("Stream completion requires its dispatch receipts")
+        coordinator = receipts[0]
+        row = self._read(coordinator.identity.scope, "D|" + coordinator.identity.attempt_key)
+        if row is None:
+            raise LedgerUnavailable("Stream dispatch is not available")
+        dispatch = LedgerDispatch.model_validate(row[0])
+        if (dispatch.owner != owner or dispatch.state != "dispatching"
+                or dispatch.caller_request_id != caller_request_id
+                or dispatch.receipts != list(receipts)):
+            raise LedgerProtocolConflict("Stream completion differs from its durable dispatch")
+        anchor = self.read_attempt(coordinator)
+        evidence = ((anchor.completion_evidence if anchor.stream_completion_applied else None)
+                    or anchor.pending_stream_completion
+                    or anchor.deferred_stream_completion or candidate)
+        if evidence is None:
+            return []
+        prepared = [self.complete(receipt, evidence, stream_phase="prepare")[1]
+                    for receipt in receipts]
+        return [
+            (receipt, attempt if attempt.deferred_stream_completion is not None else
+                self.complete(receipt, evidence, stream_phase="apply")[1])
+            for receipt, attempt in zip(receipts, prepared, strict=True)
+        ]
 
     def transition(
         self,
@@ -409,12 +461,10 @@ class AtomicTableLedger(TableStorageLedger):
         budget_mode: Literal["tokens", "usd"] = "tokens",
         usd_limit: Decimal | None = None,
         opening_balance: int | Decimal | None = None,
+        switch_snapshot: tuple[LedgerSummary, str] | None = None,
     ) -> LedgerSummary:
         for _ in range(3):
-            current = self._read(scope, SUMMARY_ROW)
-            if current is None:
-                raise LedgerUnavailable("Budget execution scope is not initialized")
-            summary = LedgerSummary.model_validate(current[0])
+            summary, etag = switch_snapshot or self.read_summary_with_etag(scope)
             if summary.scope != scope:
                 raise LedgerProtocolConflict("Budget policy belongs to another scope")
             if summary.epoch != epoch:
@@ -426,10 +476,11 @@ class AtomicTableLedger(TableStorageLedger):
             if summary.budget_mode != budget_mode:
                 if (summary.enabled or summary.active_reserved_tokens or summary.upper_bound_tokens
                     or summary.active_reserved_usd or summary.upper_bound_usd
-                    or opening_balance is None):
+                    or switch_snapshot is None or opening_balance is None):
                     raise LedgerUnavailable("Budget unit switch awaits existing request settlement")
                 summary = LedgerSummary.model_validate({
                     **summary.model_dump(), "budget_mode": budget_mode, "usd_limit": usd_limit,
+                    "unit_revision": revision,
                     "confirmed_tokens": (int(opening_balance) if budget_mode == "tokens"
                                          else summary.confirmed_tokens),
                     "confirmed_usd": opening_balance if budget_mode == "usd" else Decimal(0),
@@ -448,8 +499,11 @@ class AtomicTableLedger(TableStorageLedger):
             if updated is summary:
                 return summary
             try:
-                self._commit(scope, [ConditionalEntity(SUMMARY_ROW, updated, current[1])])
+                self._commit(scope, [ConditionalEntity(SUMMARY_ROW, updated, etag)])
             except (LedgerCompareFailed, httpx.TransportError):
+                if switch_snapshot is not None:
+                    # A new ETag requires a new reconciliation, not a retry of the opening balance.
+                    raise
                 continue
             return updated
         raise LedgerUnavailable("Budget policy exhausted its bounded retries")
@@ -548,7 +602,7 @@ class AtomicTableLedger(TableStorageLedger):
             return True
         raise LedgerUnavailable("Dispatch cancellation exhausted its bounded retries")
 
-    def compensate_dispatch(self, plan: LedgerDispatch) -> int:
+    def compensate_dispatch(self, plan: LedgerDispatch) -> LedgerDispatch:
         current = self._read(plan.scope, plan.row_key)
         if current is None:
             raise LedgerUnavailable("Dispatch compensation requires its durable plan")
@@ -559,7 +613,7 @@ class AtomicTableLedger(TableStorageLedger):
             or stored.receipts != plan.receipts
         ):
             raise LedgerProtocolConflict("Unknown dispatch outcome cannot release reservations")
-        released = 0
+        receipts = []
         for admission in stored.receipts:
             for retry in range(3):
                 current_summary = self._read(admission.identity.scope, SUMMARY_ROW)
@@ -578,65 +632,68 @@ class AtomicTableLedger(TableStorageLedger):
                         attempt.identity != admission.identity
                         or attempt.epoch != admission.epoch
                         or attempt.reserved_tokens != admission.reserved_tokens
-                        or attempt.budget_mode != summary.budget_mode
+                        # A cancelled placeholder never held funds. It retains the
+                        # preparing receipt even if the scope is denominated in USD.
+                        or (attempt.budget_mode != summary.budget_mode and not (
+                            attempt.state == "cancelled"
+                            and attempt.budget_mode == admission.budget_mode == "tokens"
+                        ))
                         or (admission.budget_mode == "usd" and (
                             attempt.reserved_usd != admission.reserved_usd
                             or attempt.price_snapshot != admission.price_snapshot
                         ))
                     ):
                         raise LedgerProtocolConflict("Cancelled reservation identity changed")
-                    if attempt.state not in {"settled", "cancelled"}:
-                        self._update_attempt(
-                            admission.identity,
-                            lambda current, retained, moment: transition_ledger_attempt(
-                                current,
-                                retained,
-                                "cancelled",
-                                moment,
-                            ),
-                        )
-                        released += 1
-                    break
-                now = datetime.now(UTC)
-                tombstone = LedgerAttempt(
-                    identity=admission.identity,
-                    epoch=admission.epoch,
-                    state="cancelled",
-                    reserved_tokens=admission.reserved_tokens,
-                    budget_mode=admission.budget_mode or "tokens",
-                    reserved_usd=admission.reserved_usd,
-                    price_snapshot=admission.price_snapshot,
-                    updated_at=now,
-                )
-                advanced = LedgerSummary.model_validate(
-                    {
-                        **summary.model_dump(),
-                        "version": summary.version + 1,
-                        "updated_at": now,
-                    }
-                )
+                    if attempt.state in {"settled", "cancelled"}:
+                        break
+                    advanced, attempt = transition_ledger_attempt(
+                        summary, attempt, "cancelled", datetime.now(UTC),
+                    )
+                else:
+                    now = datetime.now(UTC)
+                    attempt = LedgerAttempt(
+                        identity=admission.identity, epoch=admission.epoch, state="cancelled",
+                        reserved_tokens=admission.reserved_tokens,
+                        budget_mode=admission.budget_mode,
+                        reserved_usd=admission.reserved_usd,
+                        price_snapshot=admission.price_snapshot, updated_at=now,
+                    )
+                    advanced = LedgerSummary.model_validate({
+                        **summary.model_dump(), "version": summary.version + 1, "updated_at": now,
+                    })
                 try:
                     self._commit(
                         admission.identity.scope,
                         [
                             ConditionalEntity(SUMMARY_ROW, advanced, current_summary[1]),
-                            ConditionalEntity(admission.identity.row_key, tombstone, None),
+                            ConditionalEntity(
+                                admission.identity.row_key, attempt,
+                                existing[1] if existing else None,
+                            ),
                         ],
                     )
                 except (LedgerCompareFailed, httpx.TransportError):
                     if retry == 2:
                         raise LedgerUnavailable(
-                            "Cancellation tombstone was not confirmed"
+                            "Cancellation was not confirmed"
                         ) from None
                     continue
                 break
-        return released
+            # Dispatch receives USD evidence only after every scope succeeds.
+            # A cancelled partial admission must use the actual stored reservation.
+            receipts.append(LedgerAdmissionReceipt(
+                identity=attempt.identity, epoch=attempt.epoch,
+                reserved_tokens=attempt.reserved_tokens, budget_mode=attempt.budget_mode,
+                reserved_usd=attempt.reserved_usd, price_snapshot=attempt.price_snapshot,
+            ))
+        return stored.model_copy(update={"receipts": receipts})
 
     def pending_dispatch_page(
         self,
         cursor: LedgerRecoveryCursor,
         *,
         limit: int = 16,
+        defer_invalid: bool = False,
     ) -> tuple[list[LedgerDispatch], str | None, str | None]:
         partition = cursor.scope.partition.replace("'", "''")
         params = {
@@ -656,13 +713,20 @@ class AtomicTableLedger(TableStorageLedger):
             raise LedgerUnavailable("Recovery page is malformed or exceeds its bounded size")
         plans = []
         for row in rows:
-            plan = LedgerDispatch.model_validate_json(row["Document"])
-            if (
-                plan.scope != cursor.scope
-                or plan.receipts[0].epoch != cursor.epoch
-                or plan.row_key != row["RowKey"]
-            ):
-                raise LedgerProtocolConflict("Recovery row does not match its scope and epoch")
+            try:
+                plan = LedgerDispatch.model_validate_json(row["Document"])
+                if (
+                    plan.scope != cursor.scope
+                    or plan.receipts[0].epoch != cursor.epoch
+                    or plan.row_key != row["RowKey"]
+                ):
+                    raise LedgerProtocolConflict("Recovery row does not match its scope and epoch")
+            except (KeyError, TypeError, ValueError) as error:
+                if not defer_invalid:
+                    raise
+                # Leave the original row pending. Other attempts have independent evidence.
+                logger.warning("Budget recovery row deferred error_type=%s", type(error).__name__)
+                continue
             plans.append(plan)
         next_partition = response.headers.get("x-ms-continuation-NextPartitionKey")
         next_row = response.headers.get("x-ms-continuation-NextRowKey")

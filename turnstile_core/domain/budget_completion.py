@@ -6,7 +6,7 @@ import json
 import re
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 UTC = timezone.utc
@@ -18,6 +18,12 @@ REJECTION_OPERATIONS = frozenset({
     "microsoft-decision",
 })
 REJECTION_FIELDS = ("error_type", "error_code", "error_param")
+
+
+def safe_provider_error_code(value: Any) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", value):
+        return value
+    return None
 
 
 def _error_field(value: Any) -> bool:
@@ -443,6 +449,8 @@ def completion_transaction(
     receipt: dict[str, Any],
     completion: dict[str, Any],
     now: datetime,
+    *,
+    stream_phase: Literal["prepare", "apply"] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     evidence = validate_completion(completion)
     identity = normalized_identity(receipt["identity"])
@@ -464,8 +472,17 @@ def completion_transaction(
         raise ValueError("Completion does not match its immutable admission")
     if utc_time(evidence["observed_at"]) < utc_time(identity["admitted_at"]):
         raise ValueError("Completion cannot precede admission")
-    mode = summary.get("budget_mode", "tokens")
-    if mode not in {"tokens", "usd"} or attempt.get("budget_mode", "tokens") != mode:
+    mode = attempt.get("budget_mode", "tokens")
+    current_mode = summary.get("budget_mode", "tokens")
+    prior_evidence = attempt.get("completion_evidence")
+    same_unit = current_mode == mode and exact_integer(
+        summary.get("unit_revision", 0)
+    ) == exact_integer(attempt.get("unit_revision", 0))
+    if (
+        current_mode not in {"tokens", "usd"}
+        or mode not in {"tokens", "usd"}
+        or receipt.get("budget_mode", "tokens") != mode
+    ):
         raise ValueError("Completion budget mode differs from its admission")
     actual_usd = Decimal(0)
     previous_usd = Decimal(0)
@@ -474,8 +491,7 @@ def completion_transaction(
         if not isinstance(projection, dict) or projection.get("model_id") != identity["model_id"]:
             raise ValueError("USD completion requires the admitted model price")
         reserved_usd = exact_usd_amount(attempt.get("reserved_usd"))
-        if (receipt.get("budget_mode", "tokens") != "usd"
-            or receipt.get("price_snapshot") != projection
+        if (receipt.get("price_snapshot") != projection
             or exact_usd_amount(receipt.get("reserved_usd")) != reserved_usd):
             raise ValueError("USD completion receipt differs from its reservation")
         actual_usd = usd_completion_charge(projection, evidence)
@@ -533,11 +549,11 @@ def completion_transaction(
             if attempt["rejection_evidence"]["rejection"] != evidence["rejection"]:
                 raise ValueError("Conflicting rejection evidence requires review")
             return summary, attempt
-    prior_evidence = attempt.get("completion_evidence")
     if prior_evidence is not None:
         retained = validate_completion(prior_evidence)
         if (
             state != "settled"
+            or "rejection" in retained
             or previous != retained["total_tokens"]
             or attempt.get("evidence_rank") != 3
         ):
@@ -547,6 +563,35 @@ def completion_transaction(
         if mode == "usd" and previous_usd != actual_usd:
             raise ValueError("Conflicting complete USD producer evidence requires review")
         return summary, attempt
+    staged_key = "pending_stream_completion" if same_unit else "deferred_stream_completion"
+    staged = attempt.get(staged_key)
+    if stream_phase == "prepare":
+        if rejection or (not same_unit and state != "released"):
+            raise ValueError("Late stream evidence does not match a released admission")
+        if staged is not None:
+            retained = validate_completion(staged)
+            if any(retained[key] != evidence[key] for key in COUNTERS):
+                raise ValueError("Conflicting complete stream evidence requires review")
+            return summary, attempt
+        version = exact_integer(summary["version"] + 1)
+        updated_at = max(
+            utc_time(now), utc_time(summary["updated_at"]), utc_time(attempt["updated_at"])
+        ).isoformat()
+        return (
+            {**summary, "version": version, "updated_at": updated_at},
+            {**attempt, staged_key: evidence, "updated_at": updated_at},
+        )
+    if not same_unit:
+        raise ValueError("Completion budget mode differs from its admission")
+    if stream_phase == "apply":
+        if staged is None or rejection:
+            raise ValueError("Complete stream usage must first be prepared")
+        retained = validate_completion(staged)
+        if any(retained[key] != evidence[key] for key in COUNTERS):
+            raise ValueError("Conflicting complete stream evidence requires review")
+        evidence = retained
+    elif staged is not None:
+        raise ValueError("Verified stream completion awaits application")
     if (
         state == "settled"
         and attempt.get("evidence_rank", 3) == 3
@@ -588,7 +633,8 @@ def completion_transaction(
     return (
         {**summary, **changed, "updated_at": updated_at},
         {
-            **attempt,
+            **{name: value for name, value in attempt.items()
+               if name != "pending_stream_completion"},
             "state": "settled",
             "actual_tokens": evidence["total_tokens"],
             **({"actual_usd": format(actual_usd, "f")} if mode == "usd" else {}),
@@ -596,6 +642,7 @@ def completion_transaction(
             "evidence_key": ("rejection:" if rejection else "completion:") + key,
             "evidence_rank": 2 if rejection else 3,
             ("rejection_evidence" if rejection else "completion_evidence"): evidence,
+            **({"stream_completion_applied": True} if stream_phase == "apply" else {}),
             "updated_at": updated_at,
         },
     )

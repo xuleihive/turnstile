@@ -14,6 +14,7 @@ from ..domain.application_access import (
     application_organization,
 )
 from ..domain.ledger import BudgetReservationFinalization, validate_application_snapshot
+from ..domain.models import TokenUsageRecord, request_outcome
 from .repository_support import zero_cost_budget_denial
 
 
@@ -45,8 +46,14 @@ class InMemoryApplicationRepositoryMixin:
             "exact_usage": 3,
         }
         strongest: dict[tuple[str, str], BudgetReservationFinalization] = {}
+        stream_without_usage = []
         for item in self.budget_reservation_finalizations.values():
             if item.scope_type != "application":
+                continue
+            if item.stream_binding is not None:
+                attribution = self.usage_application_attributions.get(item.stream_binding.usage_id)
+                if attribution is None or str(attribution.application_id) != item.scope_id:
+                    stream_without_usage.append(item)
                 continue
             key = (item.scope_id, item.correlation_id)
             existing = strongest.get(key)
@@ -54,7 +61,7 @@ class InMemoryApplicationRepositoryMixin:
                 existing.finalization_kind
             ]:
                 strongest[key] = item
-        return list(strongest.values())
+        return [*strongest.values(), *stream_without_usage]
 
     def sync_gateway_applications(
         self,
@@ -739,25 +746,29 @@ class InMemoryApplicationRepositoryMixin:
                     (row.status_code or 0) >= 400
                     for row in recovered.get(application_id, [])
                 ),
-                "input_tokens": sum(row.input_tokens for row in records)
-                + sum(
-                    row.input_tokens
-                    if row.input_tokens is not None
-                    else row.total_tokens
-                    for row in recovered.get(application_id, [])
+                "input_tokens": sum(
+                    row.input_tokens for row in records if not row.stream_breakdown_unavailable
+                )
+                + sum(row.input_tokens or 0 for row in recovered.get(application_id, [])),
+                "cached_tokens": sum(
+                    row.cached_tokens for row in records if not row.stream_breakdown_unavailable
                 ),
-                "cached_tokens": sum(row.cached_tokens for row in records),
-                "cache_write_tokens": sum(row.cache_write_tokens for row in records),
-                "output_tokens": sum(row.output_tokens for row in records)
+                "cache_write_tokens": sum(
+                    row.cache_write_tokens for row in records
+                    if not row.stream_breakdown_unavailable
+                ),
+                "output_tokens": sum(
+                    row.output_tokens for row in records if not row.stream_breakdown_unavailable
+                )
                 + sum(
                     row.output_tokens or 0
                     for row in recovered.get(application_id, [])
                 ),
                 "total_tokens": sum(
-                    row.input_tokens + row.cached_tokens + row.output_tokens
+                    row.observed_total_tokens
                     for row in records
                 ) + sum(row.total_tokens for row in recovered.get(application_id, [])),
-                "estimated_cost": sum(row.estimated_cost for row in records),
+                "estimated_cost": sum(row.observed_estimated_cost for row in records),
                 "usd_cost": (
                     sum(
                         (row.usd_cost for row in records if row.usd_cost is not None),
@@ -824,7 +835,11 @@ class InMemoryApplicationRepositoryMixin:
         for recovery in self._application_finalizations():
             if (
                 recovery.scope_id != str(application_id)
-                or recovery.period_start != from_.date().replace(day=1)
+                or (
+                    recovery.period_start != from_.date().replace(day=1)
+                    if recovery.stream_binding is None
+                    else not from_ <= recovery.reservation_created_at < to
+                )
                 or recovery.finalization_kind == "unverified_upper_bound"
                 or (application_id, recovery.correlation_id)
                 in canonical_correlations
@@ -855,18 +870,24 @@ class InMemoryApplicationRepositoryMixin:
                     "label": "all",
                     "totals": {
                         "et": sum(
-                            record.et if hasattr(record, "et") else record.total_tokens
+                            record.et if isinstance(record, TokenUsageRecord)
+                            else record.total_tokens if record.stream_binding is None else 0
                             for record in records
                         ),
                         "total_tokens": sum(
-                            record.input_tokens
-                            + getattr(record, "cached_tokens", 0)
-                            + record.output_tokens
+                            record.observed_total_tokens
+                            if isinstance(record, TokenUsageRecord) else record.total_tokens
                             for record in records
                         ),
-                        "input_tokens": sum(record.input_tokens for record in records),
+                        "input_tokens": sum(
+                            record.input_tokens or 0 for record in records
+                            if not isinstance(record, TokenUsageRecord)
+                            or not record.stream_breakdown_unavailable
+                        ),
                         "cached_tokens": sum(
                             getattr(record, "cached_tokens", 0) for record in records
+                            if not isinstance(record, TokenUsageRecord)
+                            or not record.stream_breakdown_unavailable
                         ),
                         "cache_read_tokens": sum(
                             max(
@@ -875,19 +896,30 @@ class InMemoryApplicationRepositoryMixin:
                                 0,
                             )
                             for record in records
+                            if not isinstance(record, TokenUsageRecord)
+                            or not record.stream_breakdown_unavailable
                         ),
                         "cache_write_tokens": sum(
                             getattr(record, "cache_write_tokens", 0)
                             for record in records
+                            if not isinstance(record, TokenUsageRecord)
+                            or not record.stream_breakdown_unavailable
                         ),
-                        "output_tokens": sum(record.output_tokens for record in records),
+                        "output_tokens": sum(
+                            record.output_tokens or 0 for record in records
+                            if not isinstance(record, TokenUsageRecord)
+                            or not record.stream_breakdown_unavailable
+                        ),
                         "calls": len(records),
                         "estimated_cost": sum(
-                            getattr(record, "estimated_cost", 0) for record in records
+                            record.observed_estimated_cost if isinstance(record, TokenUsageRecord)
+                            else 0.0 for record in records
                         ),
                         "p95_latency_ms": p95,
                         "failed_calls": sum(
-                            record.status_code == 0 or (record.status_code or 0) >= 400
+                            request_outcome(
+                                record.status_code, getattr(record, "provider_outcome", None),
+                            ) == "failed"
                             for record in records
                         ),
                     },
@@ -964,13 +996,13 @@ class InMemoryApplicationRepositoryMixin:
                         (row.status_code or 0) >= 400 for row in records
                     ),
                     "total_tokens": sum(
-                        row.input_tokens
-                        + getattr(row, "cached_tokens", 0)
-                        + row.output_tokens
+                        row.observed_total_tokens if isinstance(row, TokenUsageRecord)
+                        else row.total_tokens
                         for row in records
                     ),
                     "estimated_cost": sum(
-                        getattr(row, "estimated_cost", 0) for row in records
+                        row.observed_estimated_cost if isinstance(row, TokenUsageRecord)
+                        else 0.0 for row in records
                     ),
                     "last_request_at": max(
                         row.ts
@@ -1042,9 +1074,7 @@ class InMemoryApplicationRepositoryMixin:
             if period_start <= record.ts.date() < period_end:
                 confirmed[attribution.application_id] = (
                     confirmed.get(attribution.application_id, 0)
-                    + record.input_tokens
-                    + record.cached_tokens
-                    + record.output_tokens
+                    + record.observed_total_tokens
                 )
                 if record.usd_cost is None:
                     usd_available[attribution.application_id] = False

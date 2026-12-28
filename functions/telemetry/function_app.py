@@ -179,7 +179,11 @@ def reconcile_stream_usage(timer: func.TimerRequest) -> None:
     try:
         service = ReconciliationService(
             repository,
-            LogAnalyticsGatewayUsageLog(settings.log_analytics_workspace_id),
+            LogAnalyticsGatewayUsageLog(
+                settings.log_analytics_workspace_id,
+                stream_resources=[str(target["arm_resource_id"])
+                                  for target in repository.list_apim_targets()],
+            ),
             lookback_hours=settings.reconciliation_lookback_hours,
             safety_lag_minutes=settings.reconciliation_safety_lag_minutes,
         )

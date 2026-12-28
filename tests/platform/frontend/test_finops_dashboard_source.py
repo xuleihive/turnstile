@@ -93,8 +93,9 @@ def test_request_trace_kpis_are_diagnostic_not_executive_duplicates() -> None:
         "pricedRows.filter((item) => requestTraceMatches(item, normalizedSearch, statusFilter))",
     )
     assert all(predicate in request_trace for predicate in filtered)
+    assert "matchingRows.find(item => !item.unbound_router_observation)" in request_trace
     assert (
-        "const firstMatchingId = matchingRows[0] ? requestTraceId(matchingRows[0]) : null"
+        "const firstMatchingId = firstMatching ? requestTraceId(firstMatching) : null"
         in request_trace
     )
     assert (
@@ -115,13 +116,12 @@ def test_request_trace_selects_attempts_without_losing_the_caller_id() -> None:
     )[0]
     trace_row = source.split("function TraceRow(", 1)[1]
 
-    assert (
-        "const requestRows = query.data?.pages.flatMap((page) => page.items) ?? []"
-        in request_trace
-    )
+    assert "const requestRows = newerDetail" in request_trace
+    assert "requestTraceId(item) === requestTraceId(newerDetail)" in request_trace
     assert "key={requestTraceId(item)}" in request_trace
     assert "active={selected === requestTraceId(item)}" in request_trace
-    assert "onClick={() => setSelected(requestTraceId(item))}" in request_trace
+    assert "pinnedSelection.current = requestTraceId(item)" in request_trace
+    assert "setSelected(pinnedSelection.current)" in request_trace
     assert "key={item.request_id}" not in request_trace
     assert "attemptsByRequest.get(item.request_id)" in request_trace
     assert "attemptPositions.set(requestTraceId(item)" in request_trace
@@ -152,7 +152,8 @@ def test_request_trace_blocked_before_the_model_shows_zero_usage_and_cost() -> N
         'const blockedBeforeModel = admissionWarning?.tone === "blocked" '
         '|| modelWarning?.tone === "blocked";'
     ) in detail
-    assert "const inputOutputMeasured = blockedBeforeModel || (request.usage_available" in detail
+    assert "const totalMeasured = blockedBeforeModel || (request.usage_available" in detail
+    assert "const inputOutputMeasured = totalMeasured && !breakdownUnknown" in detail
     assert ": costAvailable || blockedBeforeModel ? `" in detail
 
 
@@ -198,7 +199,12 @@ def test_recorded_cost_is_not_hidden_by_incomplete_registry_pricing() -> None:
     overview = source.split("function ExecutiveOverview(", 1)[1].split("function Kpi(", 1)[0]
 
     assert "const estimatedCost = totals.estimated_cost" in overview
-    assert "const costAvailable = configuredCostAvailable || estimatedCost > 0" in overview
+    assert "const unknownCost = (totals.cost_unavailable_requests ?? 0) > 0" in overview
+    assert (
+        "const costAvailable = (configuredCostAvailable && !unknownCost)"
+        " || estimatedCost > 0"
+        in overview
+    )
     assert "kpiCurrency.format(estimatedCost)" in overview
     assert "unpricedModels.length > 0" in source
 

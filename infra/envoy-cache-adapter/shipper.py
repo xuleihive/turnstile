@@ -6,7 +6,9 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from threading import Thread
 from typing import Any
 from urllib.parse import quote, unquote, urlencode
 from urllib.request import Request, urlopen
@@ -48,13 +50,131 @@ def _exact_counter(row: dict[str, Any], key: str, *, optional: bool = False) -> 
     return int(value)
 
 
+def _observer_identity(row: dict[str, Any]) -> dict[str, Any]:
+    gateway_profile_id = UUID(row["gateway_profile_id"])
+    context_fields = {
+        name: _text(row, name, "") for name in (
+            "native_gateway_id", "native_gateway_instance_id", "apim_service_id",
+            "apim_region", "api_revision",
+        )
+    }
+    if not all(context_fields.values()):
+        raise ValueError("Execution usage requires complete Gateway context")
+    managed = _text(row, "gateway_is_managed", "").casefold()
+    if managed not in {"true", "false"}:
+        raise ValueError("Execution usage requires trusted Gateway management state")
+    identity_parts = [
+        str(gateway_profile_id), context_fields["apim_service_id"].strip().casefold(),
+        context_fields["native_gateway_id"].strip().casefold(),
+        _text(row, "correlation_id", "").strip().casefold(),
+    ]
+    if not all(identity_parts):
+        raise ValueError("Execution usage identity requires complete APIM context")
+    canonical = ".".join(base64.b64encode(value.encode()).decode() for value in identity_parts)
+    usage_id = "turnstile-v2-" + hashlib.sha256(canonical.encode()).hexdigest()
+    if row.get("usage_id") != usage_id:
+        raise ValueError("Execution usage identity does not match its Gateway context")
+    return {
+        "event_schema_version": 2, "id": usage_id, "usage_id": usage_id,
+        **context_fields, "gateway_is_managed": managed == "true",
+        "usage_event_source": "observer",
+        "gateway_profile_id": str(gateway_profile_id),
+        "apim_subscription_id": _text(row, "apim_subscription_id", "") or None,
+        "application_actor_type": _text(row, "application_actor_type", "") or None,
+        "application_actor_id": _text(row, "application_actor_id", "") or None,
+    }
+
+
+def _responses_stream(row: dict[str, Any]) -> bool:
+    return (
+        row.get("api_format") == "openai_responses"
+        and _text(row, "response_content_type", "").split(";", 1)[0].strip().lower()
+        == "text/event-stream"
+    )
+
+
+def _measured_usage(
+    row: dict[str, Any], result: dict[str, Any], input_tokens: int, read: int,
+    write: int, output_tokens: int, total_tokens: int,
+) -> None:
+    from turnstile_core.domain.budget_completion import validate_completion
+
+    evidence = validate_completion({
+        "source": "observer", "observed_at": row["timestamp"],
+        "input_tokens": input_tokens, "cached_tokens": read + write, "cache_write_tokens": write,
+        "output_tokens": output_tokens, "total_tokens": total_tokens,
+    })
+    result.update(
+        input_tokens=evidence["input_tokens"], cached_tokens=evidence["cached_tokens"],
+        cache_write_tokens=evidence["cache_write_tokens"], output_tokens=evidence["output_tokens"],
+        tokens_consumed=evidence["total_tokens"], estimated=False,
+        ingest_error=None, usage_complete=True,
+        runtime_authoritative=(
+            _text(row, "pool_runtime", "") not in {"", "unattributed"}
+            or _text(row, "pool_deployment", "") not in {"", "unattributed"}
+        ),
+    )
+
+
+def _responses_evidence(row: dict[str, Any]) -> dict[str, Any]:
+    from turnstile_core.domain.budget_completion import safe_provider_error_code
+
+    result: dict[str, Any] = {
+        **_observer_identity(row), "provider_outcome": "unknown", "provider_error_code": None,
+        "verified_stream_total": None, "stream_started_at": row["timestamp"],
+        "input_tokens": None, "cached_tokens": None, "cache_write_tokens": None,
+        "output_tokens": None, "tokens_consumed": None, "estimated": True,
+        "usage_complete": False, "ingest_error": "stream_usage_breakdown_unavailable",
+        "runtime_authoritative": False,
+    }
+    event, status = row.get("responses_event"), row.get("responses_status")
+    if event == "error":
+        result["provider_outcome"] = "failed"
+        result["provider_error_code"] = (
+            safe_provider_error_code(row.get("responses_error"))
+            or safe_provider_error_code(row.get("responses_root_code"))
+        )
+        return result
+    if status not in {"completed", "incomplete", "failed"} or event != f"response.{status}":
+        if row.get("response_flags") not in {None, "", "-"}:
+            result["provider_outcome"] = "interrupted"
+        return result
+    result["provider_outcome"] = status
+    if status == "failed":
+        result["provider_error_code"] = safe_provider_error_code(row.get("responses_error"))
+    try:
+        total = _exact_counter(row, "responses_total")
+        prompt = (_exact_counter(row, "responses_input")
+                  if row.get("responses_input") not in (None, "", "-") else None)
+        output = (_exact_counter(row, "responses_output")
+                  if row.get("responses_output") not in (None, "", "-") else None)
+        known = (prompt or 0) + (output or 0)
+        if known > total or (prompt is not None and output is not None and known != total):
+            return result
+        read = (_exact_counter(row, "responses_cache_read")
+                if row.get("responses_cache_read") not in (None, "", "-") else None)
+        write = _exact_counter(row, "responses_cache_write", optional=True)
+        if (read or 0) + write > (prompt if prompt is not None else total - (output or 0)):
+            return result
+        result["verified_stream_total"] = total
+        if prompt is None or output is None or read is None:
+            return result
+        write = _exact_counter(
+            row, "responses_cache_write",
+            optional=row.get("provider") in {"openai", "microsoft_foundry"},
+        )
+        _measured_usage(row, result, prompt - read - write, read, write, output, total)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return result
+
+
 def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
     from turnstile_core.domain.budget_completion import (
         exact_integer,
         exact_usd_amount,
         normalized_identity,
         usd_completion_charge,
-        validate_completion,
     )
 
     encoded = row.get("budget_execution")
@@ -95,44 +215,30 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
         )) or (scope["scope_type"] == "person" and scope["scope_id"] != row.get("user_id"))):
             raise ValueError("Execution receipt differs from trusted request metadata")
         seen.add(scope["scope_type"])
-    gateway_profile_id = UUID(row["gateway_profile_id"])
-    context_fields = {
-        name: _text(row, name, "") for name in (
-            "native_gateway_id", "native_gateway_instance_id", "apim_service_id",
-            "apim_region", "api_revision",
-        )
-    }
-    if not all(context_fields.values()):
-        raise ValueError("Execution usage requires complete Gateway context")
-    managed = _text(row, "gateway_is_managed", "").casefold()
-    if managed not in {"true", "false"}:
-        raise ValueError("Execution usage requires trusted Gateway management state")
-    identity_parts = [
-        str(gateway_profile_id), context_fields["apim_service_id"].strip().casefold(),
-        context_fields["native_gateway_id"].strip().casefold(),
-        _text(row, "correlation_id", "").strip().casefold(),
-    ]
-    if not all(identity_parts):
-        raise ValueError("Execution usage identity requires complete APIM context")
-    canonical = ".".join(base64.b64encode(value.encode()).decode() for value in identity_parts)
-    usage_id = "turnstile-v2-" + hashlib.sha256(canonical.encode()).hexdigest()
-    if row.get("usage_id") != usage_id:
-        raise ValueError("Execution usage identity does not match its Gateway context")
     result: dict[str, Any] = {
-        "event_schema_version": 2, "id": usage_id, "usage_id": usage_id,
-        **context_fields, "gateway_is_managed": managed == "true",
-        "budget_execution": receipts, "usage_complete": False, "usage_event_source": "observer",
-        "gateway_profile_id": str(gateway_profile_id),
-        "apim_subscription_id": _text(row, "apim_subscription_id", "") or None,
-        "application_actor_type": _text(row, "application_actor_type", "") or None,
-        "application_actor_id": _text(row, "application_actor_id", "") or None,
+        **_observer_identity(row), "budget_execution": receipts, "usage_complete": False,
         "application_admission": "ok", "budget_admission": "ok",
         "input_tokens": None, "cached_tokens": None, "cache_write_tokens": None,
         "output_tokens": None, "tokens_consumed": None, "estimated": True,
         "ingest_error": "budget_usage_incomplete", "runtime_authoritative": False,
     }
+    if _responses_stream(row):
+        try:
+            code = _exact_counter(row, "response_code")
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return result
+        if 200 <= code < 300:
+            stream = _responses_evidence(row)
+            if not stream["usage_complete"]:
+                stream["ingest_error"] = "budget_usage_incomplete"
+            return {**result, **stream}
+    return _complete_scalar_usage(row, result)
+
+
+def _complete_scalar_usage(row: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     try:
-        if (not 200 <= _exact_counter(row, "response_code") < 300
+        code = _exact_counter(row, "response_code")
+        if (not 200 <= code < 300
                 or row.get("response_flags") not in {"", "-"}):
             return result
         api_format = _text(row, "api_format")
@@ -142,11 +248,7 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
                         row.get("response_type") == "message"
                         and row.get("stop_reason") not in (None, "", "-"))
         elif api_format == "openai_responses":
-            terminal = (
-                (row.get("response_status"), row.get("last_event_type")) in {
-                    ("completed", "response.completed"), ("incomplete", "response.incomplete"),
-                } if streamed else row.get("response_status") in {"completed", "incomplete"}
-            )
+            terminal = not streamed and row.get("response_status") in {"completed", "incomplete"}
         else:
             terminal = api_format == "openai_chat"
         if not terminal:
@@ -164,22 +266,7 @@ def _execution_usage(row: dict[str, Any]) -> dict[str, Any]:
         total = input_tokens + cached + output
         if api_format != "anthropic_messages" and _exact_counter(row, "total_tokens") != total:
             return result
-        evidence = validate_completion({
-            "source": "observer", "observed_at": row["timestamp"],
-            "input_tokens": input_tokens, "cached_tokens": cached, "cache_write_tokens": write,
-            "output_tokens": output, "total_tokens": total,
-        })
-        result.update(
-            input_tokens=evidence["input_tokens"], cached_tokens=evidence["cached_tokens"],
-            cache_write_tokens=evidence["cache_write_tokens"],
-            output_tokens=evidence["output_tokens"],
-            tokens_consumed=evidence["total_tokens"], estimated=False,
-            ingest_error=None, usage_complete=True,
-            runtime_authoritative=(
-                _text(row, "pool_runtime", "") not in {"", "unattributed"}
-                or _text(row, "pool_deployment", "") not in {"", "unattributed"}
-            ),
-        )
+        _measured_usage(row, result, input_tokens, read, write, output, total)
     except (KeyError, TypeError, ValueError, OverflowError):
         pass
     return result
@@ -189,6 +276,23 @@ def normalize_access_row(row: dict[str, Any]) -> dict[str, Any] | None:
     request_id = _text(row, "request_id", "")
     execution = (_execution_usage(row)
                  if row.get("budget_execution") not in (None, "", "-") else None)
+    if execution is None and request_id and _responses_stream(row):
+        if not 200 <= _number(row, "response_code") < 300 or not _text(row, "usage_id", ""):
+            return None
+        execution = _responses_evidence(row)
+    elif (
+        execution is None and request_id and row.get("api_format") == "openai_responses"
+        and _text(row, "usage_id", "") and row.get("response_status") in {"completed", "incomplete"}
+        and _text(row, "response_content_type", "").split(";", 1)[0].strip().lower()
+        == "application/json"
+        and 200 <= _number(row, "response_code") < 300
+    ):
+        execution = _complete_scalar_usage(row, {
+            **_observer_identity(row), "input_tokens": None, "cached_tokens": None,
+            "cache_write_tokens": None, "output_tokens": None, "tokens_consumed": None,
+            "estimated": True, "usage_complete": False,
+            "ingest_error": "stream_usage_breakdown_unavailable",
+        })
     if not request_id or (execution is None and _number(row, "response_code") >= 400):
         return None
     counts = row if execution is None else {}
@@ -306,13 +410,17 @@ class EventHubSender:
                 os.environ["LEDGER_TABLE_ENDPOINT"], os.environ["LEDGER_TABLE_NAME"], tokens.get,
             )
 
-    def send(self, event: dict[str, Any]) -> None:
+    def try_complete(self, event: dict[str, Any]) -> None:
         if (self._completion is not None and event.get("budget_execution")
                 and event.get("usage_complete") is True):
             try:
                 self._completion.complete_event(event)
             except Exception as error:
                 print(f"budget completion deferred ({type(error).__name__})", flush=True)
+
+    def send(self, event: dict[str, Any], *, complete: bool = True) -> None:
+        if complete:
+            self.try_complete(event)
         body = json.dumps(event, separators=(",", ":")).encode("utf-8")
         request = Request(
             self._url,
@@ -329,10 +437,7 @@ class EventHubSender:
                 raise RuntimeError(f"Event Hub returned HTTP {response.status}")
 
 
-def run() -> None:
-    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    LOG_PATH.touch(exist_ok=True)
-    sender = EventHubSender()
+def _access_events() -> Iterator[dict[str, Any]]:
     with LOG_PATH.open("r", encoding="utf-8") as source:
         while True:
             position = source.tell()
@@ -347,21 +452,32 @@ def run() -> None:
             try:
                 row = json.loads(line)
                 event = normalize_access_row(row)
-                if event is None:
-                    continue
-                while True:
-                    try:
-                        sender.send(event)
-                        print(f"sent exact usage for {event['id']}", flush=True)
-                        break
-                    except Exception as error:  # noqa: BLE001
-                        print(
-                            f"usage send failed ({type(error).__name__}); retrying",
-                            flush=True,
-                        )
-                        time.sleep(1)
+                if event is not None:
+                    yield event
             except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
                 print(f"skipped malformed access row ({type(error).__name__})", flush=True)
+
+
+def run() -> None:
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LOG_PATH.touch(exist_ok=True)
+    sender = EventHubSender()
+
+    def complete_access_events() -> None:
+        for event in _access_events():
+            sender.try_complete(event)
+
+    if sender._completion is not None:
+        # Table completion continues even while Event Hub retries the preceding event.
+        Thread(target=complete_access_events, name="table-completion", daemon=True).start()
+    for event in _access_events():
+        while True:
+            try:
+                sender.send(event, complete=False)
+                break
+            except (OSError, RuntimeError) as error:
+                print(f"usage send failed ({type(error).__name__}); retrying", flush=True)
+                time.sleep(1)
 
 
 if __name__ == "__main__":

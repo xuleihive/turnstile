@@ -218,6 +218,108 @@ def test_onboarding_fixed_program_scope_matches_apim_tier(
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+@pytest.mark.parametrize("tamper", [False, True])
+def test_program_refresh_upgrades_verified_legacy_reservation_bodies(
+    tier: str, tamper: bool,
+) -> None:
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_policy_components import (
+        component_digest,
+        serialize_policy,
+    )
+    from turnstile_core.integrations.apim_storage_routes import (
+        refresh_fixed_budget_execution_policy,
+        upgrade_fixed_pool_program,
+    )
+
+    plan = onboarding_plan(service_tier=tier)
+    capability = self_hosted_gateway_capability_for_tier(plan.service_tier)
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    legacy = parse_policy(template)
+    inbound = legacy.find("inbound")
+    assert inbound is not None
+    marker = inbound.find("set-variable[@name='legacyResponsesStream']")
+    assert marker is not None
+    inbound.remove(marker)
+    for name in ("ledgerWrite", "applicationLedgerWrite"):
+        body = legacy.find(f".//send-request[@response-variable-name='{name}']/set-body")
+        assert body is not None and body.text is not None
+        body.text, count = re.subn(
+            r'\s*if\s*\(\(bool\)context\.Variables\["legacyResponsesStream"\]\)\s*\{[^{}]*\}',
+            "", body.text,
+        )
+        assert count == 1
+    installed = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), serialize_policy(legacy),
+        self_hosted_gateway=capability,
+    )
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+    parent = parse_policy(installed.parent_policy)
+    if tamper:
+        body = parent.find(".//send-request[@response-variable-name='ledgerWrite']/set-body")
+        assert body is not None and body.text is not None
+        body.text = body.text.replace('entity["Reserved"]', 'entity["Altered"]')
+        with pytest.raises(PolicyCompilationError):
+            refresh_fixed_budget_execution_policy(
+                serialize_policy(parent), installed.binding, canonical,
+            )
+        return
+    refreshed = upgrade_fixed_pool_program(
+        refresh_fixed_budget_execution_policy(
+            serialize_policy(parent), installed.binding, canonical,
+        ),
+        installed.binding,
+    )
+    fresh = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template, self_hosted_gateway=capability,
+    )
+    assert component_digest(parse_policy(refreshed.parent_policy)) == component_digest(
+        parse_policy(fresh.parent_policy),
+    )
+    assert refreshed.operation_policies == fresh.operation_policies
+    again = upgrade_fixed_pool_program(
+        refresh_fixed_budget_execution_policy(
+            refreshed.parent_policy, installed.binding, canonical,
+        ),
+        installed.binding,
+    )
+    assert again.parent_policy == refreshed.parent_policy
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+def test_program_refresh_rejects_removed_stream_reservation_binding(tier: str) -> None:
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+    from turnstile_core.integrations.apim_policy_components import serialize_policy
+    from turnstile_core.integrations.apim_storage_routes import (
+        refresh_fixed_budget_execution_policy,
+    )
+
+    plan = onboarding_plan(service_tier=tier)
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    installed = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template,
+        self_hosted_gateway=self_hosted_gateway_capability_for_tier(plan.service_tier),
+    )
+    parent = parse_policy(installed.parent_policy)
+    body = parent.find(".//send-request[@response-variable-name='ledgerWrite']/set-body")
+    assert body is not None and body.text is not None
+    body.text, count = re.subn(
+        r'\s*if\s*\(\(bool\)context\.Variables\["legacyResponsesStream"\]\)\s*\{[^{}]*\}',
+        "", body.text,
+    )
+    assert count == 1
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+    with pytest.raises(PolicyCompilationError):
+        refresh_fixed_budget_execution_policy(
+            serialize_policy(parent), installed.binding, canonical,
+        )
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
 def test_program_refresh_adopts_the_current_model_assignment_denial(tier: str) -> None:
     from turnstile_core.integrations.apim_model_availability import compose_availability_parent
     from turnstile_core.integrations.apim_policy_components import component_digest
@@ -312,6 +414,57 @@ def test_program_refresh_adopts_the_current_application_denial(tier: str) -> Non
 
 
 @pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
+def test_program_refresh_adds_missing_responses_router_dispatch(
+    tier: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from turnstile_core.integrations import apim_storage_routes as routes
+    from turnstile_core.integrations.apim_model_availability import compose_availability_parent
+
+    plan = onboarding_plan(service_tier=tier)
+    capability = self_hosted_gateway_capability_for_tier(plan.service_tier)
+    template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
+    fixed_operation = routes.fixed_operation
+
+    def without_responses_router(
+        operation: str, binding: routes.FixedRouteBinding, **kwargs: Any,
+    ) -> str:
+        if operation == "responses":
+            binding = binding.model_copy(update={"router_enabled": False})
+        return fixed_operation(operation, binding, **kwargs)
+
+    with monkeypatch.context() as previous:
+        previous.setattr(routes, "fixed_operation", without_responses_router)
+        installed = render_onboarding_fixed_program(
+            plan.request, onboarding_configuration(), template, self_hosted_gateway=capability,
+        )
+    current = render_onboarding_fixed_program(
+        plan.request, onboarding_configuration(), template, self_hosted_gateway=capability,
+    )
+    canonical = compose_availability_parent(
+        onboarding_canonical_parent(template, plan.request.api_id),
+    )
+
+    def refresh(program: FixedRouteProgram) -> FixedRouteProgram:
+        return routes.upgrade_fixed_pool_program(
+            routes.refresh_fixed_budget_execution_policy(
+                program.parent_policy, program.binding, canonical,
+            ),
+            program.binding,
+        )
+
+    assert parse_policy(dict(installed.operation_policies)["responses"]).find(
+        ".//set-variable[@name='routerRequestedModel']",
+    ) is None
+    refreshed = refresh(installed)
+    again = refresh(refreshed)
+    assert refreshed.binding.program_sha256 != installed.binding.program_sha256
+    assert refreshed.parent_policy == current.parent_policy
+    assert refreshed.operation_policies == current.operation_policies
+    assert again.parent_policy == refreshed.parent_policy
+    assert again.operation_policies == refreshed.operation_policies
+
+
+@pytest.mark.parametrize("tier", ["Developer", "StandardV2"])
 def test_program_refresh_adopts_router_header_encoding_from_9f6d772(
     tier: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -383,6 +536,35 @@ def test_program_refresh_adopts_application_name_encoding_from_decf7eb(
     capability = self_hosted_gateway_capability_for_tier(plan.service_tier)
     template = (REPOSITORY_ROOT / "infra/policies/foundry-finops-policy.xml").read_text()
     legacy = parse_policy(template)
+    inbound = legacy.find("inbound")
+    assert inbound is not None
+    stream_marker = inbound.find("set-variable[@name='legacyResponsesStream']")
+    assert stream_marker is not None
+    inbound.remove(stream_marker)
+    for response_name in ("ledgerWrite", "applicationLedgerWrite"):
+        body = legacy.find(f".//send-request[@response-variable-name='{response_name}']/set-body")
+        assert body is not None and body.text is not None
+        body.text, count = re.subn(
+            r'\s*if\s*\(\(bool\)context\.Variables\["legacyResponsesStream"\]\)\s*\{[^{}]*\}',
+            "", body.text,
+        )
+        assert count == 1
+    stream_events = [
+        event for event in legacy.findall("./outbound//log-to-eventhub")
+        if "bool responsesStream" in (event.text or "")
+    ]
+    assert len(stream_events) == 1 and stream_events[0].text is not None
+    stream_events[0].text, count = re.subn(
+        r'\s*bool responsesStream = .*?;\s*(?=return new JObject)',
+        "\n      ", stream_events[0].text, flags=re.DOTALL,
+    )
+    assert count == 1
+    stream_events[0].text, count = re.subn(
+        r'\s*new JProperty\("provider_outcome", responsesStream.*?'
+        r'new JProperty\("router_trace_pending", responsesStream.*?\),',
+        "", stream_events[0].text, flags=re.DOTALL,
+    )
+    assert count == 1
     for node in legacy.iter("set-header"):
         name, value = node.get("name"), node.find("value")
         if value is None:

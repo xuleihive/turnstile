@@ -42,6 +42,9 @@ export type ExecutiveTotals = {
   p95_latency_ms: number
   p99_latency_ms: number
   success_requests: number
+  failed_requests?: number | null
+  cost_unavailable_requests?: number
+  usage_unavailable_requests?: number
   client_error_requests: number
   server_error_requests: number
   latency_under_1s: number
@@ -109,6 +112,14 @@ export type UsageRequestSummary = {
   correlation_id: string | null
   trace_id?: string | null
   usage_available?: boolean
+  usage_breakdown_available?: boolean | null
+  provider_outcome?: "unknown" | "completed" | "incomplete" | "failed" | "interrupted" | null
+  provider_error_code?: string | null
+  evidence_updated_at?: string | null
+  reconciliation_deadline?: string | null
+  router_pending?: boolean
+  router_preview?: boolean
+  unbound_router_observation?: boolean
   platform_outcome?: "dispatched" | "succeeded" | "failed" | null
   gateway_status_code?: number | null
   admission_denial_code?: string | null
@@ -158,6 +169,9 @@ export type UsageRequestPage = {
     success_requests: number
     client_error_requests: number
     server_error_requests: number
+    failed_requests?: number | null
+    http_4xx_requests?: number | null
+    http_5xx_requests?: number | null
   }
 }
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -9,8 +9,11 @@ from uuid import UUID, uuid4
 from ..domain.application_access import (
     UsageApplicationAttribution,
 )
+from ..domain.gateway_targets import UsageGatewayAttribution
 from ..domain.ledger import (
     BudgetReservationFinalization,
+    ReservationFinalizationSource,
+    StreamReservationBinding,
     canonical_budget_tokens,
     strict_budget_evidence,
 )
@@ -31,6 +34,8 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
     token_budget_audit: list[dict[str, Any]]
     token_budgets: dict[tuple[date, str, str], dict[str, Any]]
     usage_records: list[TokenUsageRecord]
+    apim_targets: dict[UUID, dict[str, Any]]
+    usage_gateway_attributions: dict[str, dict[str, Any]]
     user_model_access_audit: list[dict[str, Any]]
     user_model_policies: dict[str, dict[str, Any]]
     budget_reservation_finalizations: dict[
@@ -55,7 +60,10 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
             if not from_ <= record.ts < to or record.usage_domain != "apim":
                 continue
             strict_record = self._strict_budget_record(record, "person", record.user_id)
-            tokens = record.input_tokens + record.cached_tokens + record.output_tokens
+            tokens = (
+                0 if record.stream_breakdown_unavailable
+                else record.input_tokens + record.cached_tokens + record.output_tokens
+            )
             for scope_type, scope_id in (
                 ("organization", record.organization_id),
                 ("department", record.department_id),
@@ -105,6 +113,26 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
                     key = (scope, scope_id)
                     totals[key] = totals.get(key, 0) + item.total_tokens
                     unpriced_usd[key] = unpriced_usd.get(key, 0) + 1
+        for item in self.budget_reservation_finalizations.values():
+            if (item.scope_type != "person" or item.stream_binding is None
+                    or not from_ <= item.reservation_created_at < to):
+                continue
+            bound = self._usage_for_stream_reservation(
+                "person", item.scope_id, item.stream_binding,
+            )
+            if bound is None:
+                key = ("user", item.scope_id)
+                totals[key] = totals.get(key, 0) + item.total_tokens
+                unpriced_usd[key] = unpriced_usd.get(key, 0) + 1
+            elif bound.estimated:
+                prior = (
+                    0 if bound.stream_breakdown_unavailable
+                    else bound.input_tokens + bound.cached_tokens + bound.output_tokens
+                )
+                for key in (("user", item.scope_id), ("organization", bound.organization_id),
+                            ("department", bound.department_id)):
+                    if key[1] != "unattributed":
+                        totals[key] = totals.get(key, 0) + item.total_tokens - prior
         people = {record.user_id for record in self.usage_records}
         people.update(item.scope_id for item in self.budget_reservation_finalizations.values()
                       if item.scope_type == "person")
@@ -527,8 +555,10 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
                     record, reconciled=record.id in self.reconciled_usage_ids,
                 ) is not None
                 if scope_id is not None and self._strict_budget_record(record, scope_type, scope_id)
-                else record.status_code >= 400 or not record.estimated
-                or record.ingest_error == "stream_cache_usage_unavailable"
+                else not record.stream_breakdown_unavailable and (
+                    record.status_code >= 400 or not record.estimated
+                    or record.ingest_error == "stream_cache_usage_unavailable"
+                )
             )
         }
         return canonical | {
@@ -573,6 +603,14 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
     ) -> int:
         written = 0
         for item in items:
+            if item.stream_binding is not None and any(
+                existing.stream_binding is not None
+                and (existing.scope_type, existing.scope_id, existing.period_start,
+                     existing.correlation_id) ==
+                    (item.scope_type, item.scope_id, item.period_start, item.correlation_id)
+                for existing in self.budget_reservation_finalizations.values()
+            ):
+                continue
             key = (
                 item.scope_type,
                 item.scope_id,
@@ -591,6 +629,104 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
             written += 1
         return written
 
+    def _usage_for_stream_reservation(
+        self, scope_type: str, scope_id: str, binding: StreamReservationBinding,
+    ) -> TokenUsageRecord | None:
+        gateway = self.usage_gateway_attributions.get(binding.usage_id)
+        target = self.apim_targets.get(binding.gateway_profile_id)
+        if (gateway is None or target is None
+                or gateway["apim_target_id"] != binding.gateway_profile_id
+                or gateway["native_gateway_id"] != binding.native_gateway_id
+                or gateway["attribution_source"] not in {"eventhub", "observer"}
+                or str(gateway["apim_service_id"]).casefold() != binding.service_id.casefold()
+                or str(target["api_id"]).casefold() != binding.api_id.casefold()
+                or binding.service_id.casefold() not in {
+                    str(target["arm_resource_id"]).casefold(),
+                    str(target["service_name"]).casefold(),
+                }):
+            return None
+        application = self.usage_application_attributions.get(binding.usage_id)
+        return next((row for row in self.usage_records
+                     if row.id == binding.usage_id and row.usage_domain == "apim"
+                     and row.correlation_id == binding.correlation_id
+                     and binding.started_at - timedelta(minutes=1)
+                     <= (row.stream_started_at or row.ts)
+                     <= binding.started_at + timedelta(minutes=20)
+                     and (scope_type == "person" and row.user_id == scope_id
+                          or scope_type == "application" and application is not None
+                          and str(application.application_id) == scope_id)), None)
+
+    def record_verified_stream_reservation_usage(
+        self, record: TokenUsageRecord, gateway: UsageGatewayAttribution,
+        application: UsageApplicationAttribution | None,
+    ) -> None:
+        if record.verified_stream_total is None or record.stream_started_at is None:
+            raise ValueError("Stream reservation evidence requires a verified total and start time")
+        target = self.apim_targets.get(gateway.apim_target_id)
+        if target is None:
+            return
+        additions: list[BudgetReservationFinalization] = []
+        for admission in self.budget_reservation_admissions.values():
+            binding = admission.stream_binding
+            scope_id = admission.scope_id
+            expected = (
+                record.user_id if admission.scope_type == "person"
+                else str(application.application_id) if application else None
+            )
+            if binding is None or binding.usage_id != record.id or scope_id != expected:
+                continue
+            if (
+                binding.correlation_id != record.correlation_id
+                or binding.gateway_profile_id != gateway.apim_target_id
+                or binding.native_gateway_id != gateway.native_gateway_id
+                or binding.api_id.casefold() != str(target["api_id"]).casefold()
+                or binding.service_id.casefold() != gateway.apim_service_id.casefold()
+                or binding.service_id.casefold() not in {
+                    str(target["arm_resource_id"]).casefold(),
+                    str(target["service_name"]).casefold(),
+                }
+                or record.stream_started_at < binding.started_at - timedelta(minutes=1)
+                or record.stream_started_at > binding.started_at + timedelta(minutes=20)
+            ):
+                continue
+            additions.append(BudgetReservationFinalization(
+                scope_type=admission.scope_type, scope_id=scope_id, correlation_id=record.id,
+                period_start=admission.created_at.astimezone(UTC).date().replace(day=1),
+                reservation_created_at=admission.created_at,
+                reservation_tokens=admission.reserved_tokens,
+                evidence_at=max(admission.created_at, record.stream_started_at),
+                status_code=record.status_code, total_tokens=record.verified_stream_total,
+                finalization_kind="verified_stream_total", source="observer_stream",
+                stream_binding=binding,
+            ))
+        self.save_budget_reservation_finalizations(additions)
+
+    def verified_stream_reservation_total(
+        self, scope_type: str, scope_id: str, binding: StreamReservationBinding,
+    ) -> tuple[int, ReservationFinalizationSource] | None:
+        record = self._usage_for_stream_reservation(scope_type, scope_id, binding)
+        if record is None:
+            return None
+        admission = self._bound_stream_admission(record, scope_type, scope_id)
+        if admission is None or admission.stream_binding != binding:
+            return None
+        if (record.provider_outcome in {"completed", "failed", "incomplete"}
+                and record.verified_stream_total is not None):
+            return record.verified_stream_total, "observer_stream"
+        if (record.provider_outcome is None and not record.estimated
+                and record.ingest_source == "eventhub" and record.ingest_error is None):
+            return record.observed_total_tokens, "verified_json_response"
+        return None
+
+    def verified_stream_reservation_projection(
+        self, scope_type: str, scope_id: str, start: date, end: date, partition: str,
+    ) -> tuple[int, set[str]]:
+        return self.budget_scope_confirmed_tokens(scope_type, scope_id, start, end), {
+            item.stream_binding.row_key for item in self.budget_reservation_finalizations.values()
+            if item.stream_binding is not None and item.stream_binding.partition_key == partition
+            and (item.scope_type, item.scope_id, item.period_start) == (scope_type, scope_id, start)
+        }
+
     def reservation_finalization_kind(
         self, scope_type: str, scope_id: str, correlation_id: str
     ) -> str | None:
@@ -607,6 +743,7 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
             if item_scope == scope_type
             and item_id == scope_id
             and item_correlation == correlation_id
+            and item.stream_binding is None
         ]
         return max(candidates, key=strength.__getitem__) if candidates else None
 
@@ -634,7 +771,7 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
         }
         strongest: dict[tuple[str, str], BudgetReservationFinalization] = {}
         for item in self.budget_reservation_finalizations.values():
-            if item.scope_type != "person":
+            if item.scope_type != "person" or item.stream_binding is not None:
                 continue
             key = (item.scope_id, item.correlation_id)
             existing = strongest.get(key)
@@ -652,10 +789,12 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
         period_end: date,
     ) -> int:
         canonical: dict[str, int] = {}
+        canonical_correlations: set[str] = set()
         for record in self.usage_records:
             if (
                 record.usage_domain != "apim"
-                or not period_start <= record.ts.date() < period_end
+                or record.stream_breakdown_unavailable
+                or not period_start <= record.ts.astimezone(UTC).date() < period_end
             ):
                 continue
             if scope_type == "person":
@@ -674,7 +813,8 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
                 )
                 and not self._strict_budget_record(record, scope_type, scope_id)
             ):
-                canonical[record.correlation_id] = (
+                canonical_correlations.add(record.correlation_id)
+                canonical[record.id] = (
                     record.input_tokens + record.cached_tokens + record.output_tokens
                 )
         strength = {
@@ -690,8 +830,9 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
                 item_scope != scope_type
                 or item_id != scope_id
                 or item.period_start != period_start
-                or correlation_id in canonical
+                or correlation_id in canonical_correlations
                 or item.finalization_kind == "unverified_upper_bound"
+                or item.stream_binding is not None
                 or strict_budget_evidence(
                     self._budget_admitted_at(
                         scope_type, scope_id, correlation_id, item.reservation_created_at,
@@ -705,12 +846,30 @@ class InMemoryBudgetRepositoryMixin(InMemoryBudgetEvidenceRepositoryMixin):
                 existing.finalization_kind
             ]:
                 strongest[correlation_id] = item
-        return sum(canonical.values()) + sum(
+        strict_choices = self._strict_budget_choices(scope_type, scope_id)
+        additional = 0
+        for item in self.budget_reservation_finalizations.values():
+            binding = item.stream_binding
+            if binding is None or (item.scope_type, item.scope_id) != (scope_type, scope_id):
+                continue
+            if not period_start <= item.period_start < period_end:
+                continue
+            bound_record = self._usage_for_stream_reservation(scope_type, scope_id, binding)
+            if (bound_record is not None and not bound_record.estimated
+                    and not bound_record.stream_breakdown_unavailable):
+                continue
+            prior = strict_choices.get(binding.usage_id)
+            if bound_record is not None and prior is None:
+                request_key, _ = self._budget_record_identity(bound_record, scope_type, scope_id)
+                prior = strict_choices.get(request_key)
+            if prior is None:
+                additional += item.total_tokens - canonical.get(binding.usage_id, 0)
+            elif prior[2] == 1:
+                additional += item.total_tokens - prior[1]
+        return additional + sum(canonical.values()) + sum(
             item.total_tokens for item in strongest.values()
         ) + sum(
-            tokens for admitted, tokens, _rank in self._strict_budget_choices(
-                scope_type, scope_id,
-            ).values()
+            tokens for admitted, tokens, _rank in strict_choices.values()
             if period_start <= admitted.astimezone(UTC).date() < period_end
         )
 

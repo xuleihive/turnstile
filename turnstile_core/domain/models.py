@@ -7,7 +7,22 @@ from enum import StrEnum
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+from .budget_completion import safe_provider_error_code
+
+ProviderOutcome = Literal["unknown", "completed", "incomplete", "failed", "interrupted"]
+
+
+def request_outcome(
+    status: int | None, provider: str | None, platform: str | None = None,
+) -> Literal["success", "failed", "unknown"]:
+    if (status == 0 or (status is not None and status >= 400)
+            or platform == "failed" or provider in {"failed", "interrupted"}):
+        return "failed"
+    if provider == "completed" or (provider is None and status is not None and 100 <= status < 400):
+        return "success"
+    return "unknown"
 
 
 class StrictModel(BaseModel):
@@ -53,6 +68,9 @@ class ExecutiveTotals(StrictModel):
     p95_latency_ms: float = Field(ge=0, default=0.0)
     p99_latency_ms: float = Field(ge=0, default=0.0)
     success_requests: int = Field(ge=0, default=0)
+    failed_requests: int | None = Field(default=None, ge=0)
+    cost_unavailable_requests: int = Field(ge=0, default=0)
+    usage_unavailable_requests: int = Field(ge=0, default=0)
     client_error_requests: int = Field(ge=0, default=0)
     server_error_requests: int = Field(ge=0, default=0)
     latency_under_1s: int = Field(ge=0, default=0)
@@ -72,6 +90,9 @@ class ExecutiveChanges(StrictModel):
     p95_latency_ms: float | None = None
     p99_latency_ms: float | None = None
     success_requests: float | None = None
+    failed_requests: float | None = None
+    cost_unavailable_requests: float | None = None
+    usage_unavailable_requests: float | None = None
     client_error_requests: float | None = None
     server_error_requests: float | None = None
     latency_under_1s: float | None = None
@@ -130,6 +151,11 @@ class UsageRequestSummary(StrictModel):
     correlation_id: str | None
     trace_id: str | None = None
     usage_available: bool = True
+    usage_breakdown_available: bool | None = None
+    provider_outcome: ProviderOutcome | None = None
+    provider_error_code: str | None = None
+    evidence_updated_at: datetime | None = None
+    unbound_router_observation: bool = False
     platform_outcome: Literal["dispatched", "succeeded", "failed"] | None = None
     gateway_status_code: int | None = Field(default=None, ge=100, le=599)
     admission_denial_code: str | None = None
@@ -178,6 +204,9 @@ class UsageRequestCounts(StrictModel):
     success_requests: int = Field(ge=0)
     client_error_requests: int = Field(ge=0)
     server_error_requests: int = Field(ge=0)
+    failed_requests: int | None = Field(default=None, ge=0)
+    http_4xx_requests: int | None = Field(default=None, ge=0)
+    http_5xx_requests: int | None = Field(default=None, ge=0)
 
 
 class UsageRequestListResponse(StrictModel):
@@ -188,6 +217,11 @@ class UsageRequestListResponse(StrictModel):
 
 class UsageRequestDetail(UsageRequestSummary):
     provider: str
+    reconciliation_deadline: datetime | None = None
+    router_pending: bool = False
+    router_preview: bool = False
+    bound_router_usage_id: str | None = Field(default=None, exclude=True)
+    stream_started_at: datetime | None = Field(default=None, exclude=True)
     workflow: str
     run_id: str
     turn_index: int = Field(ge=1)
@@ -663,6 +697,11 @@ class UsageEvent(StrictModel):
     budget_terminal: dict[str, Any] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    provider_outcome: ProviderOutcome | None = None
+    provider_error_code: str | None = Field(default=None, max_length=64)
+    verified_stream_total: int | None = Field(default=None, ge=0, le=2**53 - 1, strict=True)
+    stream_started_at: AwareDatetime | None = None
+    router_trace_pending: bool = False
     usage_complete: bool = Field(default=False, strict=True)
     event_schema_version: int = Field(default=1, ge=1, le=2)
     usage_id: str | None = Field(
@@ -761,6 +800,42 @@ class UsageEvent(StrictModel):
             ):
                 raise ValueError("Terminal evidence requires attributable unknown-usage telemetry")
             self.budget_terminal = observed
+        if any(value is not None for value in (
+            self.provider_outcome, self.provider_error_code, self.verified_stream_total,
+            self.stream_started_at,
+        )):
+            if (
+                self.event_schema_version != 2
+                or self.ingest_source != "eventhub"
+                or self.stream_started_at is None
+                or self.provider_outcome is None
+                or self.usage_event_source not in {"apim", "observer"}
+                or (self.usage_event_source == "apim" and self.provider_outcome != "unknown")
+                or (self.provider_error_code is not None and (
+                    self.provider_outcome != "failed"
+                    or safe_provider_error_code(self.provider_error_code) is None
+                ))
+                or (self.verified_stream_total is not None and self.provider_outcome
+                    not in {"completed", "incomplete", "failed"})
+            ):
+                raise ValueError("Stream evidence requires a trusted gateway and terminal outcome")
+            counters = (self.input_tokens, self.cached_tokens, self.output_tokens)
+            if self.usage_complete:
+                if (
+                    self.estimated
+                    or self.verified_stream_total is None
+                    or any(value is None for value in counters)
+                    or self.cache_write_tokens is None
+                    or sum(value for value in counters if value is not None)
+                    != self.verified_stream_total
+                ):
+                    raise ValueError("Complete stream usage requires a verified token breakdown")
+            elif not self.estimated or any(value is not None for value in counters):
+                raise ValueError("Unknown stream breakdown must not include classified tokens")
+        if self.router_trace_pending and (
+            self.stream_started_at is None or self.usage_event_source != "apim"
+        ):
+            raise ValueError("Pending router trace requires a scoped APIM stream")
         gateway_fields = (
             self.gateway_profile_id,
             self.native_gateway_id,
@@ -843,6 +918,12 @@ class TokenUsageRecord(StrictModel):
     latency_ms: int
     status: str
     status_code: int
+    provider_outcome: ProviderOutcome | None = None
+    provider_error_code: str | None = None
+    verified_stream_total: int | None = None
+    stream_started_at: AwareDatetime | None = None
+    stream_evidence_updated_at: AwareDatetime | None = None
+    router_trace_pending: bool = False
     estimated_cost: float = Field(ge=0)
     usd_cost: Decimal | None = Field(
         default=None, ge=0, max_digits=30, decimal_places=14,
@@ -881,6 +962,24 @@ class TokenUsageRecord(StrictModel):
         ):
             raise ValueError("No-response usage must retain unknown usage")
         return self
+
+    @property
+    def observed_total_tokens(self) -> int:
+        if self.provider_outcome is not None:
+            return self.verified_stream_total or 0
+        return self.input_tokens + self.cached_tokens + self.output_tokens
+
+    @property
+    def stream_breakdown_unavailable(self) -> bool:
+        return self.provider_outcome is not None and (
+            self.estimated or self.verified_stream_total is None
+        )
+
+    @property
+    def observed_estimated_cost(self) -> float:
+        if self.stream_breakdown_unavailable:
+            return 0.0
+        return self.estimated_cost
 
 
 class PriceCatalogRuleSource(StrictModel):
@@ -1091,12 +1190,17 @@ class ModelIdentity(StrictModel):
 
 
 class ReconciledUsage(StrictModel):
-    """Real per-request token counts recovered from APIM telemetry."""
+    """Scoped supplemental evidence. APIM diagnostic totals are not measured usage."""
 
     correlation_id: str
-    input_tokens: int = Field(ge=0, strict=True)
-    output_tokens: int = Field(ge=0, strict=True)
+    input_tokens: int | None = Field(default=None, ge=0, strict=True)
+    output_tokens: int | None = Field(default=None, ge=0, strict=True)
     cached_tokens: int | None = Field(default=None, ge=0, strict=True)
+    diagnostic_total_tokens: int | None = Field(default=None, ge=0, strict=True)
+    gateway_resource_id: str | None = None
+    api_id: str | None = None
+    provider_error_code: str | None = None
+    observed_at: AwareDatetime | None = None
 
 
 class ReservationTerminalEvidence(StrictModel):
@@ -1109,11 +1213,14 @@ class ReservationTerminalEvidence(StrictModel):
     prompt_tokens: int | None = Field(default=None, ge=0, strict=True)
     completion_tokens: int | None = Field(default=None, ge=0, strict=True)
     total_tokens: int | None = Field(default=None, ge=0, strict=True)
+    diagnostic_only: bool = False
 
     @property
     def has_exact_usage(self) -> bool:
         return (
-            self.prompt_tokens is not None
+            not self.diagnostic_only
+            and not self.last_error_reason
+            and self.prompt_tokens is not None
             and self.completion_tokens is not None
             and self.total_tokens is not None
             and self.prompt_tokens + self.completion_tokens == self.total_tokens
@@ -1122,7 +1229,8 @@ class ReservationTerminalEvidence(StrictModel):
     @property
     def is_terminal_zero(self) -> bool:
         return (
-            self.status_code is not None
+            not self.diagnostic_only
+            and self.status_code is not None
             and self.status_code >= 400
             and all(
                 value in (None, 0)
