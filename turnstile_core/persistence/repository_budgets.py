@@ -180,19 +180,12 @@ class PostgreSqlBudgetRepositoryMixin:
                    FROM usage_scopes GROUP BY scope_type, scope_id""",
                 (from_, to, from_, to, from_, to, from_, to),
             ).fetchall()
-        usd_by_scope = {
-            (row["scope_type"], row["scope_id"]): row for row in usd_rows
-        }
-        return cast(Sequence[dict[str, Any]], [
-            {
-                **row,
-                **{
-                    key: usd_by_scope.get((row["scope_type"], row["scope_id"]), {}).get(key)
-                    for key in ("used_usd", "unpriced_usage_count")
-                },
-            }
-            for row in rows
-        ])
+        # A stream can have unpriced activity without a confirmed token count.
+        by_scope = {(row["scope_type"], row["scope_id"]): row for row in rows}
+        for cost in usd_rows:
+            key = cost["scope_type"], cost["scope_id"]
+            by_scope.setdefault(key, {"used_tokens": 0}).update(cost)
+        return list(by_scope.values())
 
     def upsert_token_budget(
         self,
