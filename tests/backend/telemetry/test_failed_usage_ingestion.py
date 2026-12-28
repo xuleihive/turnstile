@@ -703,7 +703,8 @@ def test_stream_failure_does_not_promote_diagnostic_usage(
 
 
 @pytest.mark.parametrize("late", [False, True])
-def test_unpriced_stream_blocks_organization_usd_switch(late: bool) -> None:
+@pytest.mark.parametrize("pending_limit", [False, True], ids=["synced", "pending-limit"])
+def test_unpriced_stream_blocks_organization_usd_switch(late: bool, pending_limit: bool) -> None:
     with pricing_postgres_cluster() as (info, _), _ingestion_case(info, "tokens") as case:
         repo, row, receipts = case
         organization, department = "org-contoso-global", "department-platform"
@@ -732,9 +733,16 @@ def test_unpriced_stream_blocks_organization_usd_switch(late: bool) -> None:
         ]
         for kind, key, limit in limits:
             service.save(period, kind, key, TokenBudgetWrite(token_limit=limit), "owner")
-        for update in repo.pending_budget_policies():
-            if update.scope == scope:
-                repo.complete_budget_policy(update)
+        policy, = (item for item in repo.pending_budget_policies() if item.scope == scope)
+        assert policy.budget_mode == "tokens"
+        repo.complete_budget_policy(policy)
+        if pending_limit:
+            service.save(
+                period, "user", scope.scope_id, TokenBudgetWrite(token_limit=51_000), "owner",
+            )
+            update, = (item for item in repo.pending_budget_policies() if item.scope == scope)
+            assert update.budget_mode == "tokens" and update.token_limit == 51_000
+            assert update.revision > policy.revision
         before = repo.list_token_budgets(scope.period_start)
         pending = repo.pending_budget_policies()
         with pytest.raises(BudgetConflictError, match="unpriced usage"):

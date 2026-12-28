@@ -68,10 +68,12 @@ class TokenBudgetService:
         repository: QueryRepository,
         project_model_access: ModelAccessProjector | None = None,
         *, require_atomic_budget: Callable[[], None] | None = None,
+        read_applied_mode: Callable[[LedgerScope], str | None] | None = None,
     ) -> None:
         self._repository = repository
         self._project_model_access = project_model_access
         self._require_atomic_budget = require_atomic_budget
+        self._read_applied_mode = read_applied_mode
 
     def _publish_model_access(self, user_ids: Sequence[str]) -> None:
         """Push a just-saved policy to the ledger the gateway reads.
@@ -123,14 +125,14 @@ class TokenBudgetService:
         if isinstance(self._repository, BudgetStatusRepository):
             status = self._repository.budget_execution_status(scope)
             if status is not None:
-                scope_mode = status.get("budget_mode")
                 applied = int(status.get("policy_applied_revision") or 0)
                 revision = int(status.get("policy_revision") or 0)
-                if scope_mode in {"tokens", "usd"}:
-                    if applied < revision and scope_mode != target_mode:
-                        return False
-                    if applied >= revision and scope_mode == target_mode:
-                        return False
+                if applied >= revision:
+                    return status.get("budget_mode") != target_mode
+                # A pending revision can be just a limit edit. Only the ledger can
+                # confirm that reverting the desired unit needs no conversion.
+                if self._read_applied_mode is not None and status.get("state") == "active":
+                    return self._read_applied_mode(scope) != target_mode
         return True
 
     def _require_unit_switch_ready(
