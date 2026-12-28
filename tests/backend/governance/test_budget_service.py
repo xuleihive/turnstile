@@ -1345,6 +1345,44 @@ def test_organization_switch_ignores_free_budget_pre_dispatch_denials() -> None:
     assert organization["budget_mode"] == "usd"
 
 
+@pytest.mark.parametrize(
+    ("applied_mode", "same_epoch", "expected_switch"),
+    [("tokens", True, True), ("usd", True, False), ("usd", False, True)],
+)
+def test_pending_policy_uses_ledger_unit_for_rollback(
+    applied_mode: str, same_epoch: bool, expected_switch: bool,
+) -> None:
+    from backend.http.service_dependencies import token_budget_service
+    from tests.backend.telemetry.test_atomic_ledger import summary
+    from turnstile_core.domain.ledger import LedgerScope
+    from turnstile_core.persistence.repository import PostgreSqlOpsDbProxy
+
+    scope = LedgerScope(scope_type="person", scope_id="user", period_start=date(2026, 7, 1))
+    epoch = uuid4()
+    repository = MagicMock(spec=PostgreSqlOpsDbProxy)
+    repository.budget_execution_status.return_value = {
+        "state": "active", "epoch": epoch, "budget_mode": "tokens",
+        "policy_revision": 2, "policy_applied_revision": 1,
+    }
+    with (
+        patch("backend.http.service_dependencies.get_settings") as settings,
+        patch("backend.http.service_dependencies.AtomicTableLedger") as ledger,
+    ):
+        settings.return_value.ledger_table_endpoint = "https://unit.table.core.windows.net"
+        store = ledger.return_value.__enter__.return_value
+        store.read_summary.return_value = summary(
+            limit=0 if applied_mode == "usd" else 50_000,
+            usd_limit=Decimal("100") if applied_mode == "usd" else None,
+            budget_mode=applied_mode, scope=scope, epoch=epoch if same_epoch else uuid4(),
+            policy_revision=1,
+        )
+        service = token_budget_service(repository)
+        assert service._scope_needs_unit_switch(
+            scope.scope_id, scope.period_start, "usd",
+        ) is expected_switch
+        store.read_summary.assert_called_once_with(scope)
+
+
 def test_organization_switch_ignores_cancelled_tombstones_and_allows_reverting_torn_unit() -> None:
     from uuid import UUID
 

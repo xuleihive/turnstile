@@ -312,17 +312,29 @@ def token_budget_service(repository: Repository) -> TokenBudgetService:
                 status_code=503, detail="USD switching requires verified atomic admission",
             )
 
-    if not settings.ledger_sync_enabled or not settings.ledger_table_endpoint:
+    if not settings.ledger_table_endpoint:
         return TokenBudgetService(repository, require_atomic_budget=require_atomic_budget)
 
     endpoint = settings.ledger_table_endpoint
+
+    def read_applied_mode(scope: LedgerScope) -> str | None:
+        if not isinstance(repository, BudgetStatusRepository):
+            return None
+        with AtomicTableLedger(endpoint, settings.ledger_table_name, timeout=2) as store:
+            view = execution_budget_view(repository, store, scope, include_counts=False)
+        if view and view["ledger_status"] == "current":
+            return str(view["budget_mode"])
+        return None
 
     def project(user_ids: Sequence[str]) -> None:
         with TableStorageLedger(endpoint, settings.ledger_table_name) as store:
             service = LedgerSyncService(repository, store)
             service.project_model_access(service.model_access(user_ids))
 
-    return TokenBudgetService(repository, project, require_atomic_budget=require_atomic_budget)
+    return TokenBudgetService(
+        repository, project if settings.ledger_sync_enabled else None,
+        require_atomic_budget=require_atomic_budget, read_applied_mode=read_applied_mode,
+    )
 
 
 TokenBudgetServiceDependency = Annotated[
