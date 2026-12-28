@@ -18,6 +18,7 @@ import psycopg
 import pytest
 from psycopg_pool import PoolTimeout
 
+from backend.services.budget_service import BudgetConflictError, TokenBudgetService
 from functions.telemetry.function_app import process_usage_events
 from tests.backend.persistence.test_price_sync_concurrency import (
     pricing_postgres as pricing_postgres,
@@ -48,8 +49,10 @@ from turnstile_core.domain.ledger import (
 )
 from turnstile_core.domain.model_router import ROUTER_OBSERVATION_PREFIX
 from turnstile_core.domain.models import (
+    BudgetScopeType,
     ModelPrice,
     ReconciledUsage,
+    TokenBudgetWrite,
     UsageEvent,
     UsageRequestDetail,
     UsageRequestSummary,
@@ -697,6 +700,57 @@ def test_stream_failure_does_not_promote_diagnostic_usage(
                USING(scope_type, scope_id, period_start, attempt_key) WHERE usage_id = %s""",
             (row["usage_id"],),
         ).fetchone()["tasks"] == 0
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_unpriced_stream_blocks_organization_usd_switch(late: bool) -> None:
+    with pricing_postgres_cluster() as (info, _), _ingestion_case(info, "tokens") as case:
+        repo, row, receipts = case
+        organization, department = "org-contoso-global", "department-platform"
+        scope = receipts[0].identity.scope
+        period = scope.period_start.strftime("%Y-%m")
+        processor = UsageProcessor(repo, CoefficientResolver({}))
+        failed = observer_event(
+            row, organization_id=organization, department_id=department, budget_execution=None,
+            api_format="openai_responses", response_code=200, responses_event="response.failed",
+            responses_status="failed", responses_error="rate_limit_exceeded",
+        )
+        if late:
+            assert processor.process({
+                **failed, "provider_outcome": None, "provider_error_code": None,
+                "stream_started_at": None,
+            })
+            assert repo.apply_reconciled_usage([ReconciledUsage(
+                correlation_id=row["correlation_id"], input_tokens=43_418, output_tokens=0,
+            )]) == 1
+        assert processor.process(failed)
+        service = TokenBudgetService(repo)
+        limits: list[tuple[BudgetScopeType, str, int]] = [
+            ("organization", organization, 200_000),
+            ("department", department, 100_000),
+            ("user", scope.scope_id, 50_000),
+        ]
+        for kind, key, limit in limits:
+            service.save(period, kind, key, TokenBudgetWrite(token_limit=limit), "owner")
+        for update in repo.pending_budget_policies():
+            if update.scope == scope:
+                repo.complete_budget_policy(update)
+        before = repo.list_token_budgets(scope.period_start)
+        pending = repo.pending_budget_policies()
+        with pytest.raises(BudgetConflictError, match="unpriced usage"):
+            service.save(
+                period, "organization", organization,
+                TokenBudgetWrite(budget_mode="usd", usd_limit=Decimal("1000")), "owner",
+            )
+        assert repo.list_token_budgets(scope.period_start) == before
+        assert repo.pending_budget_policies() == pending
+        observed = UsageEvent.model_validate(failed).ts
+        usage = repo.token_usage_by_budget_scope(observed, observed + timedelta(seconds=1))
+        assert {
+            (item["scope_type"], item["scope_id"]): (
+                item["used_tokens"], item["unpriced_usage_count"],
+            ) for item in usage
+        } == {(kind, key): (0, 1) for kind, key, _ in limits}
 
 
 def test_late_failure_excludes_preexisting_reconciled_diagnostics_from_budgets(
