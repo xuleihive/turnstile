@@ -552,6 +552,16 @@ def test_observer_budget_headers_are_removed_before_upstream_and_only_fixed_usag
     assert not {"body", "messages", "prompt", "tools", "authorization"}.intersection(logged)
 
 
+def test_adapter_denial_never_enters_budget_ingestion_but_upstream_errors_remain() -> None:
+    shipper = load_shipper()
+    rejected = execution_row(response_code=403, response_code_details="direct_response")
+    assert shipper.normalize_access_row(rejected) is None
+    upstream = shipper.normalize_access_row({**rejected, "response_code_details": "via_upstream"})
+    assert upstream is not None and upstream["status_code"] == 403
+    assert upstream["budget_execution"] and not upstream["usage_complete"]
+    assert upstream["tokens_consumed"] is None
+
+
 def test_shipper_normalizes_exact_cache_buckets_without_double_counting() -> None:
     event = load_shipper().normalize_access_row(access_row())
 

@@ -279,6 +279,10 @@ def _complete_scalar_usage(row: dict[str, Any], result: dict[str, Any]) -> dict[
 
 
 def normalize_access_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    # The local 403 route rejects the request before any trusted upstream dispatch.
+    if (row.get("response_code_details") == "direct_response"
+            and _number(row, "response_code") == 403):
+        return None
     request_id = _text(row, "request_id", "")
     execution = (_execution_usage(row)
                  if row.get("budget_execution") not in (None, "", "-") else None)
