@@ -658,6 +658,65 @@ def test_postgres_transport_and_http_outcomes_share_query_failure_contract(
         assert stored == {"status": str(status_code), "status_code": status_code}
 
 
+@pytest.mark.parametrize("measured,first_stream", [(True, True), (True, False), (False, False)])
+def test_diagnostic_failure_preserves_previous_measured_usage(
+    ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+    measured: bool, first_stream: bool,
+) -> None:
+    repository, row, receipts = ingestion_case
+    memory = InMemoryRepository()
+    deployment_id = gateway_deployment_id_for(GATEWAY_ID, "managed")
+    target = repository.get_apim_target(GATEWAY_ID)
+    deployment = repository.get_gateway_deployment(deployment_id)
+    assert target is not None and deployment is not None
+    memory.apim_targets[GATEWAY_ID] = target
+    memory.gateway_deployments[deployment_id] = deployment
+    memory.sync_gateway_applications(GATEWAY_ID, [{
+        "audit_id": uuid4(),
+        "application_id": receipts[1].identity.scope.scope_id, "subscription_id": uuid4(),
+        "apim_subscription_id": row["apim_subscription_id"], "slug": "unit",
+        "display_name": "Unit", "application_type": "service", "system_managed": False,
+        "state": "active", "scope_type": "api", "scope_id": "unit", "scope_exists": True,
+    }], "unit", receipts[0].identity.scope.period_start, 10000, 10000)
+    event = observer_event(
+        row, budget_execution=None, api_format="openai_responses",
+        response_content_type="application/json", response_code=200, response_status="completed",
+        last_event_type="response.completed", prompt_tokens=300,
+        output_tokens=100 if measured else None, total_tokens=400 if measured else None,
+        cache_read_tokens=0, cache_write_tokens=0,
+    )
+    diagnostic = ReconciledUsage(
+        correlation_id=row["correlation_id"], provider_error_code="rate_limit_exceeded",
+        api_id="unit", gateway_resource_id=row["apim_service_id"],
+        observed_at=receipts[0].identity.admitted_at, diagnostic_total_tokens=43418,
+    )
+    unknown = observer_event(
+        row, budget_execution=None, api_format="openai_responses", response_code=200,
+    )
+    conflict = observer_event(
+        row, budget_execution=None, api_format="openai_responses", response_code=200,
+        responses_event="response.failed", responses_status="failed", responses_total=900,
+    )
+    for store in (repository, memory):
+        processor = UsageProcessor(store, CoefficientResolver({}))
+        if first_stream:
+            assert processor.process(unknown)
+        assert processor.process(event)
+        assert store.apply_reconciled_usage([diagnostic]) == int(not measured)
+        assert store.apply_reconciled_usage([diagnostic]) == 0
+        if measured:
+            assert processor.process(unknown)
+            with pytest.raises(ValueError, match="Conflicting verified stream total"):
+                processor.process(conflict)
+        for receipt in receipts:
+            scope = receipt.identity.scope
+            month = scope.period_start
+            end = (month + timedelta(days=32)).replace(day=1)
+            assert store.budget_scope_confirmed_tokens(
+                scope.scope_type, scope.scope_id, month, end,
+            ) == (400 if measured else 0)
+
+
 def test_stream_failure_does_not_promote_diagnostic_usage(
     ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
 ) -> None:

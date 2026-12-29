@@ -555,6 +555,15 @@ class InMemoryRepository(
                     raise ValueError("APIM correlation identity conflicts with stored usage")
                 if existing.stream_started_at is not None and gateway is None:
                     raise ValueError("Stream usage requires its verified Gateway binding")
+                if existing.stream_started_at is not None or record.stream_started_at is not None:
+                    retained = existing.verified_stream_total
+                    if not existing.estimated and existing.ingest_error is None:
+                        retained = existing.observed_total_tokens
+                    incoming = record.verified_stream_total
+                    if not record.estimated and record.ingest_error is None:
+                        incoming = record.observed_total_tokens
+                    if retained is not None and incoming is not None and retained != incoming:
+                        raise ValueError("Conflicting verified stream total requires review")
                 record = record.model_copy(update={"id": existing.id})
         if record.provider_outcome is not None and gateway is None:
             raise ValueError("Provider stream evidence requires verified Gateway attribution")
@@ -643,20 +652,21 @@ class InMemoryRepository(
                     updates["runtime"] = record.runtime
                 if updates:
                     self.usage_records[index] = existing.model_copy(update=updates)
-            if record.provider_outcome is not None:
+            if record.provider_outcome is not None or existing.provider_outcome is not None:
                 measured = self.usage_records[index]
                 outcome = existing.provider_outcome
-                if (outcome in {None, "unknown"} or outcome == "interrupted"
-                        and record.provider_outcome in {"completed", "incomplete", "failed"}):
+                if record.provider_outcome is not None and (
+                    outcome in {None, "unknown"} or outcome == "interrupted"
+                    and record.provider_outcome in {"completed", "incomplete", "failed"}
+                ):
                     outcome = record.provider_outcome
                 error_code = existing.provider_error_code
                 if outcome == record.provider_outcome == "failed":
                     error_code = error_code or record.provider_error_code
                 total = existing.verified_stream_total
-                if total is None or (not record.estimated and not measured.estimated
-                        and record.verified_stream_total is not None
-                        and record.verified_stream_total ==
-                        measured.input_tokens + measured.cached_tokens + measured.output_tokens):
+                if not measured.estimated and measured.ingest_error is None:
+                    total = measured.input_tokens + measured.cached_tokens + measured.output_tokens
+                elif total is None:
                     total = record.verified_stream_total
                 self.usage_records[index] = measured.model_copy(update={
                     "provider_outcome": outcome, "provider_error_code": error_code,
@@ -769,7 +779,8 @@ class InMemoryRepository(
                     and gateway.get("is_managed")
                     and str(gateway.get("apim_service_id", "")).casefold()
                     in {target_resource, str(target.get("service_name", "")).casefold()}
-                    and (record.provider_outcome in {None, "unknown", "interrupted"}
+                    and (record.estimated
+                         and record.provider_outcome in {None, "unknown", "interrupted"}
                          or record.provider_outcome == "failed"
                          and record.provider_error_code is None)
                 ):

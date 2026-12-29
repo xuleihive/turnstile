@@ -380,7 +380,10 @@ class PostgreSqlOpsDbProxy(
                                   price_context_snapshot, price_context_tier,
                                   input_price_per_million, cached_price_per_million,
                                   cache_write_price_per_million, output_price_per_million,
-                                  estimated_cost, stream_started_at, verified_stream_total
+                                  estimated_cost, stream_started_at, verified_stream_total,
+                                  CASE WHEN NOT estimated AND ingest_error IS NULL
+                                       THEN input_tokens + cached_tokens + output_tokens END
+                                       AS measured_total
                            FROM token_usage
                            WHERE id = %s FOR UPDATE""", (record.id,),
                     ).fetchall()
@@ -391,7 +394,8 @@ class PostgreSqlOpsDbProxy(
                                   usage.input_price_per_million, usage.cached_price_per_million,
                                   usage.cache_write_price_per_million,
                                   usage.output_price_per_million,
-                                  usage.estimated_cost, usage.stream_started_at
+                                  usage.estimated_cost, usage.stream_started_at,
+                                  usage.verified_stream_total
                            FROM token_usage usage
                            WHERE usage.id = %s OR (
                              usage.usage_domain = 'apim' AND usage.correlation_id = %s
@@ -429,9 +433,13 @@ class PostgreSqlOpsDbProxy(
                         raise ValueError("APIM correlation identity conflicts with stored usage")
                     if existing.get("stream_started_at") is not None and gateway is None:
                         raise ValueError("Stream usage requires its verified Gateway binding")
-                    if (record.verified_stream_total is not None
-                            and existing.get("verified_stream_total") is not None
-                            and existing["verified_stream_total"] != record.verified_stream_total):
+                    retained = existing.get("verified_stream_total")
+                    if retained is None:
+                        retained = existing.get("measured_total")
+                    incoming = record.verified_stream_total
+                    if not record.estimated and record.ingest_error is None:
+                        incoming = record.observed_total_tokens
+                    if retained is not None and incoming is not None and retained != incoming:
                         raise ValueError("Conflicting verified stream total requires review")
                     values["id"] = str(existing["id"])
                     snapshot = existing.get("price_context_snapshot")
@@ -502,6 +510,11 @@ class PostgreSqlOpsDbProxy(
                         THEN EXCLUDED.cache_write_tokens ELSE existing.cache_write_tokens END,
                     output_tokens = CASE WHEN existing.estimated
                         THEN EXCLUDED.output_tokens ELSE existing.output_tokens END,
+                    verified_stream_total = CASE WHEN existing.provider_outcome IS NOT NULL
+                        AND existing.estimated AND NOT EXCLUDED.estimated
+                        AND EXCLUDED.ingest_error IS NULL
+                        THEN EXCLUDED.input_tokens + EXCLUDED.cached_tokens + EXCLUDED.output_tokens
+                        ELSE existing.verified_stream_total END,
                     et = CASE WHEN existing.estimated THEN EXCLUDED.et ELSE existing.et END,
                     et_coeff_m = CASE WHEN existing.estimated
                         THEN EXCLUDED.et_coeff_m ELSE existing.et_coeff_m END,
@@ -598,7 +611,9 @@ class PostgreSqlOpsDbProxy(
                                 AND %(verified_stream_total)s::bigint =
                                     input_tokens + cached_tokens + output_tokens
                                 THEN %(verified_stream_total)s
-                              ELSE COALESCE(verified_stream_total, %(verified_stream_total)s) END,
+                              ELSE COALESCE(verified_stream_total, %(verified_stream_total)s,
+                                  CASE WHEN NOT token_usage.estimated AND ingest_error IS NULL
+                                       THEN input_tokens + cached_tokens + output_tokens END) END,
                           stream_evidence_updated_at = clock_timestamp()
                        WHERE id = %(id)s AND (
                           provider_outcome IS NULL
@@ -813,8 +828,8 @@ class PostgreSqlOpsDbProxy(
                          AND lower(gateway.apim_service_id) IN (
                             lower(target.arm_resource_id), lower(target.service_name))
                          AND usage.status_code BETWEEN 200 AND 299
-                         AND (usage.provider_outcome IS NULL
-                              OR usage.provider_outcome IN ('unknown', 'interrupted')
+                         AND ((usage.estimated AND (usage.provider_outcome IS NULL
+                              OR usage.provider_outcome IN ('unknown', 'interrupted')))
                               OR (usage.provider_outcome = 'failed'
                                   AND usage.provider_error_code IS NULL))""",
                     {"observed": item.observed_at, "correlation": item.correlation_id,
