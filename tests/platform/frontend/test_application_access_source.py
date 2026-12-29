@@ -33,6 +33,7 @@ def test_ledger_display_uses_api_balances_and_preserves_unknown_values() -> None
     ):
         assert f'budget.{field} == null ? "—" : formatFullCount(budget.{field})' in page
     assert 'pendingTokens == null ? "—" : formatFullCount(pendingTokens)' in page
+    assert "application.budget?.used_tokens ?? application.usage.total_tokens" in page
     assert "formatTimestamp(budget.ledger_snapshot_at, timezone)" in page
     assert '"等待账本快照"' in page
     assert 'budget.ledger_status === "unavailable"' in page

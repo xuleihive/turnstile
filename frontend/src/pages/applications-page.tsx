@@ -493,6 +493,7 @@ function ApplicationInventoryRow({ application, timezone }: {
   timezone: string
 }) {
   const usage = application.budget?.usage_percent ?? 0
+  const usedTokens = application.budget?.used_tokens ?? application.usage.total_tokens
   const budgetPending = applicationBudgetPending(application.budget)
   return <a
     className="model-list-row application-inventory-row"
@@ -508,7 +509,7 @@ function ApplicationInventoryRow({ application, timezone }: {
       {application.system_managed && <em>系统</em>}
     </div>
     <div className="model-runtime-cell"><b>{application.system_managed ? "系统管理" : "消费对象"}</b><span>{application.active_subscription_count} / {application.subscription_count} 个订阅</span></div>
-    <div className="model-pricing-cell" title={budgetPending ? "预算修改等待应用" : `已使用 ${usage.toFixed(2)}%`}><b>{budgetPending ? <span className="application-budget-pending" role="status"><RefreshCw className="spin" size={12} /><span>预算修改等待应用</span></span> : <>{formatFullCount(application.usage.total_tokens)} Token · {usage.toFixed(2)}%</>}</b><span>{`${application.usage.request_count} 个请求`} · {formatTimestamp(application.usage.last_request_at, timezone)}</span></div>
+    <div className="model-pricing-cell" title={budgetPending ? "预算修改等待应用" : `已使用 ${usage.toFixed(2)}%`}><b>{budgetPending ? <span className="application-budget-pending" role="status"><RefreshCw className="spin" size={12} /><span>预算修改等待应用</span></span> : <>{formatFullCount(usedTokens)} Token · {usage.toFixed(2)}%</>}</b><span>{`${application.usage.request_count} 个请求`} · {formatTimestamp(application.usage.last_request_at, timezone)}</span></div>
     <div className="model-status-cell"><ApplicationStatus application={application} /></div>
   </a>
 }

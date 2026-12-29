@@ -24,7 +24,7 @@ from tests.backend.persistence.test_price_sync_concurrency import (
     pricing_postgres as pricing_postgres,
 )
 from tests.backend.persistence.test_price_sync_concurrency import pricing_postgres_cluster
-from tests.backend.telemetry.test_atomic_ledger import identity, summary
+from tests.backend.telemetry.test_atomic_ledger import completion, identity, summary
 from tests.backend.telemetry.test_processor import (
     GATEWAY_ID,
     RecordingRepository,
@@ -70,6 +70,7 @@ from turnstile_core.integrations.ledger import (
 from turnstile_core.integrations.router_table_projection import RouterTableProjector
 from turnstile_core.persistence.in_memory import InMemoryRepository
 from turnstile_core.persistence.repository import PostgreSqlOpsDbProxy, UsageFilters
+from turnstile_core.services.application_access import ApplicationAccessService
 from turnstile_core.services.budget_settlement import BudgetRecoveryService, BudgetSettlementService
 
 
@@ -821,6 +822,80 @@ def test_unpriced_stream_blocks_organization_usd_switch(late: bool, pending_limi
                 item["used_tokens"], item["unpriced_usage_count"],
             ) for item in usage
         } == {(kind, key): (0, 1) for kind, key, _ in limits}
+
+
+def test_application_list_keeps_execution_spend_separate_from_diagnostics() -> None:
+    with (
+        pricing_postgres_cluster() as (info, _),
+        _ingestion_case(info, "tokens", age_hours=0) as case,
+    ):
+        repo, row, receipts = case
+        receipt = receipts[1]
+        scope = receipt.identity.scope
+        app_id = UUID(scope.scope_id)
+        month = scope.period_start
+        admitted = receipt.identity.admitted_at
+        raw = observer_event(
+            row, budget_execution=None, api_format="openai_responses", response_code=200,
+            responses_event="response.failed", responses_status="failed",
+        )
+        processor = UsageProcessor(repo, CoefficientResolver({}))
+        assert processor.process({
+            **raw, "provider_outcome": None, "provider_error_code": None, "stream_started_at": None,
+        })
+        assert repo.apply_reconciled_usage([ReconciledUsage(
+            correlation_id=row["correlation_id"], input_tokens=2500, output_tokens=0,
+        )]) == 1
+        read = Mock()
+        service = ApplicationAccessService(repo, sync_available=False, read_execution_budget=read)
+
+        def snapshot(expected: int) -> None:
+            item, = (item for item in service.applications().items if item.id == app_id)
+            assert item.usage.total_tokens == 2500
+            assert item.budget is not None
+            assert item.budget.used_tokens == expected
+            assert item.budget.remaining_tokens == 10000 - expected
+            assert item.budget.usage_percent == expected / 100
+            assert item.budget.ledger_source == item.budget.ledger_status == "snapshot"
+            read.assert_not_called()
+
+        snapshot(2500)
+        with repo._connection() as connection:
+            connection.execute(
+                """UPDATE budget_execution_scope SET seed_confirmed_tokens = 0
+                   WHERE scope_type = 'application' AND scope_id = %s AND period_start = %s""",
+                (scope.scope_id, month),
+            )
+        snapshot(0)
+        # A Table completion can be applied before its raw usage arrives.
+        repo.register_budget_dispatch(LedgerDispatch(
+            owner=uuid4(), receipts=[receipt], caller_request_id=row["request_id"],
+            state="dispatching", counting_basis={}, expires_at=admitted + timedelta(seconds=45),
+            updated_at=admitted,
+        ))
+        repo.record_budget_completion(receipt, completion(500, observed_at=admitted.isoformat()))
+        snapshot(0)
+        task = repo.claim_budget_settlement()
+        assert task is not None and task.charge.identity == receipt.identity
+        assert repo.complete_budget_settlement(task)
+        snapshot(500)
+        with repo._connection() as connection:
+            connection.execute(
+                """UPDATE budget_execution_scope SET seed_confirmed_tokens = 100
+                   WHERE scope_type = 'application' AND scope_id = %s AND period_start = %s""",
+                (scope.scope_id, month),
+            )
+        snapshot(600)
+        for mode in ("usd", "tokens"):
+            repo.update_gateway_application_budget(app_id, month, {
+                "budget_mode": mode, "token_limit": 10000 if mode == "tokens" else None,
+                "usd_limit": Decimal("100") if mode == "usd" else None,
+                "tokens_per_minute": 10000, "enforce": True, "warning_threshold_percent": 80,
+            }, "unit")
+            item, = (item for item in service.applications().items if item.id == app_id)
+            assert item.budget is not None and item.budget.budget_mode == mode
+            assert item.budget.used_tokens == item.usage.total_tokens == 2500
+        read.assert_not_called()
 
 
 def test_late_failure_excludes_preexisting_reconciled_diagnostics_from_budgets(

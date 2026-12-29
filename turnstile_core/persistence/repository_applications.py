@@ -745,9 +745,35 @@ class PostgreSqlApplicationRepositoryMixin:
             return []
         with self._connection() as connection:
             rows = connection.execute(
-                """SELECT * FROM gateway_application_budget
-                   WHERE period_start = %s AND application_id = ANY(%s)
-                   ORDER BY application_id""",
+                """SELECT budget.*, settled.confirmed_tokens AS execution_confirmed_tokens
+                   FROM gateway_application_budget budget
+                   LEFT JOIN budget_execution_scope scope
+                     ON scope.scope_type = 'application' AND scope.scope_id = budget.application_id::text
+                    AND scope.period_start = budget.period_start AND scope.state = 'active'
+                    AND budget.budget_mode = 'tokens' AND scope.budget_mode = 'tokens'
+                    AND scope.seed_confirmed_tokens IS NOT NULL AND scope.seed_confirmed_usd IS NULL
+                    -- A unit switch changes the Table opening balance and leaves the seed intact.
+                    AND NOT EXISTS (
+                        SELECT 1 FROM gateway_application_audit audit
+                        WHERE audit.application_id = budget.application_id
+                          AND audit.operation = 'budget_updated'
+                          AND audit.after_state #>> '{budget,period_start}' = budget.period_start::text
+                          AND (audit.before_state #>> '{budget,budget_mode}' = 'usd'
+                            OR audit.after_state #>> '{budget,budget_mode}' = 'usd')
+                    )
+                   LEFT JOIN LATERAL (
+                       SELECT scope.seed_confirmed_tokens + COALESCE(SUM(task.total_tokens)
+                              FILTER (WHERE task.applied_revision = task.revision), 0)
+                              AS confirmed_tokens
+                       FROM budget_execution_attempt attempt
+                       LEFT JOIN budget_settlement_task task
+                         USING (scope_type, scope_id, period_start, attempt_key)
+                       WHERE (attempt.scope_type, attempt.scope_id, attempt.period_start, attempt.epoch)
+                           = (scope.scope_type, scope.scope_id, scope.period_start, scope.epoch)
+                       HAVING COUNT(*) FILTER (WHERE attempt.budget_mode <> 'tokens') = 0
+                   ) settled ON TRUE
+                   WHERE budget.period_start = %s AND budget.application_id = ANY(%s)
+                   ORDER BY budget.application_id""",
                 (period_start, list(application_ids)),
             ).fetchall()
         return cast(Sequence[dict[str, Any]], rows)
