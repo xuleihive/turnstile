@@ -395,7 +395,7 @@ class BudgetRecoveryService:
                         checked_stream = (
                             receipt in members and receipt.budget_mode == "tokens"
                             and attempt.state in {
-                                "reserved", "dispatching", "uncertain", "upper_bound",
+                                "reserved", "dispatching", "uncertain", "upper_bound", "released",
                             }
                         )
                     if stream:

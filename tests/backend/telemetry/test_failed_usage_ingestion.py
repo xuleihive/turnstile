@@ -1022,6 +1022,14 @@ def test_execution_stream_total_releases_only_measured_token_difference(
         if late:
             assert recovery.finalize_uncertain() == 2
             assert all(attempt.state == "upper_bound" for _, attempt in states.values())
+            if first.budget_mode == "tokens":
+                repository.approve_budget_resolution(BudgetReservationResolutionWrite(
+                    id=uuid4(), receipt=receipts[1], reason="provider_result_unavailable",
+                    evidence_sha256="b" * 64, accepts_late_usage=True,
+                ), "owner")
+                assert settlement.drain() == 1
+                released = states["application"][1]
+                assert released.state == "released" and released.actual_tokens is None
         total = observer_event(
             row, api_format="openai_responses", response_code=200,
             responses_event="response.failed", responses_status="failed",
