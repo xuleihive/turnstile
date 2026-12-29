@@ -126,7 +126,8 @@ class PostgreSqlBudgetRepositoryMixin:
                                                 WHERE scope_type = 'person' AND admitted_at >= %s AND admitted_at < %s
                        UNION ALL
                        SELECT COALESCE(organization_id, 'unattributed'),
-                              COALESCE(department_id, 'unattributed'), scope_id, additional_tokens
+                              COALESCE(department_id, 'unattributed'), scope_id,
+                              CASE WHEN row_key IS NULL THEN total_tokens ELSE additional_tokens END
                        FROM budget_verified_stream_projection
                        WHERE scope_type = 'person'
                          AND reservation_created_at >= %s AND reservation_created_at < %s

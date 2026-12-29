@@ -252,7 +252,9 @@ local function capture_responses_terminal(handle)
       for key, value in pairs(counters) do
         metadata:set("turnstile.responses", key, type(value) == "number" and value or "invalid")
       end
-      if frame.type ~= "error" then metadata:set("turnstile.responses", "status", response.status) end
+      if frame.type ~= "error" or response.status == "failed" then
+        metadata:set("turnstile.responses", "status", response.status)
+      end
       metadata:set("turnstile.responses", "error",
         safe_code((response.error or {}).code) or safe_code((frame.error or {}).code) or "-")
       metadata:set("turnstile.responses", "root_code", safe_code(frame.code) or "-")

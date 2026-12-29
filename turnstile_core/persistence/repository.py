@@ -380,7 +380,8 @@ class PostgreSqlOpsDbProxy(
                                   price_context_snapshot, price_context_tier,
                                   input_price_per_million, cached_price_per_million,
                                   cache_write_price_per_million, output_price_per_million,
-                                  estimated_cost, stream_started_at FROM token_usage
+                                  estimated_cost, stream_started_at, verified_stream_total
+                           FROM token_usage
                            WHERE id = %s FOR UPDATE""", (record.id,),
                     ).fetchall()
                 elif gateway is not None:
@@ -428,6 +429,10 @@ class PostgreSqlOpsDbProxy(
                         raise ValueError("APIM correlation identity conflicts with stored usage")
                     if existing.get("stream_started_at") is not None and gateway is None:
                         raise ValueError("Stream usage requires its verified Gateway binding")
+                    if (record.verified_stream_total is not None
+                            and existing.get("verified_stream_total") is not None
+                            and existing["verified_stream_total"] != record.verified_stream_total):
+                        raise ValueError("Conflicting verified stream total requires review")
                     values["id"] = str(existing["id"])
                     snapshot = existing.get("price_context_snapshot")
                     if not record.estimated:

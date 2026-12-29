@@ -445,6 +445,14 @@ def test_complete_response_settles_once_before_durable_task(state: str, actual: 
     assert delayed is settled and delayed_attempt is retained
 
 
+def test_conflicting_stream_breakdown_cannot_stage_over_confirmed_total() -> None:
+    current, attempt = reserve_ledger(summary(), identity(), 500, NOW)
+    receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=500)
+    current, attempt = settle_ledger(current, attempt, charge(100), NOW)
+    with pytest.raises(LedgerProtocolConflict, match="Conflicting complete accounting"):
+        complete_ledger(current, attempt, receipt, completion(101), NOW, stream_phase="prepare")
+
+
 @pytest.mark.parametrize("ack_first", [False, True])
 def test_complete_response_dominates_acknowledgement(ack_first: bool) -> None:
     current, attempt = reserve_ledger(summary(), identity(), 500, NOW)

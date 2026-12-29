@@ -563,6 +563,12 @@ def completion_transaction(
         if mode == "usd" and previous_usd != actual_usd:
             raise ValueError("Conflicting complete USD producer evidence requires review")
         return summary, attempt
+    if (
+        state == "settled"
+        and attempt.get("evidence_rank", 3) == 3
+        and previous != evidence["total_tokens"]
+    ):
+        raise ValueError("Conflicting complete accounting evidence requires review")
     staged_key = "pending_stream_completion" if same_unit else "deferred_stream_completion"
     staged = attempt.get(staged_key)
     if stream_phase == "prepare":
@@ -592,12 +598,6 @@ def completion_transaction(
         evidence = retained
     elif staged is not None:
         raise ValueError("Verified stream completion awaits application")
-    if (
-        state == "settled"
-        and attempt.get("evidence_rank", 3) == 3
-        and previous != evidence["total_tokens"]
-    ):
-        raise ValueError("Conflicting complete accounting evidence requires review")
     reserved = receipt["reserved_tokens"]
     active = reserved if state in {"reserved", "dispatching", "uncertain"} else 0
     upper = reserved if state == "upper_bound" else 0

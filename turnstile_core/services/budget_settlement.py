@@ -289,11 +289,12 @@ class BudgetRecoveryRepository(BudgetPriceRepository, Protocol):
         self,
         receipt: LedgerAdmissionReceipt,
         completion: dict[str, Any] | None,
-    ) -> None: ...
+        *, checked_stream: bool = False,
+    ) -> bool: ...
 
     def stream_completion_context(
         self, receipt: LedgerAdmissionReceipt, *, observed_stream: bool = False,
-    ) -> tuple[UUID, str, list[LedgerAdmissionReceipt], dict[str, Any] | None] | None: ...
+    ) -> tuple[UUID | None, str, list[LedgerAdmissionReceipt], dict[str, Any] | None] | None: ...
 
     def record_stream_completion(
         self, receipt: LedgerAdmissionReceipt, attempt: LedgerAttempt,
@@ -368,6 +369,7 @@ class BudgetRecoveryService:
                 break
             try:
                 attempt = self._ledger.read_attempt(receipt)
+                checked_stream = False
                 stream = (attempt.stream_completion_applied or attempt.pending_stream_completion
                           or attempt.deferred_stream_completion)
                 if stream or attempt.completion_evidence is None:
@@ -375,12 +377,27 @@ class BudgetRecoveryService:
                         receipt, observed_stream=bool(stream),
                     )
                     if isinstance(context, tuple):
-                        completed = self._ledger.complete_stream_dispatch(*context)
+                        owner, caller, members, candidate = context
+                        if owner is None:
+                            dispatch = self._ledger.read_stream_dispatch(caller, members)
+                            self._repository.register_budget_dispatch(dispatch)
+                            self._ledger.finish_dispatch_recovery(dispatch)
+                            owner = dispatch.owner
+                        completed = self._ledger.complete_stream_dispatch(
+                            owner, caller, members, candidate,
+                        )
                         if completed:
                             for member, result in completed:
                                 self._repository.record_stream_completion(member, result)
                             recovered += 1
                             continue
+                        # No breakdown, but the durable dispatch matched both stores.
+                        checked_stream = (
+                            receipt in members and receipt.budget_mode == "tokens"
+                            and attempt.state in {
+                                "reserved", "dispatching", "uncertain", "upper_bound",
+                            }
+                        )
                     if stream:
                         raise LedgerUnavailable("Stream dispatch recovery awaits its members")
                 evidence = attempt.completion_evidence or attempt.rejection_evidence
@@ -402,8 +419,10 @@ class BudgetRecoveryService:
                         if decision is not None:
                             _, retained = self._ledger.complete(receipt, decision)
                             evidence = retained.completion_evidence or retained.rejection_evidence
-                self._repository.record_budget_completion(receipt, evidence)
-                recovered += int(evidence is not None)
+                found = self._repository.record_budget_completion(
+                    receipt, evidence, checked_stream=checked_stream,
+                )
+                recovered += int(found)
             except Exception as error:
                 logger.warning(
                     "Completion evidence recovery deferred error_type=%s", type(error).__name__

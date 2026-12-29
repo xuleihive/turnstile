@@ -45,6 +45,8 @@ ON CONFLICT (scope_type, scope_id, period_start, attempt_key) DO UPDATE SET
         usage_id = EXCLUDED.usage_id,
         usage_complete = budget_execution_attempt.usage_complete OR EXCLUDED.usage_complete
 WHERE budget_execution_attempt.identity = EXCLUDED.identity
+    AND (budget_execution_attempt.usage_id IS NULL
+        OR budget_execution_attempt.usage_id = EXCLUDED.usage_id)
     AND budget_execution_attempt.epoch = EXCLUDED.epoch
     AND budget_execution_attempt.reserved_tokens = EXCLUDED.reserved_tokens
     AND budget_execution_attempt.caller_request_id = EXCLUDED.caller_request_id
@@ -545,7 +547,9 @@ class PostgreSqlBudgetExecutionMixin:
                                   execution.price_snapshot
                    FROM budget_execution_attempt execution LEFT JOIN budget_settlement_task task
                    USING (scope_type, scope_id, period_start, attempt_key)
-                         WHERE (task.id IS NULL OR task.evidence_rank < 3)
+                         WHERE (task.id IS NULL OR task.evidence_rank < 3
+                                OR (task.evidence_key = 'stream-total:' || execution.usage_id
+                                    AND execution.usage_complete))
                             AND execution.deferred_stream_accounting_at IS NULL
                             AND (%s::text IS NULL OR execution.usage_id = %s)
                    ORDER BY execution.completion_checked_at, execution.created_at LIMIT %s""",
@@ -555,11 +559,12 @@ class PostgreSqlBudgetExecutionMixin:
 
     def stream_completion_context(
         self, receipt: LedgerAdmissionReceipt, *, observed_stream: bool = False,
-    ) -> tuple[UUID, str, list[LedgerAdmissionReceipt], dict[str, Any] | None] | None:
+    ) -> tuple[UUID | None, str, list[LedgerAdmissionReceipt], dict[str, Any] | None] | None:
         identity, scope = receipt.identity, receipt.identity.scope
         with self._connection() as connection:
             row = connection.execute(
-                """SELECT dispatch.id, dispatch.caller_request_id, dispatch.receipts,
+                """SELECT dispatch.id, execution.caller_request_id, dispatch.receipts,
+                       execution.usage_id, usage.verified_stream_total,
                        CASE WHEN execution.usage_complete AND NOT usage.estimated
                             AND usage.verified_stream_total IS NOT NULL
                        THEN jsonb_build_object('source', 'observer',
@@ -570,7 +575,8 @@ class PostgreSqlBudgetExecutionMixin:
                             'output_tokens', usage.output_tokens,
                             'total_tokens', usage.verified_stream_total) END AS candidate
                    FROM budget_execution_attempt execution
-                   JOIN budget_execution_dispatch dispatch ON dispatch.id = execution.dispatch_id
+                   LEFT JOIN budget_execution_dispatch dispatch
+                     ON dispatch.id = execution.dispatch_id
                    LEFT JOIN token_usage usage ON usage.id = execution.usage_id
                    WHERE (execution.stream_coordinated OR %s)
                      AND execution.scope_type = %s AND execution.scope_id = %s
@@ -579,8 +585,19 @@ class PostgreSqlBudgetExecutionMixin:
                 (observed_stream, scope.scope_type, scope.scope_id, scope.period_start,
                  identity.attempt_key, receipt.epoch),
             ).fetchone()
-        if row is None:
-            return None
+            if row is None:
+                return None
+            if row["id"] is None:
+                if not observed_stream and row["verified_stream_total"] is None:
+                    return None
+                # The stream can finish before the periodic dispatch scan reaches this row.
+                row["receipts"] = connection.execute(
+                    """SELECT identity, epoch, reserved_tokens, budget_mode, reserved_usd,
+                              price_snapshot FROM budget_execution_attempt
+                       WHERE usage_id = %s AND attempt_key = %s AND caller_request_id = %s
+                       ORDER BY scope_type = 'person' DESC""",
+                    (row["usage_id"], identity.attempt_key, row["caller_request_id"]),
+                ).fetchall()
         return (
             row["id"], row["caller_request_id"],
             [LedgerAdmissionReceipt.model_validate(value) for value in row["receipts"]],
@@ -656,10 +673,14 @@ class PostgreSqlBudgetExecutionMixin:
                        revision = stored.revision + 1, applied_revision = stored.revision + 1,
                        applied_at = clock_timestamp(), updated_at = clock_timestamp(),
                        lease_token = NULL, lease_until = NULL, last_error = NULL
-                   WHERE stored.evidence_rank < 3
+                   WHERE stored.evidence_rank < 3 OR (
+                       stored.evidence_key = 'stream-total:' || (
+                           SELECT usage_id FROM budget_execution_attempt
+                           WHERE (scope_type, scope_id, period_start, attempt_key) = (%s,%s,%s,%s))
+                       AND stored.total_tokens = EXCLUDED.total_tokens)
                    RETURNING id""",
                 (*key, record["id"], evidence_key, attempt.actual_tokens, amount,
-                 Jsonb(price) if price is not None else None),
+                 Jsonb(price) if price is not None else None, *key),
             ).fetchone()
             if task is None:
                 raise LedgerProtocolConflict("Stream receipt conflicts with an earlier exact task")
@@ -690,10 +711,12 @@ class PostgreSqlBudgetExecutionMixin:
         self,
         receipt: LedgerAdmissionReceipt,
         completion: dict[str, Any] | None,
-    ) -> None:
+        *, checked_stream: bool = False,
+    ) -> bool:
         identity, scope = receipt.identity, receipt.identity.scope
         key = (scope.scope_type, scope.scope_id, scope.period_start, identity.attempt_key)
         evidence = validate_completion(completion) if completion is not None else None
+        found = evidence is not None
         with self._connection() as connection, connection.transaction():
             current = connection.execute(
                 """SELECT identity, epoch, reserved_tokens FROM budget_execution_attempt
@@ -722,12 +745,35 @@ class PostgreSqlBudgetExecutionMixin:
                         *key,
                     ),
                 )
+            elif checked_stream and receipt.budget_mode == "tokens":
+                # A terminal provider total settles tokens without inventing price buckets.
+                found = connection.execute(
+                    """SELECT queue_budget_execution_evidence(
+                           execution, 'stream-total:' || usage.id, 3::smallint,
+                           usage.verified_stream_total, usage.stream_evidence_updated_at)
+                       FROM budget_execution_attempt execution
+                       JOIN token_usage usage ON usage.id = execution.usage_id
+                       WHERE (execution.scope_type, execution.scope_id,
+                              execution.period_start, execution.attempt_key) = (%s,%s,%s,%s)
+                         AND execution.budget_mode = 'tokens' AND execution.stream_coordinated
+                         AND execution.dispatch_id IS NOT NULL AND NOT execution.usage_complete
+                         AND usage.provider_outcome IN ('completed','incomplete','failed')
+                         AND usage.verified_stream_total IS NOT NULL
+                         AND usage.stream_evidence_updated_at IS NOT NULL
+                         AND usage.stream_started_at BETWEEN
+                             execution.admitted_at - interval '1 minute'
+                             AND execution.admitted_at + interval '20 minutes'
+                         AND usage.correlation_id = execution.correlation_id
+                         AND usage.model_id = execution.model_id""",
+                    key,
+                ).fetchone() is not None
             connection.execute(
                 """UPDATE budget_execution_attempt SET completion_checked_at = clock_timestamp()
                    WHERE scope_type = %s AND scope_id = %s AND period_start = %s
                    AND attempt_key = %s""",
                 key,
             )
+            return found
 
     def budget_reservation_receipts(
         self, scope: LedgerScope, *, limit: int = 20, include_resolved: bool = False,
@@ -900,11 +946,15 @@ class PostgreSqlBudgetExecutionMixin:
                    ), token_adjustment AS (
                      SELECT SUM(
                          CASE WHEN booked.deferred THEN 0 ELSE booked.total_tokens END
-                         - COALESCE(selected.total_tokens, ordinary.total_tokens, 0)
+                         - COALESCE(selected.total_tokens, prior.effective_tokens,
+                                    ordinary.total_tokens, 0)
                      ) AS delta
                      FROM booked
                      LEFT JOIN budget_usage_evidence bound ON bound.usage_id = booked.usage_id
                        AND (bound.scope_type, bound.scope_id) = (booked.scope_type, booked.scope_id)
+                     LEFT JOIN billable_request_effective_v1 prior ON prior.id = bound.attempt_id
+                       AND prior.period_start = booked.period_start
+                       AND NOT strict_budget_evidence(prior.created_at)
                      LEFT JOIN budget_evidence_selected selected ON
                        (selected.scope_type, selected.scope_id, selected.period_start,
                         selected.request_key)

@@ -32,6 +32,7 @@ from tests.backend.telemetry.test_processor import (
     schema_two_event,
 )
 from tests.platform.infrastructure.test_envoy_cache_adapter import execution_row, load_shipper
+from turnstile_core.domain.billable_requests import BillableRequestPlan
 from turnstile_core.domain.gateway_targets import canonical_usage_id_v2, gateway_deployment_id_for
 from turnstile_core.domain.ledger import (
     BudgetPriceProjection,
@@ -58,6 +59,7 @@ from turnstile_core.domain.models import (
     UsageRequestSummary,
 )
 from turnstile_core.ingestion.processor import CoefficientResolver, UsageProcessor
+from turnstile_core.integrations.atomic_ledger import AtomicTableLedger
 from turnstile_core.integrations.ledger import (
     LedgerReservation,
     LedgerSyncService,
@@ -68,6 +70,7 @@ from turnstile_core.integrations.ledger import (
 from turnstile_core.integrations.router_table_projection import RouterTableProjector
 from turnstile_core.persistence.in_memory import InMemoryRepository
 from turnstile_core.persistence.repository import PostgreSqlOpsDbProxy, UsageFilters
+from turnstile_core.services.budget_settlement import BudgetRecoveryService, BudgetSettlementService
 
 
 def encoded_receipts(receipts: list[LedgerAdmissionReceipt]) -> str:
@@ -110,10 +113,10 @@ def test_failed_event_retains_exact_bytes_once_with_safe_error_text(
 
 @contextmanager
 def _ingestion_case(
-    info: str, mode: Literal["tokens", "usd"],
+    info: str, mode: Literal["tokens", "usd"], *, age_hours: int = 25,
 ) -> Iterator[tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]]]:
     repository = PostgreSqlOpsDbProxy(info)
-    admitted_at = datetime.now(UTC) - timedelta(hours=25)
+    admitted_at = datetime.now(UTC) - timedelta(hours=age_hours)
     period = admitted_at.date().replace(day=1)
     epoch, application_id, subscription_id, model_id = uuid4(), uuid4(), uuid4(), uuid4()
     correlation, caller, person = uuid4().hex, uuid4().hex, f"{uuid4().hex}@example.test"
@@ -876,6 +879,183 @@ def test_bound_response_projects_physical_scope_and_correct_month_before_releasi
                         observed.date().replace(month=9),
                     ),
                 ] == ([100, 0] if strict else [0, 100])
+
+
+@pytest.fixture(params=["tokens", "usd"])
+def stream_settlement_case(
+    request: pytest.FixtureRequest, late: bool,
+) -> Iterator[tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]]]:
+    # The timer consumes a global queue. Each case needs its own admission history.
+    with pricing_postgres_cluster() as (info, _waiting):
+        if not late:
+            with psycopg.connect(info, autocommit=True) as connection:
+                connection.execute(
+                    "UPDATE budget_evidence_policy SET effective_at = clock_timestamp() "
+                    "+ interval '10 milliseconds' WHERE version = 2"
+                )
+                connection.execute("SELECT pg_sleep(0.02)")
+        with _ingestion_case(info, request.param, age_hours=25 if late else 0) as case:
+            yield case
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_execution_stream_total_releases_only_measured_token_difference(
+    stream_settlement_case: tuple[
+        PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt],
+    ],
+    late: bool,
+) -> None:
+    repository, row, receipts = stream_settlement_case
+    first = receipts[0]
+    admitted = first.identity.admitted_at
+    person = first.identity.scope
+    request = repository.begin_billable_request(BillableRequestPlan(
+        operation_key=str(uuid4()), plan_sha256="a" * 64, scope_type="person",
+        scope_id=person.scope_id, period_start=person.period_start, model_id=row["model_id"],
+        model_key=row["model"], reserved_tokens=2000, admission_authority="apim_execution",
+    ))
+    row = {**row, "request_id": str(request.id)}
+    dispatch = LedgerDispatch(
+        owner=uuid4(), receipts=receipts, caller_request_id=row["request_id"],
+        state="dispatching", counting_basis={"responses_stream": True},
+        expires_at=admitted + timedelta(seconds=45), updated_at=admitted,
+    )
+    if late:
+        repository.register_budget_dispatch(dispatch)
+    processor = UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True)
+    failed = observer_event(
+        row, api_format="openai_responses", response_code=200, responses_event="response.failed",
+        responses_status="failed", responses_error="rate_limit_exceeded",
+        prompt_tokens=43418, output_tokens=0, total_tokens=43418,
+    )
+    assert processor.process(failed)
+    states = {}
+    for receipt in receipts:
+        scope = receipt.identity.scope
+        state, attempt = reserve_ledger(
+            summary(limit=10000, scope=scope, epoch=receipt.epoch, budget_mode=receipt.budget_mode,
+                    usd_limit=Decimal(1) if receipt.budget_mode == "usd" else None),
+            receipt.identity, receipt.reserved_tokens, admitted,
+            reserved_usd=receipt.reserved_usd, price_snapshot=receipt.price_snapshot,
+        )
+        states[scope.scope_type] = (state, attempt)
+    ledger = AtomicTableLedger("https://unit.table.core.windows.net", "Unit")
+    recovery = BudgetRecoveryService(repository, ledger)
+    settlement = BudgetSettlementService(repository, ledger)
+
+    def read(scope: LedgerScope, key: str) -> tuple[dict[str, Any], str] | None:
+        state, attempt = states[scope.scope_type]
+        if key == dispatch.row_key and scope != dispatch.scope:
+            return None
+        record = {"S": state, attempt.identity.row_key: attempt, dispatch.row_key: dispatch}[key]
+        return record.model_dump(mode="json"), "version"
+
+    def commit(scope: LedgerScope, changes: Any) -> None:
+        nonlocal dispatch
+        if changes[0].row_key == dispatch.row_key:
+            dispatch = changes[0].document
+            return
+        states[scope.scope_type] = (changes[0].document, changes[1].document)
+
+    with ledger, patch.object(ledger, "_read", read), patch.object(ledger, "_commit", commit):
+        recovery.completions()
+        assert settlement.drain() == 0
+        if late:
+            assert recovery.finalize_uncertain() == 2
+            assert all(attempt.state == "upper_bound" for _, attempt in states.values())
+        total = observer_event(
+            row, api_format="openai_responses", response_code=200,
+            responses_event="response.failed", responses_status="failed",
+            responses_error="rate_limit_exceeded", responses_total=400,
+        )
+        assert total["verified_stream_total"] == 400 and not total["usage_complete"]
+        assert processor.process(total)
+        original = dispatch
+        dispatch = dispatch.model_copy(update={"caller_request_id": "another-request"})
+        recovery.completions(usage_id=row["usage_id"])
+        assert settlement.drain() == 0
+        dispatch = original
+        assert recovery.completions() == (2 if first.budget_mode == "tokens" else 0)
+        if not late:
+            assert dispatch.recovery_complete
+        conflicting = observer_event(
+            row, api_format="openai_responses", response_code=200,
+            responses_event="response.failed", responses_status="failed",
+            responses_total=900, responses_input=800, responses_output=100,
+            responses_cache_read=100, responses_cache_write=0,
+        )
+        with pytest.raises(ValueError, match="Conflicting verified stream total"):
+            processor.process(conflicting)
+        settlement.drain()
+        snapshot = states.copy()
+        for state, attempt in states.values():
+            if first.budget_mode == "tokens":
+                assert attempt.state == "settled" and attempt.actual_tokens == 400
+                assert state.confirmed_tokens == 400
+                assert state.available_tokens == 9600
+                assert state.active_reserved_tokens == state.upper_bound_tokens == 0
+            else:
+                assert attempt.actual_usd is None and state.available_usd == Decimal("0.5")
+        assert processor.process(total)
+        recovery.completions()
+        settlement.drain()
+        assert states == snapshot
+        if first.budget_mode == "tokens":
+            repository.finish_billable_request(
+                request.id, actual_tokens=300 if late else 400,
+                correlation_id=row["correlation_id"],
+                evidence={"gateway_profile_id": str(GATEWAY_ID), "native_gateway_id": "managed"},
+            )
+            when = UsageEvent.model_validate(total).ts
+            usage = repository.token_usage_by_budget_scope(when, when + timedelta(seconds=1))
+            user, = (v for v in usage if v["scope_type"] == "user")
+            assert user["used_tokens"] == 400 and user["unpriced_usage_count"] == 1
+            status = repository.budget_execution_status(person)
+            assert status is not None
+            update = LedgerPolicyUpdate(
+                scope=person, epoch=first.epoch, revision=status["policy_revision"],
+                token_limit=10000, enforce=True, enabled=True,
+            )
+            assert repository.budget_switch_usage(update) == {"tokens": 400, "usd": None}
+            for receipt in receipts:
+                scope = receipt.identity.scope
+                month = scope.period_start
+                end = (month + timedelta(days=32)).replace(day=1)
+                assert repository.budget_scope_confirmed_tokens(
+                    scope.scope_type, scope.scope_id, month, end,
+                ) == 400
+            with pytest.raises(ValueError, match="Conflicting verified stream total"):
+                processor.process(conflicting)
+            with pytest.raises(ValueError, match="immutable"):
+                processor.process(observer_event(
+                    row, apim_service_id="unit",
+                    usage_id=canonical_usage_id_v2(
+                        GATEWAY_ID, "unit", "managed", row["correlation_id"],
+                    ),
+                    api_format="openai_responses", responses_event="response.failed",
+                    responses_status="failed", responses_total=900,
+                ))
+
+        full = observer_event(
+            row, api_format="openai_responses", response_code=200,
+            responses_event="response.failed", responses_status="failed",
+            responses_error="rate_limit_exceeded", responses_total=400,
+            responses_input=300, responses_output=100, responses_cache_read=100,
+            responses_cache_write=0,
+        )
+        assert processor.process(full)
+        recovery.completions()
+        settlement.drain()
+        for state, attempt in states.values():
+            assert attempt.actual_tokens == 400 and attempt.stream_completion_applied
+            if first.budget_mode == "tokens":
+                assert state.confirmed_tokens == 400 and state.available_tokens == 9600
+            else:
+                assert state.confirmed_usd == Decimal("0.0051")
+        assert not repository.pending_budget_completions(usage_id=row["usage_id"])
+        if first.budget_mode == "tokens":
+            opening = repository.budget_switch_usage(update)
+            assert opening is not None and opening["tokens"] == 400
 
 
 def test_stream_total_only_recovery_binds_exact_scope_and_physical_row(

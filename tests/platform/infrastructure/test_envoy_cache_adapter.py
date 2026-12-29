@@ -204,6 +204,34 @@ def test_observer_reports_responses_failure_without_inventing_usage(with_receipt
     assert event["verified_stream_total"] is None and event["usage_complete"] is False
 
 
+@pytest.mark.parametrize("fields,expected", [
+    ({}, 1230),
+    ({"responses_cache_read": None}, 1230),
+    ({"responses_input": None}, None),
+    ({"responses_output": -1}, None),
+    ({"responses_total": "invalid"}, None),
+    ({"responses_total": 1000}, None),
+    ({"responses_input": 2**53 - 1}, None),
+    ({"responses_event": "error", "responses_status": None}, None),
+    ({"responses_event": "error", "responses_status": "failed"}, 1230),
+    ({"responses_event": None, "response_flags": "DC"}, None),
+])
+def test_responses_terminal_uses_only_consistent_provider_counters(
+    fields: dict[str, object], expected: int | None,
+) -> None:
+    row = execution_row(
+        api_format="openai_responses", responses_event="response.failed",
+        responses_status="failed", responses_total=None, responses_error="rate_limit_exceeded",
+    )
+    event = load_shipper().normalize_access_row({**row, **fields})
+    assert event is not None
+    UsageEvent.model_validate(event)
+    assert event["verified_stream_total"] == expected
+    assert event["usage_complete"] == (
+        expected is not None and "responses_cache_read" not in fields
+    )
+
+
 def test_observer_preserves_final_responses_total_with_unknown_cache() -> None:
     row = execution_row(
         api_format="openai_responses", last_event_type="response.completed",

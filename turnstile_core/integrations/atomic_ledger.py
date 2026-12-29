@@ -383,10 +383,9 @@ class AtomicTableLedger(TableStorageLedger):
             raise LedgerProtocolConflict("Stored attempt does not match its immutable admission")
         return attempt
 
-    def complete_stream_dispatch(
-        self, owner: UUID, caller_request_id: str, receipts: Sequence[LedgerAdmissionReceipt],
-        candidate: dict[str, Any] | None,
-    ) -> list[tuple[LedgerAdmissionReceipt, LedgerAttempt]]:
+    def read_stream_dispatch(
+        self, caller_request_id: str, receipts: Sequence[LedgerAdmissionReceipt],
+    ) -> LedgerDispatch:
         if not receipts:
             raise LedgerProtocolConflict("Stream completion requires its dispatch receipts")
         coordinator = receipts[0]
@@ -394,11 +393,19 @@ class AtomicTableLedger(TableStorageLedger):
         if row is None:
             raise LedgerUnavailable("Stream dispatch is not available")
         dispatch = LedgerDispatch.model_validate(row[0])
-        if (dispatch.owner != owner or dispatch.state != "dispatching"
+        if (dispatch.state != "dispatching"
                 or dispatch.caller_request_id != caller_request_id
                 or dispatch.receipts != list(receipts)):
             raise LedgerProtocolConflict("Stream completion differs from its durable dispatch")
-        anchor = self.read_attempt(coordinator)
+        return dispatch
+
+    def complete_stream_dispatch(
+        self, owner: UUID, caller_request_id: str, receipts: Sequence[LedgerAdmissionReceipt],
+        candidate: dict[str, Any] | None,
+    ) -> list[tuple[LedgerAdmissionReceipt, LedgerAttempt]]:
+        if self.read_stream_dispatch(caller_request_id, receipts).owner != owner:
+            raise LedgerProtocolConflict("Stream completion differs from its durable dispatch")
+        anchor = self.read_attempt(receipts[0])
         evidence = ((anchor.completion_evidence if anchor.stream_completion_applied else None)
                     or anchor.pending_stream_completion
                     or anchor.deferred_stream_completion or candidate)
