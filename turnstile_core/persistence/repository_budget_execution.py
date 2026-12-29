@@ -1025,8 +1025,9 @@ class PostgreSqlBudgetExecutionMixin:
                                JOIN token_usage_gateway_attribution gateway
                                  ON gateway.usage_id = actual.id
                                WHERE actual.id = attempt.usage_id
-                                 AND actual.provider_outcome IS NULL
-                                 AND actual.stream_started_at IS NULL
+                                 AND ((actual.provider_outcome IS NULL
+                                       AND actual.stream_started_at IS NULL)
+                                      OR actual.verified_stream_total = winner.total_tokens)
                                  AND NOT actual.estimated AND actual.ingest_error IS NULL
                                  AND gateway.apim_target_id = attempt.gateway_profile_id
                                  AND gateway.native_gateway_id = attempt.native_gateway_id

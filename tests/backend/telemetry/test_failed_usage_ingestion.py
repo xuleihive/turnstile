@@ -1396,8 +1396,10 @@ def test_table_only_stream_completion_projects_a_verified_switch_balance(
     assert repository.budget_switch_usage(update) == expected
 
 
+@pytest.mark.parametrize("placeholder_first", [False, True])
 def test_stream_requested_but_json_settled_allows_unit_switch(
     ingestion_case: tuple[PostgreSqlOpsDbProxy, dict[str, Any], list[LedgerAdmissionReceipt]],
+    placeholder_first: bool,
 ) -> None:
     repository, row, receipts = ingestion_case
     admitted = receipts[0].identity.admitted_at
@@ -1413,7 +1415,11 @@ def test_stream_requested_but_json_settled_allows_unit_switch(
         cache_read_tokens=0, cache_write_tokens=0,
     )
     assert raw.get("provider_outcome") is None and raw["usage_complete"]
-    assert UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True).process(raw)
+    processor = UsageProcessor(repository, CoefficientResolver({}), execution_enabled=True)
+    if placeholder_first:
+        placeholder = observer_event(row, api_format="openai_responses", response_code=200)
+        assert processor.process({**placeholder, "usage_event_source": "apim"})
+    assert processor.process(raw)
     for _ in receipts:
         task = repository.claim_budget_settlement(usage_id=row["usage_id"])
         assert task is not None
