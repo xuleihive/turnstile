@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any, Literal
 from uuid import UUID
@@ -128,6 +128,12 @@ def utc_time(value: Any) -> datetime:
     if moment.utcoffset() is None:
         raise ValueError("Execution evidence requires an aware timestamp")
     return moment.astimezone(UTC)
+
+
+def validate_stream_start(started_at: Any, admitted_at: Any) -> None:
+    elapsed = utc_time(started_at) - utc_time(admitted_at)
+    if not -timedelta(minutes=1) <= elapsed <= timedelta(minutes=20):
+        raise ValueError("Observer stream start does not match budget admission")
 
 
 def validate_completion(value: dict[str, Any]) -> dict[str, Any]:

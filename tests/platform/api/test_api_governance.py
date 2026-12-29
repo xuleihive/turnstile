@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -8,6 +9,7 @@ from backend.api import (
     app,
 )
 from backend.http.dependencies import get_repository
+from backend.http.service_dependencies import budget_reservation_service
 from backend.services import budget_service
 from tests.platform.api.api_support import (
     MEMBER_SESSION,
@@ -16,12 +18,14 @@ from tests.platform.api.api_support import (
 )
 from turnstile_core.config import Settings, get_settings
 from turnstile_core.domain.enterprise import enterprise_catalog, merge_observed_users
+from turnstile_core.domain.ledger import LedgerProtocolConflict
 from turnstile_core.domain.models import (
     EnterpriseEntity,
     EnterpriseEntityCatalog,
     TokenUsageRecord,
 )
 from turnstile_core.persistence.in_memory import InMemoryRepository
+from turnstile_core.services.budget_settlement import BudgetResolutionRepository
 
 pytest_plugins = ("tests.platform.api.api_fixtures",)
 
@@ -446,6 +450,84 @@ def test_anomaly_rule_configuration_controls_detected_signals() -> None:
         assert all(item["rule_id"] != created["id"] for item in inactive)
     finally:
         app.dependency_overrides.clear()
+
+
+RECOVERY_URL = "/api/v1/budgets/reservations/recovery"
+RECOVERY_WRITE = {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "scope": {
+        "scope_type": "application",
+        "scope_id": "00000000-0000-4000-8000-000000000002",
+        "period_start": "2026-12-01",
+    },
+    "epoch": "00000000-0000-4000-8000-000000000003",
+    "admitted_from": "2026-12-01T00:00:00Z",
+    "max_tokens": 10000,
+    "accepts_late_usage": True,
+}
+
+
+@pytest.mark.parametrize("limit", [10000, 0])
+def test_owner_sets_and_revokes_reservation_recovery(
+    monkeypatch: pytest.MonkeyPatch, limit: int,
+) -> None:
+    service = Mock()
+    monkeypatch.setitem(app.dependency_overrides, budget_reservation_service, lambda: service)
+    payload = {**RECOVERY_WRITE, "max_tokens": limit}
+    approval = {**payload, "actor": "owner@contoso.com", "approved_at": "2026-12-01T01:00:00Z"}
+    service.set_recovery.return_value = approval
+    response = client.put(RECOVERY_URL, json=payload)
+    assert response.status_code == 200 and response.json() == approval
+    service.set_recovery.assert_called_once()
+    write, actor = service.set_recovery.call_args.args
+    assert write.model_dump(mode="json") == payload and actor == "owner@contoso.com"
+
+
+def test_reservation_recovery_requires_owner_and_allowed_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = Mock()
+    monkeypatch.setitem(app.dependency_overrides, budget_reservation_service, lambda: service)
+    assert client.put(
+        RECOVERY_URL, json=RECOVERY_WRITE, headers={"Origin": "https://foreign.invalid"},
+    ).status_code == 403
+    client.cookies.set("turnstile_session", MEMBER_SESSION)
+    assert client.put(RECOVERY_URL, json=RECOVERY_WRITE).status_code == 403
+    client.cookies.clear()
+    assert client.put(RECOVERY_URL, json=RECOVERY_WRITE).status_code == 401
+    service.set_recovery.assert_not_called()
+
+
+def test_reservation_recovery_rejects_invalid_approval_and_reports_conflicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = Mock()
+    monkeypatch.setitem(app.dependency_overrides, budget_reservation_service, lambda: service)
+    service.set_recovery.side_effect = LedgerProtocolConflict("Wrong budget epoch")
+    for fields in (
+        {"max_tokens": -1}, {"max_tokens": 2**63}, {"max_tokens": True},
+        {"admitted_from": "2026-12-01T00:00:00+08:00"},
+        {"accepts_late_usage": False}, {"accepts_late_usage": 1}, {"actor": "other"},
+    ):
+        assert client.put(RECOVERY_URL, json={**RECOVERY_WRITE, **fields}).status_code == 422
+    service.set_recovery.assert_not_called()
+    response = client.put(RECOVERY_URL, json=RECOVERY_WRITE)
+    assert response.status_code == 409 and response.json() == {"detail": "Wrong budget epoch"}
+
+
+def test_reservation_recovery_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    repository = Mock(spec=BudgetResolutionRepository)
+    monkeypatch.setattr(
+        "backend.http.service_dependencies.get_settings",
+        lambda: Settings(
+            budget_reservation_resolution_enabled=False,
+            ledger_table_endpoint="https://unit.table.core.windows.net",
+        ),
+    )
+    with patch.dict(app.dependency_overrides, {get_repository: lambda: repository}):
+        assert client.put(RECOVERY_URL, json=RECOVERY_WRITE).status_code == 503
+    repository.set_budget_recovery.assert_not_called()
+
 
 def test_department_enforcement_defaults_to_audit_and_records_every_change() -> None:
     repository = InMemoryRepository()

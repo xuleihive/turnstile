@@ -946,9 +946,10 @@ class PostgreSqlApplicationRepositoryMixin:
                                                   {observed_cost_sql("usage")} AS estimated_cost, """
                   + usd_cost + """ AS usd_cost
                                          FROM token_usage_application_attribution attribution
-                                         JOIN token_usage usage ON usage.id = attribution.usage_id
+                                         JOIN budget_period_usage usage ON usage.id = attribution.usage_id
                                          WHERE attribution.application_id = ANY(%s)
-                                             AND usage.ts >= %s AND usage.ts < %s
+                                             AND usage.budget_ts >= %s::timestamp AT TIME ZONE 'UTC'
+                                             AND usage.budget_ts < %s::timestamp AT TIME ZONE 'UTC'
                                              AND usage.usage_domain = 'apim'
                                          UNION ALL
                                                                                  SELECT recovery.scope_id::UUID, recovery.correlation_id,

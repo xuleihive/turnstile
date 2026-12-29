@@ -105,6 +105,10 @@ def settle_budget_requests(timer: func.TimerRequest) -> None:
             recovery.completions()
             recovery.finalize_uncertain()
             applied = BudgetSettlementService(repository, store).drain()
+            try:
+                recovery.recover_approved_streams()
+            except Exception as error:
+                logger.error("Approved stream recovery failed error_type=%s", type(error).__name__)
         health = repository.budget_settlement_health()
         logger.info("Budget settlement drain applied=%d pending=%d oldest_seconds=%.3f",
                     applied, health["pending"], health["oldest_seconds"])

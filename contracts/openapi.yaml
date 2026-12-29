@@ -84,6 +84,8 @@ paths:
     $ref: ./openapi/paths/budgets.yaml#/paths/~1api~1v1~1budgets~1reservations
   /api/v1/budgets/reservations/resolve:
     $ref: ./openapi/paths/budgets.yaml#/paths/~1api~1v1~1budgets~1reservations~1resolve
+  /api/v1/budgets/reservations/recovery:
+    $ref: ./openapi/paths/budgets.yaml#/paths/~1api~1v1~1budgets~1reservations~1recovery
   /api/v1/budgets:
     $ref: ./openapi/paths/budgets.yaml#/paths/~1api~1v1~1budgets
   /api/v1/budgets/users:
@@ -963,6 +965,10 @@ components:
       $ref: ./openapi/schemas/common.yaml#/schemas/AuthType
     BudgetPriceProjection:
       $ref: ./openapi/schemas/common.yaml#/schemas/BudgetPriceProjection
+    BudgetRecoveryApproval:
+      $ref: ./openapi/schemas/common.yaml#/schemas/BudgetRecoveryApproval
+    BudgetRecoveryApprovalWrite:
+      $ref: ./openapi/schemas/common.yaml#/schemas/BudgetRecoveryApprovalWrite
     BudgetReservationResolution:
       $ref: ./openapi/schemas/common.yaml#/schemas/BudgetReservationResolution
     BudgetReservationResolutionWrite:

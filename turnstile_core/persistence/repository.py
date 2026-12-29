@@ -448,6 +448,31 @@ class PostgreSqlOpsDbProxy(
                             existing, record.input_tokens, record.cached_tokens,
                             record.output_tokens, record.cache_write_tokens,
                         ))
+                if gateway is not None and (
+                    record.stream_started_at is not None
+                    or (candidates and candidates[0].get("stream_started_at") is not None)
+                    or record.status_code == 0
+                ):
+                    # An unbound Observer row must not borrow a placeholder's receipts,
+                    # nor may a later placeholder adopt an unbound stream.
+                    members = connection.execute(
+                        """SELECT scope_type, scope_id, caller_request_id, usage_id
+                           FROM budget_execution_attempt
+                           WHERE correlation_id = %s AND gateway_profile_id = %s
+                             AND native_gateway_id = %s
+                             AND (stream_coordinated OR %s)""",
+                        (record.correlation_id, gateway.apim_target_id, gateway.native_gateway_id,
+                         record.stream_started_at is not None),
+                    ).fetchall()
+                    scopes = {(r.identity.scope.scope_type, r.identity.scope.scope_id)
+                              for r in execution_receipts}
+                    if (members and (
+                        {(m["scope_type"], m["scope_id"]) for m in members} != scopes
+                        or any(m["caller_request_id"] != record.request_id for m in members)
+                    )) or (candidates and scopes and not any(
+                        m["usage_id"] == values["id"] for m in members
+                    ) and (record.stream_started_at or candidates[0].get("stream_started_at"))):
+                        raise ValueError("Usage differs from the original stream admission")
             if record.estimated and record.status_code == 0:
                 connection.execute(
                     """UPDATE token_usage SET status = %(status)s,
@@ -591,6 +616,11 @@ class PostgreSqlOpsDbProxy(
             if record.provider_outcome is not None:
                 if gateway is None:
                     raise ValueError("Provider stream evidence requires verified Gateway attribution")
+                # APIM can emit a request-start placeholder before a long upload.
+                # Use the Observer's actual stream start only for the same admission.
+                values["bound_start"] = bool(
+                    execution_receipts and gateway.attribution_source == "observer"
+                )
                 connection.execute(
                     """UPDATE token_usage SET
                           provider_outcome = CASE
@@ -603,7 +633,10 @@ class PostgreSqlOpsDbProxy(
                                    IN ('unknown', 'interrupted', 'failed'))
                               THEN COALESCE(provider_error_code, %(provider_error_code)s)
                               ELSE provider_error_code END,
-                          stream_started_at = COALESCE(stream_started_at, %(stream_started_at)s),
+                          stream_started_at = CASE
+                              WHEN %(bound_start)s AND provider_outcome = 'unknown'
+                                  AND verified_stream_total IS NULL THEN %(stream_started_at)s
+                              ELSE COALESCE(stream_started_at, %(stream_started_at)s) END,
                           router_trace_pending = router_trace_pending OR %(router_trace_pending)s,
                           verified_stream_total = CASE
                               WHEN NOT %(estimated)s AND NOT token_usage.estimated
@@ -618,7 +651,8 @@ class PostgreSqlOpsDbProxy(
                        WHERE id = %(id)s AND (
                           provider_outcome IS NULL
                           OR (%(router_trace_pending)s AND NOT router_trace_pending)
-                          OR (provider_outcome = 'unknown' AND %(provider_outcome)s <> 'unknown')
+                          OR (provider_outcome = 'unknown' AND (%(provider_outcome)s <> 'unknown'
+                              OR (%(bound_start)s AND stream_started_at IS DISTINCT FROM %(stream_started_at)s)))
                           OR (provider_outcome = 'interrupted' AND
                               %(provider_outcome)s IN ('completed', 'incomplete', 'failed'))
                           OR (provider_outcome = 'failed' AND %(provider_outcome)s = 'failed'

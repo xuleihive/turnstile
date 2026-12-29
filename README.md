@@ -13,7 +13,7 @@
 <p align="center"><strong>Governed AI access, spend, and operations through one self-hosted control plane.</strong></p>
 
 <p align="center">
-   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.8"><img alt="Turnstile release v1.5.8" src="https://img.shields.io/badge/release-v1.5.8-2f6fdd.svg"></a>
+   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.9"><img alt="Turnstile release v1.5.9" src="https://img.shields.io/badge/release-v1.5.9-2f6fdd.svg"></a>
    <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2f6fdd.svg"></a>
    <a href="#prerequisites"><img alt="Python 3.11 or newer" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white"></a>
    <a href="#prerequisites"><img alt="Node.js 20.19.x or 22.12 and newer" src="https://img.shields.io/badge/Node.js-20.19.x%20%7C%2022.12%2B-339933?logo=node.js&amp;logoColor=white"></a>
@@ -32,7 +32,7 @@
 Turnstile is a self-hosted control plane for governed AI model access. It combines an Azure API Management gateway, token and cost telemetry, budgets, application access, model onboarding, release controls, and an operational web console.
 
 > [!NOTE]
-> **Turnstile v1.5.8** fixes budget recovery after a rejected request and corrects reservation estimates and USD pricing. See the [GitHub Release](https://github.com/xuleihive/turnstile/releases/tag/v1.5.8).
+> **Turnstile v1.5.9** fixes stream settlement, application budget totals and checks for switching to USD. See the [GitHub Release](https://github.com/xuleihive/turnstile/releases/tag/v1.5.9).
 
 > [!IMPORTANT]
 > The included infrastructure templates deploy only the Turnstile platform. They do not create an Azure AI Foundry project, deploy provider models, or preload customer connections and models. Operators connect their own Foundry or compatible provider resources after the platform is running.
@@ -44,15 +44,13 @@ Turnstile is a self-hosted control plane for governed AI model access. It combin
 </p>
 <p align="center"><sub>Model management graph across provider connections, models, and gateways.</sub></p>
 
-## Bug fixes in v1.5.8
+## Bug fixes in v1.5.9
 
-- **Budget recovery** releases the request's personal reservation before the gateway returns a budget 429 for an application rejection. If the gateway cannot confirm the release, it returns 503 and leaves the record for recovery. The original USD amount and price are preserved.
-- **Monthly budgets** use the UTC admission month for both the ledger and the receipt, including requests that span a month boundary.
-- **Responses estimates** ignore JSON formatting outside text. Verified multimodal requests retain the approved input ceiling unless a trusted counter provides a tighter bound. This can increase reservations for images.
-- **USD reservations** exclude pricing tiers that a verified input or total token limit cannot reach.
-- **Streamed responses** distinguish provider failures within HTTP 200 streams from successful completions and interrupted streams. Missing usage and cost remain unknown until supported by reconciliation evidence.
+- **Streaming usage.** A verified final token total now settles a matching Token reservation even when the provider omits the cache breakdown. A matching failure event can supply that total after an earlier error frame. Duplicate events do not charge the request twice.
+- **Available budget.** The application list uses applied settlements for eligible Token budgets. A failed unit switch no longer leaves an active budget paused while it waits for settlement. Unpriced streams block a switch to USD even during a pending limit edit.
+- **Unverified reservations.** An Owner can authorize a capped release of eligible failed or interrupted Responses streams for one person or application and one UTC month. This is off by default. Unknown usage stays unknown and verified usage arriving later can still be charged, even above the limit.
 
-For an existing v1.5.7 installation, apply migrations 035 and 036, update the API and console, Telemetry, Control Plane and Observer, and verify that gateway policy refresh completes. Preserve the existing database, ledger and history.
+When upgrading from v1.5.8, keep the deployment state, database and ledger. Apply migrations 037 and 038 before updating the API and console, Telemetry, Control Plane and Observer. Review the [recovery rules](contracts/openapi/paths/budgets.yaml) before enabling the Owner endpoint.
 
 ## Core capabilities
 
@@ -187,7 +185,7 @@ In-memory repositories are used only for isolated unit tests. Integration and en
 
 The Bicep templates create Turnstile platform resources such as PostgreSQL, Event Hubs, Storage, Key Vault, Application Insights, Web App, Functions, and APIM integration. The deployment does not create an Azure AI Foundry project or provider model deployment.
 
-For **Turnstile v1.5.8**, choose the matching deployment path:
+For **Turnstile v1.5.9**, choose the matching deployment path:
 
 - **Upgrading an existing installation:** review the [infrastructure and protocol upgrade requirements](docs/deployment.md#prepare-for-v14). Keep the original state, database, ledger, APIM, identities and history; apply pending migrations and the required infrastructure changes as well as the application packages.
 - **Installing from zero:** follow the step-by-step [website deployment guide](https://turn-stile.com/docs/deployment) (repository reference: [fresh-install guide](docs/deployment.md#deploy-v11-from-zero)). Use a unique prefix and new state; a new StandardV2 APIM is the default. Provider models and credentials must already be available separately.

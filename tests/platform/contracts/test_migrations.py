@@ -62,6 +62,7 @@ def test_migration_chain_preserves_clean_install_and_adds_attempt_identity() -> 
         "035_provider_stream_evidence.up.sql",
         "036_scoped_legacy_stream_recovery.up.sql",
         "037_execution_stream_totals.up.sql",
+        "038_stream_recovery_approval.up.sql",
     ]
     assert not list(MIGRATIONS.glob("*.down.sql"))
 

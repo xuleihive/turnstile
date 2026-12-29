@@ -422,6 +422,45 @@ local bad = 'data: {"type":"response.completed","response":{"status":"completed"
 assert(not responses_terminal_reader()(bad))
 local root = 'data: {"type":"error","code":"rate_limit_exceeded"}\n\n'
 assert(responses_terminal_reader()(root .. ping).code == 'rate_limit_exceeded')
+local counted = failure:gsub('"status":', '"usage":{"total_tokens":400},"status":')
+local function capture(...)
+  local chunks, index = {...}, 0
+  local metadata = {set = function(self, _, key, value) self[key] = value end}
+  capture_responses_terminal({
+    streamInfo = function() return {dynamicMetadata = function() return metadata end} end,
+    bodyChunks = function()
+      return function()
+        index = index + 1
+        local bytes = chunks[index]
+        if bytes then
+          return {getBytes = function() return bytes end, length = function() return #bytes end}
+        end
+      end
+    end,
+  })
+  return metadata
+end
+local combined = root .. diagnostic .. counted
+for split = 0, #combined do
+  local m = capture(combined:sub(1, split), combined:sub(split + 1))
+  assert(m.event == 'response.failed' and m.status == 'failed' and m.total == 400, split)
+  assert(m.error == 'rate_limit_exceeded' and not m.input and not m.output)
+end
+local partial = capture(root, diagnostic)
+assert(partial.event == 'error' and not partial.total)
+assert(partial.root_code == 'rate_limit_exceeded')
+local nested = 'data: {"type":"error","error":{"code":"rate_limit_exceeded"}}\n\n'
+assert(capture(nested, counted).total == 400)
+assert(not capture('data: {"type":"error"}\n\n', counted).total)
+assert(not capture(root:gsub('"code":', '"usage":{"total_tokens":99},"code":'), counted).total)
+assert(not capture('event: response.completed\n' .. counted:match('data:.*')).total)
+for _, tail in ipairs({failure, completed, counted:gsub('rate_limit_exceeded', 'no_capacity'),
+    counted:gsub('"type":', '"code":"no_capacity","error":{"code":"rate_limit_exceeded"},"type":'),
+    counted:gsub('"code":', '"other":'), counted:gsub('event: response.failed', 'event: error'),
+    (counted:gsub('"failed"', '"completed"'))}) do
+  local m = capture(root, tail)
+  assert(not m.total and (m.error == 'rate_limit_exceeded' or m.root_code == 'rate_limit_exceeded'))
+end
 """
     result = subprocess.run([lua, "-"], input=script, text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr

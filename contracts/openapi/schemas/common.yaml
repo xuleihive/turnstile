@@ -517,6 +517,87 @@ schemas:
     - updated_at
     title: BudgetPriceProjection
     description: Current accepted model price projected separately from route publications.
+  BudgetRecoveryApproval:
+    properties:
+      id:
+        type: string
+        format: uuid
+        title: Id
+      scope:
+        $ref: ../../openapi.yaml#/components/schemas/LedgerScope
+      epoch:
+        type: string
+        format: uuid
+        title: Epoch
+      admitted_from:
+        type: string
+        format: date-time
+        title: Admitted From
+      max_tokens:
+        type: integer
+        maximum: 9223372036854775807
+        minimum: 0
+        title: Max Tokens
+      accepts_late_usage:
+        type: boolean
+        const: true
+        title: Accepts Late Usage
+      actor:
+        type: string
+        maxLength: 255
+        minLength: 1
+        title: Actor
+      approved_at:
+        type: string
+        format: date-time
+        title: Approved At
+    additionalProperties: false
+    type: object
+    required:
+    - id
+    - scope
+    - epoch
+    - admitted_from
+    - max_tokens
+    - accepts_late_usage
+    - actor
+    - approved_at
+    title: BudgetRecoveryApproval
+  BudgetRecoveryApprovalWrite:
+    properties:
+      id:
+        type: string
+        format: uuid
+        title: Id
+      scope:
+        $ref: ../../openapi.yaml#/components/schemas/LedgerScope
+      epoch:
+        type: string
+        format: uuid
+        title: Epoch
+      admitted_from:
+        type: string
+        format: date-time
+        title: Admitted From
+      max_tokens:
+        type: integer
+        maximum: 9223372036854775807
+        minimum: 0
+        title: Max Tokens
+      accepts_late_usage:
+        type: boolean
+        const: true
+        title: Accepts Late Usage
+    additionalProperties: false
+    type: object
+    required:
+    - id
+    - scope
+    - epoch
+    - admitted_from
+    - max_tokens
+    - accepts_late_usage
+    title: BudgetRecoveryApprovalWrite
   BudgetReservationResolution:
     properties:
       version:

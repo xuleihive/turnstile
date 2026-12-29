@@ -87,6 +87,52 @@ paths:
                 $ref: ../../openapi.yaml#/components/schemas/HTTPValidationError
       security:
       - sessionCookie: []
+  /api/v1/budgets/reservations/recovery:
+    put:
+      summary: Set budget reservation recovery
+      operationId: set_budget_reservation_recovery_api_v1_budgets_reservations_recovery_put
+      description: >-
+        An Owner can allow the settlement worker to release unverified reservations
+        for one person or application Token budget, execution epoch and UTC month.
+        Only Responses streams admitted at or after admitted_from and at least one
+        hour ago qualify. The worker verifies the dispatch and checks for a rate limit,
+        interruption or closed stream without final usage. An APIM placeholder alone
+        is insufficient. Each release preserves unknown usage. Later verified usage
+        can exceed the remaining budget. max_tokens limits the cumulative reservations
+        released under all approvals for this scope and month. Use a new id with
+        max_tokens set to zero to stop future decisions. Disabling the approval
+        endpoint does not revoke an existing approval.
+      tags:
+      - Budgets
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: ../../openapi.yaml#/components/schemas/BudgetRecoveryApprovalWrite
+        required: true
+      responses:
+        '200':
+          description: Recorded recovery approval or revocation
+          content:
+            application/json:
+              schema:
+                $ref: ../../openapi.yaml#/components/schemas/BudgetRecoveryApproval
+        '401':
+          description: Authentication required
+        '403':
+          description: Owner session and allowed write origin required
+        '409':
+          description: Conflicting approval or budget scope, unit, or epoch
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: ../../openapi.yaml#/components/schemas/HTTPValidationError
+        '503':
+          description: Budget reservation review is not enabled
+      security:
+      - sessionCookie: []
   /api/v1/budgets:
     get:
       summary: Get monthly organization, department, and user Token budgets

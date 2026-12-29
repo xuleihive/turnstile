@@ -13,7 +13,7 @@
 <p align="center"><strong>通过一个自托管控制平面统一治理 AI 访问、支出与运营。</strong></p>
 
 <p align="center">
-   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.8"><img alt="Turnstile v1.5.8 版本" src="https://img.shields.io/badge/release-v1.5.8-2f6fdd.svg"></a>
+   <a href="https://github.com/xuleihive/turnstile/releases/tag/v1.5.9"><img alt="Turnstile v1.5.9 版本" src="https://img.shields.io/badge/release-v1.5.9-2f6fdd.svg"></a>
    <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-2f6fdd.svg"></a>
    <a href="#前置条件"><img alt="Python 3.11 或更高版本" src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white"></a>
    <a href="#前置条件"><img alt="Node.js 20.19.x 或 22.12 及更高版本" src="https://img.shields.io/badge/Node.js-20.19.x%20%7C%2022.12%2B-339933?logo=node.js&amp;logoColor=white"></a>
@@ -32,7 +32,7 @@
 Turnstile 是一个用于治理 AI 模型访问的自托管控制平面。它整合了 Azure API Management 网关、Token 与成本遥测、预算、应用访问、模型接入、发布控制和运维 Web 控制台。
 
 > [!NOTE]
-> **Turnstile v1.5.8** 修复了请求被拒后预算预留恢复受阻的问题，并修正了预留估算和美元计价。查看 [GitHub Release](https://github.com/xuleihive/turnstile/releases/tag/v1.5.8)。
+> **Turnstile v1.5.9** 修复了流式请求结算、应用预算统计和切换美元预算时的用量检查。查看 [GitHub Release](https://github.com/xuleihive/turnstile/releases/tag/v1.5.9)。
 
 > [!IMPORTANT]
 > 本仓库包含的基础设施模板只部署 Turnstile 平台，不会创建 Azure AI Foundry 项目、部署提供商模型，也不会预置客户连接和模型。平台运行后，运维人员需要连接自己的 Foundry 或其他兼容提供商资源。
@@ -44,15 +44,13 @@ Turnstile 是一个用于治理 AI 模型访问的自托管控制平面。它整
 </p>
 <p align="center"><sub>通过模型管理关系图查看提供商连接、模型与网关。</sub></p>
 
-## v1.5.8 问题修复
+## v1.5.9 问题修复
 
-- **预算恢复**在应用预算拒绝请求时，网关先撤销本次个人预留，再返回预算 429。若无法确认撤销结果，网关返回 503，保留记录供后台恢复。原始美元金额和价格快照保持不变。
-- **月度预算**统一按准入时的 UTC 月份写入账本和凭据，修复跨月请求的月份冲突。
-- **Responses 预留估算**忽略文本内容之外的 JSON 排版差异。多模态请求采用已验证的输入上界，只有可信计数器能进一步缩小预留，含图片请求的预留可能增加。
-- **美元预留**根据已验证的输入或总 Token 上限，排除请求无法到达的价格档位。
-- **流式响应**区分 HTTP 200 流内的提供商失败、正常完成和中断；缺失的用量与费用在取得对账证据前保持未知。
+- **流式用量结算**。即使缺少缓存明细，系统也能按可信的最终 Token 总量结算对应的 Token 预留。流中先出现错误、随后才收到匹配的失败终帧时，也能提取实耗。重复事件不会重复扣费。
+- **可用预算**。符合条件的应用按已入账用量显示 Token 预算进度。切换单位时，等待结算不会让原本可用的预算持续停用。即使额度修改正在生效，仍有未定价的流式用量时也不能切换到美元。
+- **实耗未知的预留**。Owner 可针对单个人员或应用、单个 UTC 月份，授权在指定上限内释放符合条件的 Responses 流式失败或中断预留。此功能默认关闭。系统保留实耗未知的状态，可信用量迟到后仍会补扣，可能超过预算。
 
-从 v1.5.7 升级时，请应用迁移 035 和 036，更新 API 与控制台、Telemetry、控制面和 Observer，并确认网关策略刷新完成。保留现有数据库、账本和历史记录。
+从 v1.5.8 升级时，保留部署状态、数据库和账本，先应用迁移 037、038，再更新 API 与控制台、Telemetry、控制面和 Observer。启用 Owner 接口前，请阅读[回收规则](contracts/openapi/paths/budgets.yaml)。
 
 ## 核心能力
 
@@ -184,7 +182,7 @@ git diff --check
 
 Bicep 模板会创建 PostgreSQL、Event Hubs、Storage、Key Vault、Application Insights、Web App、Functions 和 APIM 集成等 Turnstile 平台资源，但不会创建 Azure AI Foundry 项目或提供商模型部署。
 
-对于 **Turnstile v1.5.8**，请先选择对应路径：
+对于 **Turnstile v1.5.9**，请先选择对应路径：
 
 - **升级已有安装：**核对[基础设施与协议升级要求](docs/deployment.md#prepare-for-v14)。保留原部署状态、数据库、账本、APIM、身份和历史；除应用包外，还需应用待执行迁移和必要的基础设施配置。
 - **完全从零安装：**按照官网[部署指南](https://turn-stile.com/docs/deployment)逐步操作（仓库参考：[全新部署指南](docs/deployment.md#deploy-v11-from-zero)）。使用独立前缀和新状态，默认新建 StandardV2 APIM；提供商模型与凭据需要另行准备。
