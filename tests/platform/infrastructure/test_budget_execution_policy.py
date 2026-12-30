@@ -4877,7 +4877,9 @@ def test_responses_formal_tasks_apply_once_without_hiding_conflicts(
             with patch.object(ledger, "_read", side_effect=read), patch.object(
                 ledger, "_commit", side_effect=commit,
             ):
-                completed = ledger.complete_stream_dispatch(*context)
+                owner, caller, members, candidate = context
+                assert owner == dispatch.owner
+                completed = ledger.complete_stream_dispatch(owner, caller, members, candidate)
                 assert len(completed) == 1
                 for member, result in completed:
                     repository.record_stream_completion(member, result)
@@ -5073,6 +5075,41 @@ def test_dispatch_lease_uses_fresh_admission_timestamp_after_slow_request_upload
         },
     }
     assert run_cases(compiled_expressions, tmp_path, [etag_case])[0] == 'W/"fresh-dispatch"'
+
+
+def test_responses_image_stream_admission_with_existing_budget_holds(
+    compiled_expressions: tuple[Path, str], tmp_path: Path,
+) -> None:
+    body, case = _responses_usd_case("legacy", include_trigger=False)
+    image_url = "data:image/png;base64," + "A" * 2_300_000
+    body.update(
+        stream=True, tools=[{"type": "web_search"}],
+        input=[
+            {"type": "reasoning", "encrypted_content": "B" * 43_418},
+            {"role": "user", "content": [{"type": "input_image", "image_url": image_url}]},
+        ],
+    )
+    case["body"] = json.dumps(body, separators=(",", ":"))
+    plan, = run_cases(compiled_expressions, tmp_path, [case])
+    assert plan["error"] == "" and plan["count_assurance"] == "estimate"
+    assert plan["required_features"] == ["multimodal_input", "opaque_state", "server_tools"]
+    receipt, = plan["receipts"]
+    expected = len(case["body"].encode()) - len(image_url) + 4096 + 4096
+    assert receipt["reserved_tokens"] == expected
+    admission = LedgerAdmissionReceipt.model_validate(receipt)
+    state = summary(
+        limit=20_000_000_000, epoch=admission.epoch, scope=admission.identity.scope,
+        confirmed_tokens=5_773_473_373, active_reserved_tokens=4_229_365_751,
+        upper_bound_tokens=9_995_613_132,
+    )
+    assert expected < state.available_tokens == 1_547_744 < len(case["body"])
+    result, = run_cases(compiled_expressions, tmp_path, [{
+        "body": "{}", "expression": expression_id(compiler.RESERVATION),
+        "variables": {"executionSummaryRead": stored_response(state.model_dump(mode="json")),
+                      "executionPlan": plan, "executionReceipt": receipt},
+    }])
+    assert result["error"] == ""
+    assert result["summary"]["active_reserved_tokens"] == state.active_reserved_tokens + expected
 
 
 def test_multimodal_reservation_bounds_base64_and_url_without_byte_inflation(

@@ -8,7 +8,7 @@ from decimal import Decimal, localcontext
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, field_validator, model_validator
 
 from .application_access import GatewayApplicationLedgerState
 from .budget_completion import (
@@ -566,6 +566,33 @@ class LedgerAdmissionReceipt(StrictModel):
         elif self.reserved_usd is not None or self.price_snapshot is not None:
             raise ValueError("Token admission receipts cannot carry USD evidence")
         return self
+
+
+class BudgetRecoveryApprovalWrite(StrictModel):
+    id: UUID
+    scope: LedgerScope
+    epoch: UUID
+    admitted_from: AwareDatetime
+    max_tokens: int = Field(ge=0, le=2**63 - 1, strict=True)
+    accepts_late_usage: Literal[True]
+
+    @field_validator("accepts_late_usage", mode="before")
+    @classmethod
+    def require_explicit_acceptance(cls, value: Any) -> Literal[True]:
+        if value is not True:
+            raise ValueError("Recovery requires explicit acceptance of late charges")
+        return True
+
+    @model_validator(mode="after")
+    def validate_period(self) -> BudgetRecoveryApprovalWrite:
+        if self.admitted_from.astimezone(UTC).date().replace(day=1) != self.scope.period_start:
+            raise ValueError("Recovery must start within the selected UTC month")
+        return self
+
+
+class BudgetRecoveryApproval(BudgetRecoveryApprovalWrite):
+    actor: str = Field(min_length=1, max_length=255)
+    approved_at: AwareDatetime
 
 
 class BudgetReservationResolutionWrite(StrictModel):

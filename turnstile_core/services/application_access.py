@@ -624,7 +624,10 @@ class ApplicationAccessService:
                     else None
                 )
                 budget_tokens = usage_model.total_tokens
-                if token_limit is not None:
+                execution_tokens = budget_row.get("execution_confirmed_tokens")
+                if token_limit is not None and execution_tokens is not None:
+                    budget_tokens = int(execution_tokens)
+                elif token_limit is not None:
                     budget_tokens = (
                         self._repository.budget_scope_confirmed_tokens(
                             "application", str(application_id), period_start, period_end,

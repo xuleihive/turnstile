@@ -12,6 +12,7 @@ from ..domain.application_access import (
     ApplicationActorType,
     UsageApplicationAttribution,
 )
+from ..domain.budget_completion import validate_stream_start
 from ..domain.control_plane import GatewayPublication, PublicationKind, publication_model_id
 from ..domain.gateway_targets import (
     UsageGatewayAttribution,
@@ -534,9 +535,16 @@ class UsageProcessor:
             logger.warning("Malformed Gateway usage identity skipped: %s", error)
             return False
         application = self._application_attribution(event)
-        if (gateway is not None and event.usage_event_source == "observer"
-                and record.verified_stream_total is not None):
-            self._repository.record_verified_stream_reservation_usage(record, gateway, application)
+        if gateway is not None and event.usage_event_source == "observer":
+            if event.stream_started_at is not None:
+                for receipt in event.budget_execution:
+                    validate_stream_start(
+                        event.stream_started_at, receipt["identity"]["admitted_at"],
+                    )
+            if record.verified_stream_total is not None:
+                self._repository.record_verified_stream_reservation_usage(
+                    record, gateway, application,
+                )
         if event.budget_execution:
             if not self._execution_enabled or event.event_schema_version != 2:
                 raise RuntimeError("Budget execution receipts require the enabled schema-2 reader")

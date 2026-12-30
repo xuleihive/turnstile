@@ -85,8 +85,10 @@ def test_budget_execution_settings_reject_incomplete_dependencies(options: dict[
         Settings(**options)
 
 
-@pytest.mark.parametrize("fails", [False, True])
-def test_budget_settlement_timer_uses_durable_services_and_closes_resources(fails: bool) -> None:
+@pytest.mark.parametrize("failure", [None, "drain", "recovery"])
+def test_budget_settlement_timer_uses_durable_services_and_closes_resources(
+    failure: str | None,
+) -> None:
     settings = Settings(budget_execution_enabled=True,
                         budget_settlement_enabled=True,
                         ledger_table_endpoint="https://ledger.example.com")
@@ -105,7 +107,9 @@ def test_budget_settlement_timer_uses_durable_services_and_closes_resources(fail
         patch("functions.telemetry.function_app.BudgetSettlementService") as settlement,
     ):
         settlement.return_value.drain.return_value = 1
-        if fails:
+        if failure == "recovery":
+            recovery.return_value.recover_approved_streams.side_effect = TimeoutError()
+        if failure == "drain":
             settlement.return_value.drain.side_effect = RuntimeError("drain failed")
             with pytest.raises(RuntimeError, match="drain failed"):
                 settle_budget_requests.build().get_user_function()(None)
@@ -113,9 +117,11 @@ def test_budget_settlement_timer_uses_durable_services_and_closes_resources(fail
             settle_budget_requests.build().get_user_function()(None)
         scopes.assert_called_once_with(repository, store.return_value.__enter__.return_value)
         scopes.return_value.prepare.assert_called_once_with()
-        assert [call[0] for call in recovery.return_value.method_calls] == [
-            "policies", "recover", "completions", "finalize_uncertain",
-        ]
+        settlement.return_value.drain.assert_called_once_with()
+        expected = ["policies", "recover", "completions", "finalize_uncertain"]
+        if failure != "drain":
+            expected.append("recover_approved_streams")
+        assert [call[0] for call in recovery.return_value.method_calls] == expected
         store.return_value.__exit__.assert_called_once()
         close.assert_called_once_with()
 

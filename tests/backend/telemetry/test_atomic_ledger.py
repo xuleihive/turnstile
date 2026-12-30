@@ -445,6 +445,14 @@ def test_complete_response_settles_once_before_durable_task(state: str, actual: 
     assert delayed is settled and delayed_attempt is retained
 
 
+def test_conflicting_stream_breakdown_cannot_stage_over_confirmed_total() -> None:
+    current, attempt = reserve_ledger(summary(), identity(), 500, NOW)
+    receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=500)
+    current, attempt = settle_ledger(current, attempt, charge(100), NOW)
+    with pytest.raises(LedgerProtocolConflict, match="Conflicting complete accounting"):
+        complete_ledger(current, attempt, receipt, completion(101), NOW, stream_phase="prepare")
+
+
 @pytest.mark.parametrize("ack_first", [False, True])
 def test_complete_response_dominates_acknowledgement(ack_first: bool) -> None:
     current, attempt = reserve_ledger(summary(), identity(), 500, NOW)
@@ -1335,8 +1343,10 @@ def test_scope_seed_reuses_saved_opening_balance_and_never_selects_infinity(
     assert connection.execute.call_count == 1
 
 
-@pytest.mark.parametrize("settled", [False, True])
-def test_owner_resolution_service_never_waives_a_settlement_decision(settled: bool) -> None:
+@pytest.mark.parametrize("decision", [
+    "none", "settled", "pending_stream_completion", "deferred_stream_completion",
+])
+def test_owner_resolution_service_never_waives_a_settlement_decision(decision: str) -> None:
     _, attempt = reserve_ledger(summary(), identity(), 500, NOW)
     receipt = LedgerAdmissionReceipt(identity=identity(), epoch=EPOCH, reserved_tokens=500)
     write = BudgetReservationResolutionWrite(
@@ -1350,10 +1360,13 @@ def test_owner_resolution_service_never_waives_a_settlement_decision(settled: bo
     repository, ledger = Mock(), Mock(spec=AtomicTableLedger)
     repository.get_budget_resolution.return_value = None
     repository.approve_budget_resolution.return_value = approved
-    ledger.read_attempt.return_value = attempt.model_copy(update={"evidence_rank": 3}) \
-        if settled else attempt
+    if decision == "settled":
+        attempt = attempt.model_copy(update={"evidence_rank": 3})
+    elif decision != "none":
+        attempt = attempt.model_copy(update={decision: completion()})
+    ledger.read_attempt.return_value = attempt
     service = BudgetReservationService(repository, ledger)
-    if settled:
+    if decision != "none":
         with pytest.raises(LedgerProtocolConflict, match="settlement decision"):
             service.approve(write, "owner@example.test")
         repository.approve_budget_resolution.assert_not_called()
@@ -1429,6 +1442,109 @@ def test_policy_unit_switch_requires_drained_actual_usage_not_converted_consumpt
         ledger.quiesce_budget_scope.assert_called_once_with(
             SCOPE, EPOCH, 2, enabled=True,
         )
+    elif condition == "held":
+        # A reservation arrived between the initial read and the pause.
+        ledger.quiesce_budget_scope.assert_called_with(SCOPE, EPOCH, 2, enabled=True)
+
+
+@pytest.mark.parametrize("blocked", [
+    "limit", "pending", "applied", "unavailable", "balance_read", "new_revision",
+    "was_disabled", "disable_requested", "prices", "policy_write", "equal_revision", "drain_retry",
+])
+def test_unit_switch_preserves_admission_while_released_usage_is_unverified(
+    blocked: str,
+) -> None:
+    scope = LedgerScope(
+        scope_type="application", scope_id=str(UUID(int=6)), period_start=SCOPE.period_start,
+    )
+    current = summary(
+        scope=scope, policy_revision=1, confirmed_tokens=125, enabled=blocked != "was_disabled",
+    )
+    update = LedgerPolicyUpdate(
+        scope=scope, epoch=EPOCH, revision=1 if blocked == "equal_revision" else 3,
+        token_limit=0, budget_mode="usd", usd_limit=Decimal("2"),
+        enforce=True, enabled=blocked != "disable_requested",
+    )
+    receipt = LedgerAdmissionReceipt(
+        identity=identity(scope=scope), epoch=EPOCH, reserved_tokens=100,
+    )
+    repository = Mock()
+    repository.pending_budget_policies.return_value = [update]
+    repository.budget_switch_usage.return_value = {"tokens": 125, "usd": Decimal("0.12")}
+    repository.registry.return_value = {"models": []}
+    ledger = AtomicTableLedger("https://ledger.example.invalid", "Unit", Mock(), Mock())
+
+    def released(_update: LedgerPolicyUpdate) -> list[LedgerAdmissionReceipt]:
+        nonlocal current
+        if blocked == "limit":
+            raise LedgerProtocolConflict("Too many released attempts to verify this budget switch")
+        if blocked in {"balance_read", "prices", "policy_write", "equal_revision", "drain_retry"}:
+            return []
+        if repository.budget_switch_released_receipts.call_count == 1:
+            return []
+        if blocked == "new_revision":
+            current = current.model_copy(update={"policy_revision": 2, "version": 2})
+        return [receipt]
+
+    def read(_scope: LedgerScope, key: str) -> tuple[dict[str, Any], str]:
+        assert key == "S"
+        return current.model_dump(mode="json"), str(current.version)
+
+    def commit(_scope: LedgerScope, entities: list[ConditionalEntity]) -> None:
+        nonlocal current
+        entity, = entities
+        assert entity.etag == str(current.version)
+        assert isinstance(entity.document, LedgerSummary)
+        if blocked == "policy_write" and entity.document.budget_mode == "usd":
+            raise LedgerCompareFailed("Usage changed during switch")
+        current = entity.document
+
+    repository.budget_switch_released_receipts.side_effect = released
+    if blocked == "balance_read":
+        repository.budget_switch_usage.side_effect = [
+            repository.budget_switch_usage.return_value, httpx.ReadTimeout("late usage"),
+        ]
+    if blocked == "prices":
+        repository.registry.side_effect = LedgerUnavailable("Missing price data")
+    before = current
+    with patch.object(ledger, "_read", side_effect=read), patch.object(
+        ledger, "_commit", side_effect=commit,
+    ), patch.object(ledger, "read_attempt") as read_attempt:
+        recovery = BudgetRecoveryService(repository, ledger)
+        if blocked in {"drain_retry", "disable_requested"}:
+            current = current.model_copy(update={"active_reserved_tokens": 1})
+            assert recovery.policies() == 0
+            assert current.enabled == update.enabled
+            if blocked == "drain_retry":
+                assert current.version == before.version
+            current = current.model_copy(update={
+                "active_reserved_tokens": 0, "version": current.version + 1,
+            })
+        if blocked == "drain_retry":
+            usage = repository.budget_switch_usage.return_value
+            repository.budget_switch_usage.side_effect = [usage, None, usage, usage]
+            assert recovery.policies() == 0
+            assert current.enabled and current.budget_mode == before.budget_mode
+            repository.complete_budget_policy.assert_not_called()
+            assert recovery.policies() == 1
+            assert current.enabled and current.budget_mode == update.budget_mode
+            assert current.confirmed_usd == Decimal("0.12")
+            repository.complete_budget_policy.assert_called_once_with(update)
+            return
+        if blocked == "unavailable":
+            read_attempt.side_effect = LedgerUnavailable("Cannot read released receipt")
+        else:
+            read_attempt.return_value = Mock(
+                pending_stream_completion=None if blocked == "applied" else completion(),
+                stream_completion_applied=blocked == "applied",
+            )
+        assert recovery.policies() == 0
+    assert current.enabled == (before.enabled and update.enabled and blocked != "new_revision")
+    assert current.policy_revision == (2 if blocked == "new_revision" else 1)
+    assert current.budget_mode == "tokens" and current.confirmed_tokens == 125
+    if blocked in {"limit", "equal_revision"}:
+        assert current == before
+    repository.complete_budget_policy.assert_not_called()
 
 
 def test_zero_dollar_application_admission_blocks_unit_switch_until_drained() -> None:

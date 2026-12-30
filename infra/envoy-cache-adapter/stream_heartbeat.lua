@@ -56,7 +56,7 @@ local terminal_events = {
 }
 local counter_details = { cached_tokens = true, cache_write_tokens = true }
 local terminal_fields = {
-  type = true, code = true, error = { code = true },
+  type = true, code = true, error = { code = true, usage = true }, usage = true,
   response = {
     status = true, error = { code = true },
     usage = {
@@ -189,8 +189,9 @@ function responses_terminal_reader()
   local line, data = {}, {}
   local length, size = 0, 0
   local limit = 10485760
-  local event, previous_cr, oversized
+  local event, previous_cr, oversized, pending_error
   return function(bytes)
+    local notice
     local offset = 1
     while offset <= #bytes do
       local newline = bytes:find("[\r\n]", offset)
@@ -210,8 +211,26 @@ function responses_terminal_reader()
             local ok, frame = pcall(project_json, table.concat(data, "\n"))
             if ok and frame and terminal_events[frame.type] then
               local response = frame.response or {}
-              if frame.type == "error" or (type(response.status) == "string"
-                  and frame.type == "response." .. response.status) then
+              local err = frame.error or {}
+              local code = safe_code(err.code) or safe_code(frame.code)
+              local conflict = (frame.code ~= nil and frame.code ~= code)
+                  or (err.code ~= nil and err.code ~= code) or frame.usage ~= nil or err.usage ~= nil
+              if event and event ~= "message" and event ~= frame.type then
+                if pending_error then return pending_error end
+              elseif pending_error then
+                if frame.type ~= "response.failed" or response.status ~= "failed"
+                    or (response.error or {}).code ~= pending_error.code
+                    or conflict or (code and code ~= pending_error.code) then
+                  return pending_error
+                end
+                return frame
+              elseif frame.type == "error" then
+                -- Publish the error now, but allow a matching final failure to supply usage.
+                if not code or frame.response or conflict then return frame end
+                pending_error = {type = "error", code = code}
+                notice = pending_error
+              elseif type(response.status) == "string"
+                  and frame.type == "response." .. response.status then
                 return frame
               end
             end
@@ -234,13 +253,14 @@ function responses_terminal_reader()
       end
       previous_cr, offset = cr, newline + 1
     end
+    return notice, true
   end
 end
 
 local function capture_responses_terminal(handle)
   local read_frame = responses_terminal_reader()
   for chunk in handle:bodyChunks() do
-    local frame = read_frame(chunk:getBytes(0, chunk:length()))
+    local frame, more = read_frame(chunk:getBytes(0, chunk:length()))
     if frame then
       local metadata = handle:streamInfo():dynamicMetadata()
       local response = frame.response or {}
@@ -252,12 +272,14 @@ local function capture_responses_terminal(handle)
       for key, value in pairs(counters) do
         metadata:set("turnstile.responses", key, type(value) == "number" and value or "invalid")
       end
-      if frame.type ~= "error" then metadata:set("turnstile.responses", "status", response.status) end
+      if frame.type ~= "error" or response.status == "failed" then
+        metadata:set("turnstile.responses", "status", response.status)
+      end
       metadata:set("turnstile.responses", "error",
         safe_code((response.error or {}).code) or safe_code((frame.error or {}).code) or "-")
       metadata:set("turnstile.responses", "root_code", safe_code(frame.code) or "-")
       metadata:set("turnstile.responses", "event", frame.type)
-      return
+      if not more then return end
     end
   end
 end

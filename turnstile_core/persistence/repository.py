@@ -380,7 +380,11 @@ class PostgreSqlOpsDbProxy(
                                   price_context_snapshot, price_context_tier,
                                   input_price_per_million, cached_price_per_million,
                                   cache_write_price_per_million, output_price_per_million,
-                                  estimated_cost, stream_started_at FROM token_usage
+                                  estimated_cost, stream_started_at, verified_stream_total,
+                                  CASE WHEN NOT estimated AND ingest_error IS NULL
+                                       THEN input_tokens + cached_tokens + output_tokens END
+                                       AS measured_total
+                           FROM token_usage
                            WHERE id = %s FOR UPDATE""", (record.id,),
                     ).fetchall()
                 elif gateway is not None:
@@ -390,7 +394,8 @@ class PostgreSqlOpsDbProxy(
                                   usage.input_price_per_million, usage.cached_price_per_million,
                                   usage.cache_write_price_per_million,
                                   usage.output_price_per_million,
-                                  usage.estimated_cost, usage.stream_started_at
+                                  usage.estimated_cost, usage.stream_started_at,
+                                  usage.verified_stream_total
                            FROM token_usage usage
                            WHERE usage.id = %s OR (
                              usage.usage_domain = 'apim' AND usage.correlation_id = %s
@@ -428,6 +433,14 @@ class PostgreSqlOpsDbProxy(
                         raise ValueError("APIM correlation identity conflicts with stored usage")
                     if existing.get("stream_started_at") is not None and gateway is None:
                         raise ValueError("Stream usage requires its verified Gateway binding")
+                    retained = existing.get("verified_stream_total")
+                    if retained is None:
+                        retained = existing.get("measured_total")
+                    incoming = record.verified_stream_total
+                    if not record.estimated and record.ingest_error is None:
+                        incoming = record.observed_total_tokens
+                    if retained is not None and incoming is not None and retained != incoming:
+                        raise ValueError("Conflicting verified stream total requires review")
                     values["id"] = str(existing["id"])
                     snapshot = existing.get("price_context_snapshot")
                     if not record.estimated:
@@ -435,6 +448,31 @@ class PostgreSqlOpsDbProxy(
                             existing, record.input_tokens, record.cached_tokens,
                             record.output_tokens, record.cache_write_tokens,
                         ))
+                if gateway is not None and (
+                    record.stream_started_at is not None
+                    or (candidates and candidates[0].get("stream_started_at") is not None)
+                    or record.status_code == 0
+                ):
+                    # An unbound Observer row must not borrow a placeholder's receipts,
+                    # nor may a later placeholder adopt an unbound stream.
+                    members = connection.execute(
+                        """SELECT scope_type, scope_id, caller_request_id, usage_id
+                           FROM budget_execution_attempt
+                           WHERE correlation_id = %s AND gateway_profile_id = %s
+                             AND native_gateway_id = %s
+                             AND (stream_coordinated OR %s)""",
+                        (record.correlation_id, gateway.apim_target_id, gateway.native_gateway_id,
+                         record.stream_started_at is not None),
+                    ).fetchall()
+                    scopes = {(r.identity.scope.scope_type, r.identity.scope.scope_id)
+                              for r in execution_receipts}
+                    if (members and (
+                        {(m["scope_type"], m["scope_id"]) for m in members} != scopes
+                        or any(m["caller_request_id"] != record.request_id for m in members)
+                    )) or (candidates and scopes and not any(
+                        m["usage_id"] == values["id"] for m in members
+                    ) and (record.stream_started_at or candidates[0].get("stream_started_at"))):
+                        raise ValueError("Usage differs from the original stream admission")
             if record.estimated and record.status_code == 0:
                 connection.execute(
                     """UPDATE token_usage SET status = %(status)s,
@@ -497,6 +535,11 @@ class PostgreSqlOpsDbProxy(
                         THEN EXCLUDED.cache_write_tokens ELSE existing.cache_write_tokens END,
                     output_tokens = CASE WHEN existing.estimated
                         THEN EXCLUDED.output_tokens ELSE existing.output_tokens END,
+                    verified_stream_total = CASE WHEN existing.provider_outcome IS NOT NULL
+                        AND existing.estimated AND NOT EXCLUDED.estimated
+                        AND EXCLUDED.ingest_error IS NULL
+                        THEN EXCLUDED.input_tokens + EXCLUDED.cached_tokens + EXCLUDED.output_tokens
+                        ELSE existing.verified_stream_total END,
                     et = CASE WHEN existing.estimated THEN EXCLUDED.et ELSE existing.et END,
                     et_coeff_m = CASE WHEN existing.estimated
                         THEN EXCLUDED.et_coeff_m ELSE existing.et_coeff_m END,
@@ -573,6 +616,11 @@ class PostgreSqlOpsDbProxy(
             if record.provider_outcome is not None:
                 if gateway is None:
                     raise ValueError("Provider stream evidence requires verified Gateway attribution")
+                # APIM can emit a request-start placeholder before a long upload.
+                # Use the Observer's actual stream start only for the same admission.
+                values["bound_start"] = bool(
+                    execution_receipts and gateway.attribution_source == "observer"
+                )
                 connection.execute(
                     """UPDATE token_usage SET
                           provider_outcome = CASE
@@ -585,7 +633,10 @@ class PostgreSqlOpsDbProxy(
                                    IN ('unknown', 'interrupted', 'failed'))
                               THEN COALESCE(provider_error_code, %(provider_error_code)s)
                               ELSE provider_error_code END,
-                          stream_started_at = COALESCE(stream_started_at, %(stream_started_at)s),
+                          stream_started_at = CASE
+                              WHEN %(bound_start)s AND provider_outcome = 'unknown'
+                                  AND verified_stream_total IS NULL THEN %(stream_started_at)s
+                              ELSE COALESCE(stream_started_at, %(stream_started_at)s) END,
                           router_trace_pending = router_trace_pending OR %(router_trace_pending)s,
                           verified_stream_total = CASE
                               WHEN NOT %(estimated)s AND NOT token_usage.estimated
@@ -593,12 +644,15 @@ class PostgreSqlOpsDbProxy(
                                 AND %(verified_stream_total)s::bigint =
                                     input_tokens + cached_tokens + output_tokens
                                 THEN %(verified_stream_total)s
-                              ELSE COALESCE(verified_stream_total, %(verified_stream_total)s) END,
+                              ELSE COALESCE(verified_stream_total, %(verified_stream_total)s,
+                                  CASE WHEN NOT token_usage.estimated AND ingest_error IS NULL
+                                       THEN input_tokens + cached_tokens + output_tokens END) END,
                           stream_evidence_updated_at = clock_timestamp()
                        WHERE id = %(id)s AND (
                           provider_outcome IS NULL
                           OR (%(router_trace_pending)s AND NOT router_trace_pending)
-                          OR (provider_outcome = 'unknown' AND %(provider_outcome)s <> 'unknown')
+                          OR (provider_outcome = 'unknown' AND (%(provider_outcome)s <> 'unknown'
+                              OR (%(bound_start)s AND stream_started_at IS DISTINCT FROM %(stream_started_at)s)))
                           OR (provider_outcome = 'interrupted' AND
                               %(provider_outcome)s IN ('completed', 'incomplete', 'failed'))
                           OR (provider_outcome = 'failed' AND %(provider_outcome)s = 'failed'
@@ -808,8 +862,8 @@ class PostgreSqlOpsDbProxy(
                          AND lower(gateway.apim_service_id) IN (
                             lower(target.arm_resource_id), lower(target.service_name))
                          AND usage.status_code BETWEEN 200 AND 299
-                         AND (usage.provider_outcome IS NULL
-                              OR usage.provider_outcome IN ('unknown', 'interrupted')
+                         AND ((usage.estimated AND (usage.provider_outcome IS NULL
+                              OR usage.provider_outcome IN ('unknown', 'interrupted')))
                               OR (usage.provider_outcome = 'failed'
                                   AND usage.provider_error_code IS NULL))""",
                     {"observed": item.observed_at, "correlation": item.correlation_id,

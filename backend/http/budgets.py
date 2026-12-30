@@ -6,6 +6,8 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from turnstile_core.domain.ledger import (
+    BudgetRecoveryApproval,
+    BudgetRecoveryApprovalWrite,
     BudgetReservationResolution,
     BudgetReservationResolutionWrite,
     LedgerAttempt,
@@ -67,6 +69,18 @@ def approve_budget_reservation_resolution(
 ) -> BudgetReservationResolution:
     try:
         return service.approve(write, identity.email)
+    except LedgerProtocolConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.put("/api/v1/budgets/reservations/recovery", response_model=BudgetRecoveryApproval)
+def set_budget_reservation_recovery(
+    write: BudgetRecoveryApprovalWrite,
+    identity: OwnerSession,
+    service: BudgetReservationServiceDependency,
+) -> BudgetRecoveryApproval:
+    try:
+        return service.set_recovery(write, identity.email)
     except LedgerProtocolConflict as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 

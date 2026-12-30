@@ -111,7 +111,12 @@ def test_every_business_api_route_requires_the_shared_session_dependency() -> No
         route for route in copilot_protected.routes if isinstance(route, APIRoute)
     ]
 
-    assert len(apim_routes) == 151
+    assert len(apim_routes) == 152
+    recovery, = [route for route in apim_routes
+                 if route.path == "/api/v1/budgets/reservations/recovery"]
+    assert recovery.methods == {"PUT"}
+    assert any(dependency.call is require_owner_session
+               for dependency in recovery.dependant.dependencies)
     assert any(route.path == "/api/v1/model-management/price-match" for route in apim_routes)
     pool_reads = {
         route.path: route for route in apim_routes

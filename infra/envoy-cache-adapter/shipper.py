@@ -134,21 +134,27 @@ def _responses_evidence(row: dict[str, Any]) -> dict[str, Any]:
             safe_provider_error_code(row.get("responses_error"))
             or safe_provider_error_code(row.get("responses_root_code"))
         )
-        return result
-    if status not in {"completed", "incomplete", "failed"} or event != f"response.{status}":
+        if status != "failed":
+            return result
+    elif status not in {"completed", "incomplete", "failed"} or event != f"response.{status}":
         if row.get("response_flags") not in {None, "", "-"}:
             result["provider_outcome"] = "interrupted"
         return result
     result["provider_outcome"] = status
-    if status == "failed":
+    if event == "response.failed":
         result["provider_error_code"] = safe_provider_error_code(row.get("responses_error"))
     try:
-        total = _exact_counter(row, "responses_total")
         prompt = (_exact_counter(row, "responses_input")
                   if row.get("responses_input") not in (None, "", "-") else None)
         output = (_exact_counter(row, "responses_output")
                   if row.get("responses_output") not in (None, "", "-") else None)
         known = (prompt or 0) + (output or 0)
+        if row.get("responses_total") in (None, "", "-"):
+            if prompt is None or output is None or known > 2**53 - 1:
+                return result
+            total = known
+        else:
+            total = _exact_counter(row, "responses_total")
         if known > total or (prompt is not None and output is not None and known != total):
             return result
         read = (_exact_counter(row, "responses_cache_read")
@@ -273,6 +279,10 @@ def _complete_scalar_usage(row: dict[str, Any], result: dict[str, Any]) -> dict[
 
 
 def normalize_access_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    # The local 403 route rejects the request before any trusted upstream dispatch.
+    if (row.get("response_code_details") == "direct_response"
+            and _number(row, "response_code") == 403):
+        return None
     request_id = _text(row, "request_id", "")
     execution = (_execution_usage(row)
                  if row.get("budget_execution") not in (None, "", "-") else None)

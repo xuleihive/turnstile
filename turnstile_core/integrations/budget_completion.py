@@ -16,6 +16,7 @@ from ..domain.budget_completion import (
     completion_transaction,
     normalized_identity,
     validate_completion,
+    validate_stream_start,
 )
 from .table_batch import (
     TableBatchConflict,
@@ -217,6 +218,8 @@ class BudgetCompletionClient:
         for receipt in receipts:
             identity = normalized_identity(receipt["identity"])
             scope = identity["scope"]
+            if event.get("provider_outcome") is not None:
+                validate_stream_start(event.get("stream_started_at"), identity["admitted_at"])
             if (
                 any(
                     identity[field] != event[field]

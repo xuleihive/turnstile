@@ -106,8 +106,8 @@ class PostgreSqlBudgetRepositoryMixin:
                    ), period_usage AS (
                        SELECT organization_id, department_id, user_id,
                               input_tokens + cached_tokens + output_tokens AS total_tokens
-                                                FROM token_usage usage
-                                             WHERE ts >= %s AND ts < %s
+                                                FROM budget_period_usage usage
+                                             WHERE budget_ts >= %s AND budget_ts < %s
                                                  AND usage_domain = 'apim'
                                                  AND (usage.provider_outcome IS NULL
                                                    OR NOT usage.estimated
@@ -126,7 +126,8 @@ class PostgreSqlBudgetRepositoryMixin:
                                                 WHERE scope_type = 'person' AND admitted_at >= %s AND admitted_at < %s
                        UNION ALL
                        SELECT COALESCE(organization_id, 'unattributed'),
-                              COALESCE(department_id, 'unattributed'), scope_id, additional_tokens
+                              COALESCE(department_id, 'unattributed'), scope_id,
+                              CASE WHEN row_key IS NULL THEN total_tokens ELSE additional_tokens END
                        FROM budget_verified_stream_projection
                        WHERE scope_type = 'person'
                          AND reservation_created_at >= %s AND reservation_created_at < %s
@@ -151,23 +152,15 @@ class PostgreSqlBudgetRepositoryMixin:
             usd_cost = budget_usage_cost_sql("token_usage", "'person'", "token_usage.user_id")
             usd_rows = connection.execute(
                 """WITH usage_scopes AS (
-                      SELECT organization_id AS scope_id, 'organization'::TEXT AS scope_type,
-                          """ + usd_cost + """ AS usd_cost
-                       FROM token_usage
-                       WHERE ts >= %s AND ts < %s AND usage_domain = 'apim'
-                         AND organization_id <> 'unattributed'
-                       UNION ALL
-                                             SELECT department_id, 'department'::TEXT,
-                                                            """ + usd_cost + """
-                       FROM token_usage
-                       WHERE ts >= %s AND ts < %s AND usage_domain = 'apim'
-                         AND department_id <> 'unattributed'
-                       UNION ALL
-                                             SELECT user_id, 'user'::TEXT,
-                                                            """ + usd_cost + """
-                       FROM token_usage
-                       WHERE ts >= %s AND ts < %s AND usage_domain = 'apim'
-                         AND user_id <> 'unattributed'
+                       SELECT scope.scope_id, scope.scope_type, """ + usd_cost + """ AS usd_cost
+                       FROM budget_period_usage token_usage
+                       CROSS JOIN LATERAL (VALUES
+                           (organization_id, 'organization'::TEXT),
+                           (department_id, 'department'::TEXT),
+                           (user_id, 'user'::TEXT)
+                       ) scope(scope_id, scope_type)
+                       WHERE budget_ts >= %s AND budget_ts < %s AND usage_domain = 'apim'
+                         AND scope.scope_id <> 'unattributed'
                        UNION ALL
                        SELECT scope_id, 'user'::TEXT, NULL::NUMERIC
                        FROM budget_verified_stream_projection
@@ -178,7 +171,7 @@ class PostgreSqlBudgetRepositoryMixin:
                           COALESCE(SUM(usd_cost), 0)::NUMERIC(30,14) AS used_usd,
                           COUNT(*) FILTER (WHERE usd_cost IS NULL)::BIGINT AS unpriced_usage_count
                    FROM usage_scopes GROUP BY scope_type, scope_id""",
-                (from_, to, from_, to, from_, to, from_, to),
+                (from_, to, from_, to),
             ).fetchall()
         # A stream can have unpriced activity without a confirmed token count.
         by_scope = {(row["scope_type"], row["scope_id"]): row for row in rows}

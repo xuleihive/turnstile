@@ -204,6 +204,34 @@ def test_observer_reports_responses_failure_without_inventing_usage(with_receipt
     assert event["verified_stream_total"] is None and event["usage_complete"] is False
 
 
+@pytest.mark.parametrize("fields,expected", [
+    ({}, 1230),
+    ({"responses_cache_read": None}, 1230),
+    ({"responses_input": None}, None),
+    ({"responses_output": -1}, None),
+    ({"responses_total": "invalid"}, None),
+    ({"responses_total": 1000}, None),
+    ({"responses_input": 2**53 - 1}, None),
+    ({"responses_event": "error", "responses_status": None}, None),
+    ({"responses_event": "error", "responses_status": "failed"}, 1230),
+    ({"responses_event": None, "response_flags": "DC"}, None),
+])
+def test_responses_terminal_uses_only_consistent_provider_counters(
+    fields: dict[str, object], expected: int | None,
+) -> None:
+    row = execution_row(
+        api_format="openai_responses", responses_event="response.failed",
+        responses_status="failed", responses_total=None, responses_error="rate_limit_exceeded",
+    )
+    event = load_shipper().normalize_access_row({**row, **fields})
+    assert event is not None
+    UsageEvent.model_validate(event)
+    assert event["verified_stream_total"] == expected
+    assert event["usage_complete"] == (
+        expected is not None and "responses_cache_read" not in fields
+    )
+
+
 def test_observer_preserves_final_responses_total_with_unknown_cache() -> None:
     row = execution_row(
         api_format="openai_responses", last_event_type="response.completed",
@@ -394,6 +422,45 @@ local bad = 'data: {"type":"response.completed","response":{"status":"completed"
 assert(not responses_terminal_reader()(bad))
 local root = 'data: {"type":"error","code":"rate_limit_exceeded"}\n\n'
 assert(responses_terminal_reader()(root .. ping).code == 'rate_limit_exceeded')
+local counted = failure:gsub('"status":', '"usage":{"total_tokens":400},"status":')
+local function capture(...)
+  local chunks, index = {...}, 0
+  local metadata = {set = function(self, _, key, value) self[key] = value end}
+  capture_responses_terminal({
+    streamInfo = function() return {dynamicMetadata = function() return metadata end} end,
+    bodyChunks = function()
+      return function()
+        index = index + 1
+        local bytes = chunks[index]
+        if bytes then
+          return {getBytes = function() return bytes end, length = function() return #bytes end}
+        end
+      end
+    end,
+  })
+  return metadata
+end
+local combined = root .. diagnostic .. counted
+for split = 0, #combined do
+  local m = capture(combined:sub(1, split), combined:sub(split + 1))
+  assert(m.event == 'response.failed' and m.status == 'failed' and m.total == 400, split)
+  assert(m.error == 'rate_limit_exceeded' and not m.input and not m.output)
+end
+local partial = capture(root, diagnostic)
+assert(partial.event == 'error' and not partial.total)
+assert(partial.root_code == 'rate_limit_exceeded')
+local nested = 'data: {"type":"error","error":{"code":"rate_limit_exceeded"}}\n\n'
+assert(capture(nested, counted).total == 400)
+assert(not capture('data: {"type":"error"}\n\n', counted).total)
+assert(not capture(root:gsub('"code":', '"usage":{"total_tokens":99},"code":'), counted).total)
+assert(not capture('event: response.completed\n' .. counted:match('data:.*')).total)
+for _, tail in ipairs({failure, completed, counted:gsub('rate_limit_exceeded', 'no_capacity'),
+    counted:gsub('"type":', '"code":"no_capacity","error":{"code":"rate_limit_exceeded"},"type":'),
+    counted:gsub('"code":', '"other":'), counted:gsub('event: response.failed', 'event: error'),
+    (counted:gsub('"failed"', '"completed"'))}) do
+  local m = capture(root, tail)
+  assert(not m.total and (m.error == 'rate_limit_exceeded' or m.root_code == 'rate_limit_exceeded'))
+end
 """
     result = subprocess.run([lua, "-"], input=script, text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stderr
@@ -483,6 +550,16 @@ def test_observer_budget_headers_are_removed_before_upstream_and_only_fixed_usag
     assert logged["response_flags"] == "%RESPONSE_FLAGS%"
     assert "last_event_type" in logged and "budget_execution" in logged
     assert not {"body", "messages", "prompt", "tools", "authorization"}.intersection(logged)
+
+
+def test_adapter_denial_never_enters_budget_ingestion_but_upstream_errors_remain() -> None:
+    shipper = load_shipper()
+    rejected = execution_row(response_code=403, response_code_details="direct_response")
+    assert shipper.normalize_access_row(rejected) is None
+    upstream = shipper.normalize_access_row({**rejected, "response_code_details": "via_upstream"})
+    assert upstream is not None and upstream["status_code"] == 403
+    assert upstream["budget_execution"] and not upstream["usage_complete"]
+    assert upstream["tokens_consumed"] is None
 
 
 def test_shipper_normalizes_exact_cache_buckets_without_double_counting() -> None:
